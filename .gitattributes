@@ -1,2 +1,5 @@
 # 离线内置的第三方静态资源保持原样字节，避免不同平台 Git 自动转换换行符破坏完整性哈希
 src/lecture_analyzer/web/static/vendor/** -text
+# PDF 等测试夹具是二进制文件，禁止换行符转换，否则会破坏 PDF 内部的字节偏移
+*.pdf binary
+tests/fixtures/** -text
