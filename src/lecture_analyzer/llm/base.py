@@ -76,7 +76,7 @@ class ModelProfile(BaseModel):
     max_output: int = 16_000
     price_in: float = 0.0  # 美元 / 百万输入 token
     price_out: float = 0.0  # 美元 / 百万输出 token
-    price_cache_read: float = 0.0  # 美元 / 百万缓存命中 token
+    price_cache_read: float = 0.0  # 美元 / 百万缓存命中 token；0 或未填表示未知，沿用 price_in
     tokens_per_char: float = 1.0  # 中文字符到 token 的换算比例，M0 实测后填写
     timeout_s: float = 600.0
     options: dict[str, Any] = {}  # 适配器专属选项
@@ -110,18 +110,67 @@ class ModelProfile(BaseModel):
         raise LLMError(f"模型档案「{self.name}」缺少密钥：请在设置页填写（{where}）")
 
     def resolved_base_url(self) -> str | None:
-        """实际使用的接口地址：环境变量里设置了就用它，否则用档案里的 base_url，都没有则直连官方。"""
+        """实际使用的接口地址：环境变量里设置了就用它，否则用档案里的 base_url，都没有时由适配器决定默认地址。"""
         if self.base_url_env:
             value = os.environ.get(self.base_url_env, "").strip()
             if value:
                 return value
         return self.base_url or None
 
+    @property
+    def requires_explicit_base_url(self) -> bool:
+        """该档案是否禁止在无接口地址且未设 OPENAI_BASE_URL 时回退到 OpenAI 官方 api.openai.com。
+
+        规则：仅对 adapter == "openai_compat" 生效。openai SDK 在 base_url=None 时会读进程环境变量
+        OPENAI_BASE_URL；只有档案无 base_url 且 OPENAI_BASE_URL 也为空时请求才会真的发往 api.openai.com，
+        此时仅 api_key_env == "OPENAI_API_KEY" 允许放行，其余非 OpenAI 密钥必须显式提供接口地址。
+        """
+        return self.adapter == "openai_compat" and self.api_key_env.strip() != "OPENAI_API_KEY"
+
+    @property
+    def missing_base_url(self) -> bool:
+        """请求将真的发往 api.openai.com（openai_compat、档案未解析出 base_url、且进程 OPENAI_BASE_URL 为空）
+        但密钥不是 OPENAI_API_KEY，因此缺少必须填写的接口地址。"""
+        return (
+            self.requires_explicit_base_url
+            and not self.resolved_base_url()
+            and not os.environ.get("OPENAI_BASE_URL", "").strip()
+        )
+
+    def endpoint_label(self) -> str:
+        """面向界面的接口地址说明（如实反映实际请求去向，避免把 openai_compat 留空误标为「官方」）。"""
+        url = self.resolved_base_url()
+        if url:
+            return url
+        if self.adapter == "anthropic":
+            return "Anthropic 官方"
+        if self.adapter == "gemini":
+            return "Google 官方"
+        env_openai = os.environ.get("OPENAI_BASE_URL", "").strip()
+        if env_openai:
+            return f"{env_openai}（来自 OPENAI_BASE_URL）"
+        if self.requires_explicit_base_url:
+            return "未填（需填中转 /v1 地址）"
+        return "OpenAI 官方 (api.openai.com)"
+
+    def base_url_hint(self) -> str:
+        """设置页接口地址输入框的占位提示，按适配器如实说明留空行为。"""
+        if self.adapter == "anthropic":
+            return "留空直连 Anthropic 官方；走中转站时填站点根地址"
+        if self.adapter == "gemini":
+            return "留空直连 Google 官方；走中转站时填站点根地址"
+        if os.environ.get("OPENAI_BASE_URL", "").strip():
+            return "留空将沿用环境变量 OPENAI_BASE_URL；也可单独填写本档案的 /v1 地址"
+        if self.requires_explicit_base_url:
+            return "必填：填写中转站或服务商的 /v1 地址（留空无法使用）"
+        return "留空将发往 OpenAI 官方 api.openai.com；走中转站时填 /v1 地址"
+
     def estimate_cost(self, usage: Usage) -> float | None:
         """按档案里的单价估算费用（美元）；没填单价时返回 None。"""
         if not (self.price_in or self.price_out):
             return None
         uncached = max(usage.input_tokens - usage.cache_read_tokens, 0)
+        # 0 或未填表示未知，沿用 price_in（与 config.example.toml「不清楚可以先填 0」一致）
         cache_price = self.price_cache_read or self.price_in
         return (
             uncached * self.price_in
@@ -224,14 +273,21 @@ STREAM_IDLE_SECONDS = 300.0
 CallT = TypeVar("CallT")
 
 
-def retry_transient(call: Callable[[], CallT], connection_errors: tuple[type[BaseException], ...], name: str) -> CallT:
+def retry_transient(
+    call: Callable[[], CallT],
+    connection_errors: tuple[type[BaseException], ...],
+    name: str,
+    *,
+    max_retries: int | None = None,
+) -> CallT:
     """临时错误等一会儿重发，重试几次仍失败时转成 LLMError；其他异常照常抛出。
 
     临时错误指 connection_errors 里的连接错误（含超时、流式读到一半断开），以及状态码在 BUSY_STATUS 里的接口错误
     （各家 SDK 的接口错误都带 status_code）。重试只在这里做一层：适配器创建客户端时关掉 SDK 自带的重试，
-    否则两层相乘，卡住的请求要等很久才报错。
+    否则两层相乘，卡住的请求要等很久才报错。max_retries=0 时不重试，立即返回错误（用于探活）。
     """
-    delays = list(RETRY_DELAYS)
+    selected = RETRY_DELAYS if max_retries is None else RETRY_DELAYS[: max(0, int(max_retries))]
+    delays = list(selected)
     while True:
         try:
             return call()
@@ -242,9 +298,10 @@ def retry_transient(call: Callable[[], CallT], connection_errors: tuple[type[Bas
             if not (isinstance(exc, connection_errors) or status in BUSY_STATUS):
                 raise
             if not delays:
+                tried = f"，重试 {len(selected)} 次仍失败，请稍后重新提交" if selected else ""
                 raise LLMError(
-                    f"模型档案「{name}」暂时不可用（连接中断或服务端繁忙），重试 {len(RETRY_DELAYS)} 次仍失败，"
-                    f"请稍后重新提交：{type(exc).__name__}: {str(exc)[:300]}"
+                    f"模型档案「{name}」暂时不可用（连接中断或服务端繁忙）{tried}："
+                    f"{type(exc).__name__}: {str(exc)[:300]}"
                 ) from exc
             time.sleep(delays.pop(0))
 
@@ -360,6 +417,11 @@ class LLMProvider(ABC):
                 )
                 usage = usage + call_usage
                 return LLMResult(parse_structured(text, schema), usage, self.profile.model, self.profile)
+            except LLMError as exc:
+                # 第二次重试抛出 LLMError 时，把前面已消耗的用量合并进异常，防止漏记账
+                if usage != Usage():
+                    exc.usage = usage + exc.usage
+                raise
             except ValueError as error:  # 含 pydantic.ValidationError
                 failure = error
                 attempt_parts = [*parts, TextPart(_repair_hint(error))]

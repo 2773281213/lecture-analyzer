@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from .asr.base import Segment
 from .library import CheckedSignal, Course, Lecture
 from .schemas import LectureNotes, Signal
-from .timecode import format_ms
+from .timecode import format_ms, format_srt_ms
 
 if TYPE_CHECKING:  # 只用于类型标注，避免与 knowledge 互相导入
     from .knowledge import HistorySignal, KnowledgePoint, Reference
@@ -55,6 +55,17 @@ def _skipped_pages(signal: Any, labels: Sequence[str]) -> str:
 
 def table_cell(text: str) -> str:
     return text.replace("|", "\\|").replace("\n", " ")
+
+
+def render_srt(segments: Sequence[Segment]) -> str:
+    """把逐句转写渲染成标准 UTF-8 SRT 字幕文件。"""
+    blocks: list[str] = []
+    for index, seg in enumerate(segments, start=1):
+        start = max(int(seg.start_ms), 0)
+        end = max(int(seg.end_ms), start)
+        text = seg.text.strip()
+        blocks.append(f"{index}\n{format_srt_ms(start)} --> {format_srt_ms(end)}\n{text}")
+    return ("\n\n".join(blocks) + "\n") if blocks else ""
 
 
 def render_notes(

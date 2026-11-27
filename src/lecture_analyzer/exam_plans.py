@@ -116,7 +116,8 @@ class ExamPlan(BaseModel):
             total = item.count * item.points_each if item.count > 0 and item.points_each > 0 else item.total_points
             types.append(item.model_copy(update={"key": normalize_type(item.name) if item.key == "other"
                                                  else item.key, "total_points": round(max(total, 0), 2)}))
-        base = sum(item.total_points for item in types) or self.total_points
+        # 仅部分题型写明分值而试卷总分已知时，以两者较大值作分母，避免已知题型被放大成 100%
+        base = max(sum(item.total_points for item in types), self.total_points)
         types = [item.model_copy(update={"share": round(item.total_points / base, 4) if base > 0 else 0})
                  for item in types]
         return self.model_copy(update={"question_types": types})

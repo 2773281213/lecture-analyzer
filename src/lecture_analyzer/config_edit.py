@@ -85,6 +85,35 @@ def set_steps(cfg: AppConfig, steps: dict[str, str]) -> AppConfig:
     return update_config(cfg, {("steps", step): name for step, name in steps.items()})
 
 
+def apply_single_model(
+    cfg: AppConfig, name: str, *, include_asr: bool = False
+) -> tuple[AppConfig, list[str], list[str]]:
+    """单模型快速配置：把所有能力兼容的步骤一键切换到指定档案，保留 config.toml 原有注释。
+
+    返回（新配置，已更新的步骤键列表，因能力不满足而跳过的步骤键列表）。
+    """
+    profile = cfg.profile(name)
+    if not profile.is_configured:
+        raise ConfigError(f"模型档案「{name}」还没有填写型号，无法一键套用")
+    if profile.missing_base_url:
+        raise ConfigError(f"模型档案「{name}」还没有填写接口地址（/v1），请先填写并保存")
+    changes: dict[tuple[str, ...], Any] = {}
+    applied: list[str] = []
+    skipped: list[str] = []
+    for step in STEP_LABELS:
+        try:
+            cfg.profile_for_step(step, name)
+        except ConfigError:
+            skipped.append(step)
+            continue
+        changes[("steps", step)] = name
+        applied.append(step)
+    if include_asr and profile.audio:
+        changes[("asr", "backend")] = "llm"
+        changes[("asr", "llm_profile")] = name
+    return update_config(cfg, changes), applied, skipped
+
+
 def set_asr(cfg: AppConfig, values: dict[str, str]) -> AppConfig:
     """转写方案、本地模型的预设和型号、设备、模型位置、大模型转写用的档案。"""
     from .asr.funasr_backend import PRESETS
@@ -124,6 +153,10 @@ def set_profile(cfg: AppConfig, name: str, model: str, url: str) -> AppConfig:
     profile = cfg.profile(name)
     model_value = clean_value(model)
     url_value = _validate_base_url(url)
+    if profile.model_env:
+        check_name(profile.model_env)
+    if profile.base_url_env:
+        check_name(profile.base_url_env)
     toml_changes: dict[tuple[str, ...], Any] = {}
     if profile.model_env:
         set_env(cfg, profile.model_env, model_value)
@@ -149,7 +182,7 @@ def set_profile_model(cfg: AppConfig, name: str, model: str) -> AppConfig:
 
 
 def set_profile_base_url(cfg: AppConfig, name: str, url: str) -> AppConfig:
-    """接口地址：留空表示直连官方接口。档案设置了 base_url_env 时写进 .env，否则写进 config.toml。"""
+    """接口地址：留空时按适配器默认行为处理（非 OpenAI 兼容档案需填写 /v1）。设了 base_url_env 写 .env，否则写 config.toml。"""
     profile = cfg.profile(name)
     value = _validate_base_url(url)
     if profile.base_url_env:

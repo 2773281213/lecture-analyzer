@@ -1,11 +1,7 @@
 {% extends "base.html" %}
+{% from "_katex.html" import katex_head %}
 {% block title %}{{ material.title }} · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-<script defer src="/static/reader.js?v={{ static_version }}"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderMath()"></script>
-{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% endblock %}
 {% from "_forms.html" import csrf_field %}
 {% from "_nav.html" import course_side %}
 {% set nav = "material" %}

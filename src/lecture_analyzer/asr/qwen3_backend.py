@@ -42,17 +42,25 @@ class Qwen3ASRBackend(ASRBackend):
         self._loaded: tuple[Any, Any] | None = None  # (processor, model)
 
     def transcribe(self, wav: Path, hotwords: Sequence[str] = ()) -> list[Segment]:
+        self.notify("正在语音分段（VAD）…")
         audio = read_wav_float32(wav)
         spans = self.vad.segment(audio)
         prompt = "、".join(term.strip() for term in hotwords[:MAX_PROMPT_TERMS] if term.strip()) or None
         segments: list[Segment] = []
-        for start in range(0, len(spans), self.batch_size):
+        total = len(spans)
+        if not total:
+            self.notify("未检测到语音片段")
+            return segments
+        self.notify(f"已分段 {total} 句，正在加载模型并识别…")
+        for start in range(0, total, self.batch_size):
             batch = spans[start : start + self.batch_size]
             clips = [audio[begin * _SAMPLES_PER_MS : end * _SAMPLES_PER_MS] for begin, end in batch]
             for (begin, end), item in zip(batch, self._recognize(clips, prompt)):
                 text = item.get("transcription", "").strip()
                 if text:
                     segments.append(Segment(begin, end, text, self._lang_code(item.get("language"))))
+            done = min(start + len(batch), total)
+            self.notify(f"已识别 {done}/{total} 句")
         return segments
 
     def warm_up(self) -> None:
@@ -92,11 +100,20 @@ class Qwen3ASRBackend(ASRBackend):
                 raise ASRError("没有安装本地语音识别依赖，请先运行：uv sync --extra asr") from exc
             model_dir = resolve_model_dir(self.model_id, self.hub)
             processor = AutoProcessor.from_pretrained(model_dir)
-            # 不用 device_map（那需要额外安装 accelerate）：先在内存里加载，再整体搬到显卡
-            model = Qwen3ASRForConditionalGeneration.from_pretrained(model_dir, dtype=torch.bfloat16)
+            # 不用 device_map（那需要额外安装 accelerate）：先在内存里加载，再整体搬到目标设备
+            model = Qwen3ASRForConditionalGeneration.from_pretrained(
+                model_dir, dtype=_preferred_dtype(torch, self.device)
+            )
             model = model.to(self.device).eval()
             self._loaded = (processor, model)
         return self._loaded
+
+
+def _preferred_dtype(torch_mod: Any, device: str) -> Any:
+    """按目标设备挑选加载精度：支持 BF16 的 CUDA 用 bfloat16，旧 GPU 用 float16，CPU 等其他设备用 float32。"""
+    if device.startswith("cuda") and torch_mod.cuda.is_available():
+        return torch_mod.bfloat16 if torch_mod.cuda.is_bf16_supported() else torch_mod.float16
+    return torch_mod.float32
 
 
 def resolve_model_dir(model_id: str, hub: str) -> str:

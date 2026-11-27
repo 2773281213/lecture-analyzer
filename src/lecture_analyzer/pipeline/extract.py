@@ -7,12 +7,13 @@
 from __future__ import annotations
 
 from bisect import bisect_left
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Sequence
 
 from ..asr.base import Segment
 from ..course import CourseSettings, language_name
-from ..llm import LLMProvider, LLMResult, TextPart, Usage
+from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile
 from ..llm.base import Effort
 from ..prompts import load_prompt
 from ..schemas import LectureNotes, PageDigest
@@ -125,8 +126,10 @@ def extract_lecture(
     instructions: str = "",
     sources: Sequence[str] = (),
     exam_plan: str = "",
+    on_call: Callable[[ModelProfile, Usage], None] | None = None,
 ) -> ExtractResult:
-    """整理一讲的笔记。starts 为各节第一句的下标，用于插入节的分隔和按节分段；sources 为各页课件的出处。"""
+    """整理一讲的笔记。starts 为各节第一句的下标，用于插入节的分隔和按节分段；sources 为各页课件的出处。
+    on_call 提供时每完成或失败一个窗口立刻上报用量，避免多窗口中途失败丢账。"""
     system = build_system_prompt(settings, instructions, exam_plan)
     slides = "## 课件\n" + (render_slides(digests, sources) or NO_SLIDES)
     lines = transcript_lines(segments)
@@ -141,7 +144,14 @@ def extract_lecture(
             ask = (f"本讲较长，分 {len(windows)} 段整理，这是第 {number} 段（S{window.start + 1}–S{window.end}），"
                    f"只整理这一段的内容。{ask}")
         parts = [TextPart(slides), TextPart("## 课堂转写\n" + render_transcript(segments, starts, window)), TextPart(ask)]
-        result = provider.generate_structured(parts, LectureNotes, system=system, effort=effort)
+        try:
+            result = provider.generate_structured(parts, LectureNotes, system=system, effort=effort)
+        except LLMError as exc:
+            if on_call is not None and exc.usage != Usage():
+                on_call(provider.profile, exc.usage)
+            raise
+        if on_call is not None:
+            on_call(billed_profile(result, provider.profile), result.usage)
         notes.append(result.output)
         usage = usage + result.usage
         if result.fallback_used and result.used_profile is not None:

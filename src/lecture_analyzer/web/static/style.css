@@ -36,8 +36,8 @@
 
 /* 1. 纸墨 · 书房（默认；首次设置页也用它） */
 :root, [data-theme="paper"] {
-  --font: "Noto Sans SC", "Noto Sans KR", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Noto Serif SC", "Source Han Serif SC", "Noto Sans KR", serif;
+  --font: "Noto Sans SC", "Inter", "Noto Sans KR", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STZhongsong", "SimSun", "Noto Sans KR", "Malgun Gothic", serif;
   --font-mono: "JetBrains Mono", "Cascadia Mono", Consolas, monospace;
   --bg: #ebe2d2; --brand: #8a5a35;
   --rail-bg: #e4d9c6; --rail-fg: #7d7064; --rail-on-bg: #fffcf6; --rail-on-fg: #8a5a35; --badge: #c0653a; --rail-border: 1px solid #d9ccb6;
@@ -58,8 +58,8 @@
 
 /* 2. 云母 · Windows 11 */
 [data-theme="fluent"] {
-  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  --font: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Segoe UI Variable Display", "Segoe UI", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
   --font-mono: "Cascadia Mono", Consolas, monospace; --title-w: 600;
   --bg: #eef1f5; --brand: #005fb8;
   --rail-bg: transparent; --rail-fg: #5c5c5c; --rail-on-bg: rgba(255, 255, 255, .75); --rail-on-fg: #005fb8; --badge: #c42b1c; --rail-border: none;
@@ -81,8 +81,8 @@
 
 /* 3. 素白 · 荧光笔 */
 [data-theme="mono"] {
-  --font: "Inter", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Inter", "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font: "Inter", "Noto Sans SC", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Inter", "Noto Sans SC", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
   --font-mono: "JetBrains Mono", Consolas, monospace; --title-w: 700;
   --bg: #ffffff; --brand: #191919;
   --rail-bg: #fff; --rail-fg: #9b9a97; --rail-on-bg: #f1f1ef; --rail-on-fg: #191919; --badge: #eb5757; --rail-border: 1px solid #efefed;
@@ -104,8 +104,8 @@
 
 /* 4. 书院 · 墨绿金 */
 [data-theme="academy"] {
-  --font: "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Noto Serif SC", "Source Han Serif SC", serif;
+  --font: "Noto Sans SC", "Inter", "Noto Sans KR", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STZhongsong", "SimSun", "Noto Sans KR", "Malgun Gothic", serif;
   --font-mono: "JetBrains Mono", Consolas, monospace; --title-w: 700;
   --bg: #f6f1e6; --brand: #d4a64a;
   --rail-bg: #122822; --rail-fg: #7f9a8e; --rail-on-bg: #24463d; --rail-on-fg: #f3d68a; --badge: #c8902e; --rail-border: none;
@@ -128,8 +128,8 @@
 /* 5. 夜读 · 深色台灯（也是"跟随系统深色模式"时换成的主题） */
 [data-theme="night"] {
   color-scheme: dark;
-  --font: "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Noto Serif SC", "Source Han Serif SC", serif;
+  --font: "Noto Sans SC", "Inter", "Noto Sans KR", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Noto Serif SC", "Source Han Serif SC", "Songti SC", "STZhongsong", "SimSun", "Noto Sans KR", "Malgun Gothic", serif;
   --font-mono: "JetBrains Mono", Consolas, monospace; --title-w: 600;
   --bg: #121317; --brand: #e8b15a;
   --rail-bg: #0c0d10; --rail-fg: #6a6f7c; --rail-on-bg: #1f2128; --rail-on-fg: #f0c070; --badge: #e8814b; --rail-border: none;
@@ -151,8 +151,8 @@
 
 /* 6. 极光 · 毛玻璃 */
 [data-theme="aurora"] {
-  --font: "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
-  --font-title: "Noto Sans SC", "Microsoft YaHei UI", sans-serif;
+  --font: "Noto Sans SC", "Inter", "Noto Sans KR", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
+  --font-title: "Noto Sans SC", "Inter", "Noto Sans KR", "Microsoft YaHei UI", "Malgun Gothic", sans-serif;
   --font-mono: "JetBrains Mono", Consolas, monospace; --title-w: 700;
   --bg: #e6e8fa; --brand: #6d5dfc; --gap: 10px; --pad: 10px;
   --rail-bg: rgba(255, 255, 255, .34); --rail-fg: #5e6283; --rail-on-bg: #fff; --rail-on-fg: #6d5dfc; --badge: #f0567a; --rail-border: none;
@@ -195,6 +195,7 @@ svg.i { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor;
 .grow { flex: 1; }
 .num { font-family: var(--font-mono); font-size: 12.5px; }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+[hidden] { display: none !important; }
 ::selection { background: color-mix(in srgb, var(--ac) 28%, transparent); }
 * { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 45%, transparent) transparent; }
 html.theme-switching *, html.theme-switching *::before, html.theme-switching *::after { transition: none !important; }
@@ -648,6 +649,15 @@ table.signals .quote { font-size: 13px; color: var(--soft); max-width: 420px; }
 .prose table { border-collapse: collapse; }
 .prose th, .prose td { border: 1px solid var(--line); padding: 4px 8px; }
 .solution summary { margin-top: 8px; cursor: pointer; color: var(--ac-text); font-weight: 600; }
+.solution-answer summary { margin-top: 6px; font-weight: 500; }
+/* 自测模式：先藏住要点与答案，逐条点「想一想再看」揭开；无脚本时不会隐藏，打印时一律显示 */
+html.recall-pending [data-recall] { visibility: hidden; }
+.is-recall-hidden { display: none !important; }
+.recall-cover {
+  margin: 8px 0; padding: 6px 14px; cursor: pointer; font-size: 13.5px; color: var(--ac-text);
+  background: var(--ac-weak); border: 1px dashed color-mix(in srgb, var(--ac) 45%, transparent); border-radius: var(--r);
+}
+.recall-cover:hover { background: color-mix(in srgb, var(--ac-weak) 60%, var(--ac) 12%); }
 button.time {
   padding: 0 7px; cursor: pointer; white-space: nowrap; font: 500 12px/1.75 var(--font-mono); color: var(--ac-text);
   background: var(--ac-weak); border: 1px solid transparent; border-radius: 5px;
@@ -749,6 +759,8 @@ button.time:hover { color: var(--ac-fg); background: var(--ac); }
 .overview { margin-bottom: 8px; color: var(--soft); }
 .quotes { list-style: none; margin: 10px 0 0; padding: 0; font-size: 13.5px; color: var(--soft); }
 .quotes li { padding: 4px 0; border-top: 1px dashed var(--line); }
+.review-age { font-size: 12.5px; color: var(--muted); white-space: nowrap; }
+.review-nudge { color: var(--warn); }
 .review-entry.is-reviewed { opacity: .72; }
 .review-entry.is-reviewed:target, .review-entry:target { opacity: 1; outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
 .rest-points { margin: 14px 0 4px; }
@@ -767,6 +779,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-turn.is-failed { border-style: dashed; border-color: var(--danger); }
 .supplement { margin-top: 12px; padding: 8px 12px; border-left: 3px solid var(--line-strong); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: var(--card-alt); }
 .qa-sources summary { margin-top: 8px; cursor: pointer; color: var(--ac-text); font-size: 13.5px; font-weight: 600; }
+.qa-final-answer { margin: 10px 0 4px; padding: 8px 12px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r); }
+.qa-final-answer summary { cursor: pointer; color: var(--ac-text); font-size: 13.5px; font-weight: 600; }
 /* 问答附件：已保存的附件列表，以及提问框里的拖放区 */
 .qa-files { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 10px; }
 .qa-file {
@@ -839,6 +853,9 @@ a.cite:hover { color: var(--ac-fg); background: var(--ac); }
 .page-link { font: 500 12px var(--font-mono); }
 .job-status { display: flex; align-items: center; gap: 10px; margin: 0; }
 .job-error { color: var(--danger); white-space: pre-wrap; }
+.job-log { margin: 10px 0; padding: 8px 12px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.job-log > summary { cursor: pointer; font-size: 13px; color: var(--soft); }
+.job-log pre { margin: 8px 0 0; max-height: 360px; overflow: auto; font: 12px/1.5 var(--font-mono); white-space: pre-wrap; word-break: break-all; }
 .job-warnings { padding-left: 1.2em; color: var(--warn); }
 
 /* 表单 */
@@ -856,6 +873,29 @@ details.form-card[open] > .form-summary { margin-bottom: 12px; }
 .jobs-panel .plain-list li { padding: 3px 0; border-bottom: 0; }
 .settings .card > form { margin-top: 10px; }
 .settings .inline-form input[type=password] { width: 240px; }
+.settings .profile-actions { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.settings [data-probe-status].is-error { color: var(--danger); }
+.settings [data-probe-status].is-ok { color: var(--ok, var(--ac-text)); }
+.remote-models-box { margin-top: 10px; padding: 10px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.remote-models-filter { width: min(280px, 100%); margin-bottom: 8px; }
+.remote-models-list { display: flex; flex-wrap: wrap; gap: 6px; max-height: 180px; overflow-y: auto; }
+.remote-model-item { cursor: pointer; font: 500 12px var(--font-mono); }
+
+/* 阅读页播放器倍速条与转写页内搜索 */
+.player-speed-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; }
+.speed-group { display: inline-flex; flex-wrap: wrap; gap: 3px; }
+.speed-btn {
+  padding: 2px 6px; border: 1px solid var(--line); border-radius: 5px; background: var(--card-bg);
+  color: var(--soft); font: 500 11.5px var(--font-mono); cursor: pointer;
+}
+.speed-btn:hover { border-color: var(--line-strong); color: var(--ink); }
+.speed-btn[aria-pressed="true"] { background: var(--ac); border-color: var(--ac); color: var(--ac-fg); }
+.player-keys { font-size: 11px; }
+.transcript-filter {
+  display: flex; align-items: center; gap: 8px; padding: 6px 10px;
+  border-bottom: 1px solid var(--line); background: var(--panel-bg);
+}
+.transcript-filter input[type="search"] { flex: 1; min-width: 0; padding: 4px 8px; font-size: 12.5px; }
 
 /* 考试方案 */
 .plan-card .notice { margin: 8px 0 12px; }
@@ -1011,6 +1051,8 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000; }
   .app { display: block; height: auto; padding: 0; background: none !important; }
   .rail, .side, .insp, .status, .no-print, .theme-menu, .page-toolbar .head-actions, .solution summary::marker { display: none !important; }
+  html.recall-pending [data-recall], .is-recall-hidden { visibility: visible !important; display: block !important; }
+  .recall-cover { display: none !important; }
   .main { overflow: visible; border: 0 !important; box-shadow: none !important; background: #fff !important; }
   .page-toolbar { position: static; backdrop-filter: none; background: none; border: 0; padding: 0 0 8px; }
   .course-page, .doc { max-width: none; padding: 0; }

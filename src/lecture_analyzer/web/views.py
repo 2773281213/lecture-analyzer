@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field, replace
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Sequence
 
 from ..books import lecture_media_type, media_type
 from ..config import AppConfig
 from ..config_edit import STEP_LABELS as CONFIG_STEP_LABELS
+from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import CheckedSignal, Course, Lecture, Library, PageRef
@@ -17,7 +21,9 @@ from ..pipeline.ingest import page_image
 from ..pipeline.integrate import match_signal_note
 from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
-from ..pipeline.review import kp_priority, review_book, signal_priority
+from ..pipeline.review import (
+    REVIEW_STALE_DAYS, kp_priority, review_age_days, review_book, signal_priority,
+)
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
 from ..pipeline.report_render import PRIORITY_LEGEND
@@ -45,7 +51,7 @@ def lecture_state(lecture: Lecture) -> tuple[str, str]:
         return "stale", "课程记忆待更新"
     if lecture.step_state("book") == "done":
         return "done", "已上架"
-    if lecture.status:
+    if any(lecture.step_state(step) for step in STEPS):
         return "running", "处理中"
     return "pending", "待处理"
 
@@ -57,6 +63,9 @@ def progress(rows: Sequence[Any]) -> dict[str, int]:
         "kp_reviewed": sum(row.reviewed for row in rows),
         "key_total": sum(row.priority == 3 for row in rows),
         "key_reviewed": sum(row.priority == 3 and row.reviewed for row in rows),
+        # 已复习但超过 REVIEW_STALE_DAYS 天没回顾的知识点（复习时间无法解析时不算）
+        "kp_stale": sum(row.reviewed and (getattr(row, "review_days", None) or 0) > REVIEW_STALE_DAYS
+                        for row in rows),
     }
 
 
@@ -120,6 +129,7 @@ class KPRow:
     signals: list[tuple[str, int]]  # （信号类型中文名，条数）
     reviewed: bool
     priority: int  # 重要程度，见 review.kp_priority
+    review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
 
 
 def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfig) -> dict[str, Any]:
@@ -128,6 +138,7 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
     chapters = _kp_chapters(library, course)
     materials = material_rows(library, course)
     ready = ready_profiles(cfg)
+    costs = library.cost_summary(course)
     return {
         "unready_models": unready_models(cfg, ready),
         "materials": materials,
@@ -147,9 +158,19 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         "active_tag": tag,
         "chapters": chapters,
         "total_ms": sum(lecture.duration_ms or 0 for lecture in lectures),
+        "costs": costs,
+        "cost_calls": sum(row["calls"] for row in costs),
+        "cost_usd": sum(row["cost_usd"] or 0.0 for row in costs),
+        "has_cost_price": any(row["cost_usd"] is not None for row in costs),
         **progress([row for _, rows in chapters for row in rows]),
         **plan_context(library, course),
     }
+
+
+def course_progress(library: Library, course: Course) -> dict[str, int]:
+    """计算一门课当前的知识点复习进度（供页面与无刷新勾选接口复用）。"""
+    chapters = _kp_chapters(library, course)
+    return progress([row for _, rows in chapters for row in rows])
 
 
 def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow]]]:
@@ -162,17 +183,19 @@ def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow
         by_key.setdefault(signal.key, []).append(signal)
     stats = signal_stats(history)
     reviewed = library.reviewed_names(course.id)
+    reviewed_times = library.reviewed_times(course.id)
     hits = material_hits(library, course)
     return [
-        (chapter, [_kp_row(kp, stats.get(kp.key, {}), by_key.get(kp.key, ()), reviewed, cache, hits.get(kp.key, []))
+        (chapter, [_kp_row(kp, stats.get(kp.key, {}), by_key.get(kp.key, ()), reviewed, reviewed_times, cache,
+                           hits.get(kp.key, []))
                    for kp in points])
         for chapter, points in group_by_chapter(memory.tree(course))
     ]
 
 
 def _kp_row(
-    kp: KnowledgePoint, stats: dict[str, Any], history: Sequence[HistorySignal], reviewed: set[str], data: LectureCache,
-    hits: Sequence[MaterialHit] = (),
+    kp: KnowledgePoint, stats: dict[str, Any], history: Sequence[HistorySignal], reviewed: set[str],
+    reviewed_times: dict[str, str], data: LectureCache, hits: Sequence[MaterialHit] = (),
 ) -> KPRow:
     appearances = [
         {"seq": a.seq, "role": ROLE_LABELS.get(a.role, a.role), "lecture_id": a.lecture_id,
@@ -181,7 +204,9 @@ def _kp_row(
     ]
     signals = [(SIGNAL_LABELS.get(t, t), v["count"]) for t, v in stats.items()]
     priority = kp_priority(history, len({a.seq for a in kp.appearances}), hits)
-    return KPRow(kp, normalize_zh(kp.name), appearances, signals, is_reviewed(kp, reviewed), priority)
+    stamps = [reviewed_times[name] for name in kp.norm_names if name in reviewed_times]
+    days = review_age_days(max(stamps)) if stamps else None
+    return KPRow(kp, normalize_zh(kp.name), appearances, signals, is_reviewed(kp, reviewed), priority, days)
 
 
 # ---------- 总复习页 ----------
@@ -363,9 +388,9 @@ def material_view(library: Library, data_dir: Any, material: Material) -> dict[s
 
 
 def ready_profiles(cfg: AppConfig) -> list[str]:
-    """填好了型号和密钥、可以直接调用的模型档案。"""
+    """填好了型号、必要接口地址和密钥、可以直接调用的模型档案。"""
     return [name for name, profile in cfg.models.items()
-            if profile.is_configured and (not profile.api_key_env or profile.api_key())]
+            if profile.is_configured and not profile.missing_base_url and (not profile.api_key_env or profile.api_key())]
 
 
 def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list[str]]]:
@@ -393,9 +418,62 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
             "legacy": report.result.get("version", 1) < 2, "legend": PRIORITY_LEGEND}
 
 
-def job_view(library: Library, job: Job) -> dict[str, Any]:
+MAX_JOB_LOG_BYTES = 64 * 1024  # 任务日志页面只读末尾 64 KB，避免大日志撑爆内存与页面
+
+
+def read_job_log_tail(data_dir: Path, job_id: int, max_bytes: int = MAX_JOB_LOG_BYTES) -> tuple[str, bool]:
+    """只按整数任务 ID 读取已知日志目录下的 job-<id>.log 末尾内容（不接受路径参数）；返回（文本，是否截断）。"""
+    if isinstance(job_id, bool) or not isinstance(job_id, int) or job_id <= 0:
+        return "", False
+    path = log_path(data_dir, job_id)
+    if path.is_symlink() or not path.is_file():
+        return "", False
+    try:
+        with path.open("rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            truncated = size > max_bytes
+            if truncated:
+                file.seek(size - max_bytes)
+            else:
+                file.seek(0)
+            raw = file.read(max_bytes)
+    except OSError:
+        return "", False
+    text = raw.decode("utf-8", errors="replace")
+    if truncated and "\n" in text:
+        text = text.split("\n", 1)[1]
+    return text.strip(), truncated
+
+
+def format_elapsed(created_at: str, end_at: str | None = None) -> str:
+    """把两个 ISO 时间戳之间的时长格式化成简洁中文（如 45 秒、3 分 12 秒、1 小时 5 分）。"""
+    try:
+        start = datetime.fromisoformat(created_at)
+        end = datetime.fromisoformat(end_at) if end_at else datetime.now()
+    except ValueError:
+        return ""
+    seconds = max(0, int((end - start).total_seconds()))
+    hours, rest = divmod(seconds, 3600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours} 小时 {minutes} 分 {secs} 秒"
+    if minutes:
+        return f"{minutes} 分 {secs} 秒"
+    return f"{secs} 秒"
+
+
+def job_view(library: Library, job: Job, data_dir: Path | None = None) -> dict[str, Any]:
     course = library.course_by_id(job.course_id) if job.course_id else None
-    return {"job": job, "course": course, "spine": spine_color(course) if course else SPINE_COLORS[0]}
+    elapsed = format_elapsed(job.created_at, job.updated_at if (job.finished or job.paused) else None)
+    log_tail, log_truncated = (
+        read_job_log_tail(data_dir, job.id)
+        if data_dir is not None and job.state in ("failed", "cancelled")
+        else ("", False)
+    )
+    return {
+        "job": job, "course": course, "spine": spine_color(course) if course else SPINE_COLORS[0],
+        "elapsed": elapsed, "log_tail": log_tail, "log_truncated": log_truncated,
+    }
 
 
 def jobs_view(library: Library, cfg: AppConfig) -> dict[str, Any]:

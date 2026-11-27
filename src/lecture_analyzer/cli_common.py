@@ -31,7 +31,8 @@ FRIENDLY_ERRORS = (
 )
 
 ConfigOption = Annotated[
-    Optional[Path], typer.Option("--config", "-c", help="配置文件路径，默认读取当前目录的 config.toml")
+    Optional[Path],
+    typer.Option("--config", "-c", help="配置文件路径，默认按 LEC_CONFIG、当前目录 config.toml、桌面书库依次查找"),
 ]
 
 

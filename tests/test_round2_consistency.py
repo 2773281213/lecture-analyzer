@@ -50,8 +50,8 @@ def test_move_lecture_drops_pages_of_the_old_course(m1_env):
         result = move_lecture(library, m1_env.cfg.data_dir, library.lecture_by_id(m1_env.lecture_id), target)
         moved = library.lecture_by_id(m1_env.lecture_id)
         assert store.lecture_pages(moved.id) == []
-        assert moved.step_state("slides") == "" and moved.step_state("extract") == "done"
-        assert result.rerun_from == "slides"  # 原来用了课件页：从匹配课件起重跑
+        assert moved.step_state("slides") == "" and moved.step_state("extract") == ""
+        assert result.rerun_from == "slides"  # 原来用了课件页：从匹配课件起级联重跑
         assert store.remove(material.id) == []  # 删原课程的课件不再牵连移走的讲
 
 

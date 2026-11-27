@@ -1,13 +1,9 @@
 {% extends "base.html" %}
+{% from "_katex.html" import katex_head %}
 {% from "_nav.html" import course_side %}
 {% set nav = "review" %}
 {% block title %}{{ course.name }} 总复习 · 课程书架{% endblock %}
-{% block head %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-<script defer src="/static/reader.js?v={{ static_version }}"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderMath()"></script>
-{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
 {% block side %}
 {% call course_side(course, active="review") %}
 <p class="side-group"><span>章节</span></p>
@@ -24,8 +20,11 @@
 <header class="page-toolbar">
   <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 总复习</span><h1>{{ course.name }} · 总复习</h1></div>
   <span class="grow"></span>
-  <span class="meta-inline">已复习 {{ kp_reviewed }}/{{ kp_total }}</span>
-  <nav class="seg" aria-label="显示范围">
+  <span class="meta-inline no-print" data-review-summary>已复习 {{ kp_reviewed }}/{{ kp_total }}</span>
+  {% include "_recall_toggle.html" %}
+  <button type="button" class="button button-quiet no-print" onclick="window.print()">打印 / 另存为 PDF</button>
+  <a class="button button-quiet no-print" href="/courses/{{ course.id }}/review/markdown">下载总复习 .md</a>
+  <nav class="seg no-print" aria-label="显示范围">
     <a class="{{ 'is-active' if not focus }}" href="/courses/{{ course.id }}/review">全部</a>
     <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?focus=1">只看重点</a>
   </nav>
@@ -36,18 +35,19 @@
   <main class="course-page" lang="{{ course.settings.html_lang }}">
     <header class="page-intro">
       <p class="meta">
-        已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）
+        <span data-review-full-kp>已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）</span>
+        · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>
         · 重要程度由老师的考点信号计算：★★★ 提示考试或明确划重点，★★ 强调、易错或多次讲到
         · 每章只展开 ★★★ 必考知识点，其余折叠在章末
       </p>
       {% if not generated %}
-      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions">
+      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>还没有生成复习讲义，下面先按章节列出各讲笔记原文和老师原话。</span>
         <button class="button">生成总复习</button>
       </form>
       {% elif stale %}
-      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions">
+      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>这些章节的内容有更新，讲义待重新生成：{{ stale | join("、") }}。</span>
         <button class="button">只重写这些章节</button>
@@ -75,4 +75,4 @@
   </main>
 </div>
 {% endblock %}
-{% block status %}总复习 · 已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）{% endblock %}
+{% block status %}总复习 · <span data-review-full-kp>已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）</span>{% endblock %}

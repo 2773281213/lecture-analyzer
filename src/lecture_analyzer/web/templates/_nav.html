@@ -14,12 +14,12 @@
   <a class="side-item{{ ' is-on' if active == 'analysis' }}" href="{{ base }}#analysis"><svg class="i"><use href="#i-chart"/></svg><span>考前分析</span>{% if c.reports is defined %}<em>{{ c.reports }} 份报告</em>{% endif %}</a>
   <a class="side-item{{ ' is-on' if active == 'knowledge' }}" href="{{ base }}#knowledge"><svg class="i"><use href="#i-layers"/></svg><span>知识点体系</span>{% if c.kp_total is defined %}<em>{{ c.kp_total }}</em>{% endif %}</a>
   <div class="side-sep"></div>
-  <a class="side-item{{ ' is-on' if active == 'review' }}" href="/courses/{{ course.id }}/review"><svg class="i"><use href="#i-star"/></svg><span>总复习</span>{% if c.kp_total %}<em>{{ c.kp_reviewed }}/{{ c.kp_total }}</em>{% endif %}</a>
+  <a class="side-item{{ ' is-on' if active == 'review' }}" href="/courses/{{ course.id }}/review"><svg class="i"><use href="#i-star"/></svg><span>总复习</span>{% if c.kp_total %}<em data-review-ratio>{{ c.kp_reviewed }}/{{ c.kp_total }}</em>{% endif %}</a>
   <a class="side-item{{ ' is-on' if active == 'qa' }}" href="/courses/{{ course.id }}/qa"><svg class="i"><use href="#i-chat"/></svg><span>提问</span></a>
 </nav>
 {{ caller() if caller is defined else "" }}
 <span class="grow"></span>
 <div class="side-sep"></div>
 <a class="side-item{{ ' is-on' if active == 'settings' }}" href="/courses/{{ course.id }}/settings"><svg class="i"><use href="#i-sliders"/></svg><span>课程设置</span></a>
-<a class="side-item" href="/api/courses/{{ course.id }}" title="这门课的全部笔记和知识点（JSON）"><svg class="i"><use href="#i-code"/></svg><span>导出 book.json</span></a>
+<a class="side-item" href="/api/courses/{{ course.id }}?download=1" title="这门课的全部笔记和知识点（JSON）"><svg class="i"><use href="#i-code"/></svg><span>导出 book.json</span></a>
 {%- endmacro %}

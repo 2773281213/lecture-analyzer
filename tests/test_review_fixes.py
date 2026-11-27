@@ -80,9 +80,14 @@ def test_asr_resolve_device_without_torch_and_progress_ignores_missing(monkeypat
 
 
 def test_fallback_is_lazy_and_probe_ignores_fallback(monkeypatch):
-    fallback = make_profile(name="fb", adapter="openai_compat", model="fb-model", api_key_env="MISSING_FB_KEY")
-    primary = make_profile(name="pri", adapter="openai_compat", model="pri-model", api_key_env="PRI_KEY",
-                           fallback_profile=fallback)
+    fallback = make_profile(
+        name="fb", adapter="openai_compat", model="fb-model",
+        api_key_env="MISSING_FB_KEY", base_url="https://relay.example/v1",
+    )
+    primary = make_profile(
+        name="pri", adapter="openai_compat", model="pri-model",
+        api_key_env="PRI_KEY", base_url="https://relay.example/v1", fallback_profile=fallback,
+    )
     monkeypatch.setenv("PRI_KEY", "sk-primary")
     monkeypatch.delenv("MISSING_FB_KEY", raising=False)
 

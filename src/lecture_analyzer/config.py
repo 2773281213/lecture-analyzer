@@ -10,6 +10,7 @@ from typing import Literal
 from dotenv import dotenv_values
 from pydantic import BaseModel, ValidationError
 
+from .credentials import is_valid_name
 from .llm.base import Effort, ModelProfile
 
 CONFIG_ENV = "LEC_CONFIG"
@@ -154,6 +155,8 @@ class AppConfig(BaseModel):
                 continue
             if not profile.is_configured:
                 problems.append(f"步骤「{step}」使用的档案「{name}」还没有填写 model")
+            elif profile.missing_base_url:
+                problems.append(f"步骤「{step}」使用的档案「{name}」是 OpenAI 兼容接口但还没有填写接口地址（/v1）")
             missing = _missing_capabilities(step, profile)
             if missing:
                 problems.append(f"步骤「{step}」需要 {', '.join(missing)}，档案「{name}」不具备")
@@ -163,7 +166,15 @@ class AppConfig(BaseModel):
                 problems.append(f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在")
             elif not profile.audio:
                 problems.append(f"[asr] llm_profile 档案「{profile.name}」不支持音频输入（audio = false）")
+            elif profile.missing_base_url:
+                problems.append(f"[asr] llm_profile 档案「{profile.name}」还没有填写接口地址（/v1）")
         for name, profile in self.models.items():
+            for field_name in ("api_key_env", "model_env", "base_url_env"):
+                env_name = getattr(profile, field_name)
+                if env_name and not is_valid_name(env_name):
+                    problems.append(
+                        f"档案「{name}」的 {field_name}（{env_name}）格式不合法：只能用大写字母、数字和下划线"
+                    )
             wanted = str(profile.options.get("fallback") or "").strip()
             if not wanted:
                 continue

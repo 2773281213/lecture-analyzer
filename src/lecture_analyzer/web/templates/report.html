@@ -1,14 +1,10 @@
 {% extends "base.html" %}
+{% from "_katex.html" import katex_head %}
 {% from "_forms.html" import csrf_field %}
 {% from "_nav.html" import course_side %}
 {% set nav = "report" %}
 {% block title %}{{ report.title }} · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-<script defer src="/static/reader.js?v={{ static_version }}"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderMath()"></script>
-{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
 {% block side %}
 {% call course_side(course, active="analysis") %}
 {% if result.groups %}
@@ -30,6 +26,7 @@
       · 模型：{% for m in result.models %}{{ m.profile }}（{{ m.model or "失败" }}）{% if not loop.last %}、{% endif %}{% endfor %}
     </p>
     <p class="head-actions no-print">
+      {% include "_recall_toggle.html" %}
       <button class="button" type="button" onclick="window.print()">打印 / 另存为 PDF</button>
       <a class="pill" href="/reports/{{ report.id }}/markdown">下载 Markdown</a>
       <a class="pill" href="/courses/{{ course.id }}#analysis">返回课程</a>

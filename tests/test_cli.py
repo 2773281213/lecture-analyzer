@@ -24,11 +24,14 @@ def test_models_lists_profiles_and_problems(example_config: Path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://relay.example/")
     monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     result = runner.invoke(app, ["models", "--config", str(example_config)])
     assert result.exit_code == 0, result.output
     assert "claude-opus-5-5" in result.output
     assert "https://relay.example/" in result.output  # Claude 走中转
-    assert "官方" in result.output  # 其他档案直连
+    assert "api.openai.com" in result.output  # gpt 留空直连 OpenAI 官方
+    gemini_line = next(line for line in result.output.splitlines() if "gemini" in line and "openai_compat" in line)
+    assert "/v1" in gemini_line  # gemini 未填地址时提示需填中转 /v1 地址
     assert "缺少密钥 ANTHROPIC_API_KEY" in result.output
     assert "未配置" in result.output
     assert "page_digest" in result.output

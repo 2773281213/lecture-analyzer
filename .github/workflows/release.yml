@@ -103,6 +103,8 @@ jobs:
           "ISCC=$($iscc.FullName)" >> $env:GITHUB_ENV
 
           $msi = Join-Path $env:RUNNER_TEMP "7z-x64.msi"
+          # SHA-256 核自 GitHub 官方 ip7z/7zip 25.01 Release 资产摘要
+          $expectedSha256 = "e7eb0b7ed5efa4e087b7b17f191797f7af5b7f442d1290c66f3a21777005ef57"
           $sources = @(
             "https://github.com/ip7z/7zip/releases/download/25.01/7z2501-x64.msi",
             "https://www.7-zip.org/a/7z2501-x64.msi"
@@ -111,6 +113,11 @@ jobs:
             try { Invoke-WebRequest $url -OutFile $msi; break } catch { Write-Host "下载失败：$url" }
           }
           if (-not (Test-Path $msi)) { throw "下载 7-Zip 的 MSI 失败" }
+          $actualSha256 = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actualSha256 -ne $expectedSha256) {
+            Remove-Item -Force $msi -ErrorAction SilentlyContinue
+            throw "7-Zip MSI 校验失败：期望 $expectedSha256，实际 $actualSha256"
+          }
           "SEVENZIP_MSI=$msi" >> $env:GITHUB_ENV
 
       - name: 打包（packaging/build.ps1）

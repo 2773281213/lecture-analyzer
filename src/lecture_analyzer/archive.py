@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 import shutil
@@ -59,6 +60,17 @@ class FoundDocument:
 class Expanded:
     documents: list[FoundDocument] = field(default_factory=list)
     skipped: list[tuple[str, str]] = field(default_factory=list)  # （位置，原因）
+
+
+@dataclass
+class _ExtractBudget:
+    """一次展开过程中跨多层嵌套压缩包共享的总文件数与总字节数预算。"""
+
+    files: int = 0
+    bytes: int = 0
+
+
+_ACTIVE_BUDGET: contextvars.ContextVar[_ExtractBudget | None] = contextvars.ContextVar("_ACTIVE_BUDGET", default=None)
 
 
 # ---------- 自然排序 ----------
@@ -172,12 +184,18 @@ def _expand_archive(archive: Path, source: str, staging: Path, result: Expanded,
         return
     target = staging / "files"
     target.mkdir(parents=True, exist_ok=True)
-    if archive.suffix.lower() == ".zip":
-        extract_zip(archive, target)
-    else:
-        extract_with_tool(archive, target)
-        _check_extracted(target, archive)
-    _expand_folder(target, f"{source}!", archive.stem, staging / "nested", result, depth + 1)
+    # 预算作用域限定在“单个顶层压缩包及其嵌套内容”：同次导入的多个顶层包或文件夹内多个包各自独立计费
+    token = _ACTIVE_BUDGET.set(_ExtractBudget()) if depth == 0 else None
+    try:
+        if archive.suffix.lower() == ".zip":
+            extract_zip(archive, target)
+        else:
+            extract_with_tool(archive, target)
+            _check_extracted(target, archive)
+        _expand_folder(target, f"{source}!", archive.stem, staging / "nested", result, depth + 1)
+    finally:
+        if token is not None:
+            _ACTIVE_BUDGET.reset(token)
 
 
 # ---------- zip ----------
@@ -185,10 +203,12 @@ def _expand_archive(archive: Path, source: str, staging: Path, result: Expanded,
 
 def extract_zip(archive: Path, target: Path) -> list[str]:
     """安全地解压 zip，返回解出的相对路径（文件名编码见 zip_names）。"""
+    budget = _ACTIVE_BUDGET.get()
+    used_bytes = budget.bytes if budget is not None else 0
     try:
         with zipfile.ZipFile(archive) as zf:
             infos = [info for info in zf.infolist() if not info.is_dir()]
-            _check_limits(len(infos), sum(info.file_size for info in infos), archive)
+            _check_limits(len(infos), sum(info.file_size for info in infos), archive, budget)
             if any(info.flag_bits & _ZIP_ENCRYPTED_FLAG for info in infos):
                 raise ArchiveError(f"压缩包有密码，请先手动解压：{archive.name}")
             written = []
@@ -200,15 +220,18 @@ def extract_zip(archive: Path, target: Path) -> list[str]:
                 destination = target / relative
                 try:
                     destination.parent.mkdir(parents=True, exist_ok=True)
-                    # 按实际解压出的字节数实时限流，防止伪造 file_size 的 zip bomb 写满磁盘
+                    # 按实际解压出的字节数实时限流（计入跨层共享预算），防止伪造 file_size 的 zip bomb 写满磁盘
                     with zf.open(info) as src, destination.open("wb") as dst:
-                        total_written = _copy_limited(src, dst, total_written, archive)
+                        total_written = _copy_limited(src, dst, total_written, archive, base_bytes=used_bytes)
                 except OSError as exc:
                     raise ArchiveError(
                         f"无法解出压缩包里的「{relative.as_posix()}」（可能与同名文件夹冲突或路径过长）："
                         f"{archive.name}"
                     ) from exc
                 written.append(relative.as_posix())
+            if budget is not None:
+                budget.files += len(written)
+                budget.bytes += total_written
             return written
     except ArchiveError:
         raise
@@ -216,10 +239,12 @@ def extract_zip(archive: Path, target: Path) -> list[str]:
         raise ArchiveError(f"压缩包已损坏、有密码或使用了不支持的压缩格式：{archive.name}") from exc
 
 
-def _copy_limited(src: Any, dst: Any, total_written: int, archive: Path, chunk_size: int = 64 * 1024) -> int:
+def _copy_limited(
+    src: Any, dst: Any, total_written: int, archive: Path, chunk_size: int = 64 * 1024, *, base_bytes: int = 0
+) -> int:
     while chunk := src.read(chunk_size):
         total_written += len(chunk)
-        if total_written > MAX_TOTAL_BYTES:
+        if base_bytes + total_written > MAX_TOTAL_BYTES:
             raise ArchiveError(f"压缩包解压后太大（超过 {MAX_TOTAL_BYTES / 1024**3:.1f} GB）：{archive.name}")
         dst.write(chunk)
     return total_written
@@ -272,11 +297,13 @@ def safe_relative(name: str) -> Path | None:
     return Path(*parts) if parts else None
 
 
-def _check_limits(count: int, total: int, archive: Path) -> None:
-    if count > MAX_FILES:
-        raise ArchiveError(f"压缩包里的文件太多（{count} 个，上限 {MAX_FILES}）：{archive.name}")
-    if total > MAX_TOTAL_BYTES:
-        raise ArchiveError(f"压缩包解压后太大（{total / 1024**3:.1f} GB）：{archive.name}")
+def _check_limits(count: int, total: int, archive: Path, budget: _ExtractBudget | None = None) -> None:
+    total_files = (budget.files if budget is not None else 0) + count
+    total_bytes = (budget.bytes if budget is not None else 0) + total
+    if total_files > MAX_FILES:
+        raise ArchiveError(f"压缩包里的文件太多（{total_files} 个，上限 {MAX_FILES}）：{archive.name}")
+    if total_bytes > MAX_TOTAL_BYTES:
+        raise ArchiveError(f"压缩包解压后太大（{total_bytes / 1024**3:.1f} GB）：{archive.name}")
 
 
 # ---------- rar / 7z：调用本机工具 ----------
@@ -291,7 +318,7 @@ def find_tool(suffix: str) -> list[str] | None:
         else _which("7z", [r"C:\Program Files\7-Zip\7z.exe", r"C:\Program Files (x86)\7-Zip\7z.exe"])
     )
     if seven_zip:
-        return [seven_zip, "x", "-y", "-bd"]
+        return [seven_zip, "x", "-y", "-bd", "-p"]  # -p 空密码，遇到加密包直接失败而不等待输入
     if suffix == ".rar":
         unrar = _which("unrar", [r"C:\Program Files\WinRAR\UnRAR.exe", r"C:\Program Files (x86)\WinRAR\UnRAR.exe"])
         if unrar:
@@ -303,17 +330,7 @@ def _which(name: str, candidates: Sequence[str]) -> str | None:
     return shutil.which(name) or next((path for path in candidates if Path(path).is_file()), None)
 
 
-def extract_with_tool(archive: Path, target: Path) -> None:
-    suffix = archive.suffix.lower()
-    command = find_tool(suffix)
-    if command is None:
-        raise ArchiveError(
-            f"本机没有能解压 {suffix} 的工具（7-Zip 或 WinRAR）：请先手动解压 {archive.name}，再导入解压出的文件夹"
-        )
-    if Path(command[0]).stem.lower() == "7z":
-        args = [*command, f"-o{target}", str(archive)]
-    else:
-        args = [*command, str(archive), f"{target}{os.sep}"]
+def _run_tool(args: list[str], archive: Path) -> subprocess.CompletedProcess[bytes]:
     try:
         # stdin 接空设备：有密码的压缩包会直接失败，而不是卡在等待输入
         completed = subprocess.run(args, capture_output=True, stdin=subprocess.DEVNULL, timeout=_TOOL_TIMEOUT,
@@ -321,11 +338,68 @@ def extract_with_tool(archive: Path, target: Path) -> None:
     except subprocess.TimeoutExpired as exc:
         raise ArchiveError(f"解压超时：{archive.name}") from exc
     except OSError as exc:
-        raise ArchiveError(f"无法启动解压工具 {command[0]}：{exc}") from exc
+        raise ArchiveError(f"无法启动解压工具 {args[0]}：{exc}") from exc
     if completed.returncode not in _TOOL_OK:
         output = completed.stderr or completed.stdout
         message = output.decode("oem" if os.name == "nt" else "utf-8", "replace").strip()
         raise ArchiveError(f"解压 {archive.name} 失败（可能已损坏或有密码）：{message[:200]}")
+    return completed
+
+
+def _parse_7z_slt(stdout: bytes) -> tuple[int, int, bool]:
+    """解析 `7z l -slt` 输出，返回（文件数，解压总字节数，是否包含加密条目）。"""
+    text = stdout.decode("utf-8", errors="replace")
+    marker = "----------"
+    pos = text.find(marker)
+    if pos == -1:
+        return 0, 0, False
+    body = text[pos + len(marker) :]
+    count, total, encrypted = 0, 0, False
+    for block in re.split(r"\r?\n\r?\n+", body):
+        fields: dict[str, str] = {}
+        for line in block.splitlines():
+            if " = " in line:
+                key, value = line.split(" = ", 1)
+                fields[key.strip()] = value.strip()
+        if not fields or "Path" not in fields:
+            continue
+        if fields.get("Encrypted") == "+":
+            encrypted = True
+        if fields.get("Folder") == "+":
+            continue
+        count += 1
+        size_text = fields.get("Size", "")
+        if size_text.isdigit():
+            total += int(size_text)
+    return count, total, encrypted
+
+
+def _precheck_7zip(exe: str, resolved_archive: Path, archive: Path, budget: _ExtractBudget | None) -> None:
+    """用 7-Zip 的 `l -slt` 在落盘解压前预检加密状态、文件数和解压总大小，拦截压缩炸弹。"""
+    completed = _run_tool([exe, "l", "-slt", "-bd", "-p", "--", str(resolved_archive)], archive)
+    count, total, encrypted = _parse_7z_slt(completed.stdout)
+    if encrypted:
+        raise ArchiveError(f"压缩包有密码，请先手动解压：{archive.name}")
+    _check_limits(count, total, archive, budget)
+
+
+def extract_with_tool(archive: Path, target: Path) -> None:
+    suffix = archive.suffix.lower()
+    command = find_tool(suffix)
+    if command is None:
+        raise ArchiveError(
+            f"本机没有能解压 {suffix} 的工具（7-Zip 或 WinRAR）：请先手动解压 {archive.name}，再导入解压出的文件夹"
+        )
+    # 统一转为绝对路径并加 `--` 选项终止符，防止以 `-` 或 `@` 开头的文件名被当作选项或 listfile 解析
+    resolved_archive = archive.resolve()
+    resolved_target = target.resolve()
+    if Path(command[0]).stem.lower() == "7z":
+        _precheck_7zip(command[0], resolved_archive, archive, _ACTIVE_BUDGET.get())
+        cmd = [*command] if "-p" in command else [*command, "-p"]
+        args = [*cmd, f"-o{resolved_target}", "--", str(resolved_archive)]
+    else:
+        args = [*command, "--", str(resolved_archive), f"{resolved_target}{os.sep}"]
+    _run_tool(args, archive)
 
 
 def _check_extracted(target: Path, archive: Path) -> None:
@@ -342,4 +416,8 @@ def _check_extracted(target: Path, archive: Path) -> None:
                 elif entry.is_file(follow_symlinks=False):
                     count += 1
                     total += entry.stat(follow_symlinks=False).st_size
-    _check_limits(count, total, archive)
+    budget = _ACTIVE_BUDGET.get()
+    _check_limits(count, total, archive, budget)
+    if budget is not None:
+        budget.files += count
+        budget.bytes += total

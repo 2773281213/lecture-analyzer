@@ -18,10 +18,15 @@ static class Launcher
                             MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
-        ProcessStartInfo start = new ProcessStartInfo(python, "-m lecture_analyzer.desktop");
+        // -E -s 屏蔽宿主 PYTHONPATH / PYTHONHOME 与用户 site-packages；-X utf8 在 -E 下稳定启用 UTF-8 模式
+        ProcessStartInfo start = new ProcessStartInfo(python, "-E -s -X utf8 -m lecture_analyzer.desktop");
         start.WorkingDirectory = home;
         start.UseShellExecute = false;
-        start.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";  // 不读用户目录里另外装的 Python 包
+        // 清理宿主 PYTHONPATH / PYTHONHOME，确保桌面进程及其拉起的后台 worker 子进程都不受宿主环境污染
+        start.EnvironmentVariables.Remove("PYTHONPATH");
+        start.EnvironmentVariables.Remove("PYTHONHOME");
+        start.EnvironmentVariables["PYTHONNOUSERSITE"] = "1";  // 同时传给后续拉起的子进程
+        start.EnvironmentVariables["PYTHONUTF8"] = "1";
         Process.Start(start);
         return 0;
     }

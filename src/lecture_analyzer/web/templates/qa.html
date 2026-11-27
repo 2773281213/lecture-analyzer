@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_katex.html" import katex_head %}
 {% from "_forms.html" import csrf_field %}
 {% from "_evidence.html" import evidence_item %}
 {% from "_nav.html" import course_side %}
@@ -21,12 +22,7 @@
 {% endif %}
 {%- endmacro %}
 {% block title %}提问 · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-<script defer src="/static/reader.js?v={{ static_version }}"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" onload="renderMath()"></script>
-{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% endblock %}
 {% block side %}
 {% call course_side(course, active="qa") %}
 <p class="side-group"><span>对话</span><a href="/courses/{{ course.id }}/qa" title="开始新对话">＋ 新对话</a></p>
@@ -34,7 +30,7 @@
   {% for t in threads %}
   <li class="{{ 'is-active' if t.thread == thread }}">
     <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}">{{ t.first_question | truncate(40, true) }}</a>
-    <span>{{ t.turns }} 问 · {{ t.updated_at[:10] }}</span>
+    <span>{% if t.turns %}{{ t.turns }} 问{% else %}未答成 / 进行中{% endif %} · {{ t.updated_at[:10] }}</span>
   </li>
   {% else %}
   <li><span>还没有对话</span></li>
@@ -60,10 +56,17 @@
       <p class="qa-question">
         <span class="role">问</span>{{ turn.question }}
         {% if r.scope %}<a class="chip" href="/lectures/{{ r.scope.lecture_id }}">限第 {{ r.scope.seq }} 讲</a>{% endif %}
+        {% if r.get("tutor") %}<span class="chip">引导思考</span>{% endif %}
       </p>
       {{ saved_files(r.get("attachments", []), course.id) }}
       {% if not r.found %}<p><span class="chip state-stale">{{ "课程内容和附件里都没有找到答案" if r.get("attachments") else "课程内容里没有找到答案" }}</span></p>{% endif %}
       <div class="prose">{{ r.answer_md | md | cite(r.evidence) }}</div>
+      {% if r.get("final_answer_md") %}
+      <details class="qa-final-answer">
+        <summary>完整答案</summary>
+        <div class="prose">{{ r.final_answer_md | md | cite(r.evidence) }}</div>
+      </details>
+      {% endif %}
       {% if r.supplement_md %}
       <div class="supplement">
         <p class="field-label">课程内容之外的补充（不是老师讲的）</p>
@@ -86,7 +89,7 @@
 
     {% for job in pending %}
     <article class="card qa-turn is-pending"{% if not job.paused %} data-job-id="{{ job.id }}" data-reload{% endif %}>
-      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}</p>
+      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}{% if job.params.get("tutor") %}<span class="chip">引导思考</span>{% endif %}</p>
       {{ saved_files(job.params.get("attachments", []), course.id) }}
       <p class="muted small"><span class="chip state-running" data-job-state>{{ JOB_STATES.get(job.state, job.state) }}</span> <span data-job-progress>{{ job.progress }}</span></p>
       {% if job.paused %}
@@ -100,7 +103,7 @@
 
     {% for job in failed %}
     <article class="card qa-turn is-failed">
-      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}</p>
+      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}{% if job.params.get("tutor") %}<span class="chip">引导思考</span>{% endif %}</p>
       {{ saved_files(job.params.get("attachments", []), course.id) }}
       <p class="muted small"><span class="chip state-failed">没有答成（{{ JOB_STATES.get(job.state, job.state) }}）</span> {{ job.error | truncate(300, true) }}</p>
       <form method="post" action="/courses/{{ course.id }}/qa" class="form-actions">
@@ -108,6 +111,7 @@
         <input type="hidden" name="thread" value="{{ thread }}">
         <input type="hidden" name="question" value="{{ job.params.question }}">
         <input type="hidden" name="lecture" value="{{ job.params.lecture_id or '' }}">
+        {% if job.params.get("tutor") %}<input type="hidden" name="tutor" value="1">{% endif %}
         {% for f in job.params.get("attachments", []) %}<input type="hidden" name="attachment" value="{{ f.id }}">{% endfor %}
         <button class="button button-quiet">重新提问</button>
         <a class="muted small" href="/jobs/{{ job.id }}">任务详情</a>
@@ -147,13 +151,16 @@
             {% for l in lectures %}<option value="{{ l.id }}"{{ " selected" if l.id == scope }}{{ " disabled" if l.id not in ready }}>第 {{ l.seq }} 讲{% if l.title %}「{{ l.title | truncate(20, true) }}」{% endif %}{% if l.id not in ready %}（还没处理）{% endif %}</option>{% endfor %}
           </select>
         </label>
+        <label class="check-label" title="先给提问和提示，再给解题关键一步，最后附上可折叠的完整答案">
+          <input type="checkbox" name="tutor" value="1"{{ " checked" if tutor_default }}> 引导思考
+        </label>
         <button class="button" data-ask-submit>提问</button>
-        <span class="muted small">在后台回答，一般要半分钟左右，可以离开本页</span>
+        <span class="muted small">Ctrl+Enter 快速发送 · 在后台回答，一般要半分钟左右，可以离开本页</span>
       </div>
     </form>
     {% endif %}
 
-    {% if thread and turns %}
+    {% if thread and (turns or failed or pending) %}
     <form method="post" action="/courses/{{ course.id }}/qa/{{ thread }}/delete" class="form-actions" data-confirm="删除这段对话？">
       {{ csrf_field() }}<button class="button button-quiet">删除这段对话</button>
     </form>

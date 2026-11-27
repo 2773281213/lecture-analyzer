@@ -35,3 +35,8 @@ jobs:
 
       - name: 运行测试
         run: uv run pytest -m "not office" -q
+
+      - name: 构建 wheel 并校验内置资源
+        run: |
+          uv build --wheel --out-dir dist
+          uv run python -c "import pathlib, zipfile; whl = next(pathlib.Path('dist').glob('*.whl')); names = zipfile.ZipFile(whl).namelist(); assert 'lecture_analyzer/config.example.toml' in names, names"

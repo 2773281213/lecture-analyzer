@@ -20,7 +20,7 @@ from ..jobs import (
     Job, cancel_orphans, ensure_idle, ensure_unblocked, lecture_blockers, material_blockers, reading_jobs,
 )
 from ..knowledge import CourseMemory
-from ..library import Course, Lecture, Library, LibraryError
+from ..library import Course, Lecture, Library, LibraryError, downstream_steps
 from ..locks import UI_WAIT, discard, hold, lecture_lock, material_lock, materials_lock, memory_lock
 from ..materials import Material, MaterialStore
 from ..qa_attachments import root_of as qa_attachments_root
@@ -110,7 +110,8 @@ def _move(library: Library, data_dir: Path, lecture: Lecture, source: Course, ta
     old_folder = lecture_dir(data_dir, source, lecture)
     memory = CourseMemory(library)
     pages = MaterialStore(library)
-    had_pages = bool(pages.lecture_pages(lecture.id))
+    # 同时检查当前匹配页和笔记页快照：移讲后会清空两者，只要旧讲用过原课程课件就需从匹配课件起重跑
+    had_pages = bool(pages.lecture_pages(lecture.id)) or bool(library.note_pages(lecture.id))
     library.move_lecture(lecture.id, target, seq)
     memory.drop_lecture(lecture.id)  # 旧课程里的整合日志作废
     pages.set_lecture_pages(lecture.id, [], "auto")  # 原课程的课件页不再对应：按新课程的课件重新匹配
@@ -119,7 +120,8 @@ def _move(library: Library, data_dir: Path, lecture: Lecture, source: Course, ta
         rerun_from = "extract"  # 两门课的考试方案不同：笔记要按新课程的方案重新整理
     if rerun_from == "integrate" and (had_pages or target.slides == "provided"):
         rerun_from = "slides"  # 原来用过课件页，或新课程按课件整理：从匹配课件起重跑
-    library.reset_steps(lecture.id, [rerun_from, "slides", "integrate", "book"])
+    # 级联重置 rerun_from 及其全部下游步骤；当仅需重跑 integrate 时也重查 slides 关卡但不盲目清空 extract
+    library.reset_steps(lecture.id, [rerun_from, *downstream_steps(rerun_from), "slides"])
     stale = restore_prefix(library, memory, source, lecture.seq) + restore_prefix(library, memory, target, seq)
     moved = library.lecture_by_id(lecture.id)
     new_folder = lecture_dir(data_dir, target, moved)

@@ -24,7 +24,7 @@ def add_course_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--teaching",
                         help="授课语言代码，几种混用时用逗号分隔，如 zh、ko、ko,en；旧写法 ko+zh = 韩语授课 + 现场中文翻译")
     parser.add_argument("--interpreted-to", default="", help="现场翻译成的语言代码，如 zh")
-    parser.add_argument("--notes", default="zh", help="笔记语言代码，如 zh、ko、en")
+    parser.add_argument("--notes", default="zh", help="历史兼容参数（M4 起分析与笔记固定为中文）")
 
 
 def course_settings(args: argparse.Namespace) -> CourseSettings | None:

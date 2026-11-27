@@ -182,8 +182,14 @@ def _bonuses(item: KPScore, cfg: ScoringConfig, kinds: dict[int, str]) -> list[S
     return bonuses
 
 
-def plan_types(plan: ExamPlan, names: Sequence[str]) -> list[str]:
-    """笔记里标注的题型 → 方案里的题型名称（认不出的去掉），按方案的顺序。"""
+def plan_types(plan: ExamPlan, names: Sequence[str], *, keep_order: bool = False) -> list[str]:
+    """笔记或模型标注的题型 → 方案里的题型名称（认不出的去掉）。
+
+    keep_order=False（默认，用于打分与笔记展示）：按方案表顺序排列；
+    keep_order=True（用于考前报告保留模型首选顺序）：按输入顺序去重。
+    """
+    if keep_order:
+        return list(dict.fromkeys(item.name for name in names if (item := plan.match_type(name)) is not None))
     matched = {item.name for name in names if (item := plan.match_type(name)) is not None}
     return [item.name for item in plan.question_types if item.name in matched]
 

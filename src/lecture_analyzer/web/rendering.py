@@ -82,8 +82,8 @@ def evidence_url(view: dict[str, Any]) -> str:
 
 
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
-    """把回答里的 [N1]、[T2]… 换成出处链接。只替换文字部分，不动标签和属性（markdown-it 的输出里
-    文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。"""
+    """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
+    （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。"""
 
     def link(match: re.Match[str]) -> str:
         view = evidence.get(match.group(1))
@@ -94,4 +94,13 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
                 f"{escape(view['id'])}</a>")
 
     parts = _TAG.split(str(html))
-    return Markup("".join(part if index % 2 else _CITATION.sub(link, part) for index, part in enumerate(parts)))
+    depth = 0
+    for index, part in enumerate(parts):
+        if index % 2:
+            if part.startswith("<code"):
+                depth += 1
+            elif part.startswith("</code"):
+                depth = max(0, depth - 1)
+        elif depth == 0:
+            parts[index] = _CITATION.sub(link, part)
+    return Markup("".join(parts))

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import re
 from dataclasses import dataclass, field, replace
+from datetime import datetime
 from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
@@ -21,7 +22,7 @@ from ..config import AppConfig
 from ..exam_plans import ExamPlanStore, plan_block
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache, StoredReview
 from ..library import Course, Library
-from ..llm import LLMProvider, TextPart, billed_profile, create_provider
+from ..llm import LLMError, LLMProvider, TextPart, Usage, billed_profile, create_provider
 from ..llm.base import Effort
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, SIGNAL_LABELS, group_by_chapter, quote_html, zh_aliases
@@ -40,6 +41,20 @@ _SOURCE = re.compile(r"^\s*L\s*(\d+)\s*N\s*(\d+)\s*$", re.I)
 _NUMBER = re.compile(r"^\s*[A-Za-z]\s*(\d+)\s*$")
 _TITLE_LINE = re.compile(r"\s*(?:#{1,6}[ \t]+(.+?)|\*\*([^*\n]+)\*\*)[ \t]*(?:\n|$)")  # 开头单独一行的标题或粗体
 _PAREN = re.compile(r"[（(][^（）()]*[）)]")
+
+REVIEW_STALE_DAYS = 7  # 超过这么多天没复习就温和提醒「该回顾了」；不开放配置
+
+
+def review_age_days(reviewed_at: str, now: datetime | None = None) -> int | None:
+    """距上次复习过了几天（按本地时区）。reviewed_at 是 library._now 写入的不带时区的本地时间；
+    格式无法解析时返回 None（仍算已复习，只是不显示天数）。"""
+    try:
+        moment = datetime.fromisoformat(reviewed_at)
+    except (TypeError, ValueError):
+        return None
+    if moment.tzinfo is not None:
+        moment = moment.astimezone().replace(tzinfo=None)
+    return max(((now or datetime.now()) - moment).days, 0)
 
 
 class StoredEntry(BaseModel):
@@ -96,6 +111,7 @@ class CourseMaterial(LectureCache):
         memory = CourseMemory(library)
         self.course = course
         self.tree = memory.tree(course)
+        self.lecture_seqs = {lec.id: lec.seq for lec in library.lectures(course)}
         self.signals: dict[int, list[HistorySignal]] = {}
         for signal in memory.history_signals(course):
             self.signals.setdefault(signal.key, []).append(signal)
@@ -326,9 +342,14 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
         ask = f"请为「{item.input.chapter}」这一章写复习讲义。"
         assembled = assemble(item.input.sections, input_budget(profile, ctx.budget), profile,
                              fixed_chars=len(system) + len(ask))
-        result = ctx.provider.generate_structured(
-            [TextPart(assembled.text), TextPart(ask)], ReviewChapter, system=system, effort=ctx.effort
-        )
+        try:
+            result = ctx.provider.generate_structured(
+                [TextPart(assembled.text), TextPart(ask)], ReviewChapter, system=system, effort=ctx.effort
+            )
+        except LLMError as exc:
+            if exc.usage != Usage():
+                ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
+            raise
         stored = resolve_review(result.output, item.input)
         used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
         memory.save_review(course.id, item.input.chapter, item.fingerprint, stored.model_dump_json(), used)
@@ -353,9 +374,13 @@ def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapte
         entries[key] = StoredEntry(
             key=key,
             summary_md=_without_title(_clean(entry.summary_md, labels), names[key]),
-            sources=[list(chapter.sources[label]) for label in _labels(entry.sources) if label in chapter.sources],
-            signals=[chapter.quotes[n] for n in _numbers(entry.emphasis) if n in chapter.quotes],
-            examples=[list(chapter.examples[n]) for n in _numbers(entry.examples) if n in chapter.examples],
+            sources=[list(pos) for pos in dict.fromkeys(
+                chapter.sources[label] for label in _labels(entry.sources) if label in chapter.sources
+            )],
+            signals=list(dict.fromkeys(chapter.quotes[n] for n in _numbers(entry.emphasis) if n in chapter.quotes)),
+            examples=[list(ex) for ex in dict.fromkeys(
+                chapter.examples[n] for n in _numbers(entry.examples) if n in chapter.examples
+            )],
             generated=True,
         )
     ordered = [entries.get(kp.key) or StoredEntry(key=kp.key, summary_md="", sources=[], signals=[], examples=[],
@@ -411,6 +436,8 @@ class EntryView:
     quotes: list[dict[str, Any]]
     examples: list[dict[str, Any]]
     materials: list[dict[str, Any]] = field(default_factory=list)  # 在课程资料里出现的题目或条目
+    review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
+    review_stale: bool = False  # 超过 REVIEW_STALE_DAYS 天没回顾
 
 
 @dataclass
@@ -429,12 +456,14 @@ def review_book(library: Library, course: Course) -> list[ChapterView]:
     system = course_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
     reviewed = library.reviewed_names(course.id)
+    reviewed_times = library.reviewed_times(course.id)
     views = []
     for chapter in chapter_inputs(material):
         record = stored.get(chapter.chapter)
         data = StoredChapter.model_validate_json(record.result_json) if record else None
         by_key = {entry.key: entry for entry in data.entries} if data else {}
-        entries = [_entry_view(material, kp, by_key.get(kp.key), reviewed) for kp in chapter.points]
+        entries = [_entry_view(material, kp, by_key.get(kp.key), reviewed, reviewed_times)
+                   for kp in chapter.points]
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
         views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries,
                                  _chapter_state(record, chapter.fingerprint(system)),
@@ -449,38 +478,47 @@ def _chapter_state(record: StoredReview | None, fingerprint: str) -> str:
 
 
 def _entry_view(
-    material: CourseMaterial, kp: KnowledgePoint, entry: StoredEntry | None, reviewed: set[str]
+    material: CourseMaterial, kp: KnowledgePoint, entry: StoredEntry | None, reviewed: set[str],
+    reviewed_times: dict[str, str] | None = None,
 ) -> EntryView:
     """模型写过的条目用它的要点和引用；没写过的用各讲笔记原文。原话总是列出这个知识点全部通过校验的信号。"""
     entry = entry if entry and entry.generated else None
     signals = material.signals.get(kp.key, [])
     hits = material.hits.get(kp.key, [])
+    stamps = [reviewed_times[name] for name in kp.norm_names if reviewed_times and name in reviewed_times]
+    days = review_age_days(max(stamps)) if stamps else None
     return EntryView(
         key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
         priority=kp_priority(signals, len({a.seq for a in kp.appearances}), hits),
         summary_md=(entry.summary_md if entry else "") or material.fallback_summary(kp),
         generated=entry is not None, reviewed=bool(kp.norm_names & reviewed),
-        sources=[_source_view(material, kp, *source) for source in _entry_sources(kp, entry)],
+        sources=[view for source in _entry_sources(kp, entry)
+                 if (view := _source_view(material, kp, *source)) is not None],
         quotes=[_quote_view(material, s) for s in _ordered_quotes(signals, entry.signals if entry else [])],
         examples=_example_views(material, kp, entry),
-        materials=[hit_view(hit) for hit in hits],
+        materials=[hit_view(hit, include_answer=True) for hit in hits],
+        review_days=days,
+        review_stale=days is not None and days > REVIEW_STALE_DAYS,
     )
 
 
-def hit_view(hit: MaterialHit) -> dict[str, Any]:
-    """资料里的一条题目：「模拟题（样例）」一、3（名词解释，5 分）。"""
+def hit_view(hit: MaterialHit, *, include_answer: bool = False) -> dict[str, Any]:
+    """资料里的一条题目：「模拟题（样例）」一、3（名词解释，5 分）。复习页要拆开资料答案时才带 answer_md。"""
     item = hit.item
     extra = [ITEM_TYPES.get(item.item_type, "其他")] + ([f"{item.score:g} 分"] if item.score else [])
-    return {"material_id": hit.material.id, "title": hit.material.title, "kind": hit.material.kind_label,
+    view = {"material_id": hit.material.id, "title": hit.material.title, "kind": hit.material.kind_label,
             "label": item.label or f"第 {item.idx} 条", "type": "，".join(extra), "content_md": item.content_md,
             "pages": item.pages}
+    if include_answer:
+        view["answer_md"] = item.answer_md
+    return view
 
 
 def _entry_sources(kp: KnowledgePoint, entry: StoredEntry | None) -> list[tuple[int, int]]:
-    """模型引用的讲解；没有引用时列出这个知识点出现过的每一讲。"""
+    """模型引用的讲解（按出现顺序去重）；没有引用时列出这个知识点出现过的每一讲。"""
     if entry and entry.sources:
-        return [(source[0], source[1]) for source in entry.sources]
-    return [(a.lecture_id, a.note_index) for a in kp.appearances]
+        return list(dict.fromkeys((source[0], source[1]) for source in entry.sources))
+    return list(dict.fromkeys((a.lecture_id, a.note_index) for a in kp.appearances))
 
 
 def _example_views(material: CourseMaterial, kp: KnowledgePoint, entry: StoredEntry | None) -> list[dict[str, Any]]:
@@ -490,21 +528,25 @@ def _example_views(material: CourseMaterial, kp: KnowledgePoint, entry: StoredEn
 
 def _ordered_quotes(signals: Sequence[HistorySignal], cited: Sequence[int]) -> list[HistorySignal]:
     """模型引用的原话按引用顺序排在前面，其余按强度从高到低。"""
-    rank = {signal_id: position for position, signal_id in enumerate(cited)}
+    rank = {signal_id: position for position, signal_id in enumerate(dict.fromkeys(cited))}
     return sorted(signals, key=lambda s: (rank.get(s.signal_id, len(rank)), -s.strength, s.seq))
 
 
 def _entry_examples(material: CourseMaterial, kp: KnowledgePoint, entry: StoredEntry | None) -> list[tuple[int, int]]:
-    """模型引用的例题在前，再补上按句子编号归到这个知识点的其他例题。"""
-    examples = [(e[0], e[1]) for e in entry.examples] if entry else []
+    """模型引用的例题在前（去重），再补上按句子编号归到这个知识点的其他例题。"""
+    examples = list(dict.fromkeys((e[0], e[1]) for e in entry.examples)) if entry else []
     return examples + [e for e in material.examples.get(kp.key, []) if e not in examples]
 
 
-def _source_view(material: CourseMaterial, kp: KnowledgePoint, lecture_id: int, note_index: int) -> dict[str, Any]:
+def _source_view(material: CourseMaterial, kp: KnowledgePoint, lecture_id: int, note_index: int) -> dict[str, Any] | None:
     appearance = next((a for a in kp.appearances if a.lecture_id == lecture_id), None)
+    # 跨知识点引用同章其他讲时，appearance 为 None，改从课程讲次表查真实讲次，避免渲染「第0讲」
+    seq = appearance.seq if appearance else material.lecture_seqs.get(lecture_id, 0)
+    if seq <= 0:
+        return None
     note = material.note_kp(lecture_id, note_index)
     return {
-        "seq": appearance.seq if appearance else 0,
+        "seq": seq,
         "lecture_id": lecture_id,
         "role": ROLE_LABELS.get(appearance.role, "") if appearance else "",
         "t": material.time(lecture_id, note.segment_ids) if note else None,
@@ -521,7 +563,9 @@ def _example_view(material: CourseMaterial, kp: KnowledgePoint, lecture_id: int,
     example = material.example(lecture_id, index)
     if example is None:
         return None
-    seq = next((a.seq for a in kp.appearances if a.lecture_id == lecture_id), 0)
+    seq = next((a.seq for a in kp.appearances if a.lecture_id == lecture_id), material.lecture_seqs.get(lecture_id, 0))
+    if seq <= 0:
+        return None
     return {"title": example.title, "problem_md": example.problem_md, "solution_md": example.solution_md,
             "seq": seq, "lecture_id": lecture_id, "t": material.time(lecture_id, example.segment_ids)}
 
@@ -532,7 +576,7 @@ def _quote_line(quote: dict[str, Any]) -> str:
 
 
 def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> str:
-    """总复习.md：按章节列出知识点、重要程度、复习要点、老师原话（附讲次和时间）和例题。"""
+    """总复习.md：按章节列出知识点、重要程度、复习要点、老师原话（附讲次和时间）、例题与资料正文。"""
     lines = [f"# {course.name} · 总复习", "",
              "重要程度：★★★ 老师提示考试或明确划重点，或出现在往年真题、模拟题、复习提纲里；★★ 强调、易错或多次讲到；"
              "★ 一般；（不考）老师或考试通知说不考。"]
@@ -547,7 +591,19 @@ def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> s
             shown = zh_aliases(entry.aliases)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
                       entry.summary_md]
-            lines += [_quote_line(q) for q in entry.quotes]
-            lines += [f"- 例题：{e['title']}（第{e['seq']}讲）" for e in entry.examples]
-            lines += [f"- 资料：「{m['title']}」{m['label']}（{m['type']}）" for m in entry.materials]
+            if entry.quotes:
+                lines += ["", *(_quote_line(q) for q in entry.quotes)]
+            for example in entry.examples:
+                lines += ["", f"#### 例题：{example['title']}（第{example['seq']}讲）"]
+                if example.get("problem_md"):
+                    lines += ["", example["problem_md"].strip()]
+                if example.get("solution_md"):
+                    lines += ["", "**解答**", "", example["solution_md"].strip()]
+            if entry.materials:
+                lines.append("")
+                for mat in entry.materials:
+                    lines.append(f"- 资料：「{mat['title']}」{mat['label']}（{mat['type']}）")
+                    content = (mat.get("content_md") or "").strip()
+                    if content:
+                        lines += [f"  > {row}" if row else "  >" for row in content.splitlines()]
     return "\n".join(lines) + "\n"

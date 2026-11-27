@@ -27,10 +27,8 @@
       if (dark && dark.addEventListener) dark.addEventListener("change", window.lecApplyTheme);
     })();
   </script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@500;600&family=Noto+Sans+KR:wght@400;500;700&family=Noto+Sans+SC:wght@400;500;700&family=Noto+Serif+SC:wght@600;700&display=swap">
   <link rel="icon" href="/static/app.ico?v={{ static_version }}">
+  <link rel="stylesheet" href="/static/vendor/fonts/fonts.css?v={{ static_version }}">
   <link rel="stylesheet" href="/static/style.css?v={{ static_version }}">
   <script defer src="/static/app.js?v={{ static_version }}"></script>
   {% block head %}{% endblock %}

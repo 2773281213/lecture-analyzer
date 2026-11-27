@@ -59,8 +59,18 @@ class OpenAICompatProvider(LLMProvider):
     def __init__(self, profile: ModelProfile, client: Any | None = None) -> None:
         super().__init__(profile)
         if client is None:
+            api_key = profile.required_api_key()
+            base_url = profile.resolved_base_url()
+            if profile.missing_base_url:
+                where = f"（或在 .env 里设置 {profile.base_url_env}）" if profile.base_url_env else ""
+                key_desc = profile.api_key_env or "密钥"
+                raise LLMError(
+                    f"模型档案「{profile.name}」使用 OpenAI 兼容接口但未填写接口地址，"
+                    f"留空会把 {key_desc} 发往 OpenAI 官方 api.openai.com。"
+                    f"请到设置页填写中转站或服务商的 /v1 地址{where}"
+                )
             read = profile.stream_idle_s if profile.options.get("stream", False) else profile.timeout_s
-            client = openai.OpenAI(api_key=profile.required_api_key(), base_url=profile.resolved_base_url(),
+            client = openai.OpenAI(api_key=api_key, base_url=base_url,
                                    timeout=openai.Timeout(profile.timeout_s, read=read),
                                    max_retries=0)  # 重试只在 retry_transient 里做一层
         self._client = client
@@ -149,7 +159,9 @@ class OpenAICompatProvider(LLMProvider):
         else:
             send = lambda: self._client.chat.completions.create(**kwargs)  # noqa: E731
         try:
-            return retry_transient(send, TRANSIENT_ERRORS, self.profile.name)
+            return retry_transient(
+                send, TRANSIENT_ERRORS, self.profile.name, max_retries=self.profile.options.get("max_retries")
+            )
         except openai.APIError as exc:
             detail = _error_text(exc)
             if _is_content_block(exc, detail):

@@ -4,7 +4,7 @@
    各讲大纲和最近几轮对话，输出相关知识点（最多 8 个）和讲次。提问和笔记可以是不同语言，由模型按含义判断。
 2. 证据（代码）：沿用考前报告的编号——原话 Q、资料题目 M、课件页 P、例题 E，另加笔记要点 N 和转写片段 T
    （知识点开始讲的地方，带时间）。限定某一讲时只用这一讲的内容，不用资料题目。
-3. 回答（[steps] qa，默认 Claude）：用提问的语言回答，只写证据编号；代码去掉不存在的编号，
+3. 回答（[steps] qa，默认 Claude）：一律用中文回答（用外语提问也一样），只写证据编号；代码去掉不存在的编号，
    结果里只保留回答引用的证据，网页按编号显示出处（原话跳到录音的时间点、课件页弹出页面图片）。
 4. 附件：学生随问题上传的图片、PDF、Word、PPT、文本，在代码里展开成 F 编号的文字和页面图片，
    和课程证据一起交给模型；附件只是问题材料，不是老师讲的内容。
@@ -23,11 +23,11 @@ from ..conversations import QATurn
 from ..exam_plans import ExamPlanStore, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import ImagePart, ModelProfile, Part, TextPart, billed_profile, create_provider
+from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
 from ..schemas import QAAnswer, QARetrieval
-from ..textnorm import strip_foreign_asides
+from ..textnorm import split_code, strip_foreign_asides
 from ..timecode import format_ms
 from .extract import instructions_block
 from .integrate import parse_key
@@ -45,7 +45,16 @@ HISTORY_TURNS = 3  # 追问时带上最近几轮对话
 EXCERPT_CHARS = 800  # 转写片段的长度
 QA_BUDGET = 40_000  # 每次请求的输入上限（token），还受模型上下文约束
 MAX_QUESTION_CHARS = 2000
-_CITATION = re.compile(r"\[\s*([A-Za-z]\s*\d+(?:\s*[,，、]\s*[A-Za-z]\s*\d+)*)\s*\]")
+# 问答页「引导思考」开启时追加在回答提示词末尾的指令；关闭时提示词完全不变
+TUTOR_INSTRUCTIONS = """这是一次「引导思考」练习：不要一上来就给完整答案。请在 answer_md 里按顺序做到：
+1. 先用一两个问题和一个提示，引导学生自己回忆相关知识点和解题方向；
+2. 再点出解题思路的关键一步；
+3. 最后单独一行写「---完整答案---」，在其后给出完整答案，供学生自己核对（网页会把这一段折叠起来）。
+仍然遵守上面的证据编号和全中文要求；found、supplement_md 的用法不变。"""
+_TUTOR_MARKER = re.compile(r"^\s*(?:\*\*)?[-—]{2,}\s*完整答案\s*[-—]{2,}(?:\*\*)?[:：]?\s*$",
+                           re.MULTILINE)
+# 只匹配本系统使用的证据与知识点编号前缀（Q/M/P/E/N/T/F/K），避免误删 [H1]、[B12] 等学科术语
+_CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENTFKqmpentfk]\s*\d+)*)\s*\]")
 _SEPARATORS = re.compile(r"[,，、]")
 
 
@@ -67,6 +76,7 @@ class QAContext:
 def answer_question(
     cfg: AppConfig, library: Library, course: Course, question: str, lecture: Lecture | None = None,
     history: Sequence[QATurn] = (), report: Report = print, attachments: Sequence[StoredAttachment] = (),
+    tutor: bool = False,
 ) -> dict[str, Any]:
     """回答一个问题，返回要存进问答记录的结果（回答、补充、用到的知识点和证据、模型）。"""
     ctx = QAContext(cfg, library, course, _checked_question(question), lecture, history[-HISTORY_TURNS:])
@@ -78,15 +88,21 @@ def answer_question(
         raise LibraryError(f"{where}还没有整合进课程记忆的内容，先处理这一讲再提问")
     if attachments:
         ctx.attachments = read_attachments(attachments, cfg.data_dir / "qa_attachments" / "_work", report)
-        _require_attachment_vision(ctx.attachments, cfg.profile_for_step("qa"))
+        # 只有回答步骤必须能看纯图片/扫描件附件；检索档案不支持看图时在 _retrieve 中降级跳过图片、只用文字
+        _require_attachment_vision(ctx.attachments, cfg.profile_for_step("qa"), "问答")
     keys, seqs, retrieve_model = _retrieve(ctx, tree, report)
     evidence, kps = _collect(ctx, keys, seqs)
-    answer, answer_model, note = _answer(ctx, evidence, kps, seqs, report)
+    answer, answer_model, note = _answer(ctx, evidence, kps, seqs, report, tutor)
     text, cited = clean_citations(strip_foreign_asides(answer.answer_md), set(evidence.views))
-    return {
+    answer_md, final_answer_md = split_tutor_answer(text) if tutor else (text, "")
+    # 补充内容不应引用本课证据，但保留本次证据中不存在的 [M1]/[T1] 等学科术语（只去掉本次实际证据编号及 K 编号）
+    supplement_strip = set(evidence.views) | {f"K{kp.key}" for kp in kps}
+    result = {
         "question": ctx.question,
-        "answer_md": text.strip(),
-        "supplement_md": clean_citations(strip_foreign_asides(answer.supplement_md), set())[0].strip(),
+        "answer_md": answer_md.strip(),
+        "supplement_md": clean_citations(
+            strip_foreign_asides(answer.supplement_md), set(), strip_only=supplement_strip
+        )[0].strip(),
         "found": answer.found,
         "kps": [{"key": kp.key, "name": kp.name} for kp in kps],
         "lectures": seqs,
@@ -97,6 +113,18 @@ def answer_question(
         "models": {"retrieve": retrieve_model, "answer": answer_model},
         "note": note,
     }
+    if tutor:
+        result["tutor"] = True
+        result["final_answer_md"] = final_answer_md
+    return result
+
+
+def split_tutor_answer(text: str) -> tuple[str, str]:
+    """把引导思考的回答拆成「引导部分」和「完整答案」；没有约定标记时整段都算引导部分。"""
+    match = _TUTOR_MARKER.search(text)
+    if match is None:
+        return text, ""
+    return text[:match.start()].strip(), text[match.end():].strip()
 
 
 def _checked_question(question: str) -> str:
@@ -108,16 +136,38 @@ def _checked_question(question: str) -> str:
     return text
 
 
-def clean_citations(text: str, valid: set[str]) -> tuple[str, list[str]]:
-    """只保留存在的证据编号，统一写成 [N2][T1] 的形式；返回（处理后的文字，引用过的编号）。"""
+def _normalize_ref(text: str) -> str:
+    """归一化证据编号（Q/M/P/E/N/T/F）或知识点编号（K），复用 report.normalize_id 与 integrate.parse_key。"""
+    eid = normalize_id(text)
+    if eid:
+        return eid
+    key = parse_key(text)
+    return f"K{key}" if key is not None else ""
+
+
+def clean_citations(
+    text: str, valid: set[str], *, strip_only: set[str] | None = None
+) -> tuple[str, list[str]]:
+    """只保留存在的证据编号，统一写成 [N2][T1] 的形式；代码段原样保护。返回（处理后的文字，引用过的编号）。
+
+    strip_only 不为空时，仅删除落在该集合里的编号（用于补充说明，避免误删 [M1]/[T1] 等学科术语）。
+    """
     cited: list[str] = []
 
     def replace(match: re.Match[str]) -> str:
-        kept = [eid for eid in (normalize_id(part) for part in _SEPARATORS.split(match.group(1))) if eid in valid]
-        cited.extend(kept)
-        return "".join(f"[{eid}]" for eid in kept)
+        raw_parts = _SEPARATORS.split(match.group(1))
+        normalized = [_normalize_ref(part) for part in raw_parts]
+        if strip_only is not None:
+            if not any(eid in strip_only for eid in normalized):
+                return match.group(0)
+            kept = [part.strip() for part, eid in zip(raw_parts, normalized) if eid not in strip_only]
+            return f"[{', '.join(kept)}]" if kept else ""
+        kept_ids = [eid for eid in normalized if eid in valid]
+        cited.extend(kept_ids)
+        return "".join(f"[{eid}]" for eid in kept_ids)
 
-    return _CITATION.sub(replace, text), list(dict.fromkeys(cited))
+    pieces = [part if is_code else _CITATION.sub(replace, part) for part, is_code in split_code(text)]
+    return "".join(pieces), list(dict.fromkeys(cited))
 
 
 # ---------- 检索 ----------
@@ -138,11 +188,11 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     hits = {} if ctx.lecture else material_hits(ctx.library, ctx.course)
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
-        Section("最近几轮对话", _history_items(ctx.history, 200)),
+        Section("最近几轮对话", _history_items(ctx.history, 200), trim_rank=2),
     ]
     attachment_items = _attachment_items(ctx.attachments, full=False, vision=profile.vision)
     if attachment_items:
-        sections.append(Section("学生上传的附件", attachment_items))
+        sections.append(Section("学生上传的附件", attachment_items, trim_rank=3))
     sections += [
         Section("课程知识点", [Item(_catalog_line(kp, hits.get(kp.key, []))) for kp in tree]),
         Section("各讲大纲", [Item(line) for line in _outlines(ctx, ctx.lectures)], trim_rank=1),
@@ -150,10 +200,15 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     assembled = assemble(sections, _attachment_budget(profile, ctx.attachments), profile,
                          fixed_chars=len(system) + len(ask))
     report("正在查找和问题相关的知识点…")
-    result = create_provider(profile).generate_structured(
-        _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QARetrieval, system=system,
-        effort=ctx.cfg.effort_for_step("qa_retrieve"),
-    )
+    try:
+        result = create_provider(profile).generate_structured(
+            _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QARetrieval, system=system,
+            effort=ctx.cfg.effort_for_step("qa_retrieve"),
+        )
+    except LLMError as exc:
+        if exc.usage != Usage():
+            ctx.library.log_call(None, "qa_retrieve", profile, exc.usage, course_id=ctx.course.id)
+        raise
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
     ctx.library.log_call(None, "qa_retrieve", used, result.usage, course_id=ctx.course.id)
     valid = {kp.key for kp in tree}
@@ -273,11 +328,14 @@ def _collect(ctx: QAContext, keys: Sequence[int], seqs: Sequence[int]) -> tuple[
 
 
 def _answer(
-    ctx: QAContext, evidence: Evidence, kps: Sequence[KnowledgePoint], seqs: Sequence[int], report: Report
+    ctx: QAContext, evidence: Evidence, kps: Sequence[KnowledgePoint], seqs: Sequence[int], report: Report,
+    tutor: bool = False,
 ) -> tuple[QAAnswer, str, str]:
     """返回（回答，模型型号，输入被精简时的说明）。"""
     profile = ctx.cfg.profile_for_step("qa")
     system = _prompt(ctx, "qa_answer")
+    if tutor:  # 只在功能开启时追加；关闭时提示词与原来逐字一致
+        system = system + "\n\n" + TUTOR_INSTRUCTIONS
     ask = f"学生的问题：{ctx.question}"
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
@@ -285,7 +343,8 @@ def _answer(
     ]
     attachment_items = _attachment_items(ctx.attachments, full=True, vision=profile.vision)
     if attachment_items:
-        sections.append(Section("学生上传的附件", attachment_items))
+        # 预算紧张时排在所有课程证据之后最后才裁剪，避免长附件直接撑爆上下文
+        sections.append(Section("学生上传的附件", attachment_items, trim_rank=5))
     sections += [
         Section("相关知识点", [Item(_kp_line(kp)) for kp in kps], empty_text="（没有找到相关的知识点）"),
         Section("各讲大纲", [Item(line) for line in _outlines(ctx, [x for x in ctx.lectures if x.seq in seqs])]),
@@ -296,10 +355,15 @@ def _answer(
     assembled = assemble(sections, _attachment_budget(profile, ctx.attachments), profile,
                          fixed_chars=len(system) + len(ask))
     report(f"{profile.model} 正在回答…")
-    result = create_provider(profile).generate_structured(
-        _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QAAnswer, system=system,
-        effort=ctx.cfg.effort_for_step("qa"),
-    )
+    try:
+        result = create_provider(profile).generate_structured(
+            _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QAAnswer, system=system,
+            effort=ctx.cfg.effort_for_step("qa"),
+        )
+    except LLMError as exc:
+        if exc.usage != Usage():
+            ctx.library.log_call(None, "qa", profile, exc.usage, course_id=ctx.course.id)
+        raise
     used = billed_profile(result, profile)
     ctx.library.log_call(None, "qa", used, result.usage, course_id=ctx.course.id)
     return result.output, used.model, trimmed_note(assembled.trimmed)
@@ -333,8 +397,8 @@ def _attachment_items(contents: Sequence[AttachmentContent], *, full: bool, visi
 
 
 def _attachment_budget(profile: ModelProfile, contents: Sequence[AttachmentContent]) -> int:
-    """图片也占上下文；按每页约 1200 token 预留，避免文字刚好塞满时超限。"""
-    images = sum(len(content.images) for content in contents)
+    """图片也占上下文；按每页约 1200 token 预留，避免文字刚好塞满时超限。不支持看图时不传图片，不扣图片预算。"""
+    images = sum(len(content.images) for content in contents) if profile.vision else 0
     return max(input_budget(profile, QA_BUDGET) - images * 1200, 5_000)
 
 
@@ -350,7 +414,9 @@ def _request_parts(text: str, ask: str, contents: Sequence[AttachmentContent], v
     return parts
 
 
-def _require_attachment_vision(contents: Sequence[AttachmentContent], profile: ModelProfile) -> None:
+def _require_attachment_vision(
+    contents: Sequence[AttachmentContent], profile: ModelProfile, step_label: str = "问答"
+) -> None:
     """图片/扫描件没有文字时，回答模型必须能看图，否则给出能照做的说明。"""
     if profile.vision:
         return
@@ -358,8 +424,8 @@ def _require_attachment_vision(contents: Sequence[AttachmentContent], profile: M
     if names:
         shown = "、".join(f"「{name}」" for name in names[:3])
         raise LibraryError(
-            f"附件{shown}是图片或扫描件，但回答用的模型档案「{profile.name}」不支持图片输入。"
-            "请在设置里把问答步骤换成能看图的模型，或把图片里的文字直接发出来。"
+            f"附件{shown}是图片或扫描件，但{step_label}用的模型档案「{profile.name}」不支持图片输入。"
+            "请在设置里把问答相关步骤换成能看图的模型，或把图片里的文字直接发出来。"
         )
 
 

@@ -25,10 +25,45 @@ from .llm import ModelProfile, Usage
 from .schemas import LectureNotes, PageDigest, Signal
 
 LECTURE_KINDS = ("normal", "exercise", "review")  # 普通课 / 习题课 / 复习课
+LECTURE_STEPS = ("media", "transcribe", "slides", "extract", "validate", "integrate", "book")
+# 每一步依赖的上游步骤：上游结果有变化时，传递依赖它的下游步骤必须重置并重跑
+STEP_DEPS: dict[str, tuple[str, ...]] = {
+    "media": (),
+    "transcribe": ("media",),
+    "slides": ("transcribe",),
+    "extract": ("transcribe", "slides"),
+    "validate": ("extract",),
+    "integrate": ("validate",),
+    "book": ("integrate",),
+}
 MAX_INSTRUCTIONS_CHARS = 4000
 BUSY_TIMEOUT_SECONDS = 30  # 其他进程正在写书库时，最多等这么久
 MAX_TAG_CHARS = 20
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_RESERVED_FILENAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def safe_name(name: str) -> str:
+    """去掉 Windows 文件名里不允许的字符，并规避 CON/NUL 等系统保留名。"""
+    cleaned = _UNSAFE_FILENAME_CHARS.sub("_", name).strip(" .") or "未命名"
+    if cleaned.split(".")[0].upper() in _RESERVED_FILENAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def downstream_steps(step: str) -> list[str]:
+    """返回传递依赖 step 的全部下游步骤（按 LECTURE_STEPS 顺序）。"""
+    affected: set[str] = set()
+    for candidate in LECTURE_STEPS:
+        deps = STEP_DEPS[candidate]
+        if step in deps or affected.intersection(deps):
+            affected.add(candidate)
+    return [candidate for candidate in LECTURE_STEPS if candidate in affected]
 
 # 允许修改的字段各用一条固定语句，不拼接 SQL
 _UPDATE_LECTURE_SQL = {
@@ -94,10 +129,16 @@ class Lecture:
     duration_ms: int | None
     created_at: str = ""
     parts: tuple[LecturePart, ...] = ()
-    status: dict[str, dict[str, str]] = field(default_factory=dict)
+    status: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def step_state(self, step: str) -> str:
-        return self.status.get(step, {}).get("state", "")
+        return str(self.status.get(step, {}).get("state", ""))
+
+    @property
+    def integrate_log_current(self) -> bool:
+        """级联清空 integrate 前，其整合日志是否曾处于最新的 done 状态（用于快照重放判定）。"""
+        info = self.status.get("integrate", {})
+        return info.get("state") == "done" or bool(info.get("log_current"))
 
     def part_offsets(self) -> list[int]:
         """各节在整讲时间轴上的起点（毫秒）；时长未知的节按 0 计（只在抽音频之前出现）。"""
@@ -129,6 +170,16 @@ class CheckedSignal:
     valid: bool
     method: str  # window / fuzzy / global / slide；未通过时为空
     segment_ids: list[int]
+
+
+def _clear_step(status: dict[str, dict[str, Any]], step: str, *, preserve_integrate_snapshot: bool) -> None:
+    """清除单个步骤的进度；若本次为 extract 之前的级联清空且原 integrate 为 done，保留快照最新标记。"""
+    if step == "integrate" and preserve_integrate_snapshot:
+        prev = status.get("integrate", {})
+        if prev.get("state") == "done" or prev.get("log_current"):
+            status["integrate"] = {"state": "", "log_current": True}
+            return
+    status.pop(step, None)
 
 
 def _now() -> str:
@@ -190,18 +241,29 @@ class Library:
     # ---------- 课程（书） ----------
 
     def add_course(self, name: str, settings: CourseSettings, asr: str | None = None, instructions: str = "") -> Course:
-        position = self.conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM course").fetchone()[0]
-        try:
-            cursor = self.conn.execute(
-                "INSERT INTO course (name, subject, teaching, interpreted_to, note_language, asr, instructions,"
-                " position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (name, settings.subject, settings.teaching, settings.interpreted_to, settings.note_language, asr,
-                 clean_instructions(instructions), position, _now()),
-            )
-        except sqlite3.IntegrityError:
-            raise LibraryError(f"课程「{name}」已存在") from None
-        # SQLite 会复用删除后空出的编号：旧版本遗留的费用记录不能算到新课程头上
-        self.conn.execute("UPDATE llm_call SET course_id = NULL WHERE course_id = ?", (cursor.lastrowid,))
+        dir_name = safe_name(name)
+        dir_key = dir_name.casefold()
+        with self.immediate():
+            # 导出目录按 safe_name(course.name) 命名（Windows 路径大小写不敏感），禁止与已有课程碰撞
+            for existing in self.courses():
+                if existing.name == name:
+                    raise LibraryError(f"课程「{name}」已存在")
+                if safe_name(existing.name).casefold() == dir_key:
+                    raise LibraryError(
+                        f"课程「{name}」的导出目录名（{dir_name}）与已有课程「{existing.name}」冲突，请换一个名称"
+                    )
+            position = self.conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM course").fetchone()[0]
+            try:
+                cursor = self.conn.execute(
+                    "INSERT INTO course (name, subject, teaching, interpreted_to, note_language, asr, instructions,"
+                    " position, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (name, settings.subject, settings.teaching, settings.interpreted_to, settings.note_language, asr,
+                     clean_instructions(instructions), position, _now()),
+                )
+            except sqlite3.IntegrityError:
+                raise LibraryError(f"课程「{name}」已存在") from None
+            # SQLite 会复用删除后空出的编号：旧版本遗留的费用记录不能算到新课程头上
+            self.conn.execute("UPDATE llm_call SET course_id = NULL WHERE course_id = ?", (cursor.lastrowid,))
         self.conn.commit()
         return self.course(name)
 
@@ -290,14 +352,14 @@ class Library:
         return self.lecture(course, seq)
 
     def add_part(self, lecture_id: int, media_path: Path) -> Lecture:
-        """给一讲追加一节；抽音频及其后续步骤需要重跑。"""
+        """给一讲追加一节；抽音频及其全部下游步骤需要重跑。"""
         lecture = self.lecture_by_id(lecture_id)
         self.conn.execute(
             "INSERT INTO lecture_part (lecture_id, part, media_path) VALUES (?, ?, ?)",
             (lecture_id, len(lecture.parts) + 1, str(media_path)),
         )
         self.conn.commit()
-        self.reset_steps(lecture_id, ["media"])
+        self.reset_steps(lecture_id, ["media", *downstream_steps("media")])
         return self.lecture_by_id(lecture_id)
 
     def set_part_duration(self, lecture_id: int, part: int, duration_ms: int) -> None:
@@ -347,13 +409,23 @@ class Library:
         self.conn.commit()
 
     def move_lecture(self, lecture_id: int, course: Course, seq: int) -> None:
-        """把一讲移到另一门课（改正放错的课程）；后续的重跑和课程记忆由调用方处理。"""
+        """把一讲移到另一门课（改正放错的课程）；同步清理原课程的跨课外键引用和旧课件页快照。"""
         if seq < 1:
             raise LibraryError("讲次必须是正整数")
         try:
             self.conn.execute("UPDATE lecture SET course_id = ?, seq = ? WHERE id = ?", (course.id, seq, lecture_id))
         except sqlite3.IntegrityError:
             raise LibraryError(f"课程「{course.name}」已有第 {seq} 讲") from None
+        # 清理跨课程残留引用：原课程的考试方案来源讲、限定该讲的问答、笔记引用的原课程课件页快照
+        self.conn.execute(
+            "UPDATE exam_plan SET source_lecture_id = NULL WHERE source_lecture_id = ? AND course_id != ?",
+            (lecture_id, course.id),
+        )
+        self.conn.execute(
+            "UPDATE qa SET lecture_id = NULL WHERE lecture_id = ? AND course_id != ?",
+            (lecture_id, course.id),
+        )
+        self.conn.execute("UPDATE lecture_note SET pages = '[]' WHERE lecture_id = ?", (lecture_id,))
         self.conn.commit()
 
     def delete_lecture(self, lecture_id: int) -> None:
@@ -383,21 +455,32 @@ class Library:
         self.conn.execute("DELETE FROM course WHERE id = ?", (course_id,))
         self.conn.commit()
 
-    def set_step(self, lecture_id: int, step: str, state: str, detail: str = "") -> None:
+    def set_step(
+        self, lecture_id: int, step: str, state: str, detail: str = "", *, reset: Iterable[str] = ()
+    ) -> None:
+        reset_list = list(reset)
+        # 仅当 extract 之前的上游变更级联清空下游时，才为原状态为 done 的 integrate 保留快照最新标记
+        preserve_snapshot = "extract" in reset_list and step not in ("extract", "validate")
         with self.immediate():  # 读-改-写整段拿写锁，两个进程同时改进度时不会丢写
             status = self.lecture_by_id(lecture_id).status
             status[step] = {"state": state, "at": _now(), "detail": detail}
+            for downstream in reset_list:
+                if downstream != step:
+                    _clear_step(status, downstream, preserve_integrate_snapshot=preserve_snapshot)
             self._save_status(lecture_id, status)
 
     def reset_steps(self, lecture_id: int, steps: Iterable[str]) -> None:
         """清除这些步骤的进度，下次运行时重跑（依赖它们的步骤也会跟着重跑）。"""
+        step_list = list(steps)
+        # 与 set_step 一致：连同 extract 一起级联重置（如追加节）且未覆写笔记时，保留 done 整合日志的最新标记
+        preserve_snapshot = "extract" in step_list
         with self.immediate():  # 读-改-写整段拿写锁，两个进程同时改进度时不会丢写
             status = self.lecture_by_id(lecture_id).status
-            for step in steps:
-                status.pop(step, None)
+            for step in step_list:
+                _clear_step(status, step, preserve_integrate_snapshot=preserve_snapshot)
             self._save_status(lecture_id, status)
 
-    def _save_status(self, lecture_id: int, status: dict[str, dict[str, str]]) -> None:
+    def _save_status(self, lecture_id: int, status: dict[str, dict[str, Any]]) -> None:
         """写回进度并立即提交（与原来一致：调用方之前未提交的写也一并提交）。"""
         payload = json.dumps(status, ensure_ascii=False)
         self.conn.execute("UPDATE lecture SET status = ? WHERE id = ?", (payload, lecture_id))
@@ -435,6 +518,11 @@ class Library:
         rows = self.conn.execute("SELECT name_norm FROM kp_review WHERE course_id = ?", (course_id,))
         return {row["name_norm"] for row in rows}
 
+    def reviewed_times(self, course_id: int) -> dict[str, str]:
+        """这门课各知识点上次标为已复习的时间：{归一化名称: reviewed_at}（本地时间，ISO 格式）。"""
+        rows = self.conn.execute("SELECT name_norm, reviewed_at FROM kp_review WHERE course_id = ?", (course_id,))
+        return {row["name_norm"]: row["reviewed_at"] for row in rows}
+
     def set_reviewed(self, course_id: int, name_norm: str, reviewed: bool) -> None:
         """按归一化的知识点名称记录复习进度，课程记忆重建后名称不变的进度仍然有效。"""
         if reviewed:
@@ -444,6 +532,17 @@ class Library:
             )
         else:
             self.conn.execute("DELETE FROM kp_review WHERE course_id = ? AND name_norm = ?", (course_id, name_norm))
+        self.conn.commit()
+
+    def clear_reviewed(self, course_id: int, names_norm: Iterable[str]) -> None:
+        """一次清除某个知识点（含其所有归一化别名）的已复习记录，避免重建改名后别名残留导致取消失败。"""
+        names = [n for n in dict.fromkeys(names_norm) if n]
+        if not names:
+            return
+        self.conn.executemany(
+            "DELETE FROM kp_review WHERE course_id = ? AND name_norm = ?",
+            [(course_id, name) for name in names],
+        )
         self.conn.commit()
 
     # ---------- 内容 ----------
@@ -493,11 +592,29 @@ class Library:
             (lecture_id, notes.model_dump_json(), model_profile, model, _now(),
              json.dumps([[ref.material_id, ref.page_no] for ref in pages])),
         )
+        # 新笔记已覆写：若此前残留了“旧整合日志最新”的快照标记，立即清除，避免崩溃窗口下错放旧日志
+        row = self.conn.execute("SELECT status FROM lecture WHERE id = ?", (lecture_id,)).fetchone()
+        if row is not None:
+            status = json.loads(row["status"])
+            if status.get("integrate", {}).get("log_current"):
+                status.pop("integrate", None)
+                self.conn.execute(
+                    "UPDATE lecture SET status = ? WHERE id = ?",
+                    (json.dumps(status, ensure_ascii=False), lecture_id),
+                )
         self.conn.commit()
 
     def notes(self, lecture_id: int) -> LectureNotes | None:
         row = self.conn.execute("SELECT notes_json FROM lecture_note WHERE lecture_id = ?", (lecture_id,)).fetchone()
         return LectureNotes.model_validate_json(row["notes_json"]) if row else None
+
+    def noted_lecture_count(self, course_id: int) -> int:
+        """这门课已有笔记的讲数（只做 SQL 计数，不反序列化笔记正文）。"""
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM lecture_note n JOIN lecture l ON l.id = n.lecture_id WHERE l.course_id = ?",
+            (course_id,),
+        ).fetchone()
+        return int(row["n"]) if row else 0
 
     def note_pages(self, lecture_id: int) -> list[PageRef]:
         """笔记里的页码 P1、P2… 对应的课件页（整理笔记时的快照，之后重新匹配课件也不会错位）。"""

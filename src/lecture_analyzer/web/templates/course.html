@@ -37,7 +37,8 @@
     <p class="meta">
       {{ course.settings.teaching_description }} · 笔记：{{ course.settings.note_language_name }}
       · {{ lectures | length }} 讲{% if total_ms %} · 共 {{ total_ms | ts }}{% endif %}
-      · 知识点 {{ kp_total }} 个 · 已复习 {{ kp_reviewed }}/{{ kp_total }}（重点 {{ key_reviewed }}/{{ key_total }}）
+      · 知识点 {{ kp_total }} 个 · <span data-review-full>已复习 {{ kp_reviewed }}/{{ kp_total }}（重点 {{ key_reviewed }}/{{ key_total }}）</span>
+      · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>
     </p>
     {% if all_lectures %}
     <div class="head-actions">
@@ -236,10 +237,27 @@
       {% for job in jobs %}<li><a href="/jobs/{{ job.id }}">{{ job.label }}</a> {{ state_chip(job.state) }} <span class="muted small">{{ job.created_at | replace("T", " ") }}</span></li>{% endfor %}
     </ul>
     {% endif %}
+    {% if costs %}
+    <details class="form-card no-print" id="course-costs">
+      <summary class="form-summary">本课模型费用汇总（{{ cost_calls }} 次调用{% if has_cost_price %} · 合计约 ${{ "%.2f" | format(cost_usd) }}{% endif %}）</summary>
+      <div class="table-wrap">
+        <table class="signals">
+          <thead><tr><th>步骤</th><th>型号</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>费用（美元）</th></tr></thead>
+          <tbody>
+          {% for row in costs %}
+          <tr><td>{{ row.step }}</td><td>{{ row.model }}</td><td>{{ row.calls }}</td><td>{{ row.input_tokens }}</td><td>{{ row.output_tokens }}</td><td>{{ "%.2f" | format(row.cost_usd) if row.cost_usd is not none else "未填单价" }}</td></tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="meta small">本课合计约 {{ "%.2f" | format(cost_usd) }} 美元（按 config.toml 里各档案填写的单价估算；全部课程账单见<a href="/settings#costs">设置 → 费用</a>）</p>
+    </details>
+    {% endif %}
   </section>
 
   <section class="block" id="knowledge">
-    <h2>知识点体系 <span class="count">{{ kp_total }} 个 · 已复习 {{ kp_reviewed }}</span></h2>
+    <h2>知识点体系 <span class="count" data-review-heading>{{ kp_total }} 个 · 已复习 {{ kp_reviewed }}</span>
+      <span class="muted small" data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span></h2>
     {% if not chapters %}
     <p class="muted">课程记忆还没有建立：处理完至少一讲后会自动整合。</p>
     {% endif %}
@@ -310,4 +328,4 @@
 </div>
 {% endblock %}
 
-{% block status %}{{ all_lectures | length }} 讲{% if total_ms %} · {{ total_ms | ts }}{% endif %} · 知识点 {{ kp_total }} · 已复习 {{ kp_reviewed }}/{{ kp_total }}{% endblock %}
+{% block status %}{{ all_lectures | length }} 讲{% if total_ms %} · {{ total_ms | ts }}{% endif %} · 知识点 {{ kp_total }} · <span data-review-summary>已复习 {{ kp_reviewed }}/{{ kp_total }}</span>{% endblock %}

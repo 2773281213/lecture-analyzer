@@ -13,6 +13,7 @@ import imageio_ffmpeg
 from .proc import NO_WINDOW
 
 SAMPLE_RATE = 16_000  # 语音识别模型的标准采样率
+FFMPEG_TIMEOUT_SECONDS = 1800.0  # 单次转码最长等待 30 分钟，避免损坏媒体文件让子进程无限挂死
 
 
 class MediaError(RuntimeError):
@@ -23,11 +24,14 @@ def ffmpeg_exe() -> str:
     return imageio_ffmpeg.get_ffmpeg_exe()
 
 
-def run_ffmpeg(args: list[str]) -> None:
+def run_ffmpeg(args: list[str], *, timeout: float | None = FFMPEG_TIMEOUT_SECONDS) -> None:
     cmd = [ffmpeg_exe(), "-nostdin", "-hide_banner", "-loglevel", "error", "-y", *args]
     # 不带 NO_WINDOW 的话，桌面程序每转一片音频都会在屏幕上闪一个黑窗口；接空标准输入防止交互卡住
-    result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                            errors="replace", creationflags=NO_WINDOW)
+    try:
+        result = subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
+                                errors="replace", creationflags=NO_WINDOW, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise MediaError(f"ffmpeg 执行超时（超过 {timeout:g} 秒），请检查音视频文件是否损坏") from None
     if result.returncode != 0:
         raise MediaError(f"ffmpeg 执行失败：{result.stderr.strip()[-800:]}")
 
@@ -42,8 +46,12 @@ def extract_audio(
     """从视频或音频中抽出单声道 16 bit PCM wav；start/max 用于只截取一段做试验。"""
     if not src.is_file():
         raise MediaError(f"找不到文件：{src}")
+    if max_seconds is not None and max_seconds <= 0:
+        raise MediaError("截取时长 max_seconds 必须大于 0")
+    if start_seconds is not None and start_seconds < 0:
+        raise MediaError("起始时间 start_seconds 不能为负")
     seek = ["-ss", f"{start_seconds:g}"] if start_seconds else []  # 放在 -i 前面：快速定位
-    limit = ["-t", f"{max_seconds:g}"] if max_seconds else []
+    limit = ["-t", f"{max_seconds:g}"] if max_seconds is not None else []
     pcm = ["-vn", "-ac", "1", "-ar", str(sample_rate), "-c:a", "pcm_s16le"]
     return _ffmpeg_to(dst, [*seek, "-i", str(src), *limit, *pcm])
 

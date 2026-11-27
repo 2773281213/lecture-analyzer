@@ -19,6 +19,7 @@
 
 [Setup]
 AppId={{8C3A1F5E-6B2D-4E7A-9F1C-2D4B6A8E0C13}
+AppMutex=LectureAnalyzer.Desktop
 AppName=课程书架
 AppVersion={#AppVersion}
 AppVerName=课程书架 {#AppVersion}

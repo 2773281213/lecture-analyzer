@@ -48,7 +48,7 @@ def test_parts_durations_and_offsets(library: Library, tmp_path: Path):
     library.set_step(lecture.id, "extract", "done")
     lecture = library.add_part(lecture.id, tmp_path / "1-2.mp4")
     assert [p.part for p in lecture.parts] == [1, 2]
-    assert lecture.step_state("media") == "" and lecture.step_state("extract") == "done"  # 只清抽音频，后续由依赖关系重跑
+    assert lecture.step_state("media") == "" and lecture.step_state("extract") == ""  # 级联清空抽音频及全部下游步骤
     library.set_part_duration(lecture.id, 1, 2_700_000)
     library.set_part_duration(lecture.id, 2, 1_800_000)
     assert library.lecture_by_id(lecture.id).part_offsets() == [0, 2_700_000]

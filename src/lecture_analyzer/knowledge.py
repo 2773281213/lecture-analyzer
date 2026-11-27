@@ -15,7 +15,7 @@ from typing import Sequence
 from pydantic import BaseModel
 
 from .asr.base import Segment
-from .library import Course, Library
+from .library import Course, Library, PageRef
 from .llm import ModelProfile
 from .render import first_time
 from .schemas import KnowledgePointNote, LectureNotes
@@ -117,6 +117,7 @@ class LectureCache:
         self.library = library
         self._notes: dict[int, LectureNotes | None] = {}
         self._segments: dict[int, list[Segment]] = {}
+        self._note_pages: dict[int, list[PageRef]] = {}
 
     def notes(self, lecture_id: int) -> LectureNotes | None:
         if lecture_id not in self._notes:
@@ -127,6 +128,12 @@ class LectureCache:
         if lecture_id not in self._segments:
             self._segments[lecture_id] = self.library.segments(lecture_id)
         return self._segments[lecture_id]
+
+    def note_pages(self, lecture_id: int) -> list[PageRef]:
+        """缓存一讲笔记引用的课件页快照，避免对同一讲反复查库。"""
+        if lecture_id not in self._note_pages:
+            self._note_pages[lecture_id] = self.library.note_pages(lecture_id)
+        return self._note_pages[lecture_id]
 
     def time(self, lecture_id: int, segment_ids: Sequence[int]) -> int | None:
         """这些句子里第一句的开始时间（毫秒）。"""
@@ -313,10 +320,19 @@ class CourseMemory:
         ]
 
     def course_references(self, course: Course) -> list[Reference]:
-        rows = []
-        for lecture in self.library.lectures(course):
-            rows.extend(self.references(lecture.id))
-        return rows
+        """整门课的跨讲联系（单条 SQL，按源讲次与记录顺序排列）。"""
+        rows = self.conn.execute(
+            "SELECT r.*, k.key, k.name, target.seq AS target_seq,"
+            " (SELECT MIN(note_index) FROM kp_lecture WHERE kp_id = r.kp_id AND lecture_id = r.target_lecture_id)"
+            " AS target_note_index"
+            " FROM kp_reference r"
+            " JOIN lecture src ON src.id = r.lecture_id"
+            " JOIN knowledge_point k ON k.id = r.kp_id"
+            " JOIN lecture target ON target.id = r.target_lecture_id"
+            " WHERE src.course_id = ? ORDER BY src.seq, r.id",
+            (course.id,),
+        )
+        return [_reference(row) for row in rows]
 
     # ---------- 总复习 ----------
 

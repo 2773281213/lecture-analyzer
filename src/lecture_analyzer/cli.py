@@ -56,7 +56,7 @@ def models(
         status = _profile_status(profile)
         if ping and status == "就绪":
             status = _ping(profile)
-        endpoint = escape(profile.resolved_base_url() or "官方")
+        endpoint = escape(profile.endpoint_label())
         table.add_row(name, profile.adapter, profile.model or "-", _capabilities(profile), endpoint, status)
     console.print(table)
 
@@ -75,6 +75,8 @@ def models(
 def _profile_status(profile: ModelProfile) -> str:
     if not profile.is_configured:
         return "未配置（model 为空）"
+    if profile.missing_base_url:
+        return "缺少接口地址"
     if profile.api_key_env and not profile.api_key():
         return f"缺少密钥 {profile.api_key_env}"
     return "就绪"
@@ -99,18 +101,17 @@ def _ping(profile: ModelProfile) -> str:
 
 
 def _print_remote_models(cfg: AppConfig, name: str) -> None:
+    from .llm.probe import list_remote_models
+
     try:
-        profile = cfg.profile(name)
-        # 列型号不需要 model 字段，用占位型号创建适配器；不构造备用档案，只查当前档案
-        probe = profile.model_copy(update={"model": profile.model or "-", "fallback_profile": None})
-        names = create_provider(probe).list_remote_models()
+        names = list_remote_models(cfg.profile(name))
     except (ConfigError, LLMError, NotImplementedError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
     except Exception as exc:  # noqa: BLE001 —— 同上，网络或鉴权错误
         console.print(f"[red]查询失败：{_short(exc)}[/red]")
         raise typer.Exit(1) from exc
-    for model_name in sorted(names):
+    for model_name in names:
         console.print(model_name, markup=False)
 
 
@@ -540,6 +541,14 @@ def cost(
         estimated = f"{row['cost_usd']:.4f}" if row["cost_usd"] is not None else "-"
         table.add_row(row["step"], row["model"], str(row["calls"]), f"{row['input_tokens']:,}",
                       f"{row['output_tokens']:,}", estimated)
+    if rows:
+        total_calls = sum(row["calls"] for row in rows)
+        total_in = sum(row["input_tokens"] for row in rows)
+        total_out = sum(row["output_tokens"] for row in rows)
+        priced = [row["cost_usd"] for row in rows if row["cost_usd"] is not None]
+        total_estimated = f"{sum(priced):.4f}" if priced else "-"
+        table.add_section()
+        table.add_row("合计", "-", str(total_calls), f"{total_in:,}", f"{total_out:,}", total_estimated)
     console.print(table)
 
 

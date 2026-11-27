@@ -42,7 +42,7 @@ def test_answer_with_evidence_and_citations(m1_env, monkeypatch):
     _run(m1_env)
     created = _fake_models(
         monkeypatch, {"knowledge_points": ["K1", "K99", "k1"], "lectures": [3, 9]},
-        {"found": True, "answer_md": "小于 75 mg 抗血凝 [N1][T1, Q1]，老师说期末会考 [K1][X9]",
+        {"found": True, "answer_md": "小于 75 mg 抗血凝 [N1][T1, Q1]，老师说期末会考 [K1][Q9]",
          "supplement_md": "大剂量还可以解热镇痛 [N1]"},
     )
     history = [QATurn(1, m1_env.course_id, None, 1, "阿司匹林是什么药？", {"answer_md": "解热镇痛药", "kps": [

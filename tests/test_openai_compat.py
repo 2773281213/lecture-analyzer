@@ -283,10 +283,14 @@ def test_stream_interrupted_is_retried_then_reported(monkeypatch):
 def test_client_retries_only_in_one_layer(monkeypatch):
     # M4 验收：SDK 重试 2 次、外层再重试 3 次，每次等满 600 秒，一个转写片段卡了一小时
     monkeypatch.setenv("LEC_TEST_KEY", "test-key")
-    streaming = OpenAICompatProvider(make_profile(api_key_env="LEC_TEST_KEY", options={"stream": True}))
+    streaming = OpenAICompatProvider(
+        make_profile(api_key_env="LEC_TEST_KEY", base_url="https://relay.example/v1", options={"stream": True})
+    )
     assert streaming._client.max_retries == 0
     assert (streaming._client.timeout.read, streaming._client.timeout.connect) == (300.0, 600.0)
-    plain = OpenAICompatProvider(make_profile(api_key_env="LEC_TEST_KEY", options={"stream_idle_s": 90}))
+    plain = OpenAICompatProvider(
+        make_profile(api_key_env="LEC_TEST_KEY", base_url="https://relay.example/v1", options={"stream_idle_s": 90})
+    )
     assert plain._client.timeout.read == 600.0  # 非流式请求要等完整结果
     assert make_profile(options={"stream_idle_s": 90}).stream_idle_s == 90
 

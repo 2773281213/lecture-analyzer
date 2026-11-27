@@ -7,6 +7,6 @@
     </div>
     {% if point.types %}<span class="card-meta">可能题型：{{ point.types | join("、") }}</span>{% endif %}
   </header>
-  <div class="prose">{{ point.summary_md | md }}</div>
+  <div class="prose" data-recall>{{ point.summary_md | md }}</div>
   <p class="small no-print"><a class="appear" href="{{ kp_url(course.id, point.key) }}">查看知识点详细内容</a></p>
 </article>

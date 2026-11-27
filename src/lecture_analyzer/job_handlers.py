@@ -213,8 +213,9 @@ def _qa(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str,
     attachments = load_job_attachments(cfg.data_dir, course.id, params.get("attachments"))
     store = QAStore(library)
     thread = int(params["thread"])
+    options = {"tutor": True} if params.get("tutor") else {}  # 关闭时不传，原有调用方式不变
     result = answer_question(cfg, library, course, params["question"], lecture, store.thread(course, thread), report,
-                             attachments=attachments)
+                             attachments=attachments, **options)
     if JobStore(library).get(job.id).state != "running":  # 回答期间被取消或暂停（例如对话已被删除）：不写回
         return {"url": f"/courses/{course.id}/qa"}
     turn_id = store.add(course, lecture.id if lecture else None, thread, result["question"], result,

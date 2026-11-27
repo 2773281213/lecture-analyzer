@@ -55,7 +55,15 @@ def build_evidence(library: Library, course: Course, scoring: Scoring, scope: Sc
     cache = LectureCache(library)
     store = MaterialStore(library)
     examples = _examples_by_kp(library, course, cache, scope)
-    for item in [*scoring.ranked, *scoring.excluded]:
+    all_items = [*scoring.ranked, *scoring.excluded]
+    # 一次性汇总所有知识点涉及的课件页，批量查出出处和标题，避免逐知识点查库和反序列化正文
+    kp_refs: dict[int, list[PageRef]] = {
+        item.kp.key: _kp_page_refs(cache, item)[:MAX_PAGES_PER_KP] for item in all_items
+    }
+    unique_refs = list(dict.fromkeys(ref for refs in kp_refs.values() for ref in refs))
+    labels = dict(zip(unique_refs, store.page_labels(unique_refs)))
+    titles = store.page_titles(unique_refs)
+    for item in all_items:
         key = item.kp.key
         for signal in sorted(item.signals, key=lambda s: (-s.strength, s.seq)):
             evidence.add("Q", key, {
@@ -65,9 +73,9 @@ def build_evidence(library: Library, course: Course, scoring: Scoring, scope: Sc
             })
         for hit in item.hits:
             _add_item(evidence, key, hit)
-        for ref, label, title in _kp_pages(library, store, cache, item)[:MAX_PAGES_PER_KP]:
-            evidence.add("P", key, {"material_id": ref.material_id, "page_no": ref.page_no, "label": label,
-                                    "title": title})
+        for ref in kp_refs[key]:
+            evidence.add("P", key, {"material_id": ref.material_id, "page_no": ref.page_no,
+                                    "label": labels.get(ref, ""), "title": titles.get(ref, "")})
         for lecture_id, seq, index in examples.get(key, [])[:MAX_EXAMPLES_PER_KP]:
             example = cache.notes(lecture_id).examples[index - 1]  # type: ignore[union-attr]
             evidence.add("E", key, {"title": example.title, "problem_md": example.problem_md,
@@ -85,20 +93,16 @@ def _add_item(evidence: Evidence, key: int, hit: MaterialHit) -> None:
         evidence.link(key, number)
 
 
-def _kp_pages(
-    library: Library, store: MaterialStore, cache: LectureCache, item: KPScore
-) -> list[tuple[PageRef, str, str]]:
-    """知识点在各讲笔记里标注的课件页，换算成课程资料里的页。"""
+def _kp_page_refs(cache: LectureCache, item: KPScore) -> list[PageRef]:
+    """知识点在各讲笔记里标注的课件页，换算成课程资料里的页（按出现顺序去重）。"""
     refs: list[PageRef] = []
     for appearance in item.kp.appearances:
         note = cache.note_kp(appearance.lecture_id, appearance.note_index)
-        snapshot = library.note_pages(appearance.lecture_id)
+        snapshot = cache.note_pages(appearance.lecture_id)
         for p in note.slide_pages if note else []:
             if 1 <= p <= len(snapshot) and snapshot[p - 1] not in refs:
                 refs.append(snapshot[p - 1])
-    titles = store.page_digests(refs)
-    return [(ref, label, titles[ref].title if ref in titles else "")
-            for ref, label in zip(refs, store.page_labels(refs))]
+    return refs
 
 
 def _examples_by_kp(

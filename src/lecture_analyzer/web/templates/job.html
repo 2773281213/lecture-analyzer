@@ -9,7 +9,7 @@
   <header class="book-head">
     <p class="eyebrow">{% if course %}{{ course.name }} · {% endif %}任务 #{{ job.id }}</p>
     <h1>{{ job.label }}</h1>
-    <p class="meta">提交于 {{ job.created_at | replace("T", " ") }}</p>
+    <p class="meta">提交于 {{ job.created_at | replace("T", " ") }}{% if elapsed %} · 已耗时 <span id="job-elapsed" data-started="{{ job.created_at }}"{% if job.finished or job.paused %} data-finished="{{ job.updated_at }}"{% endif %}>{{ elapsed }}</span>{% endif %}</p>
   </header>
   <section class="card job" id="job" data-job="{{ job.id }}" data-state="{{ job.state }}">
     <p class="job-status">
@@ -17,6 +17,12 @@
       <span id="job-progress">{{ job.result.summary if job.state == "done" and job.result.summary else job.progress }}</span>
     </p>
     <p class="job-error" id="job-error"{% if not job.error %} hidden{% endif %}>{{ job.error }}</p>
+    {% if log_tail %}
+    <details class="job-log">
+      <summary>查看失败日志{% if log_truncated %}（仅显示末尾 64 KB）{% endif %}</summary>
+      <pre>{{ log_tail }}</pre>
+    </details>
+    {% endif %}
     <ul class="job-warnings" id="job-warnings"{% if not job.result.warnings %} hidden{% endif %}>
       {% for warning in job.result.warnings or [] %}<li>{{ warning }}</li>{% endfor %}
     </ul>

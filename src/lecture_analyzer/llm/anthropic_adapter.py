@@ -66,7 +66,12 @@ class AnthropicProvider(LLMProvider):
 
         # 输入输出都可能很长，统一走流式，避免 HTTP 超时；读到一半断开时整体重发
         try:
-            message = retry_transient(lambda: _final_message(api, kwargs), TRANSIENT_ERRORS, self.profile.name)
+            message = retry_transient(
+                lambda: _final_message(api, kwargs),
+                TRANSIENT_ERRORS,
+                self.profile.name,
+                max_retries=self.profile.options.get("max_retries"),
+            )
         except anthropic.APIError as exc:
             raise LLMError(f"模型档案「{self.profile.name}」请求失败：{type(exc).__name__}: {str(exc)[:300]}") from exc
 

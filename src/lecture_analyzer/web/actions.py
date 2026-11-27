@@ -8,16 +8,18 @@
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from ..books import remove_report
 from ..jobs import Job, JobStore
+from ..knowledge import CourseMemory
 from ..library import Library, LibraryError
 from ..pipeline.organize import move_lecture
 from ..pipeline.report import build_plan
 from ..reports import ReportStore
 from ..textnorm import normalize_zh
 from .forms import MAX_NAME_CHARS, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job
+from .views import course_progress
 
 router = APIRouter()
 REPORT_FORM_BYTES = 16 * 1024  # 考前分析的表单有很多复选框
@@ -63,16 +65,28 @@ async def position(request: Request, course_id: int) -> RedirectResponse:
     return redirect("/?sort=custom")
 
 
-@router.post("/courses/{course_id}/reviewed")
-async def reviewed(request: Request, course_id: int) -> RedirectResponse:
+@router.post("/courses/{course_id}/reviewed", response_model=None)
+async def reviewed(request: Request, course_id: int) -> Response:
     form = await read_form(request)
     name = normalize_zh(form.get("name", ""))
     if not name or len(name) > MAX_NAME_CHARS:
         raise HTTPException(400, "知识点名称不正确")
     key = int_field(form, "key", "知识点编号")
+    state = form.get("reviewed") == "1"
     with library_of(request) as library:
-        library.course_by_id(course_id)
-        library.set_reviewed(course_id, name, form.get("reviewed") == "1")
+        course = library.course_by_id(course_id)
+        if state:
+            library.set_reviewed(course_id, name, True)
+        else:
+            # 取消已复习时同时清除该知识点及其全部归一化别名，防止课程记忆重建改名后旧别名导致状态卡死
+            names = {name}
+            for kp in CourseMemory(library).tree(course):
+                if kp.key == key:
+                    names.update(kp.norm_names)
+                    break
+            library.clear_reviewed(course_id, names)
+        if "application/json" in request.headers.get("accept", "").lower():
+            return JSONResponse({"ok": True, "key": key, "reviewed": state, **course_progress(library, course)})
     page = f"/courses/{course_id}/review" if form.get("back") == "review" else f"/courses/{course_id}"
     return redirect(f"{page}#k-{key}")
 

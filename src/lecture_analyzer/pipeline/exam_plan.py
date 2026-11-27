@@ -22,7 +22,7 @@ from ..exam_plans import (
     PlanRule, PlanScope, normalize_type,
 )
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import TextPart, Usage, billed_profile, create_provider
+from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
 from ..materials import MaterialStore
 from ..prompts import load_prompt
 from ..schemas import ExamPlanOutput
@@ -33,12 +33,18 @@ from .validate import TranscriptIndex, check_quote
 
 Report = Callable[[str], None]
 PLAN_MATERIAL_KINDS = ("notice", "review_outline")
-# 和考试安排有关的说法（「重点」「题目」课上太常见，不算）
+# 和考试安排有关的说法（覆盖中/英/韩/日常见说法；「重点」「题目」及日常高频词不算，外语用复合词避免误命中）
 KEYWORDS = re.compile(
     r"考试|考核|考查|期末|期中|题型|分值|满分|总分|卷面|闭卷|开卷|平时成绩|平时分|总评|及格|出题|考题|试卷|"
-    r"名词解释|简答|论述|病例分析|案例分析|选择题|填空题|判断题|计算题|答题|得分|扣分|不考|要考|必考"
+    r"名词解释|简答|论述|病例分析|案例分析|选择题|填空题|判断题|计算题|答题|得分|扣分|不考|要考|必考|"
+    r"\b(?:final[- ]exam|midterm[- ]exam|exams?|quiz(?:zes)?|grading|syllabus|open[- ]book|closed[- ]book|"
+    r"multiple[- ]choice|short[- ]answer|essay[- ]questions?|true[- /]false|fill[- ]in[- ]the[- ]blank)\b|"
+    r"중간고사|기말고사|중간\s*시험|기말\s*시험|시험|배점|만점|총점|객관식|주관식|서술형|단답형|논술|오픈북|클로즈드북|"
+    r"期末試験|中間試験|定期試験|筆記試験|口頭試験|配点|満点|選択問題|論述問題|小論文|持ち込み",
+    re.IGNORECASE,
 )
 ITEM_CHARS = 400  # 资料条目每条最多带多少字
+MAX_WINDOW_CHARS = 10_000  # 后续关键词窗口合并后的单块字数上限，防止连成超长整块在超预算时被整体裁掉
 
 
 class AwaitingExamPlan(LibraryError):
@@ -68,33 +74,46 @@ def default_source(library: Library, course: Course, lecture_id: int | None = No
 
 
 def transcript_excerpt(segments: Sequence[Segment], lead_minutes: float, window_minutes: float) -> list[Item]:
-    """转写里和考试有关的部分：开头 lead_minutes 分钟一段，再加上关键词句子前后 window_minutes 分钟的各段。
+    """转写里和考试有关的部分：开头 lead_minutes 分钟单独一段，再加上其后关键词句子前后 window_minutes 分钟的各段。
 
-    相邻、重叠的段合并；每段是一条可裁剪的输入，按相关程度（关键词个数，开头一段最优先）决定超出预算时先去掉谁。
+    开头段不与后续关键词窗口合并，保证超预算时只裁窗口段而不会把开头段一并丢掉；
+    后续相邻、重叠的窗口段合并并在超过长度上限时切分，按相关程度（关键词个数，开头一段最优先）决定裁剪顺序。
     """
     if not segments:
         return []
     lead_ms, window_ms = lead_minutes * 60_000, window_minutes * 60_000
     origin = segments[0].start_ms
     hits = [i for i, seg in enumerate(segments) if KEYWORDS.search(seg.text)]
-    chosen = {i for i, seg in enumerate(segments) if seg.start_ms - origin < lead_ms}
+    lead_block = [i for i, seg in enumerate(segments) if seg.start_ms - origin < lead_ms]
+    lead_set = set(lead_block)
+    extra: set[int] = set()
     for i in hits:
         center = segments[i].start_ms
-        chosen.update(j for j, seg in enumerate(segments) if abs(seg.start_ms - center) <= window_ms)
+        extra.update(
+            j for j, seg in enumerate(segments) if j not in lead_set and abs(seg.start_ms - center) <= window_ms
+        )
     lines = transcript_lines(segments)
-    blocks: list[list[int]] = []
-    for i in sorted(chosen):
-        if blocks and i == blocks[-1][-1] + 1:
-            blocks[-1].append(i)
-        else:
-            blocks.append([i])
     hit_set = set(hits)
-    items = []
-    for block in blocks:
+    items: list[Item] = []
+    if lead_block:
+        text = "\n".join(lines[i] for i in lead_block)
+        relevance = sum(i in hit_set for i in lead_block)
+        items.append(Item(text + "\n……", "", keep=1_000 + relevance))  # 开头一段单独成条、最后才裁
+
+    extra_blocks: list[list[int]] = []
+    block_chars = 0
+    for i in sorted(extra):
+        line_len = len(lines[i]) + 1
+        if extra_blocks and i == extra_blocks[-1][-1] + 1 and block_chars + line_len <= MAX_WINDOW_CHARS:
+            extra_blocks[-1].append(i)
+            block_chars += line_len
+        else:
+            extra_blocks.append([i])
+            block_chars = line_len
+    for block in extra_blocks:
         text = "\n".join(lines[i] for i in block)
         relevance = sum(i in hit_set for i in block)
-        keep = 1_000 + relevance if block[0] == 0 else relevance  # 开头一段最后才裁
-        items.append(Item(text + "\n……", "", keep=keep))
+        items.append(Item(text + "\n……", "", keep=relevance))
     return items
 
 
@@ -165,10 +184,15 @@ def analyze_exam_plan(
     report(f"分析考试方案（{profile.model}）：" + "、".join(
         name for name, present in (("考试说明", text.strip()), ("资料条目", materials), ("往年题型", stats),
                                    (f"第 {source.seq} 讲的转写" if source else "", segments)) if present))
-    result = create_provider(profile).generate_structured(
-        [TextPart(assembled.text), TextPart("请整理这门课的考试方案。")], ExamPlanOutput, system=system,
-        effort=cfg.effort_for_step("exam_plan"),
-    )
+    try:
+        result = create_provider(profile).generate_structured(
+            [TextPart(assembled.text), TextPart("请整理这门课的考试方案。")], ExamPlanOutput, system=system,
+            effort=cfg.effort_for_step("exam_plan"),
+        )
+    except LLMError as exc:
+        if exc.usage != Usage():
+            library.log_call(None, "exam_plan", profile, exc.usage, course_id=course.id)
+        raise
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
     library.log_call(None, "exam_plan", used, result.usage, course_id=course.id)
     plan = to_plan(result.output, source, segments).computed()
@@ -248,7 +272,8 @@ def ensure_exam_plan(cfg: AppConfig, library: Library, course: Course, report: R
         stored = store.get(course)
         source = default_source(library, course, stored.source_lecture_id if stored else None)
         has_text = bool(stored and stored.user_text.strip())
-        if source is not None and not library.segments(source.id) and not has_text:
+        has_materials = bool(material_items(library, course)[0])
+        if source is not None and not library.segments(source.id) and not has_text and not has_materials:
             raise AwaitingExamPlan(
                 f"整理笔记前要先确定「{course.name}」的考试方案（怎么考、题型分值、答题要求），它要从第 {source.seq} 讲"
                 f"分析，但第 {source.seq} 讲还没有转写：请先处理第 {source.seq} 讲，或在课程页填写老师的考试说明、"

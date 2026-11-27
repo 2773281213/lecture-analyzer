@@ -25,8 +25,10 @@ from ..books import export_course, work_dir
 from ..config import AppConfig
 from ..exam_plans import ExamPlanStore, plan_block
 from ..knowledge import CourseMemory
-from ..library import Course, Lecture, LecturePart, Library, LibraryError, PageRef
-from ..llm import ModelProfile, Usage, billed_profile, create_provider
+from ..library import (
+    LECTURE_STEPS as STEPS, STEP_DEPS, Course, Lecture, LecturePart, Library, LibraryError, PageRef, downstream_steps,
+)
+from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider
 from ..locks import hold, lecture_lock, memory_lock
 from ..materials import PAGE_KINDS, MaterialStore
 from ..media import extract_audio, wav_duration_ms
@@ -39,7 +41,6 @@ from .integrate import IntegrateContext, IntegrateOutcome, integrate_through, pl
 from .slides import course_terms, describe_pages, match_files, match_lecture
 from .validate import pass_rate, validate_signals
 
-STEPS = ("media", "transcribe", "slides", "extract", "validate", "integrate", "book")
 STEP_LABELS = {
     "media": "抽取音频",
     "transcribe": "转写",
@@ -48,16 +49,6 @@ STEP_LABELS = {
     "validate": "校验原话",
     "integrate": "整合课程记忆",
     "book": "上架",
-}
-# 每一步依赖的上游步骤：上游在本次运行中重跑了（且结果有变化），这一步也要重跑
-STEP_DEPS: dict[str, tuple[str, ...]] = {
-    "media": (),
-    "transcribe": ("media",),
-    "slides": ("transcribe",),
-    "extract": ("transcribe", "slides"),
-    "validate": ("extract",),
-    "integrate": ("validate",),
-    "book": ("integrate",),
 }
 FINISHED = ("done", "skipped")
 COURSE_WIDE_STEPS = ("integrate", "book")  # 重写这门课的课程记忆、导出整门课：拿着课程记忆锁做（见 locks.py）
@@ -111,7 +102,10 @@ class LectureRunner:
                 except Exception as exc:  # 记录失败原因后照常抛出，交给调用方处理
                     self.library.set_step(self.lecture_id, step, "failed", f"{type(exc).__name__}: {exc}")
                     raise
-                self.library.set_step(self.lecture_id, step, state, detail)
+                # 上游步骤有实质变化时，连同写入 done 一起级联清空下游步骤：
+                # 即使后续在考试方案关卡停下或任务被暂停，新进程续跑也不会沿用旧笔记/旧产物
+                cascade = () if step in self._unchanged else downstream_steps(step)
+                self.library.set_step(self.lecture_id, step, state, detail, reset=cascade)
             if step not in self._unchanged:
                 self._executed.add(step)
             self.report(f"完成「{STEP_LABELS[step]}」：{detail}")
@@ -162,8 +156,13 @@ class LectureRunner:
         if not files:
             return self._pages_result([], "skipped", "课程资料里还没有可匹配的课件页")
         profile = self.cfg.profile_for_step("match")
-        result = match_lecture(create_provider(profile), files, self.library.segments(self.lecture_id),
-                               self.course.settings, effort=self.cfg.effort_for_step("match"))
+        try:
+            result = match_lecture(create_provider(profile), files, self.library.segments(self.lecture_id),
+                                   self.course.settings, effort=self.cfg.effort_for_step("match"))
+        except LLMError as exc:
+            if exc.usage != Usage():
+                self._log("match", profile, exc.usage)
+            raise
         used = billed_profile(result, profile)  # 主模型拒答时按实际作答的备用档案记账
         self._log("match", used, result.usage)
         store.set_lecture_pages(self.lecture_id, result.refs, "auto")
@@ -213,12 +212,12 @@ class LectureRunner:
             effort=self.cfg.effort_for_step("extract"), starts=part_starts(segments, self.lecture.part_offsets()),
             instructions=self.course.instructions, sources=sources,
             exam_plan=plan_block(ExamPlanStore(self.library).active(self.course), "extract"),
+            on_call=lambda used_profile, usage: self._log("extract", used_profile, usage),
         )
         notes = result.output
         used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手，记账和记录都按实际作答的档案
         previous = self.library.notes(self.lecture_id)
         self.library.save_notes(self.lecture_id, notes, used.name, used.model, refs)
-        self._log("extract", used, result.usage)
         title = self.lecture.title
         # 标题是空的，或者就是上次笔记生成的（没手动改过）：跟着新笔记更新，例如改了笔记语言之后
         if not title or (previous is not None and title == previous.title):

@@ -78,8 +78,14 @@ class FunASRBackend(ASRBackend):
         words = usable_hotwords(hotwords) if self.preset.hotwords else []
         if words:
             cfg["hotword"] = " ".join(words)
-        results = self._load_model().generate(input=read_wav_float32(wav), **cfg)
-        return _collect_segments(results)
+        self.notify("正在加载本地识别模型…")
+        model = self._load_model()
+        audio = read_wav_float32(wav)
+        self.notify("正在语音分段与识别…")
+        results = model.generate(input=audio, **cfg)
+        segments = _collect_segments(results)
+        self.notify(f"识别完成，共 {len(segments)} 句")
+        return segments
 
     def warm_up(self) -> None:
         self._load_model()

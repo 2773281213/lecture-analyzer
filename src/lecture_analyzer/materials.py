@@ -197,8 +197,34 @@ class MaterialStore:
 
     def page_labels(self, refs: Sequence[PageRef]) -> list[str]:
         """各页的出处：「资料名 第 N 页」；资料已经删除时注明。"""
-        titles = {row["id"]: row["title"] for row in self.conn.execute("SELECT id, title FROM material")}
+        if not refs:
+            return []
+        ids = sorted({ref.material_id for ref in refs})
+        placeholders = ",".join("?" * len(ids))
+        titles = {
+            row["id"]: row["title"]
+            for row in self.conn.execute(f"SELECT id, title FROM material WHERE id IN ({placeholders})", ids)
+        }
         return [f"{titles.get(ref.material_id, '（已删除的资料）')} 第 {ref.page_no} 页" for ref in refs]
+
+    def page_titles(self, refs: Sequence[PageRef]) -> dict[PageRef, str]:
+        """批量只取指定课件页的标题，不读取正文和术语，避免考前报告全量反序列化。"""
+        if not refs:
+            return {}
+        wanted = set(refs)
+        ids = sorted({ref.material_id for ref in wanted})
+        placeholders = ",".join("?" * len(ids))
+        rows = self.conn.execute(
+            f"SELECT owner_id, page_no, title FROM doc_page"
+            f" WHERE owner_type = 'material' AND owner_id IN ({placeholders})",
+            ids,
+        )
+        found: dict[PageRef, str] = {}
+        for row in rows:
+            ref = PageRef(row["owner_id"], row["page_no"])
+            if ref in wanted:
+                found[ref] = row["title"]
+        return found
 
     def page_digests(self, refs: Sequence[PageRef]) -> dict[PageRef, PageDigest]:
         """按页取识别结果；没识别的页不在结果里。"""

@@ -17,6 +17,9 @@ HEADER = """课程书架（lecture-analyzer）随附的第三方组件
 - 7-Zip（GNU LGPL，rar 解压部分另有 unRAR 许可限制），在 tools\\7zip\\，许可证见 tools\\7zip\\License.txt
 - FFmpeg（imageio-ffmpeg 随附的 ffmpeg 程序；GPL / LGPL），见 runtime\\Lib\\site-packages\\imageio_ffmpeg
 - PyTorch 的 CUDA 版随附 NVIDIA CUDA 运行库（NVIDIA 软件许可协议），见 runtime\\Lib\\site-packages\\torch
+- KaTeX 0.16.11（MIT License），本地数学公式渲染，见 runtime\\Lib\\site-packages\\lecture_analyzer\\web\\static\\vendor\\katex\\LICENSE
+- Inter 字体（@fontsource-variable/inter 5.3.0；SIL Open Font License 1.1），见 runtime\\Lib\\site-packages\\lecture_analyzer\\web\\static\\vendor\\fonts\\LICENSE-Inter.txt
+- JetBrains Mono 字体（@fontsource-variable/jetbrains-mono 5.3.0；SIL Open Font License 1.1），见 runtime\\Lib\\site-packages\\lecture_analyzer\\web\\static\\vendor\\fonts\\LICENSE-JetBrainsMono.txt
 - 本地语音识别模型（Paraformer、SenseVoice、Qwen3-ASR 等）不在安装包里，第一次使用时从 ModelScope 下载，许可证见各模型页面
 
 随附的 Python 包（名称 版本：许可证）：

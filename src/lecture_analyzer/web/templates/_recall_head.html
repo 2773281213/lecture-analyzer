@@ -1,0 +1,10 @@
+{# 自测模式：页面绘制前先按 localStorage 藏好要点，避免刷新时闪出答案；无脚本时这段不会执行，页面照常显示 #}
+<script>
+  (function () {
+    try {
+      if (window.localStorage.getItem("lec.recall.{{ course.id }}") === "on") {
+        document.documentElement.classList.add("recall-pending");
+      }
+    } catch (error) {}
+  })();
+</script>

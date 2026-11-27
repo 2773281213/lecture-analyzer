@@ -86,6 +86,7 @@ class GeminiProvider(LLMProvider):
                 ),
                 TRANSIENT_ERRORS,
                 self.profile.name,
+                max_retries=self.profile.options.get("max_retries"),
             )
         except errors.APIError as exc:
             detail = str(exc)

@@ -20,7 +20,7 @@ from ..knowledge import (
     CourseMemory, HistorySignal, KnowledgePoint, LectureCache, ResolvedIntegration, ResolvedKP, ResolvedReference,
 )
 from ..library import CheckedSignal, Course, Lecture, Library
-from ..llm import LLMProvider, TextPart, billed_profile
+from ..llm import LLMError, LLMProvider, TextPart, Usage, billed_profile
 from ..llm.base import Effort
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, SIGNAL_LABELS, first_time
@@ -81,6 +81,17 @@ def eligible_lectures(library: Library, course: Course) -> list[Lecture]:
     return [lecture for lecture in library.lectures(course) if lecture.step_state("validate") == "done"]
 
 
+def _can_replay_snapshot(memory: CourseMemory, lecture: Lecture) -> bool:
+    """上游刚变更（如追加节、重跑转写停在关卡）、新笔记尚未写库且级联清空前日志确实最新时，
+    旧整合日志仍与库中旧笔记/信号一致，可先重放保住 L2。"""
+    return (
+        lecture.step_state("extract") != "done"
+        and lecture.step_state("validate") != "done"
+        and lecture.integrate_log_current
+        and memory.log(lecture.id) is not None
+    )
+
+
 def integrate_through(ctx: IntegrateContext, course: Course, target: Lecture) -> IntegrateOutcome:
     """让课程记忆覆盖到 target 这一讲（含）。
 
@@ -88,25 +99,67 @@ def integrate_through(ctx: IntegrateContext, course: Course, target: Lecture) ->
     （target 本身总会重新整合）；target 之后已整合过的讲标记为待更新。
     """
     library, memory = ctx.library, ctx.memory
-    memory.reset(course.id)
-    outcome = IntegrateOutcome()
-    applied: list[Lecture] = []
+    to_replay: list[Lecture] = []
+    to_integrate: list[Lecture] = []
+    later: list[Lecture] = []
+    drop_stale_logs: list[Lecture] = []
     pending = False
-    for lecture in eligible_lectures(library, course):
-        if lecture.seq > target.seq:
-            if mark_stale(library, course, lecture):
-                outcome.stale.append(lecture)
+    for lecture in library.lectures(course):
+        if lecture.step_state("validate") != "done":
+            # 尚未完成校验但曾在本课整合过的讲：若新笔记还没覆写且位于一致前缀中，先重放旧日志避免 L2 静默丢失；
+            # 否则说明新笔记已覆盖或位于本次变动之后，旧日志不再可信，清除并中断前缀重放
+            has_log = memory.log(lecture.id) is not None
+            if (
+                not pending
+                and lecture.id != target.id
+                and lecture.seq < target.seq
+                and _can_replay_snapshot(memory, lecture)
+            ):
+                to_replay.append(lecture)
+            elif has_log:
+                if lecture.seq <= target.seq:
+                    pending = True
+                drop_stale_logs.append(lecture)
             continue
-        log = memory.log(lecture.id)
-        if not pending and lecture.id != target.id and log is not None and lecture.step_state("integrate") == "done":
-            memory.apply(course, lecture.id, log)
-            outcome.replayed += 1
+        if lecture.seq > target.seq:
+            later.append(lecture)
+        elif (
+            not pending
+            and lecture.id != target.id
+            and memory.log(lecture.id) is not None
+            and lecture.step_state("integrate") == "done"
+        ):
+            to_replay.append(lecture)
         else:
             pending = True
-            ctx.report(f"整合课程记忆：第 {lecture.seq} 讲…")
-            detail = _integrate_with_status(ctx, course, lecture, applied)
-            outcome.integrated.append(lecture)
-            outcome.details[lecture.id] = detail
+            to_integrate.append(lecture)
+
+    # 先清空整门课 L2，再在任何模型调用前把待重跑与后续已整合讲标为 stale：
+    # 即使中途某讲调模型失败，也不会出现“L2 已被清空但状态仍为 done”的不一致
+    memory.reset(course.id)
+    for lecture in drop_stale_logs:
+        memory.drop_lecture(lecture.id)
+        if lecture.status.get("integrate", {}).get("log_current"):
+            library.reset_steps(lecture.id, ["integrate"])
+    outcome = IntegrateOutcome()
+    for lecture in to_integrate:
+        mark_stale(library, course, lecture)
+    for lecture in later:
+        if mark_stale(library, course, lecture):
+            outcome.stale.append(lecture)
+
+    applied: list[Lecture] = []
+    for lecture in to_replay:
+        log = memory.log(lecture.id)
+        if log is not None:
+            memory.apply(course, lecture.id, log)
+            outcome.replayed += 1
+            applied.append(lecture)
+    for lecture in to_integrate:
+        ctx.report(f"整合课程记忆：第 {lecture.seq} 讲…")
+        detail = _integrate_with_status(ctx, course, lecture, applied)
+        outcome.integrated.append(lecture)
+        outcome.details[lecture.id] = detail
         applied.append(lecture)
     return outcome
 
@@ -138,8 +191,17 @@ def restore_prefix(library: Library, memory: CourseMemory, course: Course, befor
     memory.reset(course.id)
     stale: list[Lecture] = []
     consistent = True
-    for lecture in eligible_lectures(library, course):
+    for lecture in library.lectures(course):
         log = memory.log(lecture.id)
+        if lecture.step_state("validate") != "done":
+            if consistent and lecture.seq < before_seq and _can_replay_snapshot(memory, lecture) and log is not None:
+                memory.apply(course, lecture.id, log)
+            elif log is not None:
+                consistent = False
+                memory.drop_lecture(lecture.id)
+                if lecture.status.get("integrate", {}).get("log_current"):
+                    library.reset_steps(lecture.id, ["integrate"])
+            continue
         if consistent and lecture.seq < before_seq and log is not None and lecture.step_state("integrate") == "done":
             memory.apply(course, lecture.id, log)
             continue
@@ -192,9 +254,14 @@ def integrate_lecture(ctx: IntegrateContext, course: Course, lecture: Lecture, a
     recent = applied[-ctx.recent_lectures:] if ctx.recent_lectures else []
     sections = build_sections(memory, course, item, tree, recent)
     assembled = assemble(sections, input_budget(profile, ctx.budget), profile, fixed_chars=len(system) + len(ask))
-    result = ctx.provider.generate_structured(
-        [TextPart(assembled.text), TextPart(ask)], IntegrationResult, system=system, effort=ctx.effort
-    )
+    try:
+        result = ctx.provider.generate_structured(
+            [TextPart(assembled.text), TextPart(ask)], IntegrationResult, system=system, effort=ctx.effort
+        )
+    except LLMError as exc:
+        if exc.usage != Usage():
+            library.log_call(lecture.id, "integrate", profile, exc.usage)
+        raise
     resolved, stats = resolve(result.output, notes, lecture.seq, len(item.segments), tree)
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手，记账和说明都按实际作答的档案
     memory.save_log(lecture.id, resolved, used)
@@ -409,7 +476,13 @@ def _resolve_signals(
         chosen.setdefault(mapping.signal, mapping.note_kp)
     keys = []
     for index, signal in enumerate(notes.signals, start=1):
-        key = note_keys.get(chosen.get(index, 0)) or _match_signal(signal, notes, note_keys)
+        if index in chosen and chosen[index] == 0:
+            # 模型显式判定该信号与本讲任何知识点都不相关，不再用模糊匹配强行归类
+            key = None
+        else:
+            key = note_keys.get(chosen.get(index, 0))
+            if key is None:
+                key = _match_signal(signal, notes, note_keys)
         if key is None:
             stats.unmatched_signals += 1
         keys.append(key)

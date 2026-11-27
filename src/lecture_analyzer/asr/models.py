@@ -44,6 +44,12 @@ Report = Callable[[str], None]
 def required_repos(cfg: AppConfig, spec: str | None = None) -> list[str]:
     """转写方案要用的 ModelScope 模型（含语音活动检测、标点）；大模型转写为空。spec 为空时用 [asr] 设置。"""
     kind, _, arg = (spec or cfg.asr.backend).partition(":")
+    if kind == "auto":
+        # auto 会按课程语言在 FunASR（纯中文）与 Qwen3-ASR（多语种）之间选择，返回两者所需本地模型的去重并集
+        return list(dict.fromkeys([
+            *required_repos(cfg, f"funasr:{cfg.asr.funasr_preset}"),
+            *required_repos(cfg, f"qwen3:{cfg.asr.qwen3_size}"),
+        ]))
     if kind not in ("funasr", "qwen3"):
         return []
     from .funasr_backend import PRESETS, VAD_MODEL  # 只在用本地方案时导入（需要本地语音识别依赖）

@@ -31,19 +31,20 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from markupsafe import Markup
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from ..books import build_course_book, build_lecture, report_filename
+from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
 from ..config import AppConfig
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
 from ..jobs import STATE_LABELS as JOB_STATES
 from ..knowledge import CourseMemory
-from ..library import EXAM_PLAN_LABELS, SLIDES_LABELS, Course, Lecture, Library, LibraryError
+from ..library import EXAM_PLAN_LABELS, SLIDES_LABELS, Course, Lecture, Library, LibraryError, safe_name
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
 from ..pipeline.report_render import evidence_text, render_report_markdown, type_brief
+from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
-from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, zh_aliases
+from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, zh_aliases
 from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
 from . import actions, exam_plan_page, manage_courses, manage_lectures, qa_page, settings_page
@@ -61,13 +62,16 @@ WEB_DIR = Path(__file__).parent
 ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stale": "待更新"}
 
+# Windows 上 Python 标准库 mimetypes 默认未注册 .woff2，提前注册确保静态字体以 font/woff2 输出
+mimetypes.add_type("font/woff2", ".woff2")
+
 
 def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> FastAPI:
     db_path = cfg.data_dir / "lecture.db"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.jobs.start()  # 成为执行器时，先把上次没执行完的任务标为失败
+        app.state.jobs.start()  # 成为执行器时，先把上次没执行完的任务标为已暂停
         yield
         app.state.jobs.shutdown()
 
@@ -104,7 +108,7 @@ def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
         JOB_STATES=JOB_STATES,
         RUN_STEPS=[(step, RUN_STEP_LABELS[step]) for step in STEPS], lecture_state=lecture_state,
         evidence_url=evidence_url, kp_url=kp_url, type_brief=type_brief, take_flash=take_flash, active_job_count=active_job_count,
-        csrf_token=csrf_token, static_version=_static_version(),
+        csrf_token=csrf_token, static_version=_static_version(), REVIEW_STALE_DAYS=REVIEW_STALE_DAYS,
         THEMES=THEMES, DARK_THEME=DARK_THEME, ui_prefs=ui_prefs, spine_var=spine_var,
         quote_html=lambda quote, meaning="": Markup(quote_html(quote, meaning)),  # 内容已转义
     )
@@ -119,10 +123,10 @@ def gate_request(gate: int, lectures: list[int], force: str) -> dict[str, Any] |
     return {"lectures": lectures[:200], "force": force if force in (*STEPS, "all") else ""}
 
 
-def _static_version() -> str:
-    """静态文件的版本号（按最近的修改时间），加在地址后面：更新代码后浏览器会重新加载样式和脚本，不用旧缓存。"""
-    files = [path for path in (WEB_DIR / "static").iterdir() if path.is_file()]
-    return format(max((path.stat().st_mtime_ns for path in files), default=0), "x")
+def _static_version(static_dir: Path | None = None) -> str:
+    """静态文件的版本号（递归按最近修改时间，仅在应用启动时计算一次），确保 vendor 子目录更新也会刷新浏览器缓存。"""
+    root = static_dir or (WEB_DIR / "static")
+    return format(max((path.stat().st_mtime_ns for path in root.rglob("*") if path.is_file()), default=0), "x")
 
 
 def _register_errors(app: FastAPI, templates: Jinja2Templates) -> None:
@@ -203,7 +207,7 @@ def _register_analysis_pages(app: FastAPI, templates: Jinja2Templates, db_path: 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse)
     def job_page(request: Request, job_id: int) -> HTMLResponse:
         with Library(db_path) as library:
-            context = job_view(library, _job_or_404(library, job_id))
+            context = job_view(library, _job_or_404(library, job_id), app.state.cfg.data_dir)
         return templates.TemplateResponse(request, "job.html", context)
 
 
@@ -223,9 +227,41 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
     def report_markdown(report_id: int) -> Response:
         with Library(db_path) as library:
             report = _report_or_404(library, report_id)
-        disposition = "attachment; filename*=UTF-8" + "''" + quote(report_filename(report))
         return Response(render_report_markdown(report.title, report.result),
-                        media_type="text/markdown; charset=utf-8", headers={"Content-Disposition": disposition})
+                        media_type="text/markdown; charset=utf-8",
+                        headers=_attachment_headers(report_filename(report)))
+
+    @app.get("/lectures/{lecture_id}/markdown")
+    def lecture_markdown(lecture_id: int) -> Response:
+        with Library(db_path) as library:
+            lecture = _lecture_or_404(library, lecture_id)
+            course = _course_or_404(library, lecture.course_id)
+            content = render_lecture_markdown(library, CourseMemory(library), course, lecture)
+        if content is None:
+            raise HTTPException(404, "这一讲还没有整理笔记")
+        filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-笔记.md"
+        return Response(content, media_type="text/markdown; charset=utf-8", headers=_attachment_headers(filename))
+
+    @app.get("/lectures/{lecture_id}/srt")
+    def lecture_srt(lecture_id: int) -> Response:
+        with Library(db_path) as library:
+            lecture = _lecture_or_404(library, lecture_id)
+            course = _course_or_404(library, lecture.course_id)
+            segments = library.segments(lecture.id)
+        if not segments:
+            raise HTTPException(404, "这一讲还没有转写内容")
+        filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-转写.srt"
+        return Response(render_srt(segments), media_type="application/x-subrip; charset=utf-8",
+                        headers=_attachment_headers(filename))
+
+    @app.get("/courses/{course_id}/review/markdown")
+    def review_markdown(course_id: int) -> Response:
+        with Library(db_path) as library:
+            course = _course_or_404(library, course_id)
+            chapters = review_book(library, course)
+            content = render_review_markdown(course, chapters)
+        filename = f"{safe_name(course.name)}-总复习.md"
+        return Response(content, media_type="text/markdown; charset=utf-8", headers=_attachment_headers(filename))
 
     @app.get("/api/jobs")
     def jobs_json() -> dict[str, Any]:
@@ -259,10 +295,19 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         with Library(db_path) as library:
             return build_lecture(library, CourseMemory(library), _lecture_or_404(library, lecture_id))
 
-    @app.get("/api/courses/{course_id}")
-    def course_json(course_id: int) -> dict[str, Any]:
+    @app.get("/api/courses/{course_id}", response_model=None)
+    def course_json(course_id: int, download: int = 0) -> Response | dict[str, Any]:
         with Library(db_path) as library:
-            return build_course_book(library, CourseMemory(library), _course_or_404(library, course_id))
+            course = _course_or_404(library, course_id)
+            data = build_course_book(library, CourseMemory(library), course)
+        if download:
+            return JSONResponse(data, headers=_attachment_headers(f"{safe_name(course.name)}-book.json"))
+        return data
+
+
+def _attachment_headers(filename: str) -> dict[str, str]:
+    """统一构造 RFC 5987 中文附件下载头。"""
+    return {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename)}
 
 
 def _job_dict(job: Job) -> dict[str, Any]:

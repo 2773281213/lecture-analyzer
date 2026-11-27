@@ -141,6 +141,7 @@ def test_create_backend_from_spec(example_config: Path, tmp_path: Path, monkeypa
     assert create_backend(cfg, work_dir=tmp_path).name == "funasr:paraformer"  # 默认读 [asr]
 
     monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setenv("GEMINI_BASE_URL", "https://relay.example/v1")
     cfg.models["gemini"].model = "gemini-test"
     cfg.asr.llm_alternates = ["gemini-test", "gemini-alt", ""]  # 与主模型相同的和空的跳过
     llm_backend = create_backend(cfg, "llm:gemini", work_dir=tmp_path)

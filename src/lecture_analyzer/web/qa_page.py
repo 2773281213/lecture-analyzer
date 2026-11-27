@@ -5,11 +5,13 @@
 from __future__ import annotations
 
 import secrets
+from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from ..conversations import QAStore
+from ..conversations import QAStore, ThreadSummary
+from ..job_runner import log_path
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
 from ..library import Course, Library, LibraryError
@@ -105,6 +107,25 @@ async def remove_attachment(request: Request, course_id: int, token: str) -> Res
     return JSONResponse({"removed": removed})
 
 
+def _all_threads(library: Library, course: Course) -> list[ThreadSummary]:
+    """这门课的所有对话：除已回答的对话外，还包含仅有进行中或失败任务的空对话，方便侧栏回看和删除。"""
+    saved = QAStore(library).threads(course)
+    seen = {t.thread for t in saved}
+    extra: dict[int, ThreadSummary] = {}
+    for job in JobStore(library).of_kind(course, "qa"):
+        tid = _job_thread(job)
+        if not tid or tid in seen:
+            continue
+        if job.finished and job.state != "failed":
+            continue
+        question = str(job.params.get("question") or "未命名提问")
+        updated = job.updated_at or job.created_at
+        prev = extra.get(tid)
+        if prev is None or updated > prev.updated_at:
+            extra[tid] = ThreadSummary(tid, question, 0, updated)
+    return sorted([*saved, *extra.values()], key=lambda t: (t.updated_at, t.thread), reverse=True)
+
+
 @router.get("/courses/{course_id}/qa", response_class=HTMLResponse)
 def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0) -> HTMLResponse:
     """thread 为 0 时是新对话；lecture 为预先选好的提问范围（从讲的页面点「就这一讲提问」）。"""
@@ -114,12 +135,14 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
         turns = store.thread(course, thread) if thread else []
         pending, failed = _thread_jobs(library, course, thread, turns[-1].created_at if turns else "")
         last_scope = turns[-1].lecture_id if turns else None  # 追问时默认沿用上一问的范围
+        last_tutor = (bool(turns[-1].result.get("tutor")) if turns else
+                      next((bool(job.params.get("tutor")) for job in [*pending, *failed]), False))
         ready = _ready_lectures(library, course)
         scope = lecture or last_scope or 0
         context = {
-            "course": course, "spine": spine_color(course), "threads": store.threads(course), "thread": thread,
+            "course": course, "spine": spine_color(course), "threads": _all_threads(library, course), "thread": thread,
             "turns": turns, "pending": pending, "failed": failed, "lectures": library.lectures(course),
-            "scope": scope if scope in ready else 0, "ready": ready,
+            "scope": scope if scope in ready else 0, "ready": ready, "tutor_default": last_tutor,
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
         }
@@ -145,6 +168,8 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
         thread = int_field(form, "thread", "对话编号", required=False) or _new_thread(library, course)
         params = {"thread": thread, "question": question, "lecture_id": lecture_id,
                   "attachments": [attachment.summary() for attachment in attachments]}
+        if form.get("tutor") == "1":  # 引导思考按这一轮提问保存；对话里的下一问沿用上一轮的选择
+            params["tutor"] = True
         enqueue(request, library, course, "qa", params)
         for attachment in attachments:
             mark_used(request.app.state.cfg.data_dir, attachment)
@@ -166,12 +191,20 @@ async def delete_thread(request: Request, course_id: int, thread: int) -> Redire
         turns = store.thread(course, thread)
         jobs = [job for job in JobStore(library).of_kind(course, "qa")
                 if _job_thread(job) == thread]
+    # 删除前已经失败/取消的任务一并从任务表移除，避免空失败对话残留；正在排队/运行中的任务只取消并保留 cancelled 记录
+    stale_ids = [job.id for job in jobs if job.state in ("failed", "cancelled")]
     for job in jobs:  # 还没答完的问题一并取消：答完后不会再把这段对话写回来
         if not job.finished:
             request.app.state.jobs.cancel(job.id)
+    data_dir = request.app.state.cfg.data_dir
     with library_of(request) as library:
         QAStore(library).delete_thread(library.course_by_id(course_id), thread)
-    data_dir = request.app.state.cfg.data_dir
+        if stale_ids:
+            JobStore(library).remove(stale_ids)
     for saved in [turn.result.get("attachments") for turn in turns] + [job.params.get("attachments") for job in jobs]:
         discard_saved(data_dir, course_id, saved)
+    for job_id in stale_ids:
+        # Windows：日志还被别的进程或句柄占用时删不掉，忽略即可（与 job_runner.clear_failed 一致）
+        with suppress(OSError):
+            log_path(data_dir, job_id).unlink(missing_ok=True)
     return redirect(f"/courses/{course_id}/qa")

@@ -1,0 +1,7 @@
+{# KaTeX 0.16.11 离线公式渲染与阅读页脚本（各含公式页面共用） #}
+{% macro katex_head(static_version) -%}
+<link rel="stylesheet" href="/static/vendor/katex/katex.min.css?v={{ static_version }}">
+<script defer src="/static/reader.js?v={{ static_version }}"></script>
+<script defer src="/static/vendor/katex/katex.min.js?v={{ static_version }}"></script>
+<script defer src="/static/vendor/katex/contrib/auto-render.min.js?v={{ static_version }}" onload="renderMath()"></script>
+{%- endmacro %}

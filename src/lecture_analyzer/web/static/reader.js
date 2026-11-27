@@ -76,10 +76,10 @@
     current?.classList.remove("is-current");
     line?.classList.add("is-current");
     current = line;
-    // 右栏的转写：开着「跟随播放」、转写页签可见时，把当前句滚到上三分之一处
+    // 右栏的转写：开着「跟随播放」、转写页签可见且当前句未被过滤隐藏时，把当前句滚到上三分之一处
     const box = line?.closest(".lines");
     const follow = document.getElementById("follow-playback");
-    if (line && box && box.offsetParent !== null && (!follow || follow.checked)) {
+    if (line && !line.hidden && box && box.offsetParent !== null && (!follow || follow.checked)) {
       box.scrollTo({ top: line.offsetTop - box.clientHeight / 3, behavior: "smooth" });
     }
   };
@@ -152,6 +152,90 @@
     return seconds >= 3600 ? `${Math.floor(seconds / 3600)}:${rest}` : rest;
   };
 
+  // 统一倍速控制与焦点安全快捷键（单节/多节讲共用：Space 播放暂停、←/→ ±5s、[/] 调速）
+  const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+  const speedButtons = Array.from(document.querySelectorAll("#player-speed-bar [data-rate]"));
+  const rateSelect = document.querySelector("#player-controls .pc-rate");
+  const totalDurationMs = () => {
+    if (total > 0) return total;
+    if (!parts.length) return 0;
+    const last = parts[parts.length - 1];
+    if (last.duration) return last.offset + last.duration;
+    return Number.isFinite(player?.duration) ? last.offset + player.duration * 1000 : 0;
+  };
+  const setRate = (value) => {
+    if (!player) return;
+    const chosen = RATES.reduce((prev, cur) => (Math.abs(cur - value) < Math.abs(prev - value) ? cur : prev), 1);
+    // 换节时浏览器会把倍速重置为 defaultPlaybackRate，两个一起设才能保持
+    player.defaultPlaybackRate = chosen;
+    player.playbackRate = chosen;
+    speedButtons.forEach((btn) => {
+      btn.setAttribute("aria-pressed", Number(btn.dataset.rate) === chosen ? "true" : "false");
+    });
+    if (rateSelect) rateSelect.value = String(chosen);
+  };
+  speedButtons.forEach((btn) => {
+    btn.addEventListener("click", () => setRate(Number(btn.dataset.rate)));
+  });
+
+  if (player && parts.length) {
+    document.addEventListener("keydown", (event) => {
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
+      const target = event.target;
+      if (target && target.closest && target.closest("input, textarea, select, [contenteditable='true']")) return;
+      if (event.code === "Space" || event.key === " ") {
+        if (target && target.closest && target.closest("button, a, summary")) return;
+        event.preventDefault();
+        if (player.paused) player.play().catch(() => {});
+        else player.pause();
+        return;
+      }
+      if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+        event.preventDefault();
+        const delta = event.key === "ArrowLeft" ? -5000 : 5000;
+        const maxMs = totalDurationMs();
+        const nextMs = Math.max(0, maxMs ? Math.min(maxMs, position() + delta) : position() + delta);
+        seek(nextMs, !player.paused);
+        showProgress(nextMs);
+        return;
+      }
+      if (event.key === "[" || event.key === "]") {
+        event.preventDefault();
+        const idx = RATES.indexOf(RATES.reduce((p, c) => (Math.abs(c - player.playbackRate) < Math.abs(p - player.playbackRate) ? c : p), 1));
+        const next = Math.max(0, Math.min(RATES.length - 1, idx + (event.key === "]" ? 1 : -1)));
+        setRate(RATES[next]);
+      }
+    });
+  }
+
+  // 右栏转写实时关键字过滤（保留当前句高亮与点中跳转）
+  const filterInput = document.getElementById("transcript-filter");
+  const filterCount = document.getElementById("transcript-filter-count");
+  const filterClear = document.getElementById("transcript-filter-clear");
+  if (filterInput && lines.length) {
+    const lineIndex = lines.map((el) => ({ el, text: el.textContent.toLowerCase() }));
+    const applyFilter = () => {
+      const raw = filterInput.value.trim().toLowerCase();
+      const terms = raw ? raw.split(/\s+/) : [];
+      let matched = 0;
+      lineIndex.forEach(({ el, text }) => {
+        const ok = !terms.length || terms.every((term) => text.includes(term));
+        el.hidden = !ok;
+        if (ok) matched += 1;
+      });
+      if (filterClear) filterClear.hidden = !raw;
+      if (filterCount) {
+        filterCount.textContent = raw ? (matched ? `命中 ${matched}/${lines.length} 句` : "没有匹配的转写") : "";
+      }
+    };
+    filterInput.addEventListener("input", applyFilter);
+    filterClear?.addEventListener("click", () => {
+      filterInput.value = "";
+      applyFilter();
+      filterInput.focus();
+    });
+  }
+
   // 多节的讲：整讲一条进度条、整讲时间，换节由脚本完成（M4 验收：原生控件只显示当前这一节，像被分成了几段）
   const controls = document.getElementById("player-controls");
   if (player && controls && parts.length > 1) {
@@ -186,11 +270,7 @@
       seek(Number(bar.value), !player.paused);
       show();
     });
-    // 换节时浏览器会把倍速重置为 defaultPlaybackRate，两个一起设才能保持
-    rate.addEventListener("change", () => {
-      player.defaultPlaybackRate = Number(rate.value);
-      player.playbackRate = Number(rate.value);
-    });
+    rate.addEventListener("change", () => setRate(Number(rate.value)));
     mute.addEventListener("click", () => {
       player.muted = !player.muted;
       mute.textContent = player.muted ? "取消静音" : "静音";
@@ -207,11 +287,15 @@
     show();
   }
 
-  // KaTeX 的自动渲染脚本加载完后调用；离线时公式保持 LaTeX 原文。
-  // 渲染整个 <main>：报告、问答、资料页的 <main> 不是 .page（M4 验收：这三页的公式原来都没渲染）
+  // KaTeX 已离线内置；自动渲染脚本加载完成后渲染整个 <main>（报告、问答、资料页的 <main> 不是 .page）。
+  // 本地加载极快，保留 onload 回调并增加 DOMContentLoaded 幂等兜底，避免 defer 与 onload 时序竞态。
+  let mathRendered = false;
   window.renderMath = () => {
-    if (!window.renderMathInElement) return;
-    window.renderMathInElement(document.querySelector("main"), {
+    if (mathRendered || !window.renderMathInElement) return;
+    const root = document.querySelector("main");
+    if (!root) return;
+    mathRendered = true;
+    window.renderMathInElement(root, {
       delimiters: [
         { left: "$$", right: "$$", display: true },
         { left: "$", right: "$", display: false },
@@ -219,4 +303,9 @@
       throwOnError: false,
     });
   };
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", window.renderMath, { once: true });
+  } else {
+    window.renderMath();
+  }
 })();

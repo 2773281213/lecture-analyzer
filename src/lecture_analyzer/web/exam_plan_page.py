@@ -96,8 +96,7 @@ def _continue(request: Request, library: Library, course: Course, rerun: bool) -
     lectures = library.lectures(course)
     if not lectures or course.slides == "unset":  # 课件关卡还没过：等用户在课程页选择后再处理
         return None
-    noted = [lecture for lecture in lectures if library.notes(lecture.id) is not None]
-    if rerun and noted:
+    if rerun and library.noted_lecture_count(course.id):
         return enqueue(request, library, course, "run", {"lectures": [], "force": ["extract"]})
     if all(lecture.step_state(step) in FINISHED for lecture in lectures for step in STEPS):
         return None
@@ -219,7 +218,7 @@ def plan_context(library: Library, course: Course) -> dict[str, Any]:
     """课程页考试方案卡片要用的数据。"""
     stored = ExamPlanStore(library).get(course)
     lectures = library.lectures(course)
-    noted = sum(library.notes(lecture.id) is not None for lecture in lectures)
+    noted = library.noted_lecture_count(course.id)
     source_id = stored.source_lecture_id if stored and stored.source_lecture_id else (
         lectures[0].id if lectures else None)
     plan = stored.plan if stored else None

@@ -26,7 +26,7 @@ from ..books import export_course, export_report
 from ..config import AppConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, plan_block
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import LLMError, TextPart, billed_profile, create_provider
+from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
 from ..locks import hold, memory_lock
 from ..materials import MaterialStore
 from ..prompts import load_prompt
@@ -155,6 +155,7 @@ def effective_top_n(base: int, plan: ExamPlan | None) -> int:
 
 def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[Section], report: Report) -> ModelRun:
     cfg = ctx.cfg
+    profile = None
     try:
         profile = cfg.profile_for_step("report", name)
         provider = create_provider(profile)
@@ -168,6 +169,11 @@ def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[S
         report(f"{name}（{profile.model}）正在排名…")
         result = provider.generate_structured([TextPart(assembled.text), TextPart(ask)], KPRanking, system=system,
                                               effort=cfg.effort_for_step("report"))
+    except LLMError as exc:  # 失败前已消耗的用量仍记入费用统计
+        if profile is not None and exc.usage != Usage():
+            library.log_call(None, "report", profile, exc.usage, course_id=ctx.course.id)
+        report(f"{name} 排名失败：{type(exc).__name__}: {exc}")
+        return ModelRun(name, error=f"{type(exc).__name__}: {exc}")
     except Exception as exc:  # 多模型容错：一个模型失败不影响其他模型，失败原因写进报告
         report(f"{name} 排名失败：{type(exc).__name__}: {exc}")
         return ModelRun(name, error=f"{type(exc).__name__}: {exc}")
@@ -181,7 +187,7 @@ def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[S
 def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str], top_n: int,
                     plan: ExamPlan | None = None) -> list[RankedEntry]:
     """只保留有效且不重复的知识点（老师说不考的不在 valid_keys 里），证据编号必须存在，最多 top_n 个。
-    有考试方案时，题型归到方案里的题型名称（认不出的去掉）。"""
+    有考试方案时，题型归到方案里的题型名称（认不出的去掉，保留模型给出的首选顺序）。"""
     entries: list[RankedEntry] = []
     for item in output.ranking:
         key = parse_key(item.kp)
@@ -190,7 +196,7 @@ def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str]
         ids = [eid for eid in dict.fromkeys(normalize_id(text) for text in item.evidence) if eid in valid_ids]
         types = [t.strip() for t in item.question_types if t.strip()]
         if plan is not None:
-            types = plan_types(plan, types) if plan.question_types else types
+            types = plan_types(plan, types, keep_order=True) if plan.question_types else types
         entries.append(RankedEntry(key, item.reason.strip(), types, ids))
         if len(entries) >= top_n:
             break

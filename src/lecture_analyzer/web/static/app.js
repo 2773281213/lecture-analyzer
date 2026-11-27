@@ -188,6 +188,22 @@
     const id = box.dataset.job;
     const progress = document.getElementById("job-progress");
     const error = document.getElementById("job-error");
+    const elapsedEl = document.getElementById("job-elapsed");
+    let timer = null;
+    if (elapsedEl && !elapsedEl.dataset.finished && !FINISHED.includes(box.dataset.state) && elapsedEl.dataset.started) {
+      const startedAt = Date.parse(elapsedEl.dataset.started);
+      if (Number.isFinite(startedAt)) {
+        const tick = function () {
+          const secs = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+          const h = Math.floor(secs / 3600);
+          const m = Math.floor((secs % 3600) / 60);
+          const s = secs % 60;
+          elapsedEl.textContent = h ? (h + " 小时 " + m + " 分 " + s + " 秒") : (m ? (m + " 分 " + s + " 秒") : (s + " 秒"));
+        };
+        tick();
+        timer = setInterval(tick, 1000);
+      }
+    }
     async function poll() {
       try {
         const data = await fetchJson("/api/jobs/" + encodeURIComponent(id));
@@ -199,6 +215,7 @@
           setTimeout(poll, 2000);
           return;
         }
+        if (timer) clearInterval(timer);
         if (data.state !== "done") {
           if (!pageIsDirty()) location.reload(); // 换成「重试」或「继续」按钮
           return;
@@ -445,6 +462,16 @@
     });
   }
 
+  function filterJobs(button) {
+    const wanted = button.dataset.jobGroup;
+    button.parentElement.querySelectorAll("[data-job-group]").forEach(function (b) {
+      b.setAttribute("aria-pressed", b === button ? "true" : "false");
+    });
+    document.querySelectorAll("#jobs-table tbody tr[data-job-row]").forEach(function (row) {
+      row.hidden = Boolean(wanted) && row.dataset.jobRow !== wanted;
+    });
+  }
+
   function setShelfView(button) {
     const shelf = document.getElementById("shelf");
     if (shelf) shelf.className = shelf.className.replace(/shelf-view-\w+/, "shelf-view-" + button.dataset.shelfView);
@@ -479,6 +506,11 @@
     const stateButton = target.closest("[data-state-filter] [data-state]");
     if (stateButton) {
       filterLectures(stateButton);
+      return;
+    }
+    const jobFilterButton = target.closest("[data-job-filter] [data-job-group]");
+    if (jobFilterButton) {
+      filterJobs(jobFilterButton);
       return;
     }
     const tab = target.closest('[role="tab"][data-tab]');
@@ -790,6 +822,19 @@
     addFiles(event.clipboardData.files);
   });
 
+  // 问答输入框支持 Ctrl+Enter / Cmd+Enter 快捷发送
+  const questionInput = form.querySelector('textarea[name="question"]');
+  if (questionInput) {
+    questionInput.addEventListener("keydown", function (event) {
+      if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+        if (pending || !questionInput.value.trim()) return;
+        event.preventDefault();
+        if (typeof form.requestSubmit === "function") form.requestSubmit();
+        else form.submit();
+      }
+    });
+  }
+
   // 还在上传时不要提交，否则会少掉刚选的文件。捕获阶段先于公共的提交处理。
   document.addEventListener("submit", function (event) {
     if (event.target !== form || !pending) return;
@@ -797,4 +842,308 @@
     event.stopPropagation();
     setStatus("附件还在上传，稍等一下再提问", true);
   }, true);
+})();
+
+// 设置页：页内异步获取可用型号（点击即填入型号框；无 JS 时自动降级为表单提交）
+(function () {
+  "use strict";
+
+  // 统一解析设置页 AJAX 的 JSON 响应：遇到 403 HTML（如页面令牌过期）等非 JSON 响应时给出易懂提示，不抛解析错误
+  async function readJsonResponse(resp, actionLabel) {
+    const contentType = (resp.headers.get("content-type") || "").toLowerCase();
+    let data = null;
+    if (contentType.includes("application/json")) {
+      try { data = await resp.json(); } catch (e) { data = null; }
+    }
+    if (!data) {
+      if (resp.status === 403) {
+        throw new Error("页面已过期，请刷新后重试");
+      }
+      throw new Error(actionLabel + "失败，服务端返回异常响应，请刷新后重试（HTTP " + resp.status + "）");
+    }
+    return data;
+  }
+
+  // 单模型快速配置：切换所选档案时动态更新确认文案里的覆盖步骤数
+  document.addEventListener("DOMContentLoaded", function () {
+    const quickForm = document.getElementById("quick-single-model");
+    const quickSelect = quickForm && quickForm.querySelector('select[name="profile"]');
+    if (!quickForm || !quickSelect) return;
+    const syncQuickConfirm = function () {
+      const opt = quickSelect.options[quickSelect.selectedIndex];
+      const count = opt && opt.dataset.steps;
+      quickForm.dataset.confirm = count
+        ? "将把 " + count + " 个步骤改为「" + quickSelect.value + "」，原来的分步骤设置会被覆盖，确定继续？"
+        : "将覆盖原来的分步骤设置，确定继续？";
+    };
+    syncQuickConfirm();
+    quickSelect.addEventListener("change", syncQuickConfirm);
+  });
+
+  document.addEventListener("submit", async function (event) {
+    const form = event.target.closest("form[data-fetch-remote]");
+    if (!form) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const card = form.closest("[data-profile-card]");
+    if (!card) return;
+    const button = form.querySelector("button");
+    const status = card.querySelector("[data-probe-status]");
+    const box = card.querySelector("[data-remote-box]");
+    const modelInput = card.querySelector('input[name="model"]');
+    const urlInput = card.querySelector('input[name="base_url"]');
+    const csrfInput = form.querySelector('input[name="csrf"]');
+    const original = button ? button.textContent : "";
+    if (button) {
+      button.disabled = true;
+      button.textContent = button.dataset.busy || "获取中…";
+    }
+    if (status) {
+      status.textContent = "正在查询服务端可用型号…";
+      status.classList.remove("is-error", "is-ok");
+    }
+    try {
+      const body = new URLSearchParams();
+      if (csrfInput) body.set("csrf", csrfInput.value);
+      if (urlInput && urlInput.value.trim()) body.set("base_url", urlInput.value.trim());
+      const resp = await fetch(form.action, {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: body.toString(),
+      });
+      const data = await readJsonResponse(resp, "查询");
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || data.message || "查询失败（HTTP " + resp.status + "）");
+      }
+      const list = data.models || [];
+      if (!box) return;
+      box.replaceChildren();
+      box.hidden = false;
+      if (!list.length) {
+        if (status) {
+          status.textContent = "服务端没有返回可用型号";
+          status.classList.add("is-error");
+        }
+        return;
+      }
+      if (status) {
+        status.textContent = "共获取到 " + list.length + " 个可用型号，点击即可填入型号框";
+        status.classList.add("is-ok");
+      }
+      const filter = document.createElement("input");
+      filter.type = "search";
+      filter.className = "remote-models-filter";
+      filter.placeholder = "筛选型号名…";
+      const wrap = document.createElement("div");
+      wrap.className = "remote-models-list";
+      const buttons = list.map(function (name) {
+        const item = document.createElement("button");
+        item.type = "button";
+        item.className = "pill remote-model-item";
+        item.textContent = name;
+        item.addEventListener("click", function () {
+          if (modelInput) {
+            modelInput.value = name;
+            modelInput.dispatchEvent(new Event("input", { bubbles: true }));
+            modelInput.focus();
+          }
+          if (status) status.textContent = "已填入「" + name + "」，请点「保存」使其生效";
+        });
+        wrap.appendChild(item);
+        return item;
+      });
+      filter.addEventListener("input", function () {
+        const q = filter.value.trim().toLowerCase();
+        buttons.forEach(function (btn) {
+          btn.hidden = Boolean(q) && !btn.textContent.toLowerCase().includes(q);
+        });
+      });
+      box.append(filter, wrap);
+    } catch (error) {
+      if (status) {
+        status.textContent = "查询失败：" + (error.message || "网络错误");
+        status.classList.add("is-error");
+      }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }, true);
+
+  // 设置页：异步测试模型连接（不刷新页面，不丢失未保存输入；无 JS 时自动降级为表单提交）
+  document.addEventListener("submit", async function (event) {
+    const form = event.target.closest("form[data-test-profile]");
+    if (!form) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const card = form.closest("[data-profile-card]");
+    const button = form.querySelector("button");
+    const status = card && card.querySelector("[data-probe-status]");
+    const csrfInput = form.querySelector('input[name="csrf"]');
+    const original = button ? button.textContent : "";
+    if (button) {
+      button.disabled = true;
+      button.textContent = button.dataset.busy || "测试中…";
+    }
+    if (status) {
+      status.textContent = "正在发送测试请求…";
+      status.classList.remove("is-error", "is-ok");
+    }
+    try {
+      const body = new URLSearchParams();
+      if (csrfInput) body.set("csrf", csrfInput.value);
+      const resp = await fetch(form.action, {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: body.toString(),
+      });
+      const data = await readJsonResponse(resp, "测试");
+      if (!resp.ok) throw new Error(data.error || data.message || "测试失败（HTTP " + resp.status + "）");
+      if (status) {
+        status.textContent = data.message || (data.ok ? "连接成功" : "连接失败");
+        status.classList.toggle("is-ok", Boolean(data.ok));
+        status.classList.toggle("is-error", !data.ok);
+      }
+    } catch (error) {
+      if (status) {
+        status.textContent = "测试失败：" + (error.message || "网络错误");
+        status.classList.add("is-error");
+      }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }, true);
+
+  // 总复习与课程页：AJAX 无刷新勾选「已复习」并实时更新计数（保留无 JS 表单降级）
+  function syncReviewProgress(data) {
+    const kpText = data.kp_reviewed + "/" + data.kp_total;
+    const keyText = data.key_reviewed + "/" + data.key_total;
+    document.querySelectorAll("[data-review-ratio]").forEach(function (el) { el.textContent = kpText; });
+    document.querySelectorAll("[data-review-kp]").forEach(function (el) { el.textContent = String(data.kp_reviewed); });
+    document.querySelectorAll("[data-review-summary]").forEach(function (el) {
+      el.textContent = "已复习 " + kpText;
+    });
+    document.querySelectorAll("[data-review-full]").forEach(function (el) {
+      el.textContent = "已复习 " + kpText + "（重点 " + keyText + "）";
+    });
+    document.querySelectorAll("[data-review-full-kp]").forEach(function (el) {
+      el.textContent = "已复习 " + kpText + " 个知识点（重点 " + keyText + "）";
+    });
+    document.querySelectorAll("[data-review-heading]").forEach(function (el) {
+      el.textContent = data.kp_total + " 个 · 已复习 " + data.kp_reviewed;
+    });
+    document.querySelectorAll("[data-review-stale]").forEach(function (el) {
+      const days = el.dataset.days || "7";
+      el.textContent = "其中 " + (data.kp_stale || 0) + " 个超过 " + days + " 天未回顾";
+    });
+  }
+
+  document.addEventListener("submit", async function (event) {
+    const form = event.target.closest("form.review-toggle");
+    if (!form) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const button = form.querySelector("button.check");
+    const reviewedInput = form.querySelector('input[name="reviewed"]');
+    if (!button || !reviewedInput) return;
+    button.disabled = true;
+    try {
+      const body = new URLSearchParams(new FormData(form));
+      const resp = await fetch(form.action, {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: body.toString(),
+      });
+      if (!resp.ok) throw new Error(String(resp.status));
+      const data = await resp.json();
+      if (!data || !data.ok) throw new Error("更新失败");
+      const on = Boolean(data.reviewed);
+      reviewedInput.value = on ? "0" : "1";
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+      button.title = on ? "已复习，点击取消" : "标记为已复习";
+      button.setAttribute("aria-label", on ? "取消已复习" : "标记为已复习");
+      const container = form.closest(".kp-row, .review-entry");
+      if (container) container.classList.toggle("is-reviewed", on);
+      syncReviewProgress(data);
+    } catch (error) {
+      // 网络或脚本异常时退回原生表单提交，保证用户操作不丢
+      form.submit();
+    } finally {
+      button.disabled = false;
+    }
+  }, true);
+
+  // 总复习与考前报告：自测模式。开启后遮住要点、例题解答和资料答案，点「想一想再看」逐条揭开。
+  // 状态按课程存在 localStorage（读写都在 try/catch 里）；无脚本或存储不可用时页面照常显示全部内容。
+  function recallKey(courseId) {
+    return "lec.recall." + courseId;
+  }
+
+  function restoreRecall(el) {
+    el.classList.remove("is-recall-hidden");
+    if (el.tagName === "DETAILS" && el.dataset.recallWasOpen !== undefined) {
+      el.open = el.dataset.recallWasOpen === "1";
+      delete el.dataset.recallWasOpen;
+    }
+    const button = el.previousElementSibling;
+    if (button && button.classList.contains("recall-cover")) button.remove();
+    delete el.dataset.recallReady;
+  }
+
+  function coverRecall(el) {
+    if (el.dataset.recallReady) return;
+    el.dataset.recallReady = "1";
+    if (el.tagName === "DETAILS") el.dataset.recallWasOpen = el.open ? "1" : "0";
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "recall-cover";
+    button.textContent = "想一想再看";
+    button.addEventListener("click", function () {
+      el.classList.remove("is-recall-hidden");
+      if (el.tagName === "DETAILS") el.open = true;
+      button.remove();
+      delete el.dataset.recallReady;
+      delete el.dataset.recallWasOpen;
+    });
+    el.parentNode.insertBefore(button, el);
+    el.classList.add("is-recall-hidden");
+  }
+
+  function applyRecall(enabled) {
+    document.querySelectorAll("[data-recall]").forEach(function (el) {
+      if (enabled) coverRecall(el);
+      else if (el.dataset.recallReady) restoreRecall(el);
+    });
+  }
+
+  function setupRecall() {
+    const toggle = document.querySelector("[data-recall-toggle]");
+    if (!toggle) {
+      document.documentElement.classList.remove("recall-pending");
+      return;
+    }
+    const courseId = toggle.dataset.courseId || "";
+    let enabled = false;
+    try {
+      enabled = window.localStorage.getItem(recallKey(courseId)) === "on";
+    } catch (error) {}
+    toggle.checked = enabled;
+    applyRecall(enabled);
+    document.documentElement.classList.remove("recall-pending");  // 先藏好再取消临时遮挡，避免闪出答案
+    toggle.addEventListener("change", function () {
+      applyRecall(toggle.checked);
+      try {
+        if (toggle.checked) window.localStorage.setItem(recallKey(courseId), "on");
+        else window.localStorage.removeItem(recallKey(courseId));
+      } catch (error) {}
+    });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupRecall);
+  else setupRecall();
 })();

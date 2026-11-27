@@ -15,6 +15,15 @@ def format_ms(ms: int) -> str:
     return f"{minutes:02d}:{seconds:02d}"
 
 
+def format_srt_ms(ms: int) -> str:
+    """毫秒转成标准 SRT 时间码 HH:MM:SS,mmm。"""
+    clamped = max(int(ms), 0)
+    total_seconds, millis = divmod(clamped, 1000)
+    hours, rest = divmod(total_seconds, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d},{millis:03d}"
+
+
 def parse_timecode(text: str) -> int:
     """把 mm:ss、h:mm:ss 或带小数秒的形式解析成毫秒；格式不对时抛 ValueError。"""
     pieces = text.strip().split(":")

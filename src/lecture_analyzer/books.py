@@ -9,13 +9,12 @@
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any
 
-from .exam_plans import ExamPlan, ExamPlanStore, plan_text
+from .exam_plans import ExamPlan, ExamPlanStore, StoredPlan, plan_text
 from .knowledge import CourseMemory, KnowledgePoint
-from .library import EXAM_PLAN_LABELS, Course, Lecture, Library
+from .library import EXAM_PLAN_LABELS, Course, Lecture, Library, safe_name
 from .locks import UI_WAIT, hold, memory_lock
 from .materials import MaterialStore
 from .pipeline.report_render import render_report_markdown
@@ -26,8 +25,6 @@ from .reports import ReportStore, StoredReport
 
 BOOK_SCHEMA_VERSION = 3
 VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
-_UNSAFE_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
-_RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 
 def media_type(path: str) -> str:
@@ -37,14 +34,6 @@ def media_type(path: str) -> str:
 def lecture_media_type(lecture: Lecture) -> str:
     """有一节是录像就按录像播放（录像播放器也能放音频）。"""
     return "video" if any(media_type(part.media_path) == "video" for part in lecture.parts) else "audio"
-
-
-def safe_name(name: str) -> str:
-    """去掉 Windows 文件名里不允许的字符，并规避 CON/NUL 等系统保留名。"""
-    cleaned = _UNSAFE_CHARS.sub("_", name).strip(" .") or "未命名"
-    if cleaned.split(".")[0].upper() in _RESERVED_NAMES:
-        cleaned = f"_{cleaned}"
-    return cleaned
 
 
 def course_dir(data_dir: Path, course: Course) -> Path:
@@ -61,14 +50,26 @@ def work_dir(data_dir: Path, lecture_id: int) -> Path:
 
 
 def build_lecture(library: Library, memory: CourseMemory, lecture: Lecture) -> dict[str, Any]:
-    course = library.course_by_id(lecture.course_id)
+    data, _ = _lecture_export_bundle(library, memory, lecture)
+    return data
+
+
+def _lecture_export_bundle(
+    library: Library, memory: CourseMemory, lecture: Lecture, course: Course | None = None
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """一次读取单讲全部数据，供 lecture.json 和 笔记.md 复用，避免导出时重复查库与反序列化。"""
+    course = course or library.course_by_id(lecture.course_id)
     notes = library.notes(lecture.id)
     segments = library.segments(lecture.id)
     checked = library.signals(lecture.id)
     model = library.notes_model(lecture.id)
     keys = memory.kp_keys(lecture.id)
     signal_keys = memory.signal_keys(lecture.id)
-    return {
+    references = memory.references(lecture.id)
+    store = MaterialStore(library)
+    refs = library.note_pages(lecture.id)
+    page_labels = store.page_labels(refs)
+    data = {
         "schema_version": BOOK_SCHEMA_VERSION,
         "id": lecture.id,
         "course": _course_info(course),
@@ -96,11 +97,11 @@ def build_lecture(library: Library, memory: CourseMemory, lecture: Lecture) -> d
             {"idx": i, "start_ms": s.start_ms, "end_ms": s.end_ms, "text": s.text, "lang": s.lang}
             for i, s in enumerate(segments, start=1)
         ],
-        "slides": _slides_info(library, lecture),
+        "slides": _slides_info(store, lecture, refs, page_labels),
         "memory": {
             "state": lecture.step_state("integrate"),
             "knowledge_points": [{"note_index": index, "kp_key": key} for index, key in sorted(keys.items())],
-            "references": [_reference_info(ref) for ref in memory.references(lecture.id)],
+            "references": [_reference_info(ref) for ref in references],
         },
         "processing": {
             "status": lecture.status,
@@ -108,24 +109,33 @@ def build_lecture(library: Library, memory: CourseMemory, lecture: Lecture) -> d
             "validation_pass_rate": pass_rate(checked) if checked else None,
         },
     }
+    return data, {
+        "notes": notes, "segments": segments, "signals": checked,
+        "references": references, "page_labels": page_labels,
+    }
 
 
 def build_course_book(
-    library: Library, memory: CourseMemory, course: Course, review: list[ChapterView] | None = None
+    library: Library, memory: CourseMemory, course: Course, review: list[ChapterView] | None = None,
+    *, lectures: list[Lecture] | None = None, tree: list[KnowledgePoint] | None = None,
+    stats: dict[int, dict[str, Any]] | None = None, stored_plan: StoredPlan | None = None,
+    plan_loaded: bool = False,
 ) -> dict[str, Any]:
-    tree = memory.tree(course)
-    stats = signal_stats(memory.history_signals(course))
+    tree = tree if tree is not None else memory.tree(course)
+    stats = stats if stats is not None else signal_stats(memory.history_signals(course))
+    lectures = lectures if lectures is not None else library.lectures(course)
     tags = library.course_tags(course)
     review = review if review is not None else review_book(library, course)
+    plan_record = stored_plan if plan_loaded else ExamPlanStore(library).get(course)
     return {
         "schema_version": BOOK_SCHEMA_VERSION,
         "course": {**_course_info(course), "instructions": course.instructions},
-        "exam_plan": _exam_plan_info(library, course),
+        "exam_plan": _exam_plan_info(course, plan_record),
         "lectures": [
             {"id": lecture.id, "seq": lecture.seq, "title": lecture.title, "date": lecture.date, "kind": lecture.kind,
              "duration_ms": lecture.duration_ms, "parts": len(lecture.parts), "tags": tags.get(lecture.id, []),
              "status": {step: info.get("state", "") for step, info in lecture.status.items()}}
-            for lecture in library.lectures(course)
+            for lecture in lectures
         ],
         "knowledge_points": [_kp_info(kp, stats.get(kp.key, {})) for kp in tree],
         "references": [_reference_info(ref) for ref in memory.course_references(course)],
@@ -153,24 +163,27 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     memory = CourseMemory(library)
     folder = course_dir(data_dir, course)
     folder.mkdir(parents=True, exist_ok=True)
-    folders = {lecture.id: export_lecture(library, memory, data_dir, course, lecture)
-               for lecture in library.lectures(course)}
+    lectures = library.lectures(course)
+    folders = {lecture.id: export_lecture(library, memory, data_dir, course, lecture) for lecture in lectures}
     review = review_book(library, course)
-    book = build_course_book(library, memory, course, review)
-    (folder / "book.json").write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
     tree = memory.tree(course)
-    overview = render_overview(course, library.lectures(course), tree, signal_stats(memory.history_signals(course)))
+    stats = signal_stats(memory.history_signals(course))
+    stored = ExamPlanStore(library).get(course)
+    book = build_course_book(
+        library, memory, course, review, lectures=lectures, tree=tree, stats=stats,
+        stored_plan=stored, plan_loaded=True,
+    )
+    (folder / "book.json").write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
+    overview = render_overview(course, lectures, tree, stats)
     (folder / "课程总览.md").write_text(overview, encoding="utf-8")
     if any(chapter.state != "missing" for chapter in review):
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
-    stored = ExamPlanStore(library).get(course)
     if stored is not None and stored.plan is not None:
         (folder / "考试方案.md").write_text(render_exam_plan_markdown(course, stored.plan), encoding="utf-8")
     return folders
 
 
-def _exam_plan_info(library: Library, course: Course) -> dict[str, Any]:
-    stored = ExamPlanStore(library).get(course)
+def _exam_plan_info(course: Course, stored: StoredPlan | None) -> dict[str, Any]:
     plan = stored.plan if stored else None
     return {"state": course.exam_plan, "plan": plan.model_dump() if plan else None,
             "confirmed_at": stored.confirmed_at if stored else ""}
@@ -203,32 +216,42 @@ def export_report(data_dir: Path, course: Course, report: StoredReport) -> Path:
     return path
 
 
+def _render_lecture_md(course: Course, lecture: Lecture, title: str, raw: dict[str, Any]) -> str | None:
+    """由已加载的单讲数据渲染笔记 Markdown（导出与网页下载共用）。"""
+    notes = raw["notes"]
+    if notes is None:
+        return None
+    heading = f"{course.name} 第{lecture.seq}讲：{title}"
+    return render_notes(
+        notes, raw["segments"], raw["signals"], heading=heading,
+        references=raw["references"], page_labels=raw["page_labels"],
+    )
+
+
+def render_lecture_markdown(library: Library, memory: CourseMemory, course: Course, lecture: Lecture) -> str | None:
+    """渲染单讲笔记 Markdown；尚未整理笔记时返回 None。"""
+    data, raw = _lecture_export_bundle(library, memory, lecture, course=course)
+    return _render_lecture_md(course, lecture, data["lecture"]["title"], raw)
+
+
 def export_lecture(library: Library, memory: CourseMemory, data_dir: Path, course: Course, lecture: Lecture) -> Path:
     folder = lecture_dir(data_dir, course, lecture)
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "book.json").unlink(missing_ok=True)  # M1 导出的旧文件，已改名为 lecture.json
-    data = build_lecture(library, memory, lecture)
+    data, raw = _lecture_export_bundle(library, memory, lecture, course=course)
     (folder / "lecture.json").write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    notes = library.notes(lecture.id)
-    if notes is not None:
-        heading = f"{course.name} 第{lecture.seq}讲：{data['lecture']['title']}"
-        markdown = render_notes(
-            notes, library.segments(lecture.id), library.signals(lecture.id), heading=heading,
-            references=memory.references(lecture.id),
-            page_labels=MaterialStore(library).page_labels(library.note_pages(lecture.id)),
-        )
+    markdown = _render_lecture_md(course, lecture, data["lecture"]["title"], raw)
+    if markdown is not None:
         (folder / "笔记.md").write_text(markdown, encoding="utf-8")
     return folder
 
 
-def _slides_info(library: Library, lecture: Lecture) -> dict[str, Any]:
+def _slides_info(store: MaterialStore, lecture: Lecture, refs: list[Any], labels: list[str]) -> dict[str, Any]:
     """笔记里 P1、P2… 对应的课件页，以及这一讲当前匹配到的页（重新整理笔记前两者可能不同）。"""
-    store = MaterialStore(library)
-    refs = library.note_pages(lecture.id)
     return {
         "notes_pages": [
             {"p": index, "material_id": ref.material_id, "page_no": ref.page_no, "label": label}
-            for index, (ref, label) in enumerate(zip(refs, store.page_labels(refs)), start=1)
+            for index, (ref, label) in enumerate(zip(refs, labels), start=1)
         ],
         "matched": [
             {"material_id": page.ref.material_id, "page_no": page.ref.page_no, "source": page.source}

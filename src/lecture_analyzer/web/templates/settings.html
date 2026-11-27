@@ -2,28 +2,8 @@
 {% from "_forms.html" import csrf_field %}
 {% block title %}设置 · 课程书架{% endblock %}
 {% set nav = "settings" %}
-{% block side %}
-<div class="side-head"><b>设置</b></div>
-<nav class="side-nav" data-spy aria-label="设置">
-  <a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>
-  <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>模型和密钥</span><em>{{ profiles | length }}</em></a>
-  <a class="side-item" href="#steps"><svg class="i"><use href="#i-list"/></svg><span>各步骤用的模型</span></a>
-  <a class="side-item" href="#asr"><svg class="i"><use href="#i-mic"/></svg><span>转写</span></a>
-  <a class="side-item" href="#general"><svg class="i"><use href="#i-sliders"/></svg><span>其他</span></a>
-  <a class="side-item" href="#costs"><svg class="i"><use href="#i-coin"/></svg><span>费用</span></a>
-</nav>
-<span class="grow"></span>
-<div class="side-sep"></div>
-<button type="button" class="side-item native-only" data-open-path="{{ home }}" style="border: 0; background: none; font: inherit; cursor: pointer; width: 100%"><svg class="i"><use href="#i-folder"/></svg><span style="text-align: left">打开书库文件夹</span></button>
-<p class="side-note" style="word-break: break-all">书库：{{ home }}</p>
-{% endblock %}
-{% block body %}
-<main class="course-page settings">
-  <header class="book-head">
-    <p class="eyebrow">书库：{{ home }}</p>
-    <h1>设置</h1>
-  </header>
 
+{% macro appearance_section() %}
   <section class="block" id="appearance">
     <h2>外观</h2>
     <p class="muted small">六种主题的布局完全相同，只换配色、字体和质感。选择保存在这台电脑上，下次打开书架照样生效；也可以随时点左下角的「主题」切换。</p>
@@ -47,10 +27,36 @@
       <label class="toggle-row"><span>毛玻璃效果<small>只影响「极光」主题；电脑较慢、滚动不流畅时可以关掉</small></span><input type="checkbox" class="switch" data-pref="glass"{{ " checked" if ui.glass }}></label>
     </div>
   </section>
+{% endmacro %}
+
+{% block side %}
+<div class="side-head"><b>设置</b></div>
+<nav class="side-nav" data-spy aria-label="设置">
+  {% if not welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
+  <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>模型和密钥</span><em>{{ profiles | length }}</em></a>
+  <a class="side-item" href="#steps"><svg class="i"><use href="#i-list"/></svg><span>各步骤用的模型</span></a>
+  <a class="side-item" href="#asr"><svg class="i"><use href="#i-mic"/></svg><span>转写</span></a>
+  <a class="side-item" href="#general"><svg class="i"><use href="#i-sliders"/></svg><span>其他</span></a>
+  {% if welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
+  <a class="side-item" href="#costs"><svg class="i"><use href="#i-coin"/></svg><span>费用</span></a>
+</nav>
+<span class="grow"></span>
+<div class="side-sep"></div>
+<button type="button" class="side-item native-only" data-open-path="{{ home }}" style="border: 0; background: none; font: inherit; cursor: pointer; width: 100%"><svg class="i"><use href="#i-folder"/></svg><span style="text-align: left">打开书库文件夹</span></button>
+<p class="side-note" style="word-break: break-all">书库：{{ home }}</p>
+{% endblock %}
+{% block body %}
+<main class="course-page settings">
+  <header class="book-head">
+    <p class="eyebrow">书库：{{ home }}</p>
+    <h1>设置</h1>
+  </header>
+
+  {% if not welcome %}{{ appearance_section() }}{% endif %}
 
   {% if welcome %}
-  <div class="notice">
-    <p><strong>第一次使用：</strong>在下面填写各模型的型号和密钥（走中转站时再填接口地址），然后点「测试连接」。默认用 Claude 整理笔记和回答问题，用 Gemini 转写录音、识别课件。</p>
+  <div class="notice" id="welcome-guide">
+    <p><strong>第一次使用：</strong>先在下面配置至少一个模型档案（填型号、接口地址和密钥），点「获取可用型号」可从服务端查询型号名，填好后点「测试连接」。如果只有一家 API，配置好后可在下方用「单模型快速配置」一键应用到全部步骤。</p>
     <p class="small muted">密钥保存在 Windows 凭据管理器里，只有当前 Windows 账号能读取；本页不会显示已保存的密钥。</p>
     <p><a class="button" href="/">设置好了，去书架</a></p>
   </div>
@@ -66,47 +72,68 @@
     </form>
     {% endif %}
     {% for p in profiles %}
-    <article class="card" id="model-{{ p.name }}">
+    <article class="card" id="model-{{ p.name }}" data-profile-card="{{ p.name }}">
       <header class="card-head">
         <h3>{{ p.name }} <span class="muted small">{{ p.adapter }}</span></h3>
         <span class="card-meta">
-          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
+          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.missing_base_url %}<span class="chip state-failed">缺少接口地址</span>{% elif p.key_invalid %}<span class="chip state-failed">密钥变量名不合法</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}
         </span>
       </header>
-      <form method="post" action="/settings/models/{{ p.name }}" class="field-row">
+      <form method="post" action="/settings/models/{{ p.name }}" class="profile-form">
         {{ csrf_field() }}
-        <label class="field"><span class="field-label">型号 <span class="muted small">（保存在 {{ p.model_place }}）</span></span>
-          <input name="model" value="{{ p.model }}" maxlength="200" placeholder="如 claude-opus-5-5"></label>
-        <label class="field"><span class="field-label">接口地址 <span class="muted small">（保存在 {{ p.url_place }}）</span></span>
-          <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="留空直连官方接口；走中转站时填中转地址"></label>
+        <div class="field-row">
+          <label class="field"><span class="field-label">型号 <span class="muted small">（保存在 {{ p.model_place }}）</span></span>
+            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写模型名，或点下方「获取可用型号」"></label>
+          <label class="field"><span class="field-label">接口地址 <span class="muted small">（保存在 {{ p.url_place }}）</span></span>
+            <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="{{ p.url_placeholder }}"></label>
+          {% if p.key_env %}
+          <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">（{% if p.key_set %}已设置（{{ p.key_source }}）{% elif p.key_invalid %}{{ p.key_source }}{% else %}未设置{% endif %}）</span></span>
+            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥"></label>
+          {% endif %}
+        </div>
+        {% if p.missing_base_url %}
+        <p class="small muted">此档案采用 OpenAI 兼容格式，留空不会自动连该厂商官方接口，请填写中转站或服务商的 <code>/v1</code> 地址。</p>
+        {% endif %}
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
-      {% if p.key_env %}
-      <div class="field-row">
-        <form method="post" action="/settings/models/{{ p.name }}/key" class="inline-form">
+      <div class="form-actions profile-actions">
+        <form method="post" action="/settings/models/{{ p.name }}/remote" class="inline-form" data-fetch-remote="{{ p.name }}">
           {{ csrf_field() }}
-          <span class="small">密钥 {{ p.key_env }}：{% if p.key_set %}已设置（{{ p.key_source }}）{% else %}未设置{% endif %}</span>
-          <input name="key" type="password" autocomplete="off" required maxlength="400" placeholder="{{ '换一个新密钥' if p.key_set else '粘贴密钥' }}" aria-label="{{ p.name }} 的密钥">
-          <button class="button">保存到凭据管理器</button>
+          <button class="button button-quiet" data-busy="获取中…">获取可用型号</button>
+        </form>
+        <form method="post" action="/settings/models/{{ p.name }}/test" class="inline-form" data-test-profile="{{ p.name }}">
+          {{ csrf_field() }}<button class="button button-quiet" data-busy="测试中…">测试连接</button>
         </form>
         {% if p.key_in_credential %}
         <form method="post" action="/settings/models/{{ p.name }}/key/delete" class="inline-form" data-confirm="从 Windows 凭据管理器删除 {{ p.key_env }}？">
           {{ csrf_field() }}<button class="button button-quiet">删除密钥</button>
         </form>
         {% endif %}
+        <span class="muted small" data-probe-status>当前地址：{{ p.endpoint_label }}</span>
       </div>
-      {% endif %}
-      <form method="post" action="/settings/models/{{ p.name }}/test" class="form-actions">
-        {{ csrf_field() }}<button class="button button-quiet" data-busy="测试中…">测试连接</button>
-        <span class="muted small">发一个很短的请求，看型号、地址和密钥是否可用</span>
-      </form>
+      <div class="remote-models-box" data-remote-box hidden></div>
     </article>
     {% endfor %}
   </section>
 
   <section class="block" id="steps">
     <h2>各步骤用的模型</h2>
+    {% set quick_default = ready_profiles[0] if ready_profiles else (profiles[0] if profiles else none) %}
+    <form method="post" action="/settings/steps/quick" class="form-card" id="quick-single-model"
+          data-confirm="将把 {{ quick_default.compatible_steps if quick_default else (steps | length) }} 个步骤改为所选档案，原来的分步骤设置会被覆盖，确定继续？">
+      {{ csrf_field() }}
+      <p class="field-label">单模型快速配置 <span class="muted small">只有一家 API 时，一键把全部能力兼容的步骤切到同一档案</span></p>
+      <div class="form-actions">
+        <select name="profile" aria-label="选择单模型档案">
+          {% for p in profiles %}
+          <option value="{{ p.name }}" data-steps="{{ p.compatible_steps }}"{{ " selected" if ready_profiles and p.name == ready_profiles[0].name }}>{{ p.name }}{% if p.ready %}（已就绪 · {{ p.model }}）{% elif p.model %}（{{ p.model }}）{% else %}（未填型号）{% endif %}</option>
+          {% endfor %}
+        </select>
+        <label class="check-label small"><input type="checkbox" name="use_for_asr" value="1"> 支持听音频时同时用于转写</label>
+        <button class="button">一键套用到全部兼容步骤</button>
+      </div>
+    </form>
     <form method="post" action="/settings/steps" class="form-card">
       {{ csrf_field() }}
       <div class="table-wrap">
@@ -175,6 +202,8 @@
     </form>
     <p class="muted small">书库数据在 {{ data_dir }}。</p>
   </section>
+
+  {% if welcome %}{{ appearance_section() }}{% endif %}
 
   <section class="block" id="costs">
     <h2>费用</h2>
