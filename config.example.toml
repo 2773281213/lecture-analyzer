@@ -185,3 +185,24 @@ api_key_env = "ZHIPUAI_API_KEY"
 structured = "json_object"
 max_context = 128000
 max_output = 8000
+
+# ---------- 本地模型（Ollama / LM Studio，按需取消注释） ----------
+# 本机回环地址（127.0.0.1 / localhost / ::1）默认不需要密钥；Ollama 默认端口 11434，LM Studio 默认 1234。
+# 不想改配置时，也可以直接在设置页把任一 openai_compat 档案的接口地址改为本机地址使用。
+#
+# [models.ollama]
+# adapter = "openai_compat"
+# model = "qwen3:14b"                      # 填 `ollama list` 里的型号；LM Studio 填它当前加载的模型名
+# base_url = "http://127.0.0.1:11434/v1"   # LM Studio 改成 http://127.0.0.1:1234/v1
+# api_key_env = ""                         # 本机回环地址可留空；本机鉴权网关需要密钥时改填变量名
+# structured = "json_object"
+# max_context = 32768
+# max_output = 8000
+# timeout_s = 1200                         # 本地模型首包和长输出较慢，超时放宽
+#
+# [models.ollama.options]
+# stream = true
+# stream_idle_s = 600                      # 流式请求 10 分钟收不到任何数据才当作卡住
+# max_retries = 0
+# # num_ctx 太小会让 Ollama 静默截断前半节课；keep_alive 太长会在本地语音识别时继续占着显存。
+# extra_body = { options = { num_ctx = 32768 }, keep_alive = "1m" }

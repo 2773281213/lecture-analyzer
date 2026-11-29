@@ -134,6 +134,14 @@ class OpenAICompatProvider(LLMProvider):
             kwargs["response_format"] = {"type": "json_object"}
         elif strict_schema:
             kwargs["response_format"] = type_to_response_format_param(schema)
+        # Ollama / vLLM 等服务的扩展字段（num_ctx、keep_alive、chat_template_kwargs）走 SDK 的 extra_body，
+        # 直接展开进 kwargs 会触发 create() 的签名 TypeError；浅拷贝避免 SDK 改动档案里的配置
+        extra_body = self.profile.options.get("extra_body")
+        if extra_body is not None:
+            if not isinstance(extra_body, dict):
+                raise LLMError(f"模型档案「{self.profile.name}」的 options.extra_body 必须是表（dict）")
+            if extra_body:
+                kwargs["extra_body"] = dict(extra_body)
         return kwargs
 
     def _content(self, choice: Any, usage: Usage, max_tokens: int) -> str:
@@ -173,7 +181,12 @@ class OpenAICompatProvider(LLMProvider):
 
     def _stream(self, kwargs: dict[str, Any]) -> Any:
         """流式请求，读完后返回与非流式相同形状的结果（choices[0].message、finish_reason、usage）。"""
-        options = {**kwargs, "stream_options": {"include_usage": True}}
+        # 部分本地后端（旧版 llama.cpp / LM Studio）或极简网关不认识 stream_options，会直接返回 400；
+        # 档案可用 options.include_usage = false 关掉，此时用量按 0 记账（_to_usage 已有空值兜底）
+        if self.profile.options.get("include_usage", True):
+            options = {**kwargs, "stream_options": {"include_usage": True}}
+        else:
+            options = dict(kwargs)
         with self._client.chat.completions.create(stream=True, **options) as stream:
             return _accumulate(stream)
 

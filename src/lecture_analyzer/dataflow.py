@@ -6,12 +6,12 @@
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
 from .config import AppConfig
 from .llm import ModelProfile
+from .llm.base import LOCAL_HOSTS
 
 # 各步骤会发送的内容（简短中文，供设置页直接展示）
 STEP_CONTENT = {
@@ -45,7 +45,6 @@ OFFICIAL_HOSTS = {
     "qianfan.baidubce.com",
     "api.hunyuan.cloud.tencent.com",
 }
-LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 
 @dataclass(frozen=True)
@@ -68,20 +67,9 @@ class DataFlowRow:
     fallbacks: tuple[DataFlowFallback, ...] = ()
 
 
-def _env_base_url(profile: ModelProfile) -> str:
-    """各 SDK 在档案没填地址时会自己读取的环境变量（与适配器的实际行为一致）。"""
-    if profile.adapter == "anthropic":
-        return os.environ.get("ANTHROPIC_BASE_URL", "").strip()
-    if profile.adapter == "gemini":
-        return os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
-    if profile.adapter == "openai_compat":
-        return os.environ.get("OPENAI_BASE_URL", "").strip()
-    return ""
-
-
 def request_url(profile: ModelProfile) -> str:
     """档案实际请求的接口地址（含各 SDK 会读取的 base_url 环境变量）。"""
-    return (profile.resolved_base_url() or "").strip() or _env_base_url(profile)
+    return profile.request_url()
 
 
 def endpoint_host(profile: ModelProfile) -> str:
@@ -104,7 +92,7 @@ def endpoint_host(profile: ModelProfile) -> str:
 
 def is_local(profile: ModelProfile) -> bool:
     """档案是否指向本机服务地址（例如 Ollama / LM Studio；本机转发网关也可能继续外发）。"""
-    return endpoint_host(profile).casefold() in LOCAL_HOSTS
+    return profile.is_local_endpoint
 
 
 def is_relay(profile: ModelProfile) -> bool:

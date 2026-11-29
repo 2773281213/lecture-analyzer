@@ -390,9 +390,9 @@ def material_view(library: Library, data_dir: Any, material: Material) -> dict[s
 
 
 def ready_profiles(cfg: AppConfig) -> list[str]:
-    """填好了型号、必要接口地址和密钥、可以直接调用的模型档案。"""
+    """填好了型号、必要接口地址和密钥（或本机免密）、可以直接调用的模型档案。"""
     return [name for name, profile in cfg.models.items()
-            if profile.is_configured and not profile.missing_base_url and (not profile.api_key_env or profile.api_key())]
+            if profile.is_configured and not profile.missing_base_url and profile.has_usable_auth]
 
 
 def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list[str]]]:

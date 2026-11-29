@@ -619,3 +619,65 @@ uv run --frozen --offline pytest -m "not office" -q -p no:cacheprovider
 ```
 
 审查脚本只读运行结果：`redact_unit.py`、`doctor_txt_leak.py`、`doctor_robust.py`、`backup_cases.py`、`unc_case.py`、`log_rotate.py`、`log_race.py`、`restore_prompt_lock.py` 均不再复现对应问题（`config.redacted.toml` 的注释里仍会出现文档性的 `/v1` 字样，不是接口地址或敏感信息）。没有修改审查脚本；没有 commit / push；没有回退第 2～4 组改动。
+
+## 本地大模型最小适配（L1~L4）执行记录
+
+执行日期：2026-11-29。目标：让 Ollama（`http://127.0.0.1:11434/v1`）、LM Studio（`http://127.0.0.1:1234/v1`）、llama.cpp / vLLM 等 OpenAI 兼容本机服务能直接跑通，同时解决云端推理模型 `<think>` 污染 JSON、`extra_body` 无法透传、`include_usage` 无法关闭这三个高频问题。零新增第三方依赖，不改 `pyproject.toml` / `uv.lock`、`SCHEMA_VERSION`、`prompts/*.md` 和总复习章节指纹输入。
+
+### L1：本机回环地址免密与全站就绪态收敛
+
+- **做了什么**：在 `ModelProfile` 上收口 `LOCAL_HOSTS`（`localhost` / `127.0.0.1` / `::1`，仅回环，不含局域网）、`request_url()`、`is_local_endpoint`、`allows_empty_api_key`、`has_usable_auth`。本机回环地址没有密钥时 `required_api_key()` 返回占位串 `"local"`（openai SDK 要求非空），用户配置了真实密钥时仍优先使用真实密钥；密钥变量名不合法、档案漏填地址（D-1 防护）或指向 OpenAI 官方接口时一律不放行。设置页 / 课程与任务页 / `lec models` / `lec doctor` / `dataflow.py` 统一改用同一口径，修掉“界面显示就绪、点击测试连接却报缺少密钥”的断层。
+- **改动的文件**：`src/lecture_analyzer/llm/base.py`、`src/lecture_analyzer/dataflow.py`、`src/lecture_analyzer/web/settings_page.py`、`src/lecture_analyzer/web/templates/settings.html`（本机档案保留密钥框并显示“本机免密（可选填）”）、`src/lecture_analyzer/web/views.py`、`src/lecture_analyzer/cli.py`、`src/lecture_analyzer/doctor.py`。
+- **新增测试**：`tests/test_local_llm.py` 的 A 组，覆盖三种回环写法和 `OPENAI_BASE_URL`、`api_key_env` 为 `""` / `OPENAI_API_KEY` / 其他变量、真实密钥优先、远程与局域网地址仍强制密钥、`allow_empty_key` 显式放行、D-1 空地址拦截、非法密钥变量名、设置页 / 课程页 / CLI / doctor 四处就绪态一致，以及 `dataflow` 与 `ModelProfile` 共用同一回环定义。
+
+### L2：`extra_body` 透传与 `include_usage` 开关
+
+- **做了什么**：`openai_compat` 在 `_request_kwargs()` 中读取 `options.extra_body`，必须是字典（非字典抛出清晰的 `LLMError`），非空时浅拷贝后交给 openai SDK 的 `extra_body` 参数；`_stream()` 读取 `options.include_usage`（默认 `True`），为 `false` 时不再发送 `stream_options`，用量按 `Usage(0, 0, 0)` 兜底。这样 Ollama 可以用 `{"options": {"num_ctx": 32768}, "keep_alive": "1m"}` 防止静默截断和显存长期占用，也能兼容不认识 `stream_options` 的旧版 llama.cpp / LM Studio。
+- **改动的文件**：`src/lecture_analyzer/llm/openai_compat.py`。
+- **新增测试**：B 组单元测试验证流式与非流式均透传 `extra_body`、空表不带、非字典不发送请求；`include_usage` 默认行为不变、关闭后请求不含 `stream_options` 且用量为 0；真实回环 SSE 测试进一步验证了 SDK 对 `extra_body` 的顶层合并和假服务端收到 `stream_options` 就返回 400 的场景。
+
+### L3：前置 `<think>…</think>` 安全剥离
+
+- **做了什么**：新增 `strip_thinking()`，只剥离响应开头（允许前导空白和连续多个块）已经闭合的 `<think ...>…</think>`，再交给原有 `extract_json_text()` 扫描；JSON 字符串内部的 `<think>` 字面量保持不变。若输出以未闭合的 `<think>` 开头，抛出明确的 `ValueError`（“模型输出停留在未结束的 <think> 思考块中……”），由 `generate_structured` 走现有纠错重试，绝不再从思考草稿里抓半成品 JSON。
+- **改动的文件**：`src/lecture_analyzer/llm/base.py`。
+- **新增测试**：C 组覆盖思考块内含草稿 JSON、连续多个/带属性的思考块、正文 JSON 字符串里的 `<think>` 字面量、未闭合报错、纠错重试第二次成功，以及连续两次未闭合转成 `StructuredOutputError`。
+
+### L4：注释态 Ollama 范例、README 诚实说明与文档记录
+
+- **做了什么**：`config.example.toml` 末尾新增整段注释态的 `# [models.ollama]` 范例（`adapter = "openai_compat"`、`base_url = "http://127.0.0.1:11434/v1"`、`structured = "json_object"`、`max_context = 32768`、`max_output = 8000`、`timeout_s = 1200`、`stream = true`、`stream_idle_s = 600`、`max_retries = 0`、`extra_body = { options = { num_ctx = 32768 }, keep_alive = "1m" }`），默认不启用，避免没装 Ollama 的用户多一张空卡片；README「新增模型」补充本地模型说明，如实写明 7B–14B 仅建议用于 `match` / `qa_retrieve` / 简单问答，`extract` / `integrate` 建议 32B 及以上，`page_digest` 时把 `digest_batch` 调到 1–2。
+- **改动的文件**：`config.example.toml`、`README.md`、`docs/IMPROVEMENT_PLAN_ROUND4.md`（本记录）、`tests/test_local_llm.py`。
+- **新增测试**：E 组验证注释块可直接取消注释并通过 `tomllib` 解析、默认配置不含 `ollama`、范例参数与 `max_context` 对齐；README 必须包含本机免密、7B–14B / 32B 分工和 `digest_batch` 说明；另验证 32K 上下文的 90 分钟长讲会被 `plan_windows()` 拆成多段。
+
+### 测试方式与结果
+
+- 新增 `tests/test_local_llm.py`（40 条测试），先用标准库 `ThreadingHTTPServer` 在 `127.0.0.1:0` 启动假 Ollama，实测真实 `openai` SDK 的探活、`/v1/models`、SSE 流式、结构化输出、`extra_body`、`include_usage = false` 和 `<think>` 剥离；全程不访问外网。
+- 每个子项完成后均运行全量测试（TDD 红色阶段只允许尚未实现的后续子项失败）：L1 后 776 passed / 10 failed（失败均为 L2~L4 新测试），L2 后 778 passed / 8 failed，L3 后 784 passed / 2 failed；最终结果见下。
+- 最终全量：
+
+```
+uv run --frozen --offline pytest -m "not office" -q -p no:cacheprovider
+786 passed, 9 skipped, 2 deselected
+```
+
+### 未做的事与原因
+
+- 没有把 `[models.ollama]` 作为默认启用的活跃档案：按统筹方决定只提供注释块，避免默认新书库多一张“没填型号”卡片和 `lec doctor` 的默认注意项。
+- 没有对 `192.168.x.x` / `10.x.x.x` 等局域网地址自动免密：只有本机回环地址自动放行；局域网无鉴权服务必须在 `config.toml` 显式写 `options.allow_empty_key = true`（只留空 `api_key_env` 不再视为授权），数据去向仍如实标为内网地址。
+- 没有新增依赖、没有改 `pyproject.toml` / `uv.lock` / `SCHEMA_VERSION` / `prompts/*.md` / 总复习指纹输入；没有 commit、没有 push。
+- 没有实现模型自动下载、Ollama 原生 API（非 OpenAI 兼容层）或模型管理界面：不在本次“最小适配”范围内，保持改动可回滚。
+
+### 发布前安全边界核查
+
+执行日期：2026-11-29。对本地大模型适配做了一次对抗性自查，重点核对 `LOCAL_HOSTS`、`request_url()`、`is_local_endpoint`、`allows_empty_api_key`、`has_usable_auth`、`required_api_key()`、`missing_base_url`，以及 `strip_thinking()` 的解析边界。
+
+- **发现并修复：非回环地址会被空密钥变量误放行。** 原实现最后的 `allow_empty_key` / `not api_key_env` 兜底，使 `api_key_env = ""` 的任意非官方地址都显示“免密”，包括 `http://127.0.0.1.evil.com/v1`、`http://localhost.example.org/v1`，以及 `OPENAI_BASE_URL` 指向的外部地址。现在只有 `request_url()` 解析出的主机名精确等于 `localhost` / `127.0.0.1` / `::1` 时才自动免密；其他地址一律要求真实密钥，局域网无鉴权服务必须显式设置 `options.allow_empty_key = true`。`api.openai.com`（含末尾带点的写法）始终拒绝占位密钥，D-1 防护保持不变。
+- **发现并修复：UTF-8 BOM 会让思考块剥离失效。** BOM（`U+FEFF`）不属于 Python 正则的 `\s`，原实现遇到 BOM 开头的 `<think>` 时既不剥离也不报错，可能把思考草稿里的伪 JSON 当成结果。现在前导空白/BOM、连续多个思考块、大小写混用都能正确处理；未闭合的 `<think>` 仍抛出明确错误，`generate_structured` 最多只发两次请求。
+- **边界判定（保守口径）：** `http://user@127.0.0.1/v1` 的目标主机仍是精确回环地址，按免密处理；`http://0.0.0.0:11434/v1`、`http://127.0.0.2/v1`、`http://[::ffff:127.0.0.1]/v1` 都不在最小精确白名单里，按非本机处理、要求密钥。`anthropic` / `gemini` 适配器即使地址指向本机，也不继承 OpenAI 兼容适配器的免密规则。
+- **全站结论一致：** 设置页、课程/任务页、`lec models`、`lec doctor` 的就绪判定，以及 `dataflow` 的本机/中转标记，对同一档案使用同一套 `ModelProfile` 口径；`required_api_key()` 和 `create_provider()` 在同样配置下给出相同结论。设置页对“非回环地址且没有密钥变量”的文案也改为“未设置密钥变量”，不再误显示“不需要密钥”。
+- **新增测试：** `tests/test_local_llm.py` 增加 21 条安全边界用例（共 61 条），覆盖后缀伪装、大小写与 IPv6、`OPENAI_BASE_URL` 本机/外部、D-1、五种界面/命令结论、`allow_empty_key` 显式放行，以及 BOM/空白/连续思考块/伪 JSON/JSON 内 `<think>` 字面量和未闭合重试上限。
+- **最终全量：**
+
+```
+uv run --frozen --offline pytest -m "not office" -q -p no:cacheprovider
+807 passed, 9 skipped, 2 deselected
+```

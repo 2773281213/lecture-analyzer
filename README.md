@@ -135,6 +135,7 @@ stream = true
 ## 新增模型
 
 - **同一接入方式下的新模型**（如新的国产模型）：在 `config.toml` 加一段 `[models.<名称>]`，写明 `adapter`、`model`、`base_url`、`api_key_env` 和能力，不用改代码。
+- **本地模型（Ollama / LM Studio）**：把接口地址填成 `http://127.0.0.1:11434/v1`（Ollama）或 `http://127.0.0.1:1234/v1`（LM Studio）即可；本机回环地址（`localhost` / `127.0.0.1` / `::1`）不需要密钥。搭配本地语音识别，音视频转写、课件识别和笔记整理可以 100% 不出本机；`config.example.toml` 末尾有可取消注释的 `[models.ollama]` 范例。硬件与质量预期要诚实：**7B–14B 模型（约 6–16 GB 显存）只建议用于 `match`（课件匹配）、`qa_retrieve`（问答检索）和简单问答**；单讲 `extract` 与跨讲 `integrate` 的长上下文复杂结构建议 **32B 及以上模型（≥ 24 GB 显存或统一内存）**。本地多模态模型做 `page_digest` 时，把 `materials.digest_batch` 调小到 1–2。
 - **新的接入方式**：继承 `lecture_analyzer.llm.base.LLMProvider` 实现 `_complete`，在 `llm/registry.py` 注册一行。
 
 ## 目录

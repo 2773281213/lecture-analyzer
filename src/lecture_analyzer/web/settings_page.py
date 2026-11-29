@@ -76,6 +76,23 @@ def _download_state(cfg: AppConfig, spec: str) -> dict[str, int]:
 def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
     source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
     missing_url = profile.missing_base_url
+    key_invalid = source == "invalid"
+    allows_empty = profile.allows_empty_api_key
+    if source in ("credential", "env"):
+        key_source = SOURCE_LABELS[source]
+    elif key_invalid:
+        key_source = SOURCE_LABELS["invalid"]
+    elif allows_empty:
+        # 没有 api_key_env 时本来就不需要密钥；有变量名但指向本机时保留密钥框，鉴权网关可按需填写
+        if not profile.api_key_env.strip():
+            key_source = "不需要密钥"
+        elif profile.is_local_endpoint:
+            key_source = "本机免密（可选填）"
+        else:
+            key_source = "免密（allow_empty_key）"
+    else:
+        # 非回环地址没有密钥变量时不是「不需要密钥」，而是配置缺了鉴权信息。
+        key_source = "未设置密钥变量" if source == "none" else SOURCE_LABELS.get(source, "未设置")
     return {
         "name": name, "adapter": profile.adapter, "model": profile.model, "base_url": profile.resolved_base_url() or "",
         "model_place": f".env 的 {profile.model_env}" if profile.model_env else "config.toml",
@@ -84,10 +101,11 @@ def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
         "endpoint_label": profile.endpoint_label(),
         "requires_base_url": profile.requires_explicit_base_url,
         "missing_base_url": missing_url,
-        "key_env": profile.api_key_env, "key_source": SOURCE_LABELS.get(source, "不需要密钥"),
+        "key_env": profile.api_key_env, "key_source": key_source,
         "key_set": source in ("credential", "env"), "key_in_credential": source == "credential",
-        "key_invalid": source == "invalid",
-        "ready": profile.is_configured and not missing_url and (not profile.api_key_env or source in ("credential", "env")),
+        "key_invalid": key_invalid,
+        "key_optional": bool(profile.api_key_env.strip()) and allows_empty and source not in ("credential", "env"),
+        "ready": profile.is_configured and not missing_url and not key_invalid and profile.has_usable_auth,
         "vision": profile.vision, "audio": profile.audio, "structured": profile.structured,
         "gemini": config_edit.is_gemini_profile(profile),
         "access_mode": "official" if profile.adapter == "gemini" else "relay",

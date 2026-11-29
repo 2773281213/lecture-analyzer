@@ -14,12 +14,16 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
+from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+# 本机回环地址：这些主机上的 OpenAI 兼容服务默认不需要密钥（局域网地址不在此列，需显式允许）
+LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 
 @dataclass(frozen=True)
@@ -102,10 +106,16 @@ class ModelProfile(BaseModel):
         return float(self.options.get("stream_idle_s", min(self.timeout_s, STREAM_IDLE_SECONDS)))
 
     def required_api_key(self) -> str:
-        """取密钥，没有时说明去哪里填（各家 SDK 自己的报错只说缺凭据，看不出该去哪里填）。"""
+        """取密钥，没有时说明去哪里填（各家 SDK 自己的报错只说缺凭据，看不出该去哪里填）。
+
+        本机回环地址（以及显式允许空密钥的档案）没有密钥时返回占位串：openai SDK 要求 api_key 非空，
+        但本地 Ollama / LM Studio 并不校验它；用户配了真实密钥时仍然优先使用真实密钥。
+        """
         key = self.api_key()
         if key:
             return key
+        if self.allows_empty_api_key:
+            return "local"
         where = f"命令行：在 .env 里设置 {self.api_key_env}" if self.api_key_env else "config.toml 里这个档案没有设置 api_key_env"
         raise LLMError(f"模型档案「{self.name}」缺少密钥：请在设置页填写（{where}）")
 
@@ -116,6 +126,19 @@ class ModelProfile(BaseModel):
             if value:
                 return value
         return self.base_url or None
+
+    def request_url(self) -> str:
+        """档案实际请求的接口地址（含各 SDK 在档案没填地址时会自己读取的环境变量）。"""
+        url = (self.resolved_base_url() or "").strip()
+        if url:
+            return url
+        if self.adapter == "anthropic":
+            return os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+        if self.adapter == "gemini":
+            return os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+        if self.adapter == "openai_compat":
+            return os.environ.get("OPENAI_BASE_URL", "").strip()
+        return ""
 
     @property
     def requires_explicit_base_url(self) -> bool:
@@ -136,6 +159,51 @@ class ModelProfile(BaseModel):
             and not self.resolved_base_url()
             and not os.environ.get("OPENAI_BASE_URL", "").strip()
         )
+
+    def _endpoint_host(self) -> str:
+        """实际请求地址的主机名（小写）；地址写坏时返回空串。"""
+        try:
+            return (urlsplit(self.request_url()).hostname or "").casefold()
+        except ValueError:
+            return ""
+
+    @property
+    def is_local_endpoint(self) -> bool:
+        """实际请求是否发往本机回环地址（localhost / 127.0.0.1 / ::1，不把局域网地址算作本机）。"""
+        return self._endpoint_host() in LOCAL_HOSTS
+
+    @property
+    def allows_empty_api_key(self) -> bool:
+        """没有密钥时是否仍可调用。
+
+        只有实际主机名精确等于回环白名单（localhost / 127.0.0.1 / ::1）时才自动免密；
+        其他地址一律要真实密钥，局域网无鉴权服务必须额外显式设置 options.allow_empty_key = true。
+        只对 OpenAI 兼容适配器生效，且必须先有可用的接口地址：档案漏填地址时请求会发往
+        api.openai.com，此时绝不放行，守住 D-1 防护。密钥变量名不合法属于配置错误，同样不放行。
+        """
+        if self.adapter != "openai_compat" or self.missing_base_url:
+            return False
+        if self.api_key_env.strip():
+            from ..credentials import is_valid_name  # 延迟导入：只在需要判断密钥变量时加载
+
+            if not is_valid_name(self.api_key_env):
+                return False
+        if self.is_local_endpoint:
+            return True
+        host = self._endpoint_host()
+        if not host:
+            return False
+        # OpenAI 官方接口一定要真实密钥：不能把占位符发到公网（含把 OPENAI_BASE_URL 指到官方的情况）。
+        # 末尾的点不影响 DNS 指向同一个官方主机，这里一并按官方处理。
+        if host.rstrip(".") == "api.openai.com":
+            return False
+        # 非回环地址即使 api_key_env 留空也不自动免密；只有用户显式声明才放行（局域网无鉴权服务）。
+        return bool(self.options.get("allow_empty_key", False))
+
+    @property
+    def has_usable_auth(self) -> bool:
+        """界面与命令行判断「就绪」时用的统一口径：有真实密钥，或允许空密钥。"""
+        return bool(self.api_key()) or self.allows_empty_api_key
 
     def endpoint_label(self) -> str:
         """面向界面的接口地址说明（如实反映实际请求去向，避免把 openai_compat 留空误标为「官方」）。"""
@@ -319,16 +387,37 @@ def schema_instruction(schema: type[BaseModel]) -> str:
 
 _OBJECT_START = re.compile(r'\{[ \t\r\n]*"')  # JSON 对象开头：{ 后（可有空白）紧跟键名；说明文字里的 {1}、{完成} 不算
 _DECODER = json.JSONDecoder()
+# 只匹配响应最开头、已经闭合的思考块（允许前导空白、UTF-8 BOM 和连续多个块）；
+# 正文 JSON 字符串里的 <think> 字面量不受影响。BOM 不算 Python 的 \s，必须显式放进字符类。
+_LEADING_THINK = re.compile(r"^[\s\ufeff]*(?:<think\b[^>]*>[\s\S]*?</think>[\s\ufeff]*)+", re.IGNORECASE)
+_THINK_OPEN = re.compile(r"^[\s\ufeff]*<think\b", re.IGNORECASE)
+_THINK_UNCLOSED = (
+    "模型输出停留在未结束的 <think> 思考块中，尚未生成 JSON 结果；请调大 max_output 或关闭思考模式"
+)
+
+
+def strip_thinking(text: str) -> str:
+    """剥离响应开头已经闭合的 <think>…</think> 思考块；未闭合时明确报错，交给纠错重试。
+
+    只处理开头：计算机课程可能在 JSON 字符串里讲到 <think> 标签，全局替换会破坏合法内容。
+    模型在思考阶段耗尽输出、没有开始写答案时，绝不从思考草稿里抓取半成品 JSON。
+    """
+    stripped = _LEADING_THINK.sub("", text)
+    if _THINK_OPEN.match(stripped):
+        raise ValueError(_THINK_UNCLOSED)
+    return stripped
 
 
 def extract_json_text(text: str) -> str:
     """取出模型输出中的 JSON 对象文本，兼容 ```json 代码块和前后多余文字（含前后文字里的花括号）。
 
+    先剥离开头已经闭合的 <think> 思考块；思考块里常出现草稿 JSON，不跳过会误取半成品。
     从第一个像对象开头的位置完整解析一个对象；解析不了（多半是输出被截断）时退回“第一个 { 到最后一个 }”，
     让校验照常报出截断位置，修正提示与重试不变。
     不逐个 `{` 位置循环尝试、也不优先取 ```json 代码块：合法输出正文里含 "```json\\n{}\\n```" 时会被误判成内层对象，
     深层嵌套还会抛 RecursionError 绕过重试。
     """
+    text = strip_thinking(text)
     start = text.find("{")
     end = text.rfind("}")
     if start == -1 or end <= start:

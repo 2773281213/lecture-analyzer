@@ -172,8 +172,8 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
         elif profile.missing_base_url:
             lines.append(f"{name}：缺少接口地址")
             bad += 1
-        elif profile.api_key_env and not profile.api_key():
-            lines.append(f"{name}：缺少密钥 {profile.api_key_env}")
+        elif not profile.has_usable_auth:
+            lines.append(f"{name}：缺少密钥 {profile.api_key_env}" if profile.api_key_env else f"{name}：缺少密钥")
             bad += 1
         else:
             lines.append(f"{name}：就绪（{profile.model}）")

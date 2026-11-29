@@ -138,7 +138,7 @@
           <label class="field"><span class="field-label">接口地址 <span class="muted small">（保存在 {{ p.url_place }}）</span></span>
             <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="{{ p.url_placeholder }}"></label>
           {% if p.key_env %}
-          <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">（{% if p.key_set %}已设置（{{ p.key_source }}）{% elif p.key_invalid %}{{ p.key_source }}{% else %}未设置{% endif %}）</span></span>
+          <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">{% if p.key_set %}（已设置（{{ p.key_source }}））{% elif p.key_invalid %}（{{ p.key_source }}）{% elif p.key_optional %}{{ p.key_source }}{% else %}（未设置）{% endif %}</span></span>
             <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥"></label>
           {% endif %}
         </div>

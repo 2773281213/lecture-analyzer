@@ -81,8 +81,8 @@ def _profile_status(profile: ModelProfile) -> str:
         return "未配置（model 为空）"
     if profile.missing_base_url:
         return "缺少接口地址"
-    if profile.api_key_env and not profile.api_key():
-        return f"缺少密钥 {profile.api_key_env}"
+    if not profile.has_usable_auth:
+        return f"缺少密钥 {profile.api_key_env}" if profile.api_key_env else "缺少密钥"
     return "就绪"
 
 
