@@ -229,16 +229,39 @@ def test_openai_base_url_env_local_is_keyless_but_external_is_not(monkeypatch):
 def test_d1_guard_survives_external_openai_base_url(monkeypatch):
     """D-1：即使用环境变量把默认请求地址改成官方/外部，也不能拿占位密钥发出去。"""
     for key_env in ("", "OPENAI_API_KEY", KEY_ENV):
-        for url in ("https://api.openai.com/v1", "https://relay.example/v1"):
+        for url, missing in (("https://api.openai.com/v1", True), ("https://relay.example/v1", False)):
             monkeypatch.setenv("OPENAI_BASE_URL", url)
             profile = make_profile(api_key_env=key_env)
-            assert not profile.missing_base_url  # 地址从环境变量解析出来了
+            # D-1 只约束「密钥不是 OPENAI_API_KEY」的档案；OpenAI 自己的密钥可以走官方地址。
+            assert profile.missing_base_url is (missing and key_env != "OPENAI_API_KEY")
             assert not profile.allows_empty_api_key
             assert not profile.has_usable_auth
             with pytest.raises(LLMError, match="缺少密钥"):
                 profile.required_api_key()
             with pytest.raises(LLMError, match="缺少密钥"):
                 OpenAICompatProvider(profile)
+
+
+def test_d1_blocks_non_openai_key_even_if_openai_base_url_points_official(monkeypatch):
+    """D-1 的真实密钥分支：环境变量指向官方且密钥不是 OPENAI_API_KEY 时，必须在发请求前拦截。"""
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    monkeypatch.setenv(KEY_ENV, "sk-not-an-openai-key")
+    profile = make_profile(api_key_env=KEY_ENV)
+    assert profile.missing_base_url
+    assert not profile.allows_empty_api_key
+    assert profile.has_usable_auth  # 有真实密钥，但地址仍是错的
+    with pytest.raises(LLMError, match="未填写接口地址"):
+        OpenAICompatProvider(profile)
+
+
+def test_d1_explicit_official_base_url_in_profile_still_allowed(monkeypatch):
+    """档案里显式填写的官方地址视为用户明确指定，不受 D-1 新分支影响。"""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    monkeypatch.setenv(KEY_ENV, "sk-not-an-openai-key")
+    profile = make_profile(base_url="https://api.openai.com/v1", api_key_env=KEY_ENV)
+    assert not profile.missing_base_url
+    provider = OpenAICompatProvider(profile)
+    assert str(provider._client.base_url).rstrip("/") == "https://api.openai.com/v1"
 
 
 @pytest.mark.parametrize("adapter, env_name", [("anthropic", "ANTHROPIC_BASE_URL"), ("gemini", "GOOGLE_GEMINI_BASE_URL")])

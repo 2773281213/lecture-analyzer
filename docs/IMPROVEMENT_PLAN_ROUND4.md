@@ -670,14 +670,15 @@ uv run --frozen --offline pytest -m "not office" -q -p no:cacheprovider
 
 执行日期：2026-11-29。对本地大模型适配做了一次对抗性自查，重点核对 `LOCAL_HOSTS`、`request_url()`、`is_local_endpoint`、`allows_empty_api_key`、`has_usable_auth`、`required_api_key()`、`missing_base_url`，以及 `strip_thinking()` 的解析边界。
 
-- **发现并修复：非回环地址会被空密钥变量误放行。** 原实现最后的 `allow_empty_key` / `not api_key_env` 兜底，使 `api_key_env = ""` 的任意非官方地址都显示“免密”，包括 `http://127.0.0.1.evil.com/v1`、`http://localhost.example.org/v1`，以及 `OPENAI_BASE_URL` 指向的外部地址。现在只有 `request_url()` 解析出的主机名精确等于 `localhost` / `127.0.0.1` / `::1` 时才自动免密；其他地址一律要求真实密钥，局域网无鉴权服务必须显式设置 `options.allow_empty_key = true`。`api.openai.com`（含末尾带点的写法）始终拒绝占位密钥，D-1 防护保持不变。
+- **发现并修复：非回环地址会被空密钥变量误放行。** 原实现最后的 `allow_empty_key` / `not api_key_env` 兜底，使 `api_key_env = ""` 的任意非官方地址都显示“免密”，包括 `http://127.0.0.1.evil.com/v1`、`http://localhost.example.org/v1`，以及 `OPENAI_BASE_URL` 指向的外部地址。现在只有 `request_url()` 解析出的主机名精确等于 `localhost` / `127.0.0.1` / `::1` 时才自动免密；其他地址一律要求真实密钥，局域网无鉴权服务必须显式设置 `options.allow_empty_key = true`。`api.openai.com`（含末尾带点的写法）始终拒绝占位密钥。
+- **发现并加固：`OPENAI_BASE_URL` 指向官方时也会把非 OpenAI 密钥发出去。** 原 `missing_base_url` 只要从环境变量解析出地址就放行；若进程环境变量 `OPENAI_BASE_URL` 指向 `api.openai.com`、档案又没有显式 `base_url`，密钥不是 `OPENAI_API_KEY` 时请求仍会发往官方。现在只要档案没有显式填写 `base_url`、实际请求主机名为 `api.openai.com`（含末尾带点的写法），且密钥不是 `OPENAI_API_KEY`，就在创建客户端前拦截并提示填写接口地址。显式写在档案 `base_url` 里的官方地址、`OPENAI_API_KEY` 档案直连官方、`OPENAI_BASE_URL` 指向中转站均不受影响。新增 2 条回归测试（`tests/test_local_llm.py` 安全边界用例共 63 条）。
 - **发现并修复：UTF-8 BOM 会让思考块剥离失效。** BOM（`U+FEFF`）不属于 Python 正则的 `\s`，原实现遇到 BOM 开头的 `<think>` 时既不剥离也不报错，可能把思考草稿里的伪 JSON 当成结果。现在前导空白/BOM、连续多个思考块、大小写混用都能正确处理；未闭合的 `<think>` 仍抛出明确错误，`generate_structured` 最多只发两次请求。
 - **边界判定（保守口径）：** `http://user@127.0.0.1/v1` 的目标主机仍是精确回环地址，按免密处理；`http://0.0.0.0:11434/v1`、`http://127.0.0.2/v1`、`http://[::ffff:127.0.0.1]/v1` 都不在最小精确白名单里，按非本机处理、要求密钥。`anthropic` / `gemini` 适配器即使地址指向本机，也不继承 OpenAI 兼容适配器的免密规则。
 - **全站结论一致：** 设置页、课程/任务页、`lec models`、`lec doctor` 的就绪判定，以及 `dataflow` 的本机/中转标记，对同一档案使用同一套 `ModelProfile` 口径；`required_api_key()` 和 `create_provider()` 在同样配置下给出相同结论。设置页对“非回环地址且没有密钥变量”的文案也改为“未设置密钥变量”，不再误显示“不需要密钥”。
-- **新增测试：** `tests/test_local_llm.py` 增加 21 条安全边界用例（共 61 条），覆盖后缀伪装、大小写与 IPv6、`OPENAI_BASE_URL` 本机/外部、D-1、五种界面/命令结论、`allow_empty_key` 显式放行，以及 BOM/空白/连续思考块/伪 JSON/JSON 内 `<think>` 字面量和未闭合重试上限。
+- **新增测试：** `tests/test_local_llm.py` 增加 23 条安全边界用例（共 63 条），覆盖后缀伪装、大小写与 IPv6、`OPENAI_BASE_URL` 本机/外部与官方地址、D-1（包括带真实密钥的环境变量分支和显式官方地址的反例）、五种界面/命令结论、`allow_empty_key` 显式放行，以及 BOM/空白/连续思考块/伪 JSON/JSON 内 `<think>` 字面量和未闭合重试上限。
 - **最终全量：**
 
 ```
 uv run --frozen --offline pytest -m "not office" -q -p no:cacheprovider
-807 passed, 9 skipped, 2 deselected
+809 passed, 9 skipped, 2 deselected
 ```

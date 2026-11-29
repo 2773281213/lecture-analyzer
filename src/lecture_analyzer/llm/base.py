@@ -152,13 +152,19 @@ class ModelProfile(BaseModel):
 
     @property
     def missing_base_url(self) -> bool:
-        """请求将真的发往 api.openai.com（openai_compat、档案未解析出 base_url、且进程 OPENAI_BASE_URL 为空）
-        但密钥不是 OPENAI_API_KEY，因此缺少必须填写的接口地址。"""
-        return (
-            self.requires_explicit_base_url
-            and not self.resolved_base_url()
-            and not os.environ.get("OPENAI_BASE_URL", "").strip()
-        )
+        """请求将真的发往 api.openai.com（openai_compat、档案没有显式 base_url）但密钥不是 OPENAI_API_KEY，
+        因此缺少必须填写的接口地址。
+
+        两种情况都要拦住：一是档案和 OPENAI_BASE_URL 都没给地址，SDK 会回退到官方；二是进程环境变量
+        OPENAI_BASE_URL 本身就指向 api.openai.com。后者虽然“解析出了地址”，但不是用户为这个档案显式填的，
+        仍可能把别家的密钥发给 OpenAI。显式写在档案 base_url 里的官方地址不受此限（用户明确知道自己填了什么）。
+        """
+        if not self.requires_explicit_base_url:
+            return False
+        if not self.resolved_base_url() and not os.environ.get("OPENAI_BASE_URL", "").strip():
+            return True
+        explicit_base = (self.base_url or "").strip()
+        return not explicit_base and self._endpoint_host().rstrip(".") == "api.openai.com"
 
     def _endpoint_host(self) -> str:
         """实际请求地址的主机名（小写）；地址写坏时返回空串。"""
