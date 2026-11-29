@@ -15,8 +15,12 @@
 from __future__ import annotations
 
 import re
+import threading
+import traceback
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Sequence
+from queue import Empty, SimpleQueue
+from typing import Callable, Sequence
 
 from pydantic import BaseModel, Field
 
@@ -26,6 +30,7 @@ from ..llm import (
     billed_profile,
 )
 from ..media import encode_mp3, halve_wav, split_wav, wav_duration_ms
+from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..timecode import parse_timecode
 from .base import ASRBackend, ASRError, Segment
@@ -33,6 +38,16 @@ from .base import ASRBackend, ASRError, Segment
 MIN_PIECE_SECONDS = 150  # 被拦截时最短切到 2.5 分钟，再短就放弃这一段
 LANGUAGE_CHECK_LINES = 5  # 少于这么多句时只有翻译也正常（例如一节末尾的几句翻译）；漏掉原话的分片都有 8 句以上
 _UNCLEAR = re.compile(r"[\s\[\]（）()【】]*([听聽]不清[楚]?[\s\[\]（）()【】]*)*")  # 整句只有「[听不清]」标记
+
+
+@dataclass
+class _UsageTicket:
+    """线程里的一次请求用量：主线程记账后 set，线程再继续（写缓存前必须等到这一确认）。"""
+
+    profile: ModelProfile
+    usage: Usage
+    event: threading.Event = field(default_factory=threading.Event)
+    error: BaseException | None = None
 
 
 class TranscriptLine(BaseModel):
@@ -56,6 +71,10 @@ class LLMTranscriber(ASRBackend):
         chunk_minutes: float = 10,
         settings: CourseSettings | None = None,
         alternates: Sequence[LLMProvider] = (),
+        workers: int = 1,
+        should_stop: Callable[[], bool] | None = None,
+        provider_factory: Callable[[], LLMProvider] | None = None,
+        alternate_factories: Sequence[Callable[[], LLMProvider]] = (),
     ) -> None:
         self.providers = [provider, *alternates]
         for candidate in self.providers:
@@ -68,6 +87,14 @@ class LLMTranscriber(ASRBackend):
         self.name = f"llm:{provider.profile.name}"
         self.usage_by_model: dict[str, tuple[ModelProfile, Usage]] = {}  # 各型号的用量（含被拦截请求消耗的输入）
         self.skipped: list[tuple[int, int]] = []  # 没能转写的区间（毫秒）
+        # 并发转写：每个切片在线程里单独建适配器（与逐页识别一样，不在线程之间共用连接）；
+        # 不给工厂时共用传入的 provider，方便直接构造（默认仍是串行）
+        self.workers = max(int(workers), 1)
+        self.should_stop = should_stop
+        self._provider_factory = provider_factory
+        self._alternate_factories = list(alternate_factories)
+        # 并发转写时线程里的每次请求用量先进队列，由主线程 poll 记账；串行时保持逐请求直接记账
+        self._billing: SimpleQueue[_UsageTicket] | None = None
         self._system = ""
         self._instruction = ""
 
@@ -95,21 +122,93 @@ class LLMTranscriber(ASRBackend):
         if hotwords:
             self._instruction += "\n可能出现的专业术语：" + "、".join(hotwords)
         chunk_dir = self.work_dir / f"{wav.stem}_chunks_{int(self.chunk_seconds)}s"
-        segments: list[Segment] = []
         pieces = split_wav(wav, self.chunk_seconds, chunk_dir)
-        for index, (piece, offset_ms) in enumerate(pieces, start=1):
-            self.notify(f"第 {index}/{len(pieces)} 片")
-            segments.extend(self._transcribe_piece(piece, offset_ms))
-        return segments
+        self._billing = None
+        if self.workers <= 1 or len(pieces) <= 1:
+            segments: list[Segment] = []
+            for index, (piece, offset_ms) in enumerate(pieces, start=1):
+                self.notify(f"第 {index}/{len(pieces)} 片")
+                segments.extend(self._transcribe_piece(piece, offset_ms))
+            return segments
+        return self._transcribe_pieces(pieces)
 
-    def _transcribe_piece(self, piece: Path, offset_ms: int) -> list[Segment]:
+    def _transcribe_pieces(self, pieces: Sequence[tuple[Path, int]]) -> list[Segment]:
+        """并发转写各个切片；完成一片就在主线程收一处缺口，最后按片的顺序拼接。
+
+        每次请求的用量由线程放进队列，主线程在 run_ordered 的 poll 里及时记账；线程等到这一确认后才写缓存，
+        保证“有缓存的结果一定已经记过账”，进程随时被结束也不会漏记已完成请求的用量。
+        """
+        results: dict[int, list[Segment]] = {}
+        self._billing = SimpleQueue()
+
+        def work(item: tuple[Path, int]) -> tuple[list[Segment], list[tuple[int, int]]]:
+            piece, offset_ms = item
+            skipped: list[tuple[int, int]] = []
+            return self._transcribe_piece(piece, offset_ms, skipped, self._piece_providers()), skipped
+
+        def on_submit(index: int) -> None:
+            self.notify(f"第 {index + 1}/{len(pieces)} 片")
+
+        def on_done(index: int, outcome: tuple[list[Segment], list[tuple[int, int]]]) -> None:
+            segments, skipped = outcome
+            self.skipped.extend(skipped)
+            results[index] = segments
+
+        def on_error(_index: int, _exc: BaseException) -> None:
+            self._drain_billing()  # 失败请求的用量也已经在队列里，先记账
+
+        try:
+            run_ordered(pieces, work, workers=self.workers, on_submit=on_submit, on_done=on_done,
+                        on_error=on_error, stop=self.should_stop, poll=self._drain_billing)
+            self.skipped.sort()  # 完成顺序不定：缺口按时间排，补转说明与串行一致
+        finally:
+            try:
+                self._drain_billing()
+            except BaseException:  # 记账失败已在 poll 里抛出过；这里不能掩盖原始异常
+                traceback.print_exc()
+            self._billing = None
+        return [segment for index in range(len(pieces)) for segment in results[index]]
+
+    def _drain_billing(self) -> None:
+        """主线程排空线程里攒下的用量并记账；线程在对应事件 set 之前不会写缓存。"""
+        queue = self._billing
+        if queue is None:
+            return
+        while True:
+            try:
+                ticket = queue.get_nowait()
+            except Empty:
+                return
+            try:
+                self._add_usage(ticket.profile, ticket.usage)
+            except BaseException as exc:
+                ticket.error = exc
+                raise
+            finally:
+                ticket.event.set()
+
+    def _piece_providers(self) -> Sequence[LLMProvider]:
+        """每片单独建适配器（不在线程之间共用连接）；没有工厂时用构造时传入的 provider。"""
+        if self._provider_factory is None:
+            return self.providers
+        primary = self._provider_factory()
+        if not self._alternate_factories:
+            return [primary]
+        return [primary, *(factory() for factory in self._alternate_factories)]
+
+    def _transcribe_piece(
+        self, piece: Path, offset_ms: int, skipped: list[tuple[int, int]] | None = None,
+        providers: Sequence[LLMProvider] | None = None,
+    ) -> list[Segment]:
+        """转写一片。skipped 给出时把没能转写的区间交给调用方，不直接改实例状态（线程里用）。"""
+        providers = providers or self.providers
         lines = self._load_cache(piece)
         if lines is None:
             # 先只用主模型；切到最短仍被拦截才换备用模型（实测备用模型转写 10 分钟的长片段会漏掉大量内容）
             shortest = wav_duration_ms(piece) <= MIN_PIECE_SECONDS * 1000
-            lines = self._request_any(piece, self.providers if shortest else self.providers[:1])
+            lines = self._request_any(piece, providers if shortest else providers[:1])
         if lines is None:  # 被拦截：对半切开重试，已是最短就记为没能转写
-            return self._split_and_retry(piece, offset_ms)
+            return self._split_and_retry(piece, offset_ms, skipped, providers)
         return _to_segments(lines, offset_ms)
 
     def _request_any(self, piece: Path, providers: Sequence[LLMProvider]) -> list[TranscriptLine] | None:
@@ -119,23 +218,31 @@ class LLMTranscriber(ASRBackend):
                 lines = self._request(provider, piece)
             except LLMError as exc:
                 # 失败请求（如输出被截断、被拦截、结构化校验失败）已消耗的用量也要记账；0 用量由 _add_usage 跳过
-                self._add_usage(provider.profile, exc.usage)
+                self._record_usage(provider.profile, exc.usage)
                 if not isinstance(exc, (EmptyResponseError, StructuredOutputError)):
                     raise
                 continue
             if unusable(lines, self._source_languages):
                 continue
+            # 成功请求的用量已确认记账（_record_usage 返回）后才写缓存：有缓存的结果一定已记账
             self._save_cache(provider, piece, lines)
             return lines
         return None
 
-    def _split_and_retry(self, piece: Path, offset_ms: int) -> list[Segment]:
+    def _split_and_retry(
+        self, piece: Path, offset_ms: int, skipped: list[tuple[int, int]] | None = None,
+        providers: Sequence[LLMProvider] | None = None,
+    ) -> list[Segment]:
         duration_ms = wav_duration_ms(piece)
         if duration_ms <= MIN_PIECE_SECONDS * 1000:
-            self.skipped.append((offset_ms, offset_ms + duration_ms))
+            if skipped is None:
+                self.skipped.append((offset_ms, offset_ms + duration_ms))
+            else:
+                skipped.append((offset_ms, offset_ms + duration_ms))
             return []
         halves = halve_wav(piece, piece.parent / f"{piece.stem}_halves")
-        return [seg for half, start in halves for seg in self._transcribe_piece(half, offset_ms + start)]
+        return [seg for half, start in halves
+                for seg in self._transcribe_piece(half, offset_ms + start, skipped, providers)]
 
     def _request(self, provider: LLMProvider, piece: Path) -> list[TranscriptLine]:
         mp3 = piece.with_suffix(".mp3")
@@ -145,8 +252,19 @@ class LLMTranscriber(ASRBackend):
             [AudioPart(mp3.read_bytes(), "audio/mp3"), TextPart(self._instruction)], TranscriptChunk,
             system=self._system,
         )
-        self._add_usage(billed_profile(result, provider.profile), result.usage)
+        self._record_usage(billed_profile(result, provider.profile), result.usage)
         return result.output.lines
+
+    def _record_usage(self, profile: ModelProfile, usage: Usage) -> None:
+        """串行时立即记账；并发时交给主线程记账，并等它确认后才返回（调用方随后才写缓存）。"""
+        if self._billing is None:
+            self._add_usage(profile, usage)
+            return
+        ticket = _UsageTicket(profile, usage)
+        self._billing.put(ticket)
+        ticket.event.wait()
+        if ticket.error is not None:
+            raise ticket.error
 
     @property
     def _source_languages(self) -> list[str]:

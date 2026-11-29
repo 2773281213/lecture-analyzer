@@ -21,7 +21,6 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Sequence
-from urllib.parse import quote
 
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -31,6 +30,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from markupsafe import Markup
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .. import __version__, backup
 from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
 from ..config import AppConfig
 from ..job_runner import JobRunner
@@ -44,11 +44,11 @@ from ..pipeline.report_render import evidence_text, render_report_markdown, type
 from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
-from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, zh_aliases
+from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, render_vtt, zh_aliases
 from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
 from . import actions, exam_plan_page, manage_courses, manage_lectures, qa_page, settings_page
-from .forms import take_flash
+from .forms import attachment_headers, inline_headers, take_flash
 from .rendering import cite_links, evidence_url, kp_url, render_markdown
 from .themes import DARK_THEME, THEMES, spine_var, ui_prefs
 from .views import (
@@ -71,6 +71,8 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        # 启动时按间隔做一次在线热备；失败只记日志，不影响书架启动
+        backup.startup_backup_quietly(db_path, cfg.data_dir)
         app.state.jobs.start()  # 成为执行器时，先把上次没执行完的任务标为已暂停
         yield
         app.state.jobs.shutdown()
@@ -105,7 +107,7 @@ def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
     templates.env.globals.update(
         SIGNAL_LABELS=SIGNAL_LABELS, KIND_LABELS=KIND_LABELS, STATE_LABELS=STATE_LABELS, SORTS=SORTS,
         SLIDES_LABELS=SLIDES_LABELS, EXAM_PLAN_LABELS=EXAM_PLAN_LABELS, MATERIAL_KINDS=MATERIAL_KINDS,
-        JOB_STATES=JOB_STATES,
+        JOB_STATES=JOB_STATES, app_version=__version__,
         RUN_STEPS=[(step, RUN_STEP_LABELS[step]) for step in STEPS], lecture_state=lecture_state,
         evidence_url=evidence_url, kp_url=kp_url, type_brief=type_brief, take_flash=take_flash, active_job_count=active_job_count,
         csrf_token=csrf_token, static_version=_static_version(), REVIEW_STALE_DAYS=REVIEW_STALE_DAYS,
@@ -229,7 +231,7 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
             report = _report_or_404(library, report_id)
         return Response(render_report_markdown(report.title, report.result),
                         media_type="text/markdown; charset=utf-8",
-                        headers=_attachment_headers(report_filename(report)))
+                        headers=attachment_headers(report_filename(report)))
 
     @app.get("/lectures/{lecture_id}/markdown")
     def lecture_markdown(lecture_id: int) -> Response:
@@ -240,7 +242,7 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         if content is None:
             raise HTTPException(404, "这一讲还没有整理笔记")
         filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-笔记.md"
-        return Response(content, media_type="text/markdown; charset=utf-8", headers=_attachment_headers(filename))
+        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
 
     @app.get("/lectures/{lecture_id}/srt")
     def lecture_srt(lecture_id: int) -> Response:
@@ -252,7 +254,26 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
             raise HTTPException(404, "这一讲还没有转写内容")
         filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-转写.srt"
         return Response(render_srt(segments), media_type="application/x-subrip; charset=utf-8",
-                        headers=_attachment_headers(filename))
+                        headers=attachment_headers(filename))
+
+    @app.get("/lectures/{lecture_id}/vtt")
+    def lecture_vtt(lecture_id: int, part: int | None = None) -> Response:
+        """录像播放器用的 WebVTT 字幕；带 part 时只取这一节，并把时间改成从这一节开头算起。"""
+        with Library(db_path) as library:
+            lecture = _lecture_or_404(library, lecture_id)
+            course = _course_or_404(library, lecture.course_id)
+            segments = library.segments(lecture.id)
+            if part is None:
+                content = render_vtt(segments)
+                filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-转写.vtt"
+            else:
+                if part < 1 or part > len(lecture.parts):
+                    raise HTTPException(404, "这一讲没有这一节")
+                offsets = lecture.part_offsets()
+                content = render_vtt(segments, offset_ms=offsets[part - 1],
+                                     duration_ms=lecture.parts[part - 1].duration_ms)
+                filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-第{part}节-转写.vtt"
+        return Response(content, media_type="text/vtt; charset=utf-8", headers=inline_headers(filename))
 
     @app.get("/courses/{course_id}/review/markdown")
     def review_markdown(course_id: int) -> Response:
@@ -261,7 +282,7 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
             chapters = review_book(library, course)
             content = render_review_markdown(course, chapters)
         filename = f"{safe_name(course.name)}-总复习.md"
-        return Response(content, media_type="text/markdown; charset=utf-8", headers=_attachment_headers(filename))
+        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
 
     @app.get("/api/jobs")
     def jobs_json() -> dict[str, Any]:
@@ -301,13 +322,8 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
             course = _course_or_404(library, course_id)
             data = build_course_book(library, CourseMemory(library), course)
         if download:
-            return JSONResponse(data, headers=_attachment_headers(f"{safe_name(course.name)}-book.json"))
+            return JSONResponse(data, headers=attachment_headers(f"{safe_name(course.name)}-book.json"))
         return data
-
-
-def _attachment_headers(filename: str) -> dict[str, str]:
-    """统一构造 RFC 5987 中文附件下载头。"""
-    return {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename)}
 
 
 def _job_dict(job: Job) -> dict[str, Any]:

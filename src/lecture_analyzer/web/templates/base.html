@@ -27,6 +27,15 @@
       if (dark && dark.addEventListener) dark.addEventListener("change", window.lecApplyTheme);
     })();
   </script>
+  <script>
+    // 阅读字号存在本机；在样式表之前应用，页面不会先按标准字号画一遍再跳大
+    (function () {
+      try {
+        var size = window.localStorage.getItem("lec_font_size");
+        if (size === "large" || size === "xlarge") document.documentElement.setAttribute("data-font-size", size);
+      } catch (error) {}
+    })();
+  </script>
   <link rel="icon" href="/static/app.ico?v={{ static_version }}">
   <link rel="stylesheet" href="/static/vendor/fonts/fonts.css?v={{ static_version }}">
   <link rel="stylesheet" href="/static/style.css?v={{ static_version }}">
@@ -34,6 +43,7 @@
   {% block head %}{% endblock %}
 </head>
 <body>
+<a class="skip-link" href="#main">跳到正文</a>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false">
   <symbol id="i-grid" viewBox="0 0 24 24"><path d="M4 4h6.5v6.5H4zM13.5 4H20v6.5h-6.5zM4 13.5h6.5V20H4zM13.5 13.5H20V20h-6.5z"/></symbol>
   <symbol id="i-rows" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></symbol>
@@ -83,7 +93,7 @@
     <a class="rail-item{{ ' is-on' if nav == 'settings' }}" href="/settings" title="设置"><svg class="i"><use href="#i-gear"/></svg>设置</a>
   </nav>
   {% if has_side %}<aside class="side" id="side" aria-label="侧栏">{% block side %}{% endblock %}</aside>{% endif %}
-  <div class="main" id="main">
+  <div class="main" id="main" tabindex="-1">
     {% block toolbar %}{% endblock %}
     {% if flash %}
     <div class="flash flash-{{ flash.kind }}" role="status">
@@ -100,6 +110,7 @@
     </a>
     <span class="grow"></span>
     <span class="status-info">{% block status %}{% endblock %}</span>
+    <span class="status-version" title="课程书架版本">v{{ app_version }}</span>
     <button type="button" class="status-theme" data-open-theme title="切换主题"><svg class="i" style="width:13px;height:13px"><use href="#i-palette"/></svg><span data-theme-name>{{ theme_info.full }}</span></button>
   </footer>
 </div>

@@ -355,7 +355,8 @@ def test_course_page_card_save_confirm_and_skip(m1_env):
     assert plan.answer_rules[0].evidence.source == "user" and [s.kind for s in plan.scope] == ["focus"]
     assert plan.not_mentioned == []  # 填了考试范围：不再算"没有提到"
 
-    confirmed = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", **_plan_form())
+    confirmed = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", renotes="all",
+                      **_plan_form())
     with Library(_db(m1_env)) as library:
         job = JobStore(library).latest(1)[0]
     assert confirmed.headers["location"] == f"/jobs/{job.id}"

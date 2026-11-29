@@ -23,7 +23,7 @@ from ..asr.fallback import fill_skipped
 from ..asr.models import download_models
 from ..books import export_course, work_dir
 from ..config import AppConfig
-from ..exam_plans import ExamPlanStore, plan_block
+from ..exam_plans import ExamPlanStore, notes_plan_fingerprint, plan_block
 from ..knowledge import CourseMemory
 from ..library import (
     LECTURE_STEPS as STEPS, STEP_DEPS, Course, Lecture, LecturePart, Library, LibraryError, PageRef, downstream_steps,
@@ -32,6 +32,7 @@ from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider
 from ..locks import hold, lecture_lock, memory_lock
 from ..materials import PAGE_KINDS, MaterialStore
 from ..media import extract_audio, wav_duration_ms
+from ..parallel import ParallelStopped
 from ..schemas import PageDigest
 from ..timecode import format_ms
 from .exam_plan import ensure_exam_plan
@@ -60,6 +61,9 @@ class RunOptions:
     force: frozenset[str] = field(default_factory=frozenset)  # 强制重跑的步骤
     model: str | None = None  # 临时指定"整理笔记"和"整合课程记忆"使用的模型档案
     asr: str | None = None  # 临时指定转写方案，如 llm:gemini、qwen3:1.7b
+    # 任务被暂停或取消时返回真：并发转写不再提交新的切片（任务系统平时直接结束子进程，这里是另一种书架程序
+    # 先改了任务状态、进程还没被结束时的兜底）
+    stop: Callable[[], bool] | None = field(default=None, compare=False)
 
 
 class LectureRunner:
@@ -80,6 +84,7 @@ class LectureRunner:
         self.work_dir = work_dir(cfg.data_dir, lecture.id)
         self._executed: set[str] = set()  # 本次运行中实际执行过、结果有变化的步骤
         self._unchanged: set[str] = set()  # 执行了但结果和之前相同的步骤（不带动下游重跑）
+        self._notes_plan_fp = ""  # 这次整理笔记用的考试方案版本（记进进度，供「笔记按旧方案整理」提示用）
 
     @property
     def lecture(self) -> Lecture:
@@ -99,13 +104,23 @@ class LectureRunner:
             with self._course_wide(step):  # 连同步骤状态一起写完才放开，删除讲时看到的状态是一致的
                 try:
                     state, detail = getattr(self, f"_step_{step}")()
+                except ParallelStopped:  # 暂停或取消：不记为失败，已完成的切片都还在缓存里
+                    raise
                 except Exception as exc:  # 记录失败原因后照常抛出，交给调用方处理
-                    self.library.set_step(self.lecture_id, step, "failed", f"{type(exc).__name__}: {exc}")
+                    extra = None
+                    if step == "extract":
+                        # 旧笔记还在：失败只改状态，保留它按哪一版方案整理的标记，否则「按旧版方案整理」的提示会消失
+                        previous = notes_plan_fingerprint(self.lecture)
+                        if previous is not None:
+                            extra = {"plan_fp": previous}
+                    self.library.set_step(self.lecture_id, step, "failed", f"{type(exc).__name__}: {exc}",
+                                          extra=extra)
                     raise
                 # 上游步骤有实质变化时，连同写入 done 一起级联清空下游步骤：
                 # 即使后续在考试方案关卡停下或任务被暂停，新进程续跑也不会沿用旧笔记/旧产物
                 cascade = () if step in self._unchanged else downstream_steps(step)
-                self.library.set_step(self.lecture_id, step, state, detail, reset=cascade)
+                extra = {"plan_fp": self._notes_plan_fp} if step == "extract" else None
+                self.library.set_step(self.lecture_id, step, state, detail, reset=cascade, extra=extra)
             if step not in self._unchanged:
                 self._executed.add(step)
             self.report(f"完成「{STEP_LABELS[step]}」：{detail}")
@@ -185,6 +200,9 @@ class LectureRunner:
         spec = resolve_spec(self.cfg, self.options.asr or self.course.asr, self.course.settings)
         download_models(self.cfg, spec, self.report)  # 本地方案第一次使用时先下载模型（显示进度）
         backend = create_backend(self.cfg, spec, work_dir=asr_dir, settings=self.course.settings)
+        # 并发转写只对大模型后端生效；本地模型忽略这两个设置
+        backend.workers = max(self.cfg.asr.llm_workers, 1)
+        backend.should_stop = self.options.stop
         # 大模型转写每请求一次就记一次账：中途失败、任务被暂停或取消（进程被结束）时已花的用量也不丢，
         # 重跑时已缓存的片段不再请求、也不再计费
         backend.on_usage = lambda profile, usage: self._log("transcribe", profile, usage)
@@ -207,13 +225,16 @@ class LectureRunner:
             raise RuntimeError("转写结果为空，无法整理笔记")
         profile = self.cfg.profile_for_step("extract", self.options.model)
         refs, digests, sources = self._lecture_slides()
+        plan = ExamPlanStore(self.library).active(self.course)
         result = extract_lecture(
             create_provider(profile), segments, digests, self.course.settings,
             effort=self.cfg.effort_for_step("extract"), starts=part_starts(segments, self.lecture.part_offsets()),
             instructions=self.course.instructions, sources=sources,
-            exam_plan=plan_block(ExamPlanStore(self.library).active(self.course), "extract"),
+            exam_plan=plan_block(plan, "extract"),
             on_call=lambda used_profile, usage: self._log("extract", used_profile, usage),
         )
+        # 记下这次笔记用的方案版本：以后方案改了、用户选择「只更新打分与总复习」时，页面据此提示旧笔记
+        self._notes_plan_fp = plan.fingerprint() if plan is not None else ""
         notes = result.output
         used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手，记账和记录都按实际作答的档案
         previous = self.library.notes(self.lecture_id)

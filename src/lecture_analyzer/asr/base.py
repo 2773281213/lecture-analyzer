@@ -28,6 +28,8 @@ class ASRBackend(ABC):
     name: str = ""
     progress: Callable[[str], None] | None = None  # 转写进度（如"第 3/18 片"），由调用方设置
     on_usage: Callable[[ModelProfile, Usage], None] | None = None  # 大模型转写每次请求后的用量，由调用方记账
+    workers: int = 1  # 大模型转写同时转写几片，由调用方设置；本地模型不用
+    should_stop: Callable[[], bool] | None = None  # 暂停或取消后返回真，不再提交新切片；本地模型不用
 
     def notify(self, message: str) -> None:
         if self.progress is not None:

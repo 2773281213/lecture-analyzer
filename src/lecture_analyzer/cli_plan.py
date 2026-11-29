@@ -1,7 +1,8 @@
 """命令行：考试方案（`lec plan …`）——先弄清这门课怎么考，再分析知识点。
 
-分析的结果是待确认的草稿；确认后才进入整理笔记、总复习、考前报告和问答。在命令行里确认时，方案内容变了
-且已有讲整理过笔记，会提示用 `lec run 课程 --force extract` 按方案重新整理（网页上确认会自动提交）。
+分析的结果是待确认的草稿；确认后才进入整理笔记、总复习、考前报告和问答。确认时方案内容变了且已有讲
+整理过笔记，默认只更新打分与总复习（笔记保持不变，不产生整理笔记的费用），要按新方案重新整理全部讲
+就用 `--renotes`（与网页上的二选一相同）。
 """
 
 from __future__ import annotations
@@ -13,7 +14,7 @@ import typer
 from rich.markup import escape
 
 from .cli_common import ConfigOption, console, friendly_errors, load_cfg, open_library, progress
-from .exam_plans import SOURCE_LABELS, ExamPlanStore, plan_text
+from .exam_plans import SOURCE_LABELS, ExamPlanStore, plan_text, stale_note_lectures, stamp_notes_plan
 from .library import EXAM_PLAN_LABELS
 
 plan_app = typer.Typer(help="考试方案：考核方式、题型分值、答题要求、考试范围（先于知识点分析）", no_args_is_help=True)
@@ -75,17 +76,53 @@ def analyze(
 @plan_app.command("confirm")
 def confirm(
     course: Annotated[str, typer.Argument(help="课程名")],
+    renotes: Annotated[bool, typer.Option(
+        "--renotes/--no-renotes",
+        help="按新方案重新整理全部讲的笔记（显示费用与耗时预估）；默认只更新打分与总复习，不重新整理笔记",
+    )] = False,
     config: ConfigOption = None,
 ) -> None:
     """确认考试方案：之后整理笔记、总复习、考前报告和问答都以它为依据。"""
+    from .pipeline.renotes import estimate_renotes
+    from .pipeline.run import RunOptions, check_slides_choice, process_lectures
+
     cfg = load_cfg(config)
     with friendly_errors(), open_library(cfg) as library:
-        target, changed = ExamPlanStore(library).confirm(library.course(course))
-        noted = sum(library.notes(x.id) is not None for x in library.lectures(target))
-    console.print(f"[green]已确认[/green]「{escape(target.name)}」的考试方案")
-    if changed and noted:
-        console.print(f"已有 {noted} 讲按旧方案整理过笔记：运行 `lec run {escape(course)} --force extract` 按新方案重新整理")
-    else:
+        target = library.course(course)
+        stored = ExamPlanStore(library).get(target)
+        previous = stored.confirmed_fingerprint if stored else ""
+        target, changed = ExamPlanStore(library).confirm(target)
+        noted = library.noted_lecture_count(target.id)
+        console.print(f"[green]已确认[/green]「{escape(target.name)}」的考试方案")
+        if changed and noted:
+            # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
+            stamp_notes_plan(library, target, previous)
+        if renotes and noted:
+            # 明确要求重新整理就一定要执行：方案指纹没变（例如之后才补点 --renotes）也要做，
+            # 只重做过时的讲；没有过时的讲时重做全部已有笔记的讲。
+            try:
+                estimate = estimate_renotes(cfg, library, target).describe()
+            except Exception:  # 档案没配好等：不影响重新整理，只是不显示预估
+                estimate = "费用与耗时暂时无法估算"
+            console.print(f"按新方案重新整理 {noted} 讲的笔记：{escape(estimate)}")
+            check_slides_choice(target)  # 课件没选时明确报错，不会静默跳过
+            if changed:
+                chosen = None  # 方案变了：沿用原来的全课重整
+            else:
+                stale = [lecture.id for lecture in stale_note_lectures(library, target)]
+                chosen = [library.lecture_by_id(lecture_id)
+                          for lecture_id in (stale or sorted(library.noted_lecture_ids(target.id)))]
+            processed = process_lectures(cfg, library, target, chosen, RunOptions(force=frozenset({"extract"})),
+                                         progress, announce=lambda lecture: console.print(
+                                             f"[bold]「{escape(course)}」第 {lecture.seq} 讲[/bold]"))
+            console.print(f"[green]已重新整理[/green] {processed} 讲的笔记")
+            return
+        if changed and noted:
+            console.print(f"已有 {noted} 讲按旧方案整理过笔记：笔记保持不变，只更新打分与总复习"
+                          "（总复习里相关章节会提示待更新）；以后新处理的讲使用新方案")
+            console.print(f"要按新方案重新整理：`lec plan confirm {escape(course)} --renotes` "
+                          f"或 `lec run {escape(course)} --force extract`")
+            return
         console.print(f"运行 `lec run {escape(course)}` 接着处理")
 
 

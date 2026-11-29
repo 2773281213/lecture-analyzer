@@ -9,19 +9,22 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from .. import config_edit
+from .. import __version__, backup as backup_store, community, config_edit, dataflow
+from ..apphome import sync_warning
 from ..asr.models import QWEN3_REPOS, cache_root, model_status
 from ..config import AppConfig, ConfigError
 from ..credentials import SOURCE_LABELS, check_name, delete_secret, secret_source
+from ..doctor import BundleError, bundle_bytes, run_doctor
 from ..llm import LLMError, ModelProfile
-from ..llm.probe import list_remote_models, ping, short_error
-from .forms import enqueue, flash, int_field, library_of, read_form, redirect
+from ..llm.probe import CapabilityResult, check_capabilities, list_remote_models, ping, short_error
+from .forms import attachment_headers, enqueue, flash, int_field, library_of, read_form, redirect
 from .manage_courses import LOCAL_ASR
 
 router = APIRouter()
@@ -33,11 +36,13 @@ def _wants_json(request: Request) -> bool:
     return "application/json" in request.headers.get("accept", "").lower()
 
 
-def settings_view(cfg: AppConfig) -> dict[str, Any]:
+def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     steps = [(step, label, cfg.steps.get(step, ""), _usable(cfg, step)) for step, label in config_edit.STEP_LABELS.items()]
     compatible_counts = {name: sum(1 for _, _, _, usable in steps if name in usable) for name in cfg.models}
     profiles = [{**_profile_row(name, profile), "compatible_steps": compatible_counts[name]}
                 for name, profile in cfg.models.items()]
+    backups = backup_store.list_backups(cfg.data_dir)
+    latest_backup = backup_store.last_backup(cfg.data_dir)
     return {
         "profiles": profiles, "ready_profiles": [p for p in profiles if p["ready"]],
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
@@ -45,7 +50,15 @@ def settings_view(cfg: AppConfig) -> dict[str, Any]:
         "funasr_presets": _funasr_presets(), "qwen3_sizes": list(QWEN3_REPOS),
         "local_models": {spec: _download_state(cfg, spec) for spec in LOCAL_ASR}, "model_root": cache_root(cfg),
         "env_keys": config_edit.env_keys(cfg), "home": cfg.root, "data_dir": cfg.data_dir,
+        "sync_warning": sync_warning(cfg.data_dir) or sync_warning(cfg.root),
         "digest_workers": cfg.materials.digest_workers,
+        "app_version": __version__,
+        "backup_items": backups, "last_backup": latest_backup,
+        "backup_keep": backup_store.KEEP_BACKUPS, "backup_interval_hours": backup_store.BACKUP_INTERVAL_HOURS,
+        "dataflow": dataflow.data_flow_rows(cfg), "dataflow_asr": dataflow.asr_row(cfg),
+        "dataflow_course_asr": dataflow.course_asr_rows(cfg, courses),
+        "dataflow_local_asr": dataflow.local_asr_row(cfg, courses),
+        "feedback_url": community.NEW_ISSUE_URL,
     }
 
 
@@ -75,7 +88,10 @@ def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
         "key_set": source in ("credential", "env"), "key_in_credential": source == "credential",
         "key_invalid": source == "invalid",
         "ready": profile.is_configured and not missing_url and (not profile.api_key_env or source in ("credential", "env")),
-        "vision": profile.vision, "audio": profile.audio,
+        "vision": profile.vision, "audio": profile.audio, "structured": profile.structured,
+        "gemini": config_edit.is_gemini_profile(profile),
+        "access_mode": "official" if profile.adapter == "gemini" else "relay",
+        "relay_host": dataflow.relay_host(profile),
     }
 
 
@@ -95,7 +111,8 @@ def _usable(cfg: AppConfig, step: str) -> list[str]:
 def settings_page(request: Request, welcome: int = 0) -> HTMLResponse:
     with library_of(request) as library:
         costs = library.cost_summary()
-    context = {**settings_view(request.app.state.cfg), "costs": costs, "welcome": bool(welcome),
+        courses = library.courses()
+    context = {**settings_view(request.app.state.cfg, courses), "costs": costs, "welcome": bool(welcome),
                "total_cost": sum(row["cost_usd"] or 0 for row in costs)}
     return request.app.state.templates.TemplateResponse(request, "settings.html", context)
 
@@ -149,6 +166,22 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     return redirect(f"/settings#model-{name}")
 
 
+@router.post("/settings/models/{name}/access")
+async def set_profile_access(request: Request, name: str) -> RedirectResponse:
+    """Gemini 类档案：在中转站（OpenAI 兼容 /v1）和 Google 官方直连之间切换。"""
+    form = await read_form(request)
+    name = _profile_name(request, name)
+    mode = form.get("mode", "").strip()
+    labels = {"relay": "中转站（OpenAI 兼容 /v1）", "official": "Google 官方直连"}
+    if mode not in labels:
+        raise HTTPException(400, "接入方式只能是中转站或 Google 官方直连")
+    _apply(request, lambda cfg: (
+        config_edit.set_gemini_access(cfg, name, mode),
+        f"已切换「{name}」为{labels[mode]}；请重新「测试连接」和「检测能力」",
+    ))
+    return redirect(f"/settings#model-{name}")
+
+
 @router.post("/settings/models/{name}/key")
 async def save_key(request: Request, name: str) -> RedirectResponse:
     form = await read_form(request, SETTINGS_FORM_BYTES)
@@ -193,6 +226,34 @@ async def test_profile(request: Request, name: str) -> Response:
     if _wants_json(request):
         return JSONResponse({"ok": ok, "message": msg, "detail": text})
     flash(request, msg, "ok" if ok else "error")
+    return redirect(f"/settings#model-{name}")
+
+
+def _capability_text(result: CapabilityResult) -> str:
+    if result.status == "ok":
+        return "支持"
+    if result.status == "failed":
+        return f"不支持（{result.detail}）"
+    return "未声明"
+
+
+@router.post("/settings/models/{name}/capabilities", response_model=None)
+async def check_profile_capabilities(request: Request, name: str) -> Response:
+    """按档案声明的能力逐项探测；支持 AJAX JSON 与无 JS 表单降级。"""
+    await read_form(request)
+    profile = request.app.state.cfg.profile(_profile_name(request, name))
+    if not profile.is_configured:
+        msg = f"「{name}」还没有填写型号"
+        if _wants_json(request):
+            return JSONResponse({"ok": False, "message": msg, "detail": msg})
+        flash(request, msg, "error")
+        return redirect(f"/settings#model-{name}")
+    results = await run_in_threadpool(check_capabilities, profile)
+    text = "；".join(f"{result.label}：{_capability_text(result)}" for result in results)
+    msg = f"「{name}」能力检测：{text}"
+    if _wants_json(request):
+        return JSONResponse({"ok": True, "message": msg, "results": [result.as_dict() for result in results]})
+    flash(request, msg, "error" if any(result.status == "failed" for result in results) else "ok")
     return redirect(f"/settings#model-{name}")
 
 
@@ -300,3 +361,16 @@ async def download_models(request: Request) -> RedirectResponse:
     with library_of(request) as library:
         job_id = enqueue(request, library, None, "download_models", {"spec": spec})
     return redirect(f"/jobs/{job_id}")
+
+
+@router.post("/settings/diagnostics/bundle")
+async def diagnostics_bundle(request: Request) -> Response:
+    """生成本机诊断包并在浏览器里下载；包内文本已脱敏，不自动发送到任何地方。"""
+    await read_form(request)
+    report = await run_in_threadpool(run_doctor, request.app.state.cfg.source)
+    try:
+        content = await run_in_threadpool(bundle_bytes, report)
+    except BundleError as exc:
+        raise HTTPException(500, str(exc)) from exc
+    filename = f"课程书架-诊断包-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    return Response(content=content, media_type="application/zip", headers=attachment_headers(filename))

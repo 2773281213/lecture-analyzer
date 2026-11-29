@@ -320,7 +320,7 @@ class Library:
 
     # ---------- 讲（章）与节 ----------
 
-    def add_lecture(
+    def _insert_lecture(
         self,
         course: Course,
         seq: int,
@@ -329,8 +329,8 @@ class Library:
         title: str = "",
         date: str = "",
         kind: str = "normal",
-    ) -> Lecture:
-        """添加一讲；media 按顺序是第 1、2… 节。"""
+    ) -> int:
+        """只写入一讲及其各节，不提交事务；单个添加和批量添加共用。"""
         if not media:
             raise LibraryError("一讲至少要有一个录音或录像文件")
         if kind not in LECTURE_KINDS:
@@ -348,8 +348,38 @@ class Library:
         )
         # SQLite 会复用删除后空出的编号：旧版本遗留的费用记录不能算到新讲的头上
         self.conn.execute("UPDATE llm_call SET lecture_id = NULL WHERE lecture_id = ?", (cursor.lastrowid,))
+        return int(cursor.lastrowid)
+
+    def add_lecture(
+        self,
+        course: Course,
+        seq: int,
+        media: Sequence[Path],
+        *,
+        title: str = "",
+        date: str = "",
+        kind: str = "normal",
+    ) -> Lecture:
+        """添加一讲；media 按顺序是第 1、2… 节。"""
+        self._insert_lecture(course, seq, media, title=title, date=date, kind=kind)
         self.conn.commit()
         return self.lecture(course, seq)
+
+    def add_lectures(
+        self,
+        course: Course,
+        rows: Sequence[tuple[int, Sequence[Path], str, str, str]],
+    ) -> list[Lecture]:
+        """批量添加（seq, media, title, date, kind）：整批同一个事务，任何一行失败都全部回滚。"""
+        ids: list[int] = []
+        try:
+            for seq, media, title, date, kind in rows:
+                ids.append(self._insert_lecture(course, seq, media, title=title, date=date, kind=kind))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return [self.lecture_by_id(lecture_id) for lecture_id in ids]
 
     def add_part(self, lecture_id: int, media_path: Path) -> Lecture:
         """给一讲追加一节；抽音频及其全部下游步骤需要重跑。"""
@@ -456,17 +486,28 @@ class Library:
         self.conn.commit()
 
     def set_step(
-        self, lecture_id: int, step: str, state: str, detail: str = "", *, reset: Iterable[str] = ()
+        self, lecture_id: int, step: str, state: str, detail: str = "", *, reset: Iterable[str] = (),
+        extra: dict[str, Any] | None = None,
     ) -> None:
         reset_list = list(reset)
         # 仅当 extract 之前的上游变更级联清空下游时，才为原状态为 done 的 integrate 保留快照最新标记
         preserve_snapshot = "extract" in reset_list and step not in ("extract", "validate")
         with self.immediate():  # 读-改-写整段拿写锁，两个进程同时改进度时不会丢写
             status = self.lecture_by_id(lecture_id).status
-            status[step] = {"state": state, "at": _now(), "detail": detail}
+            # extra 记这一步的附加信息（例如整理笔记用的考试方案版本），不改变状态的读法
+            status[step] = {"state": state, "at": _now(), "detail": detail, **(extra or {})}
             for downstream in reset_list:
                 if downstream != step:
                     _clear_step(status, downstream, preserve_integrate_snapshot=preserve_snapshot)
+            self._save_status(lecture_id, status)
+
+    def set_step_extra(self, lecture_id: int, step: str, **values: Any) -> None:
+        """给某一步的进度补记附加信息（不改状态和详情），例如旧笔记按哪一版考试方案整理。"""
+        with self.immediate():
+            status = self.lecture_by_id(lecture_id).status
+            info = dict(status.get(step) or {})
+            info.update(values)
+            status[step] = info
             self._save_status(lecture_id, status)
 
     def reset_steps(self, lecture_id: int, steps: Iterable[str]) -> None:
@@ -615,6 +656,14 @@ class Library:
             (course_id,),
         ).fetchone()
         return int(row["n"]) if row else 0
+
+    def noted_lecture_ids(self, course_id: int) -> set[int]:
+        """这门课已有笔记的讲的编号（只做 SQL 查询）。"""
+        rows = self.conn.execute(
+            "SELECT n.lecture_id FROM lecture_note n JOIN lecture l ON l.id = n.lecture_id WHERE l.course_id = ?",
+            (course_id,),
+        )
+        return {int(row["lecture_id"]) for row in rows}
 
     def note_pages(self, lecture_id: int) -> list[PageRef]:
         """笔记里的页码 P1、P2… 对应的课件页（整理笔记时的快照，之后重新匹配课件也不会错位）。"""

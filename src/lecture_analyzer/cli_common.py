@@ -14,6 +14,7 @@ from rich.markup import escape
 
 from .archive import ArchiveError
 from .asr.base import ASRError
+from .backup import BackupError
 from .config import AppConfig, ConfigError, load_config
 from .course import SettingsError
 from .documents import DocumentError
@@ -27,7 +28,7 @@ console = Console()
 # 这些错误都是使用者能看懂、能处理的，直接显示说明，不打印堆栈
 FRIENDLY_ERRORS = (
     ConfigError, LibraryError, SettingsError, LLMError, ASRError, MediaError, DocumentError, BudgetError,
-    ArchiveError,
+    ArchiveError, BackupError,
 )
 
 ConfigOption = Annotated[
@@ -38,10 +39,17 @@ ConfigOption = Annotated[
 
 def load_cfg(config: Path | None) -> AppConfig:
     try:
-        return load_config(config)
+        cfg = load_config(config)
     except ConfigError as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc
+    from .apphome import sync_warning
+
+    # 数据目录可能被 [paths] 指到别处；数据库真正所在的目录优先检查，其次才是书库根目录
+    warning = sync_warning(cfg.data_dir) or sync_warning(cfg.root)
+    if warning:
+        console.print(f"[yellow]注意：{escape(warning)}[/yellow]")
+    return cfg
 
 
 @contextmanager

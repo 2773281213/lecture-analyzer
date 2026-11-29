@@ -33,6 +33,7 @@
       <p class="small muted">第一次使用选这个。建好后会打开设置页，填写模型和密钥。</p>
       <label class="field"><span class="field-label">书库文件夹</span>
         <input id="new-home" value="{{ default_home }}" spellcheck="false"></label>
+      <p class="notice small muted" id="sync-warning"{{ " hidden" if not sync_warning }}>{{ sync_warning }}</p>
       <p class="form-actions">
         <button type="button" class="pill" id="pick-new">选择位置…</button>
         <button type="button" class="button" id="create">新建并打开</button>
@@ -51,6 +52,9 @@
     (function () {
       "use strict";
       const error = document.getElementById("error");
+      const syncWarning = document.getElementById("sync-warning");
+      const homeInput = document.getElementById("new-home");
+      let syncSeq = 0;
 
       function api() {
         return new Promise(function (resolve) {
@@ -74,9 +78,26 @@
         }
       }
 
+      async function checkSync() {
+        const seq = ++syncSeq;
+        const text = homeInput.value.trim();
+        const message = text ? await (await api()).sync_warning(text) : "";
+        if (seq !== syncSeq || !syncWarning) return;  // 用户连续输入时只显示最后一次的结果
+        syncWarning.textContent = message || "";
+        syncWarning.hidden = !message;
+      }
+
+      homeInput.addEventListener("change", checkSync);
+      homeInput.addEventListener("input", function () {
+        window.clearTimeout(homeInput._syncTimer);
+        homeInput._syncTimer = window.setTimeout(checkSync, 250);
+      });
       document.getElementById("pick-new").addEventListener("click", async function () {
         const path = await (await api()).choose_home();
-        if (path) document.getElementById("new-home").value = path;
+        if (path) {
+          homeInput.value = path;
+          checkSync();
+        }
       });
       document.getElementById("create").addEventListener("click", function () {
         use(document.getElementById("new-home").value, true);

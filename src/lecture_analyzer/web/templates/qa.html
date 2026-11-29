@@ -134,6 +134,7 @@
           <span class="field-label">附件（可选）</span>
           <span class="muted small">图片、PDF、Word、PPT、TXT，单个不超过 {{ max_file_size }}，最多 {{ max_files }} 个 · 只用于这一次提问</span>
         </div>
+        <p class="muted small">附件内容会发给问答模型{% if qa_hosts | length > 1 %}：检索模型（{{ qa_hosts[0] }}）和回答模型（{{ qa_hosts[1] }}）{% elif qa_hosts %}：检索与回答模型（{{ qa_hosts[0] }}）{% else %}（检索与回答模型）{% endif %}处理；截图前请遮挡姓名、学号等个人信息。</p>
         <div class="attach-drop" data-attach-drop>
           <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
           <span>把文件拖到这里，或 <button type="button" class="link-button" data-attach-pick>选择文件</button></span>

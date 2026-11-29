@@ -91,6 +91,11 @@ def _cn_number(text: str) -> int:
     return total + digit
 
 
+def number_value(token: str) -> int:
+    """把阿拉伯数字或中文数字（含十、百、千）转成整数，供自然排序和讲次解析共用。"""
+    return int(token) if token.isdigit() else _cn_number(token)
+
+
 def natural_key(text: str) -> list[tuple[int, Any]]:
     """自然排序：数字（含中文数字）按数值比较，ch2 排在 ch10 前，第二章排在第十章前。"""
     key: list[tuple[int, Any]] = []
@@ -99,7 +104,7 @@ def natural_key(text: str) -> list[tuple[int, Any]]:
         if match.start() > position:
             key.append((1, text[position : match.start()].casefold()))
         token = match.group()
-        key.append((0, int(token) if token.isdigit() else _cn_number(token)))
+        key.append((0, number_value(token)))
         position = match.end()
     if position < len(text):
         key.append((1, text[position:].casefold()))

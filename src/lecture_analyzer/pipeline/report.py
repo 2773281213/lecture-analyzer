@@ -26,9 +26,10 @@ from ..books import export_course, export_report
 from ..config import AppConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, plan_block
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
+from ..llm import LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
 from ..locks import hold, memory_lock
 from ..materials import MaterialStore
+from ..parallel import ParallelStopped, run_ordered
 from ..prompts import load_prompt
 from ..reports import ReportStore
 from ..schemas import KPRanking
@@ -110,16 +111,52 @@ class ReportContext:
 # ---------- 入口 ----------
 
 
-def generate_report(cfg: AppConfig, library: Library, plan: ReportPlan, report: Report = print) -> dict[str, Any]:
-    """生成报告并返回内容（JSON）；存储和导出由调用方处理。"""
+def generate_report(
+    cfg: AppConfig, library: Library, plan: ReportPlan, report: Report = print,
+    stop: Callable[[], bool] | None = None, workers: int | None = None,
+) -> dict[str, Any]:
+    """生成报告并返回内容（JSON）；存储和导出由调用方处理。
+
+    各模型的排名互不依赖，可按参与模型的数量并发（最多 3 个）：只有模型调用在线程里，
+    记账、进度和共识计算都在本线程；结果仍按 plan.profiles 的顺序组织，与串行版本一致。
+    workers 只给测试用（默认按参与模型的数量，上限 3）。
+    """
     ensure_mapped(cfg, library, plan.course, report)
     ctx = prepare_context(cfg, library, plan)
     sections = rank_sections(ctx.scoring, ctx.evidence, ctx.statements, ctx.stats)
-    runs = [_rank_with(ctx, library, name, sections, report) for name in plan.profiles]
+    prepared: list[tuple[str, ModelProfile | BaseException]] = []
+    for name in plan.profiles:
+        try:
+            prepared.append((name, cfg.profile_for_step("report", name)))
+        except Exception as exc:  # 档案不存在等：照旧算这个模型失败，不影响其他模型
+            prepared.append((name, exc))
+
+    def work(item: tuple[str, ModelProfile | BaseException]) -> _RankTask:
+        name, profile = item
+        if isinstance(profile, BaseException):
+            return _RankTask(name, None, error=profile)
+        return _rank_call(ctx, name, profile, sections)
+
+    def on_submit(index: int) -> None:
+        name, profile = prepared[index]
+        if isinstance(profile, ModelProfile):
+            report(f"{name}（{profile.model}）正在排名…")
+
+    count = len(prepared)
+    runs_by_index: dict[int, ModelRun] = {}
+
+    def done(index: int, task: _RankTask) -> None:
+        # 完成一个就记账一个：暂停（结束进程）或后续模型失败时，已付费的用量已经写库
+        runs_by_index[index] = _finish_rank(ctx, library, report, task)
+
+    run_ordered(prepared, work, workers=workers or min(count, 3), on_submit=on_submit, on_done=done, stop=stop)
+    runs = [runs_by_index[index] for index in range(count)]
     ctx.use_runs(runs)
     warnings = [f"{run.name} 没有给出排名：{run.error}" for run in runs if run.error]
     try:
-        entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report)
+        entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report, stop=stop)
+    except ParallelStopped:  # 暂停或取消：不再整理要点，也不出半份报告
+        raise
     except Exception as exc:  # 要点只是没能整理成复习讲义：照常出报告，暂用各讲笔记原文
         report(f"更新总复习失败：{type(exc).__name__}: {exc}")
         warnings.append(f"知识点要点没能整理成复习讲义，暂用各讲笔记原文：{type(exc).__name__}: {exc}")
@@ -153,11 +190,21 @@ def effective_top_n(base: int, plan: ExamPlan | None) -> int:
 # ---------- 各模型排名 ----------
 
 
-def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[Section], report: Report) -> ModelRun:
+@dataclass
+class _RankTask:
+    """一个模型排名的结果（在线程里只调用模型，失败也带回主线程处理）。"""
+
+    name: str
+    profile: ModelProfile | None
+    result: LLMResult[KPRanking] | None = None
+    error: BaseException | None = None
+    note: str = ""  # 输入被精简时的说明
+
+
+def _rank_call(ctx: ReportContext, name: str, profile: ModelProfile, sections: list[Section]) -> _RankTask:
+    """在线程里调用一次模型；异常一律带回主线程，不影响其他模型。"""
     cfg = ctx.cfg
-    profile = None
     try:
-        profile = cfg.profile_for_step("report", name)
         provider = create_provider(profile)
         settings = ctx.course.settings
         system = load_prompt("report_rank", subject=settings.subject, teaching=settings.teaching_description,
@@ -166,22 +213,38 @@ def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[S
         ask = f"请输出最可能考的 {ctx.top_n} 个知识点。"
         assembled = assemble(sections, input_budget(profile, cfg.report.budget), profile,
                              fixed_chars=len(system) + len(ask))
-        report(f"{name}（{profile.model}）正在排名…")
         result = provider.generate_structured([TextPart(assembled.text), TextPart(ask)], KPRanking, system=system,
                                               effort=cfg.effort_for_step("report"))
-    except LLMError as exc:  # 失败前已消耗的用量仍记入费用统计
-        if profile is not None and exc.usage != Usage():
-            library.log_call(None, "report", profile, exc.usage, course_id=ctx.course.id)
+    except Exception as exc:
+        return _RankTask(name, profile, error=exc)
+    return _RankTask(name, profile, result=result, note=trimmed_note(assembled.trimmed))
+
+
+def _rank_with(ctx: ReportContext, library: Library, name: str, sections: list[Section],
+               report: Report) -> ModelRun:
+    """单个模型的排名（串行入口，测试与排查用）：依次调用模型、记账、整理结果。"""
+    try:
+        profile = ctx.cfg.profile_for_step("report", name)
+    except Exception as exc:  # 档案不存在等：算这个模型失败
         report(f"{name} 排名失败：{type(exc).__name__}: {exc}")
         return ModelRun(name, error=f"{type(exc).__name__}: {exc}")
-    except Exception as exc:  # 多模型容错：一个模型失败不影响其他模型，失败原因写进报告
-        report(f"{name} 排名失败：{type(exc).__name__}: {exc}")
-        return ModelRun(name, error=f"{type(exc).__name__}: {exc}")
-    used = billed_profile(result, profile)
-    library.log_call(None, "report", used, result.usage, course_id=ctx.course.id)
+    return _finish_rank(ctx, library, report, _rank_call(ctx, name, profile, sections))
+
+
+def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _RankTask) -> ModelRun:
+    """在主线程记账、汇报并整理排名顺序。"""
+    if task.error is not None:  # 多模型容错：一个模型失败不影响其他模型，失败原因写进报告
+        if (task.profile is not None and isinstance(task.error, LLMError)
+                and task.error.usage != Usage()):  # 失败前已消耗的用量仍记入费用统计
+            library.log_call(None, "report", task.profile, task.error.usage, course_id=ctx.course.id)
+        report(f"{task.name} 排名失败：{type(task.error).__name__}: {task.error}")
+        return ModelRun(task.name, error=f"{type(task.error).__name__}: {task.error}")
+    assert task.result is not None and task.profile is not None
+    used = billed_profile(task.result, task.profile)
+    library.log_call(None, "report", used, task.result.usage, course_id=ctx.course.id)
     valid = {item.kp.key for item in ctx.scoring.ranked}
-    ranking = resolve_ranking(result.output, valid, set(ctx.evidence.views), ctx.top_n, ctx.plan)
-    return ModelRun(name, used.model, ranking, note=trimmed_note(assembled.trimmed))
+    ranking = resolve_ranking(task.result.output, valid, set(ctx.evidence.views), ctx.top_n, ctx.plan)
+    return ModelRun(task.name, used.model, ranking, note=task.note)
 
 
 def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str], top_n: int,

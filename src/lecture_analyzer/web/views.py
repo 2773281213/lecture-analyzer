@@ -13,6 +13,7 @@ from ..config import AppConfig
 from ..config_edit import STEP_LABELS as CONFIG_STEP_LABELS
 from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
+from ..exam_plans import lecture_notes_stale
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import CheckedSignal, Course, Lecture, Library, PageRef
 from ..locks import is_free, lecture_lock, material_lock
@@ -163,7 +164,7 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         "cost_usd": sum(row["cost_usd"] or 0.0 for row in costs),
         "has_cost_price": any(row["cost_usd"] is not None for row in costs),
         **progress([row for _, rows in chapters for row in rows]),
-        **plan_context(library, course),
+        **plan_context(library, course, cfg),
     }
 
 
@@ -295,6 +296,7 @@ def lecture_view(library: Library, lecture: Lecture) -> dict[str, Any]:
         "kp_links": _kp_links(memory, course, lecture, data),
         "references": _references(memory, lecture, notes, data),
         "memory_state": lecture.step_state("integrate"),
+        "notes_stale": lecture_notes_stale(library, course, lecture),
         "tags": library.tags(lecture.id),
         "siblings": library.lectures(course),  # 侧栏的上一讲 / 下一讲和讲次列表
         "other_courses": [c for c in library.courses() if c.id != course.id],

@@ -19,7 +19,7 @@ from ..asr.base import Segment
 from ..config import AppConfig
 from ..exam_plans import (
     MAX_ITEMS, MAX_TEXT, MAX_TYPES, ExamPlan, ExamPlanStore, PlanComponent, PlanEvidence, PlanQuestionType,
-    PlanRule, PlanScope, normalize_type,
+    PlanRule, PlanScope, normalize_type, stamp_notes_plan,
 )
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
@@ -282,7 +282,12 @@ def ensure_exam_plan(cfg: AppConfig, library: Library, course: Course, report: R
         report(f"考试方案：{analysis.summary}")
         course = analysis.course
     if cfg.exam_plan.auto_confirm:
-        course, _ = store.confirm(course)
+        stored = store.get(course)
+        previous = stored.confirmed_fingerprint if stored else ""
+        noted = library.noted_lecture_count(course.id)
+        course, changed = store.confirm(course)
+        if changed and noted:  # 自动采用时按默认选项处理：已有笔记保持不变，页面会提示按旧方案整理
+            stamp_notes_plan(library, course, previous)
         report("已按配置自动采用考试方案（auto_confirm）")
         return course
     raise AwaitingExamPlan(f"已分析出「{course.name}」的考试方案，请到课程页核对、修改并确认，确认后接着整理笔记"

@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import ctypes
+import io
+import logging
 import os
 import socket
 import sys
@@ -19,7 +21,8 @@ import threading
 import time
 import traceback
 import webbrowser
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -109,13 +112,96 @@ def has_webview2() -> bool:
 
 
 def _log_to_file() -> None:
-    """用 pythonw 启动时没有控制台，输出写进 %APPDATA%\\LectureAnalyzer\\desktop.log，便于排查问题。"""
+    """用 pythonw 启动时没有控制台，输出写进 %APPDATA%\\LectureAnalyzer\\desktop.log，便于排查问题。
+
+    日志按大小轮转（5 MB × 保留 3 份），避免长期使用后无限增长。
+    """
     if sys.stdout is not None and sys.stderr is not None:
         return
     path = apphome.settings_file().with_name("desktop.log")
     path.parent.mkdir(parents=True, exist_ok=True)
-    stream = path.open("a", encoding="utf-8", buffering=1)
-    sys.stdout = sys.stderr = stream
+    sys.stdout = sys.stderr = rotating_log_stream(path)
+
+
+DESKTOP_LOG_MAX_BYTES = 5 * 1024 * 1024
+DESKTOP_LOG_BACKUPS = 3
+
+
+class _RotatingTextStream(io.TextIOBase):
+    """把 print / traceback 的文字写进按大小轮转的日志文件（标准库 RotatingFileHandler）。
+
+    后台任务线程和界面线程可能同时写；轮转失败（文件被别的句柄占用等）时重新打开文件继续追加，
+    write 永远不向外抛异常——stdout/stderr 一旦坏掉，job_runner 的队列线程可能跟着退出。
+    """
+
+    def __init__(self, path: Path, *, max_bytes: int = DESKTOP_LOG_MAX_BYTES,
+                 backup_count: int = DESKTOP_LOG_BACKUPS) -> None:
+        super().__init__()
+        self.path = path
+        self.handler = RotatingFileHandler(path, maxBytes=max_bytes, backupCount=backup_count,
+                                           encoding="utf-8", delay=False)
+        self.handler.setFormatter(logging.Formatter("%(message)s"))
+        self._lock = threading.Lock()
+
+    def writable(self) -> bool:
+        return True
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:  # type: ignore[override]
+        return "utf-8"
+
+    def _reopen(self) -> None:
+        """轮转或写入失败后重新打开同一个文件（append），不改变已有内容。"""
+        try:
+            self.handler.stream.close()
+        except (OSError, AttributeError):
+            pass
+        self.handler.stream = self.handler._open()
+
+    def write(self, text: str) -> int:
+        if not text:
+            return 0
+        with self._lock:
+            try:
+                stream = self.handler.stream
+                if stream is None:
+                    self._reopen()
+                    stream = self.handler.stream
+                over_limit = (self.handler.maxBytes > 0
+                              and stream.tell() + len(text.encode("utf-8")) > self.handler.maxBytes)
+                if over_limit:
+                    try:
+                        self.handler.doRollover()
+                    except OSError:
+                        self._reopen()
+                    stream = self.handler.stream
+                stream.write(text)
+                stream.flush()
+            except Exception:  # noqa: BLE001 —— 日志写入绝不能影响调用方
+                try:
+                    self._reopen()
+                except Exception:  # noqa: BLE001
+                    pass
+        return len(text)
+
+    def flush(self) -> None:
+        with self._lock:
+            try:
+                stream = self.handler.stream
+                if stream is not None:
+                    stream.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def rotating_log_stream(path: Path, *, max_bytes: int = DESKTOP_LOG_MAX_BYTES,
+                        backup_count: int = DESKTOP_LOG_BACKUPS) -> _RotatingTextStream:
+    """按大小轮转的日志流（测试与 _log_to_file 共用）。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return _RotatingTextStream(path, max_bytes=max_bytes, backup_count=backup_count)
 
 
 # ---------- 网页服务 ----------
@@ -231,6 +317,11 @@ class DesktopApi:
         chosen = self.pick("folder")
         return chosen[0] if chosen else ""
 
+    def sync_warning(self, path: str) -> str:
+        """首次设置页选择位置后即时检查是否在云同步文件夹；只返回提醒文字，不阻止。"""
+        text = str(path).strip()
+        return apphome.sync_warning(Path(text)) if text else ""
+
     def use_home(self, path: str, create: bool) -> dict[str, str]:
         """新建（create）或打开已有的书库文件夹，记下位置并打开书架；出错时返回 {"error": 说明}。"""
         text = str(path).strip()
@@ -250,6 +341,188 @@ class DesktopApi:
 
 # ---------- 窗口 ----------
 
+DEFAULT_WINDOW_SIZE = (1280, 860)
+# 四栏工作台在 1080px 处收起左侧栏、960px 处把右栏降到 280px；最小宽度再留出
+# 60px 导航 + 280px 详情栏后，正文仍有约 380px，表格和表单不会被挤坏。
+MIN_WINDOW_SIZE = (720, 480)
+WINDOW_WORK_AREA_RATIO = 0.9
+
+
+def compute_window_geometry(
+    work_area: tuple[int, int, int, int] | None,
+    *,
+    saved_size: tuple[int, int] | None = None,
+    default_size: tuple[int, int] = DEFAULT_WINDOW_SIZE,
+    min_size: tuple[int, int] = MIN_WINDOW_SIZE,
+    ratio: float = WINDOW_WORK_AREA_RATIO,
+) -> dict[str, int | None]:
+    """按主屏工作区计算初始窗口尺寸与位置（纯函数，不碰真实窗口）。
+
+    work_area 是（左、上、宽、高），已经扣掉任务栏。没有屏幕信息时返回原来的固定尺寸。
+    第一次打开：宽高不超过工作区的 ratio（默认 90%），并在工作区里居中；
+    记住过尺寸：尊重用户调整后的宽高，但仍夹在当前工作区之内（含最小尺寸）。
+    """
+    if work_area is None:
+        return {
+            "width": max(int(default_size[0]), 1), "height": max(int(default_size[1]), 1),
+            "x": None, "y": None,
+            "min_width": max(int(min_size[0]), 1), "min_height": max(int(min_size[1]), 1),
+        }
+    left, top, area_width, area_height = (int(value) for value in work_area)
+    area_width, area_height = max(area_width, 1), max(area_height, 1)
+    min_width = min(max(int(min_size[0]), 1), area_width)
+    min_height = min(max(int(min_size[1]), 1), area_height)
+    if saved_size is None:
+        width = min(max(int(default_size[0]), 1), max(int(area_width * ratio), 1))
+        height = min(max(int(default_size[1]), 1), max(int(area_height * ratio), 1))
+    else:
+        width = min(max(int(saved_size[0]), 1), area_width)
+        height = min(max(int(saved_size[1]), 1), area_height)
+    width, height = max(width, min_width), max(height, min_height)
+    return {
+        "width": width, "height": height,
+        "x": left + (area_width - width) // 2,
+        "y": top + (area_height - height) // 2,
+        "min_width": min_width, "min_height": min_height,
+    }
+
+
+def logical_work_area(work_area: tuple[int, int, int, int], dpi_scale: float) -> tuple[int, int, int, int]:
+    """把 DPI 感知进程拿到的物理像素工作区换算成逻辑像素（纯函数）。"""
+    scale = float(dpi_scale) if dpi_scale and dpi_scale > 0 else 1.0
+    left, top, width, height = (int(value) for value in work_area)
+    if scale == 1.0:
+        return (left, top, width, height)
+    return (round(left / scale), round(top / scale), round(width / scale), round(height / scale))
+
+
+def _screen_origin(screen: Any) -> tuple[int, int] | None:
+    """屏幕左上角坐标：优先用整块屏幕的 Bounds（主屏通常是 0,0），没有再退回工作区 frame。"""
+    try:
+        return int(screen.x), int(screen.y)
+    except (AttributeError, TypeError, ValueError):
+        frame = getattr(screen, "frame", None)
+        if frame is None:
+            return None
+        try:
+            return int(frame.X), int(frame.Y)
+        except (AttributeError, TypeError, ValueError):
+            return None
+
+
+def select_primary_screen(screens: Sequence[Any]) -> Any | None:
+    """在 pywebview 的屏幕列表里找主屏：原点 (0,0) 的那块；找不到再退回第一块。"""
+    screens = list(screens)
+    for screen in screens:
+        if _screen_origin(screen) == (0, 0):
+            return screen
+    return screens[0] if screens else None
+
+
+def _work_area_from_pywebview() -> tuple[int, int, int, int] | None:
+    """pywebview 的屏幕信息：Windows 上 Screen.frame 就是扣掉任务栏的工作区。"""
+    import webview
+
+    screens = webview.screens
+    screen = select_primary_screen(screens)
+    if screen is None:
+        return None
+    frame = getattr(screen, "frame", None)
+    if frame is not None:
+        try:
+            return (int(frame.X), int(frame.Y), int(frame.Width), int(frame.Height))
+        except AttributeError:
+            return (int(frame.x), int(frame.y), int(frame.width), int(frame.height))
+    return (int(screen.x), int(screen.y), int(screen.width), int(screen.height))
+
+
+def _process_is_dpi_aware() -> bool:
+    """当前进程是否已声明 DPI 感知（THREAD_DPI_AWARENESS_CONTEXT 的 0 表示不感知）。"""
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        context = user32.GetThreadDpiAwarenessContext()
+        user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+        return int(user32.GetAwarenessFromDpiAwarenessContext(context)) != 0
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _system_dpi_scale() -> float:
+    """主屏 DPI / 96；取不到时按 1.0。"""
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetDpiForSystem.restype = ctypes.c_uint
+        dpi = int(user32.GetDpiForSystem())
+        return dpi / 96 if dpi > 0 else 1.0
+    except (AttributeError, OSError, ValueError):
+        return 1.0
+
+
+def _work_area_from_windows() -> tuple[int, int, int, int] | None:
+    """Windows API 兜底：SPI_GETWORKAREA 取主屏工作区；DPI 感知进程返回物理像素时换算成逻辑像素。"""
+    if os.name != "nt":
+        return None
+
+    class RECT(ctypes.Structure):
+        _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                    ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+    rect = RECT()
+    user32 = ctypes.windll.user32
+    user32.SystemParametersInfoW.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p, ctypes.c_uint]
+    user32.SystemParametersInfoW.restype = ctypes.c_bool
+    if not user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+        return None
+    scale = _system_dpi_scale() if _process_is_dpi_aware() else 1.0
+    return logical_work_area((rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top), scale)
+
+
+def primary_work_area() -> tuple[int, int, int, int] | None:
+    """主屏可用工作区：优先 pywebview，其次 Windows API，都拿不到时返回 None。"""
+    for getter in (_work_area_from_pywebview, _work_area_from_windows):
+        try:
+            area = getter()
+        except Exception:  # noqa: BLE001 —— 屏幕信息只是优化，任何异常都退回下一层
+            continue
+        if area is not None and int(area[2]) > 0 and int(area[3]) > 0:
+            return tuple(int(value) for value in area)  # type: ignore[return-value]
+    return None
+
+
+def saved_window_size() -> tuple[int, int] | None:
+    """上次关窗时记下的窗口尺寸（没有或数据不合理时返回 None）。"""
+    data = apphome.read_settings()
+    width, height = data.get("window_width"), data.get("window_height")
+    if isinstance(width, int) and isinstance(height, int) and width > 100 and height > 100:
+        return (width, height)
+    return None
+
+
+def saved_window_maximized() -> bool:
+    """上次关窗时窗口是不是最大化的。"""
+    return apphome.read_settings().get("window_maximized") is True
+
+
+def remember_window_size(width: int, height: int, *, maximized: bool = False) -> None:
+    """关窗时记下尺寸和最大化状态；读不出真实窗口或尺寸不合理时不写。"""
+    if not (isinstance(width, int) and isinstance(height, int) and width > 100 and height > 100):
+        return
+    apphome.write_settings({
+        **apphome.read_settings(), "window_width": width, "window_height": height,
+        "window_maximized": bool(maximized),
+    })
+
+
+def window_size_looks_maximized(width: int, height: int) -> bool:
+    """事件没触发时的兜底：窗口尺寸已经接近主屏工作区，按最大化处理，避免存下最大化尺寸。"""
+    area = primary_work_area()
+    if area is None:
+        return False
+    _, _, work_width, work_height = area
+    return work_width > 0 and work_height > 0 and width >= work_width * 0.97 and height >= work_height * 0.97
+
 
 def setup_page() -> str:
     """首次设置页（本地 HTML，样式与书架一致）。"""
@@ -258,13 +531,18 @@ def setup_page() -> str:
     web = Path(__file__).parent / "web"
     env = Environment(loader=FileSystemLoader(web / "templates"), autoescape=select_autoescape())
     style = (web / "static" / "style.css").read_text(encoding="utf-8")
-    return env.get_template("setup.html").render(style=style, default_home=str(apphome.default_home()))
+    default_home = apphome.default_home()
+    return env.get_template("setup.html").render(
+        style=style, default_home=str(default_home), sync_warning=apphome.sync_warning(default_home)
+    )
 
 
 class DesktopApp:
     def __init__(self) -> None:
         self.window: Any = None
         self.server: ServerThread | None = None
+        self._maximized = False
+        self._minimized = False
 
     def start_server(self, config: Path) -> str:
         from .web import create_app
@@ -286,26 +564,88 @@ class DesktopApp:
         timer.daemon = True
         timer.start()
 
+    def _subscribe(self, name: str, handler: Any) -> None:
+        """订阅窗口事件；测试替身或旧版 pywebview 没有这个事件时跳过。"""
+        event = getattr(getattr(self.window, "events", None), name, None)
+        if event is None:
+            return
+        try:
+            event += handler
+        except TypeError:
+            return
+
+    def _on_maximized(self) -> None:
+        self._maximized = True
+        self._minimized = False
+
+    def _on_restored(self) -> None:
+        self._maximized = False
+        self._minimized = False
+
+    def _on_minimized(self) -> None:
+        self._minimized = True
+
+    def _restore_maximized_if_needed(self) -> None:
+        """窗口先按正常尺寸显示，再最大化；下一次启动仍能恢复原来的正常尺寸。"""
+        if not self._maximized:
+            return
+        try:
+            self.window.maximize()
+        except (AttributeError, OSError):  # 测试替身或窗口已关闭
+            return
+
+    def _remember_window(self) -> None:
+        """关窗前记下窗口尺寸；最大化/最小化时只更新状态，不覆盖正常尺寸。"""
+        try:
+            width, height = int(self.window.width), int(self.window.height)
+            looks_maximized = (not self._minimized and window_size_looks_maximized(width, height))
+            if self._maximized or self._minimized or looks_maximized:
+                apphome.write_settings({
+                    **apphome.read_settings(),
+                    "window_maximized": bool(self._maximized or looks_maximized),
+                })
+                return
+            remember_window_size(width, height, maximized=False)
+        except (AttributeError, OSError, TypeError, ValueError):
+            return
+
     def confirm_close(self) -> bool:
         """关窗前：还有没结束的后台任务时先确认；返回 False 表示不关。"""
         runner = self.server.app.state.jobs if self.server else None
         count = self.server.active_jobs() if runner is not None and runner.owner else 0  # 只有本进程执行的任务会暂停
         if not count:
+            self._remember_window()
             return True
-        return ask(f"还有 {count} 个后台任务没有完成。关闭书架会暂停它们：下次打开后在「后台任务」里点「全部继续」"
-                   "接着做（已完成的步骤不会丢失）。\n\n确定要关闭吗？")
+        if not ask(f"还有 {count} 个后台任务没有完成。关闭书架会暂停它们：下次打开后在「后台任务」里点「全部继续」"
+                   "接着做（已完成的步骤不会丢失）。\n\n确定要关闭吗？"):
+            return False
+        self._remember_window()
+        return True
 
     def run(self, config: Path | None) -> None:
         import webview
 
         webview.settings["ALLOW_DOWNLOADS"] = True  # 考前报告的 Markdown 等可以下载
-        options = {"js_api": DesktopApi(self), "width": 1280, "height": 860, "min_size": (900, 600),
-                   "text_select": True, "zoomable": True, "background_color": "#F5EFE4"}
+        geometry = compute_window_geometry(primary_work_area(), saved_size=saved_window_size())
+        self._maximized = saved_window_maximized()
+        self._minimized = False
+        options: dict[str, Any] = {
+            "js_api": DesktopApi(self), "width": geometry["width"], "height": geometry["height"],
+            "min_size": (geometry["min_width"], geometry["min_height"]),
+            "text_select": True, "zoomable": True, "background_color": "#F5EFE4",
+        }
+        if geometry["x"] is not None and geometry["y"] is not None:
+            options["x"], options["y"] = geometry["x"], geometry["y"]
         if config is not None:
             self.window = webview.create_window(WINDOW_TITLE, self.start_server(config), **options)
         else:
             self.window = webview.create_window(WINDOW_TITLE, html=setup_page(), **options)
         self.window.events.closing += self.confirm_close
+        self._subscribe("maximized", self._on_maximized)
+        self._subscribe("restored", self._on_restored)
+        self._subscribe("minimized", self._on_minimized)
+        if self._maximized:
+            self._subscribe("shown", self._restore_maximized_if_needed)
         storage = apphome.settings_file().parent / "webview"  # 固定目录：不用无痕临时目录，避免关窗时删目录竞态报错
         try:
             webview.start(icon=str(ICON) if ICON.is_file() else None, private_mode=False, storage_path=str(storage))
@@ -336,11 +676,12 @@ def find_library(explicit: Path | None = None) -> Path | None:
 
 
 def main(config: Path | None = None) -> None:
-    _log_to_file()
     if os.name == "nt":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)  # 任务栏显示书架的图标
         if already_running():
             return
+    # 单实例检测之后再打开日志：第二个实例不会抢占正在被跟踪的 desktop.log
+    _log_to_file()
     try:
         if os.name == "nt" and not has_webview2():
             run_in_browser(find_library(config))

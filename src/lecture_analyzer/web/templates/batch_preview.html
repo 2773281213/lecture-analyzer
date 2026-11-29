@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+{% from "_forms.html" import csrf_field %}
+{% from "_nav.html" import course_side %}
+{% set nav = "course" %}
+{% block title %}批量添加预览 · {{ course.name }} · 课程书架{% endblock %}
+
+{% block side %}{{ course_side(course, active="chapters") }}{% endblock %}
+
+{% block body %}
+<main class="course-page">
+  <header class="book-head">
+    <p class="eyebrow"><a href="/courses/{{ course.id }}#chapters">{{ course.name }}</a> › 批量添加</p>
+    <h1>批量添加预览</h1>
+    <p class="meta">每个文件默认一讲；<span class="mono">第3讲-1</span>、<span class="mono">3-1</span>、<span class="mono">L03_part1</span>
+      这类从第 1 节开始连续的分节命名会归到同一讲的多节。提交前可以改讲次、改标题，或取消某一行；已存在的讲次会标红，不会覆盖。</p>
+  </header>
+
+  <form method="post" action="/courses/{{ course.id }}/lectures/batch">
+    {{ csrf_field() }}
+    <input type="hidden" name="row_count" value="{{ rows | length }}">
+    <input type="hidden" name="kind" value="{{ kind }}">
+    <input type="hidden" name="date" value="{{ date }}">
+    <input type="hidden" name="run" value="{{ '1' if run else '0' }}">
+    <div class="table-wrap">
+      <table class="signals batch-preview">
+        <thead><tr><th>添加</th><th>讲次</th><th>标题</th><th>包含的文件</th></tr></thead>
+        <tbody>
+        {% for row in rows %}
+          {% set row_index = loop.index0 %}
+          <tr{% if row.conflict %} class="is-conflict"{% endif %}>
+            <td><label class="check-label"><input type="checkbox" name="include{{ row_index }}" value="1" checked
+                     aria-label="添加第 {{ row.seq }} 讲"></label></td>
+            <td><input name="seq{{ row_index }}" value="{{ row.seq }}" inputmode="numeric" pattern="[0-9]*"
+                       aria-label="第 {{ row_index + 1 }} 行的讲次" style="width: 5.5em"></td>
+            <td><input name="title{{ row_index }}" value="{{ row.title }}" maxlength="200"
+                       placeholder="不填由笔记生成" aria-label="第 {{ row_index + 1 }} 行的标题"></td>
+            <td>
+              {% for file in row.files %}
+              <div class="mono small">{{ file.name }}</div>
+              <input type="hidden" name="files{{ row_index }}" value="{{ file }}">
+              {% endfor %}
+              {% if row.conflict %}<span class="chip state-failed">{{ row.conflict_reason }}</span>{% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="form-actions">
+      <button class="button">确认添加 {{ rows | length }} 讲</button>
+      <a class="button button-quiet" href="/courses/{{ course.id }}#chapters">返回课程页</a>
+      <span class="muted small">类型：{{ KIND_LABELS.get(kind, kind) }}{% if date %} · 日期：{{ date }}{% endif %}
+        {% if run %} · 添加后立即处理{% endif %}</span>
+    </p>
+  </form>
+</main>
+{% endblock %}

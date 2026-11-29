@@ -68,6 +68,40 @@ def render_srt(segments: Sequence[Segment]) -> str:
     return ("\n\n".join(blocks) + "\n") if blocks else ""
 
 
+def render_vtt(
+    segments: Sequence[Segment], *, offset_ms: int = 0, duration_ms: int | None = None
+) -> str:
+    """把逐句转写渲染成 WebVTT；直接复用 render_srt 的排版，只换文件头和毫秒分隔符。
+
+    offset_ms / duration_ms 用于多节讲：把整讲时间轴上的句子裁到某一节，并改成从这一节开头算起。
+    WebVTT 的 cue 文本里 &、<、> 有特殊含义，先转义再交给 SRT 排版。
+    """
+    offset_ms = max(int(offset_ms), 0)
+    end_limit = offset_ms + max(int(duration_ms), 0) if duration_ms is not None else None
+    selected: list[Segment] = []
+    for seg in segments:
+        start = max(int(seg.start_ms), 0)
+        end = max(int(seg.end_ms), start)
+        if end <= offset_ms or (end_limit is not None and start >= end_limit):
+            continue
+        start = max(start, offset_ms)
+        if end_limit is not None:
+            end = min(end, end_limit)
+        text = seg.text.strip()
+        if not text:
+            continue
+        text = re.sub(r"\n\s*\n+", "\n", text)  # 空行会截断 WebVTT cue，先折叠成单换行
+        selected.append(Segment(start - offset_ms, max(end - offset_ms, 0), html.escape(text, quote=False), seg.lang))
+    body = render_srt(selected)
+    if not body:
+        return "WEBVTT\n"
+    lines = [
+        re.sub(r"(\d{2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", line) if "-->" in line else line
+        for line in body.splitlines()
+    ]
+    return "WEBVTT\n\n" + "\n".join(lines) + "\n"
+
+
 def render_notes(
     notes: LectureNotes,
     segments: Sequence[Segment],

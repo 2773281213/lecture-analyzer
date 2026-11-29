@@ -134,6 +134,35 @@
         <p class="form-actions"><button class="button">添加</button><span class="muted small">原始音视频不会复制，只记录位置；处理在后台进行</span></p>
       </form>
     </details>
+
+    <details class="form-card" id="batch-lectures">
+      <summary class="form-summary">批量添加多讲</summary>
+      <form method="post" action="/courses/{{ course.id }}/lectures/batch/preview">
+        {{ csrf_field() }}
+        <div class="field-row">
+          <label class="field"><span class="field-label">类型</span>
+            <select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
+          <label class="field"><span class="field-label">上课日期（可选）</span><input name="date" type="date"></label>
+        </div>
+        <div class="field">
+          <label class="field-label" for="field-batch-paths">录音或录像（可多选）</label>
+          <textarea id="field-batch-paths" name="paths" rows="4" spellcheck="false" required
+                    placeholder="每行一个完整路径，如 D:\录课\第3讲-1.mp4"></textarea>
+          <span class="field-actions native-only">
+            <button type="button" class="pill" data-pick="files" data-types="media" data-target="field-batch-paths">选择多个文件…</button>
+            <span class="muted small">桌面版会一次打开多选对话框</span>
+          </span>
+          <span class="field-actions browser-only">
+            <input type="file" id="batch-files" multiple accept="video/*,audio/*" aria-label="选择录音或录像文件">
+            <input type="text" id="batch-folder" placeholder="这些文件所在的文件夹，如 D:\录课" aria-label="文件所在文件夹">
+            <span class="muted small">浏览器只能拿到文件名：请把所在文件夹的完整路径填在右边，选择文件后会自动拼成完整路径；也可以直接在上面粘贴完整路径。</span>
+          </span>
+        </div>
+        <p class="muted small">每个文件默认成为一讲；<span class="mono">第3讲-1.mp4</span>、<span class="mono">3-2.mp4</span>、<span class="mono">L03_part2.mp4</span> 这类分节文件会归到同一讲的多节。下一步会显示预览表，可以改讲次、改标题或取消某一行。</p>
+        <label class="check-label"><input type="checkbox" name="run" value="1"> 添加后立即处理（全部讲一起提交）</label>
+        <p class="form-actions"><button class="button">预览并确认</button><span class="muted small">已存在的讲次会提示冲突，不会覆盖</span></p>
+      </form>
+    </details>
   </section>
 
   <section class="block" id="materials">

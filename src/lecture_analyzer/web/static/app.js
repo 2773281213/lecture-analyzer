@@ -33,6 +33,28 @@
     target.dispatchEvent(new Event("input", { bubbles: true }));
   }
 
+  // ---------- 批量添加多讲：浏览器只拿得到文件名，用文件夹路径拼完整路径 ----------
+  (function () {
+    const fileInput = document.getElementById("batch-files");
+    const folderInput = document.getElementById("batch-folder");
+    const target = document.getElementById("field-batch-paths");
+    if (!fileInput || !folderInput || !target) return;
+    const fill = function () {
+      const files = Array.from(fileInput.files || []);
+      if (!files.length) return;
+      const folder = folderInput.value.trim().replace(/^["']+|["']+$/g, "").trim().replace(/[\\/]+$/, "");
+      const separator = folder.includes("/") && !folder.includes("\\") ? "/" : "\\";
+      target.value = files.map(function (file) {
+        return folder ? folder + separator + file.name : file.name;
+      }).join("\n");
+      target.dispatchEvent(new Event("input", { bubbles: true }));
+    };
+    fileInput.addEventListener("change", fill);
+    folderInput.addEventListener("input", function () {
+      if (fileInput.files && fileInput.files.length) fill();
+    });
+  })();
+
   // ---------- 课件页面弹窗 ----------
   function showPage(link) {
     const viewer = document.getElementById("page-viewer");
@@ -351,6 +373,40 @@
   function remember(name, value) {
     document.cookie = name + "=" + encodeURIComponent(value) + "; max-age=" + YEAR + "; path=/; SameSite=Lax";
   }
+
+  // ---------- 阅读字号（存 localStorage；head 里的脚本已在绘制前应用） ----------
+  const FONT_SIZES = ["standard", "large", "xlarge"];
+
+  function currentFontSize() {
+    try {
+      const stored = window.localStorage.getItem("lec_font_size");
+      if (FONT_SIZES.indexOf(stored) >= 0) return stored;
+    } catch (error) {}
+    return root.getAttribute("data-font-size") || "standard";
+  }
+
+  function applyFontSize(value, persist) {
+    const size = FONT_SIZES.indexOf(value) >= 0 ? value : "standard";
+    if (size === "standard") root.removeAttribute("data-font-size");
+    else root.setAttribute("data-font-size", size);
+    document.querySelectorAll("button[data-font-size]").forEach(function (button) {
+      button.setAttribute("aria-pressed", button.dataset.fontSize === size ? "true" : "false");
+    });
+    if (persist) {
+      try {
+        if (size === "standard") window.localStorage.removeItem("lec_font_size");
+        else window.localStorage.setItem("lec_font_size", size);
+      } catch (error) {}
+    }
+  }
+
+  applyFontSize(currentFontSize(), false);
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest("button[data-font-size]");
+    if (!button) return;
+    event.preventDefault();
+    applyFontSize(button.dataset.fontSize, true);
+  });
 
   // ---------- 主题 ----------
   const menu = document.getElementById("theme-menu");
@@ -1009,6 +1065,73 @@
     } catch (error) {
       if (status) {
         status.textContent = "测试失败：" + (error.message || "网络错误");
+        status.classList.add("is-error");
+      }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  }, true);
+
+  // 设置页：逐项检测模型声明的能力（图片、音频、结构化输出；无 JS 时表单提交后显示汇总）
+  document.addEventListener("submit", async function (event) {
+    const form = event.target.closest("form[data-check-capabilities]");
+    if (!form) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const card = form.closest("[data-profile-card]");
+    const button = form.querySelector("button");
+    const box = card && card.querySelector("[data-capability-box]");
+    const status = card && card.querySelector("[data-probe-status]");
+    const csrfInput = form.querySelector('input[name="csrf"]');
+    const original = button ? button.textContent : "";
+    if (button) {
+      button.disabled = true;
+      button.textContent = button.dataset.busy || "检测中…";
+    }
+    if (status) {
+      status.textContent = "正在逐项检测模型能力…";
+      status.classList.remove("is-error", "is-ok");
+    }
+    if (box) {
+      box.hidden = true;
+      box.replaceChildren();
+    }
+    try {
+      const body = new URLSearchParams();
+      if (csrfInput) body.set("csrf", csrfInput.value);
+      const resp = await fetch(form.action, {
+        method: "POST",
+        headers: { "Accept": "application/json", "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8" },
+        body: body.toString(),
+      });
+      const data = await readJsonResponse(resp, "能力检测");
+      if (!resp.ok || !data.ok) throw new Error(data.error || data.message || "检测失败（HTTP " + resp.status + "）");
+      if (status) status.textContent = data.message || "能力检测完成";
+      if (!box) return;
+      const results = data.results || [];
+      results.forEach(function (result) {
+        const row = document.createElement("div");
+        row.className = "capability-result";
+        const name = document.createElement("span");
+        name.className = "capability-name";
+        name.textContent = result.label;
+        const state = document.createElement("span");
+        const statusText = result.status === "ok"
+          ? "支持"
+          : (result.status === "skipped" ? "未声明" : "不支持（" + (result.detail || "未知错误") + "）");
+        state.className = "capability-state " + (result.status === "ok" ? "is-ok"
+          : (result.status === "failed" ? "is-error" : "is-skipped"));
+        state.textContent = statusText;
+        row.append(name, state);
+        box.appendChild(row);
+      });
+      box.hidden = !results.length;
+    } catch (error) {
+      if (status) {
+        status.textContent = "能力检测失败：" + (error.message || "网络错误");
         status.classList.add("is-error");
       }
     } finally {

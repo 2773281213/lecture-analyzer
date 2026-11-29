@@ -25,6 +25,13 @@
     <div class="appearance-options">
       <label class="toggle-row"><span>系统深色模式时用「夜读」<small>Windows 切到深色模式时自动换成夜读主题，切回浅色时恢复上面选的主题</small></span><input type="checkbox" class="switch" data-pref="autodark"{{ " checked" if ui.autodark }}></label>
       <label class="toggle-row"><span>毛玻璃效果<small>只影响「极光」主题；电脑较慢、滚动不流畅时可以关掉</small></span><input type="checkbox" class="switch" data-pref="glass"{{ " checked" if ui.glass }}></label>
+      <div class="toggle-row"><span>阅读字号<small>放大正文和列表文字，布局宽度不变；设置保存在这台电脑上</small></span>
+        <span class="seg" role="group" aria-label="阅读字号" style="margin-left: auto">
+          <button type="button" data-font-size="standard" aria-pressed="false">标准</button>
+          <button type="button" data-font-size="large" aria-pressed="false">大</button>
+          <button type="button" data-font-size="xlarge" aria-pressed="false">特大</button>
+        </span>
+      </div>
     </div>
   </section>
 {% endmacro %}
@@ -33,12 +40,15 @@
 <div class="side-head"><b>设置</b></div>
 <nav class="side-nav" data-spy aria-label="设置">
   {% if not welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
+  <a class="side-item" href="#dataflow"><svg class="i"><use href="#i-activity"/></svg><span>数据会发往哪里</span></a>
   <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>模型和密钥</span><em>{{ profiles | length }}</em></a>
   <a class="side-item" href="#steps"><svg class="i"><use href="#i-list"/></svg><span>各步骤用的模型</span></a>
   <a class="side-item" href="#asr"><svg class="i"><use href="#i-mic"/></svg><span>转写</span></a>
   <a class="side-item" href="#general"><svg class="i"><use href="#i-sliders"/></svg><span>其他</span></a>
   {% if welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
   <a class="side-item" href="#costs"><svg class="i"><use href="#i-coin"/></svg><span>费用</span></a>
+  <a class="side-item" href="#backups"><svg class="i"><use href="#i-history"/></svg><span>备份与恢复</span></a>
+  <a class="side-item" href="#support"><svg class="i"><use href="#i-chat"/></svg><span>反馈与支持</span></a>
 </nav>
 <span class="grow"></span>
 <div class="side-sep"></div>
@@ -48,7 +58,7 @@
 {% block body %}
 <main class="course-page settings">
   <header class="book-head">
-    <p class="eyebrow">书库：{{ home }}</p>
+    <p class="eyebrow">书库：{{ home }} · 版本 v{{ app_version }}</p>
     <h1>设置</h1>
   </header>
 
@@ -61,6 +71,43 @@
     <p><a class="button" href="/">设置好了，去书架</a></p>
   </div>
   {% endif %}
+
+  <section class="block" id="dataflow">
+    <h2>数据会发往哪里</h2>
+    <p class="muted small">录音原件、课件副本、笔记和数据库只保存在这台电脑上。只有下面这些步骤会联网，把对应内容发给你配置的模型服务商；没有列出的操作不会向外发送任何数据。</p>
+    <div class="table-wrap">
+      <table class="signals">
+        <thead><tr><th>步骤</th><th>会发送的内容</th><th>模型档案</th><th>地址</th></tr></thead>
+        <tbody>
+          {% if dataflow_asr %}
+          <tr>
+            <td>{{ dataflow_asr.label }}</td><td>{{ dataflow_asr.content }}</td><td>{{ dataflow_asr.profile }}</td>
+            <td>{% if dataflow_asr.local %}{{ dataflow_asr.endpoint }} · 本机服务（如果是转发网关，数据仍可能外发）{% else %}{{ dataflow_asr.endpoint }}{% if dataflow_asr.relay %}<span class="chip state-pending">第三方中转</span>{% endif %}{% endif %}
+              {% if dataflow_asr.fallbacks %}<div class="muted small">拒答时改发给：{% for f in dataflow_asr.fallbacks %}{{ f.name }}（{{ f.endpoint }}{% if f.relay %}，第三方中转{% endif %}{% if f.local %}，本机服务（如果是转发网关，数据仍可能外发）{% endif %}）{% if not loop.last %}、{% endif %}{% endfor %}</div>{% endif %}</td>
+          </tr>
+          {% endif %}
+          {% for row in dataflow_course_asr %}
+          <tr>
+            <td>{{ row.label }}</td><td>{{ row.content }}</td><td>{{ row.profile }}</td>
+            <td>{% if row.local %}{{ row.endpoint }} · 本机服务（如果是转发网关，数据仍可能外发）{% else %}{{ row.endpoint }}{% if row.relay %}<span class="chip state-pending">第三方中转</span>{% endif %}{% endif %}
+              {% if row.fallbacks %}<div class="muted small">拒答时改发给：{% for f in row.fallbacks %}{{ f.name }}（{{ f.endpoint }}{% if f.relay %}，第三方中转{% endif %}{% if f.local %}，本机服务（如果是转发网关，数据仍可能外发）{% endif %}）{% if not loop.last %}、{% endif %}{% endfor %}</div>{% endif %}</td>
+          </tr>
+          {% endfor %}
+          {% if dataflow_local_asr %}
+          <tr><td>{{ dataflow_local_asr.label }}</td><td>{{ dataflow_local_asr.content }}</td><td>{{ dataflow_local_asr.profile }}</td><td>本机</td></tr>
+          {% endif %}
+          {% for row in dataflow %}
+          <tr>
+            <td>{{ row.label }}</td><td>{{ row.content }}</td><td>{{ row.profile }}</td>
+            <td>{% if row.local %}{{ row.endpoint }} · 本机服务（如果是转发网关，数据仍可能外发）{% else %}{{ row.endpoint }}{% if row.relay %}<span class="chip state-pending">第三方中转</span>{% endif %}{% endif %}
+              {% if row.fallbacks %}<div class="muted small">拒答时改发给：{% for f in row.fallbacks %}{{ f.name }}（{{ f.endpoint }}{% if f.relay %}，第三方中转{% endif %}{% if f.local %}，本机服务（如果是转发网关，数据仍可能外发）{% endif %}）{% if not loop.last %}、{% endif %}{% endfor %}</div>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <p class="muted small">使用本地语音识别时录音只在本机处理；使用大模型转写时才会把录音切片发出去。第三方中转与聚合接口通常没有零留存承诺，请勿上传涉密或含他人隐私的材料。</p>
+  </section>
 
   <section class="block" id="models">
     <h2>模型和密钥</h2>
@@ -77,9 +124,12 @@
         <h3>{{ p.name }} <span class="muted small">{{ p.adapter }}</span></h3>
         <span class="card-meta">
           {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.missing_base_url %}<span class="chip state-failed">缺少接口地址</span>{% elif p.key_invalid %}<span class="chip state-failed">密钥变量名不合法</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
-          {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}
+          {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
+      {% if p.relay_host %}
+      <p class="muted small">数据会经过第三方中转服务（{{ p.relay_host }}），请勿上传涉密或含隐私的材料。</p>
+      {% endif %}
       <form method="post" action="/settings/models/{{ p.name }}" class="profile-form">
         {{ csrf_field() }}
         <div class="field-row">
@@ -97,6 +147,18 @@
         {% endif %}
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
+      {% if p.gemini %}
+      <form method="post" action="/settings/models/{{ p.name }}/access" class="form-actions access-mode-form">
+        {{ csrf_field() }}
+        <label class="field" style="margin: 0"><span class="field-label">接入方式</span>
+          <select name="mode" aria-label="{{ p.name }} 的接入方式">
+            <option value="relay"{{ " selected" if p.access_mode == "relay" }}>中转站（OpenAI 兼容 /v1）</option>
+            <option value="official"{{ " selected" if p.access_mode == "official" }}>Google 官方直连</option>
+          </select></label>
+        <button class="button button-quiet">切换</button>
+        <span class="muted small">切换后请重新「测试连接」和「检测能力」。</span>
+      </form>
+      {% endif %}
       <div class="form-actions profile-actions">
         <form method="post" action="/settings/models/{{ p.name }}/remote" class="inline-form" data-fetch-remote="{{ p.name }}">
           {{ csrf_field() }}
@@ -104,6 +166,9 @@
         </form>
         <form method="post" action="/settings/models/{{ p.name }}/test" class="inline-form" data-test-profile="{{ p.name }}">
           {{ csrf_field() }}<button class="button button-quiet" data-busy="测试中…">测试连接</button>
+        </form>
+        <form method="post" action="/settings/models/{{ p.name }}/capabilities" class="inline-form" data-check-capabilities="{{ p.name }}">
+          {{ csrf_field() }}<button class="button button-quiet" data-busy="检测中…">检测能力</button>
         </form>
         {% if p.key_in_credential %}
         <form method="post" action="/settings/models/{{ p.name }}/key/delete" class="inline-form" data-confirm="从 Windows 凭据管理器删除 {{ p.key_env }}？">
@@ -113,6 +178,7 @@
         <span class="muted small" data-probe-status>当前地址：{{ p.endpoint_label }}</span>
       </div>
       <div class="remote-models-box" data-remote-box hidden></div>
+      <div class="capability-results" data-capability-box hidden aria-live="polite"></div>
     </article>
     {% endfor %}
   </section>
@@ -201,6 +267,7 @@
       <p class="form-actions"><button class="button">保存</button></p>
     </form>
     <p class="muted small">书库数据在 {{ data_dir }}。</p>
+    {% if sync_warning %}<p class="notice small" role="status">{{ sync_warning }}</p>{% endif %}
   </section>
 
   {% if welcome %}{{ appearance_section() }}{% endif %}
@@ -222,6 +289,41 @@
     {% else %}
     <p class="muted">还没有调用过模型。</p>
     {% endif %}
+  </section>
+
+  <section class="block" id="backups">
+    <h2>备份与恢复</h2>
+    <p class="muted small">打开书架时，如果距上次备份超过 {{ backup_interval_hours }} 小时，会自动做一次在线备份；备份在书库数据目录的 backups 文件夹里，滚动保留最近 {{ backup_keep }} 份。备份使用 SQLite 的在线备份接口，包含 WAL 里尚未落盘的数据。</p>
+    {% if last_backup %}
+    <p class="small">上次备份：{{ last_backup.created_text }}（{{ last_backup.size_text }}）</p>
+    {% else %}
+    <p class="small muted">还没有备份；下次打开书架时会自动备份。</p>
+    {% endif %}
+    {% if backup_items %}
+    <div class="table-wrap">
+      <table class="signals">
+        <thead><tr><th>备份文件</th><th>时间</th><th>大小</th><th>说明</th></tr></thead>
+        <tbody>
+        {% for item in backup_items %}
+        <tr><td>{{ item.name }}</td><td>{{ item.created_text }}</td><td>{{ item.size_text }}</td><td>{{ "恢复前另存" if item.name.startswith("pre-restore-") else "" }}</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+    <p class="muted small">恢复需要先关闭书架，在命令行运行：<code>lec backup restore &lt;名称&gt;</code>（查看备份用 <code>lec backup list</code>）。恢复前会先把当前数据库另存一份；为避免运行中恢复的风险，网页上不提供一键恢复。</p>
+  </section>
+
+  <section class="block" id="support">
+    <h2>反馈与支持</h2>
+    <p class="small">遇到问题时，先运行 <code>lec doctor</code> 做一次环境体检。需要发给作者时，可以导出诊断包：它只在本机生成，不会自动上传。</p>
+    <form method="post" action="/settings/diagnostics/bundle" class="form-actions">
+      {{ csrf_field() }}
+      <button class="button">导出诊断包</button>
+      <span class="muted small">zip 文件，内含脱敏后的配置、日志末尾与数据库各表行数；分享前请先自己检查一遍。</span>
+    </form>
+    <p class="small"><a href="{{ feedback_url }}" target="_blank" rel="noopener">在 GitHub 上反馈问题</a>（只是打开网页，不会自动附带任何数据）</p>
+    <p class="muted small">版本 v{{ app_version }}。安全问题请按仓库里的 SECURITY.md 私下报告，不要公开贴出密钥或课程内容。</p>
   </section>
 </main>
 {% endblock %}

@@ -1,10 +1,17 @@
-"""测试模型档案能否连通：发一个很短的请求（命令行 `lec models --ping` 和设置页的「测试连接」共用）。"""
+"""测试模型档案能否连通与能力是否真的可用（命令行 `lec models --ping` 和设置页共用）。"""
 
 from __future__ import annotations
 
+import io
+import struct
 import time
+import wave
+import zlib
+from dataclasses import asdict, dataclass
 
-from .base import ModelProfile, TextPart
+from pydantic import BaseModel
+
+from .base import AudioPart, ImagePart, ModelProfile, TextPart
 from .registry import create_provider
 
 PROBE_TIMEOUT_SECONDS = 60.0  # 探活与拉取远端型号列表的短超时（部分中转站或推理型号首包较慢，取 60 秒避免误报）
@@ -49,3 +56,89 @@ def ping(profile: ModelProfile) -> tuple[bool, str]:
         return False, short_error(exc)
     usage = result.usage
     return True, f"{time.perf_counter() - started:.1f}s，输入 {usage.input_tokens} / 输出 {usage.output_tokens} token"
+
+
+@dataclass(frozen=True)
+class CapabilityResult:
+    key: str  # vision / audio / structured
+    label: str
+    status: str  # ok 支持 / failed 不支持 / skipped 未声明
+    detail: str
+
+    def as_dict(self) -> dict[str, str]:
+        return asdict(self)
+
+
+class _ProbeStructured(BaseModel):
+    ok: bool
+
+
+def _tiny_png(size: int = 8) -> bytes:
+    """生成一张纯红色小 PNG，探活用，不依赖图片库或外部文件。"""
+    raw = b"".join(b"\x00" + b"\xff\x00\x00" * size for _ in range(size))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8 位 RGB
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+
+
+def _silent_wav(milliseconds: int = 100) -> bytes:
+    """生成一段极短的 16kHz 单声道静音 WAV，探活用。"""
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as audio:
+        audio.setnchannels(1)
+        audio.setsampwidth(2)
+        audio.setframerate(16_000)
+        audio.writeframes(b"\x00\x00" * (16_000 * milliseconds // 1000))
+    return buffer.getvalue()
+
+
+def check_capabilities(profile: ModelProfile) -> list[CapabilityResult]:
+    """按档案声明的 vision/audio/structured 分别发一个极小请求，返回逐项结果。
+
+    复用各适配器的标准请求路径；沿用探活的 60 秒短超时、不重试、不触发备用档案。
+    未声明（vision/audio 为 false，structured 为 prompt）的能力不发请求，直接标为「未声明」。
+    """
+    checks = [
+        ("vision", "看图", bool(profile.vision)),
+        ("audio", "听音频", bool(profile.audio)),
+        ("structured", "结构化输出", profile.structured != "prompt"),
+    ]
+    results = [CapabilityResult(key, label, "skipped" if not declared else "failed", "未声明" if not declared else "")
+               for key, label, declared in checks]
+    if not any(declared for _, _, declared in checks):
+        return results
+
+    direct = _probe_profile(profile)
+    try:
+        provider = create_provider(direct)
+    except Exception as exc:  # noqa: BLE001 —— 配置或 SDK 初始化错误，统一显示摘要
+        return [result if result.status == "skipped" else
+                CapabilityResult(result.key, result.label, "failed", short_error(exc)) for result in results]
+
+    requests = {
+        "vision": lambda: provider.generate_text(
+            [TextPart("请只回复 OK。"), ImagePart(_tiny_png(), "image/png")],
+            max_tokens=min(direct.max_output, 2048),
+        ),
+        "audio": lambda: provider.generate_text(
+            [TextPart("请只回复 OK。"), AudioPart(_silent_wav(), "audio/wav")],
+            max_tokens=min(direct.max_output, 2048),
+        ),
+        "structured": lambda: provider.generate_structured(
+            [TextPart('请只输出一个 JSON 对象：{"ok": true}')], _ProbeStructured,
+            max_tokens=min(direct.max_output, 2048), retry_invalid=False,
+        ),
+    }
+    for index, (key, label, declared) in enumerate(checks):
+        if not declared:
+            continue
+        try:
+            requests[key]()
+        except Exception as exc:  # noqa: BLE001 —— 各家 SDK 异常不同，统一转成界面说明
+            results[index] = CapabilityResult(key, label, "failed", short_error(exc))
+        else:
+            results[index] = CapabilityResult(key, label, "ok", "支持")
+    return results

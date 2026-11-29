@@ -146,17 +146,37 @@
 
       {% if plan and plan.not_mentioned %}<p class="muted small">老师没有提到：{{ plan.not_mentioned | join("、") }}</p>{% endif %}
 
+      {% if exam_plan_choice %}
+      <fieldset class="plan-renotes">
+        <legend>确认后，已经整理好的 {{ exam_plan_noted }} 讲笔记怎么办？</legend>
+        <label class="plan-choice">
+          <input type="radio" name="renotes" value="keep" checked>
+          <span><strong>只更新打分与总复习</strong>（默认）：已有笔记保持不变，不产生整理笔记的费用；以后新处理的讲使用新方案。</span>
+        </label>
+        <label class="plan-choice">
+          <input type="radio" name="renotes" value="all">
+          <span><strong>按新方案重新整理全部讲的笔记</strong>{% if exam_plan_estimate %}：{{ exam_plan_estimate }}{% else %}：费用与耗时暂时无法估算（仅供参考）{% endif %}</span>
+        </label>
+      </fieldset>
+      {% endif %}
+
       <p class="form-actions">
         <button class="button" name="action" value="confirm">保存并确认</button>
         <button class="button button-quiet" name="action" value="save">只保存</button>
-        {% if exam_plan_noted and (course.exam_plan != "confirmed" or exam_plan_changed) %}
-        <span class="muted small">确认后{% if exam_plan_stored and exam_plan_stored.confirmed_fingerprint and not exam_plan_changed %}方案没变时不会重新处理{% else %}将按方案从「整理笔记」起重新处理已整理过的 {{ exam_plan_noted }} 讲（约 {{ exam_plan_noted * 2 }} 次模型调用：整理笔记、整合课程记忆）{% endif %}</span>
-        {% elif exam_plan_noted %}
-        <span class="muted small">修改后再确认，会按新方案重新整理已整理过的 {{ exam_plan_noted }} 讲（约 {{ exam_plan_noted * 2 }} 次调用）</span>
-        {% endif %}
       </p>
     </form>
   </details>
+  {% endif %}
+
+  {% if exam_plan_stale_notes %}
+  <div class="plan-stale">
+    <span class="muted small">{{ exam_plan_stale_label }}的笔记按旧版考试方案整理。</span>
+    <form method="post" action="/courses/{{ course.id }}/exam-plan/renotes" class="inline-form">
+      {{ csrf_field() }}
+      {% for lecture in exam_plan_stale_notes %}<input type="hidden" name="lecture" value="{{ lecture.id }}">{% endfor %}
+      <button class="button button-quiet small">按新方案重新整理</button>
+    </form>
+  </div>
   {% endif %}
 
   {% if exam_plan %}

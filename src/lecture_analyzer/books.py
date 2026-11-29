@@ -2,6 +2,7 @@
 
 - book.json（schema_version 3）：整本书——课程设置、各讲目录、知识点体系、跨讲联系、课程资料；
 - 第NN讲/lecture.json：一讲的笔记、考点信号、逐句转写、各节信息、对应的课件页、与课程知识点的对应；
+- 导出文件不含本机绝对路径：音视频和资料的来源只写文件名（public_name），避免分享时暴露用户名和目录结构；
 - 第NN讲/笔记.md、课程总览.md、总复习.md（生成过复习讲义后）、考前报告-时间.md：便于直接阅读的 Markdown。
 导出文件都由书库生成，每次上架整门课一起重写，保证与书库一致。
 """
@@ -12,6 +13,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .archive import ARCHIVE_SUFFIXES
 from .exam_plans import ExamPlan, ExamPlanStore, StoredPlan, plan_text
 from .knowledge import CourseMemory, KnowledgePoint
 from .library import EXAM_PLAN_LABELS, Course, Lecture, Library, safe_name
@@ -29,6 +31,21 @@ VIDEO_SUFFIXES = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".m4v"}
 
 def media_type(path: str) -> str:
     return "video" if Path(path).suffix.lower() in VIDEO_SUFFIXES else "audio"
+
+
+def public_name(value: str, *, archive_entry: bool = True) -> str:
+    """导出时只保留文件名：不把本机用户名、盘符和目录结构写进 book.json / lecture.json。
+
+    只有当「!」前面那段的后缀是已知压缩包格式（.zip/.7z/.rar）时才按压缩包内部路径切分；
+    文件名本身带「!」（如 重要!期末复习.pdf、Hello!.pdf）不会被误切，音视频路径可传 archive_entry=False。
+    """
+    text = str(value).strip()
+    if archive_entry and "!" in text:
+        prefix, inner = text.rsplit("!", 1)
+        if Path(prefix).suffix.lower() in ARCHIVE_SUFFIXES:
+            text = inner
+    name = Path(text).name
+    return name or text
 
 
 def lecture_media_type(lecture: Lecture) -> str:
@@ -82,7 +99,7 @@ def _lecture_export_bundle(
             "tags": library.tags(lecture.id),
             "media_type": lecture_media_type(lecture),
             "parts": [
-                {"part": p.part, "media_path": p.media_path, "media_type": media_type(p.media_path),
+                {"part": p.part, "media_path": public_name(p.media_path, archive_entry=False), "media_type": media_type(p.media_path),
                  "duration_ms": p.duration_ms, "offset_ms": offset}
                 for p, offset in zip(lecture.parts, lecture.part_offsets())
             ],
@@ -140,7 +157,8 @@ def build_course_book(
         "knowledge_points": [_kp_info(kp, stats.get(kp.key, {})) for kp in tree],
         "references": [_reference_info(ref) for ref in memory.course_references(course)],
         "materials": [
-            {"id": m.id, "kind": m.kind, "title": m.title, "source": m.source, "page_count": m.page_count,
+            {"id": m.id, "kind": m.kind, "title": m.title, "source": public_name(m.source, archive_entry=True),
+             "page_count": m.page_count,
              "status": {step: info.get("state", "") for step, info in m.status.items()}}
             for m in MaterialStore(library).list(course)
         ],

@@ -5,6 +5,8 @@
   const dataTag = document.getElementById("parts-data");
   const parts = dataTag ? JSON.parse(dataTag.textContent) : [];
   const lines = Array.from(document.querySelectorAll(".line[data-t]"));
+  const track = document.getElementById("player-track");
+  const vttBase = player && player.dataset ? (player.dataset.vttBase || "") : "";
   let partIndex = 0;
   let current = null;
   let pending = null; // 等文件加载完才能定位时的目标（整讲时间）：加载完之前按它显示，换节时不闪回这一节的开头
@@ -17,10 +19,39 @@
     return index;
   };
 
+  let subtitlesOff = false; // 用户是否在原生字幕菜单里主动关掉了字幕
+  let autoDisabled = false; // 当前是不是因为切到音频节才临时禁用字幕轨
+
+  // 多节讲切换媒体时同步切换字幕；音频节没有字幕
+  const syncTrack = (index) => {
+    if (!track || !vttBase || !parts[index]) return;
+    const textTrack = track.track;
+    if (!parts[index].video) {
+      if (!autoDisabled && textTrack && textTrack.mode === "disabled") subtitlesOff = true;
+      autoDisabled = true;
+      if (textTrack) textTrack.mode = "disabled";
+      track.setAttribute("hidden", "");
+      track.removeAttribute("src");
+      return;
+    }
+    if (!autoDisabled && textTrack) {
+      if (textTrack.mode === "disabled") subtitlesOff = true;
+      else if (textTrack.mode === "showing") subtitlesOff = false;
+    }
+    autoDisabled = false;
+    track.removeAttribute("hidden");
+    if (textTrack) textTrack.mode = "hidden"; // 先启用再改 src，Chromium 才会重新加载字幕
+    track.src = vttBase + "?part=" + (index + 1);
+    if (textTrack) textTrack.mode = subtitlesOff ? "disabled" : "showing";
+  };
+
   const loadPart = (index) => {
     partIndex = index;
     player.src = parts[index].src;
+    syncTrack(index);
   };
+
+  if (parts.length) syncTrack(0);
 
   const seek = (ms, play) => {
     if (!player || !parts.length) return;
@@ -52,6 +83,25 @@
     event.preventDefault();
     seek(Number(target.dataset.t), true);
   });
+
+  // 转写句可以用 Tab 聚焦，按 Enter 跳到对应时间；空格保留给全局的播放/暂停（和页面提示一致）
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Enter") return;
+    const line = event.target.closest(".line[data-t]");
+    if (!line || !player) return;
+    event.preventDefault();
+    seek(Number(line.dataset.t), true);
+  });
+
+  // 播放器折叠状态记在本机；无脚本时 <details> 默认展开，页面照常可用
+  const playerDetails = document.getElementById("player-details");
+  if (playerDetails) {
+    playerDetails.addEventListener("toggle", () => {
+      try {
+        window.localStorage.setItem("lec_player_collapsed", playerDetails.open ? "0" : "1");
+      } catch (error) {}
+    });
+  }
 
   // 找到最后一句开始时间不晚于当前播放位置的转写句
   const lineAt = (ms) => {
@@ -180,6 +230,7 @@
 
   if (player && parts.length) {
     document.addEventListener("keydown", (event) => {
+      if (event.defaultPrevented) return;
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       const target = event.target;
       if (target && target.closest && target.closest("input, textarea, select, [contenteditable='true']")) return;

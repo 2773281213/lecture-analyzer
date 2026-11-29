@@ -62,7 +62,7 @@ def create_backend(
 
     spec 为空时使用 config.toml 的 [asr] 设置。后端模块延迟导入，没装本地依赖时也能用大模型转写。
     settings 为课程设置：录音里只有一种语言时强制该语种，多种语言（含现场翻译）时逐句自动识别；
-    不传时一律自动识别。
+    不传时一律自动识别。并发转写的片数（workers）和暂停检查由调用方在创建后设置（见 pipeline/run.py）。
     """
     if (spec or cfg.asr.backend) == "auto":
         spec = local_spec(settings or CourseSettings())
@@ -87,13 +87,15 @@ def create_backend(
         from .llm_backend import LLMTranscriber
 
         profile = cfg.profile(arg or cfg.asr.llm_profile)
-        alternates = [
-            create_provider(profile.model_copy(update={"model": model}))
+        alternate_profiles = [
+            profile.model_copy(update={"model": model})
             for model in cfg.asr.llm_alternates if model and model != profile.model
         ]
         return LLMTranscriber(
             create_provider(profile), work_dir, chunk_minutes=cfg.asr.chunk_minutes, settings=settings,
-            alternates=alternates,
+            alternates=[create_provider(item) for item in alternate_profiles],
+            provider_factory=lambda: create_provider(profile),
+            alternate_factories=[(lambda item=item: create_provider(item)) for item in alternate_profiles],
         )
     raise ASRError(f"未知的转写后端：{spec}（可选：auto、funasr[:预设]、qwen3[:型号]、llm[:模型档案]）")
 

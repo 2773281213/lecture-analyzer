@@ -67,14 +67,17 @@ def test_prompts_read_original_and_summarize_in_note_language():
 def test_foreign_asides_are_stripped():
     # M4 验收：收紧提示词后笔记里仍有「（virus）」「（두창）」这类旁注，保存前按规则清理
     cases = {
-        "病毒（virus）是分子寄生物": "病毒是分子寄生物", "天花（두창）": "天花", "朊病毒 (Prion) 很特殊": "朊病毒 很特殊",
+        "病毒（virus）是分子寄生物": "病毒是分子寄生物", "天花（두창）": "天花",
+        # 第四轮 S-1：单个首字母大写的专有名词保留（Prion 是蛋白名称，不再按普通外语词删除）
+        # 修改的是旧断言，旧行为与仓库所有者「保留括号中的外语专有名词」的决定冲突。
         "大肠杆菌（E. coli）": "大肠杆菌", "人类免疫缺陷病毒（Human Immunodeficiency Virus, HIV）": "人类免疫缺陷病毒",
         "DNA 聚合酶（DNA pol）": "DNA 聚合酶",
         # 中外文混排的括号去掉外语条目（M4 验收：清理后仍有「（又称痘疮、마마）」「（类似日食，称 eclipse）」）
         "天花病毒（又称痘疮、마마）": "天花病毒（又称痘疮）", "核衣壳（nucleocapsid，也有人称核蛋白）": "核衣壳（也有人称核蛋白）",
         "（类似日食，称 eclipse）": "（类似日食）", "病毒（英文：virus）": "病毒",
     }
-    kept = ["丁型肝炎病毒（HDV）", "信使 RNA（mRNA）", "选项（A）", "（DNA RNA）", "T4 噬菌体（T4）", "（见第 3 讲）",
+    kept = ["丁型肝炎病毒（HDV）", "信使 RNA（mRNA）", "选项（A）", "（DNA RNA）", "T4 噬菌体（T4）",
+            "朊病毒 (Prion) 很特殊", "（见第 3 讲）",
             "剂量（1,000 mg）", "（DNA，RNA）",
             r"平均浓度 $C_{ss}(avg)$ 与 $\sin(\theta)$", r"$$\ln(dose) = k$$ 和 `f(word)`", "见[链接](page)"]
     assert {text: strip_foreign_asides(text) for text in cases} == cases

@@ -13,7 +13,7 @@ from __future__ import annotations
 import secrets
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, quote, urlencode
 
 from fastapi import HTTPException, Request
 from fastapi.responses import RedirectResponse
@@ -83,6 +83,16 @@ def library_of(request: Request) -> Library:
 
 def redirect(url: str) -> RedirectResponse:
     return RedirectResponse(url, status_code=303)
+
+
+def attachment_headers(filename: str) -> dict[str, str]:
+    """RFC 5987 中文附件下载头（下载接口与诊断包共用）。"""
+    return {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(filename)}
+
+
+def inline_headers(filename: str) -> dict[str, str]:
+    """行内资源（WebVTT 字幕）的 RFC 5987 文件名头，不触发下载。"""
+    return {"Content-Disposition": "inline; filename*=UTF-8''" + quote(filename)}
 
 
 def int_field(form: dict[str, str], name: str, label: str, required: bool = True) -> int | None:

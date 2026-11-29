@@ -1,0 +1,51 @@
+name: 功能建议
+description: 提出新功能、改进现有体验，或分享你的使用场景
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        这个项目是个人本地工具，会优先保证离线、隐私和简单可维护。请先说明你遇到的实际问题，
+        再写建议的方案；不一定所有建议都会实现，但都会认真阅读。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到的问题
+      description: 现在哪一步不顺手？在什么课程、什么使用场景下发生？
+      placeholder: 例如：每学期补录十几讲时，一次只能添加一讲……
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 希望怎么做
+      description: 描述你期望的功能或交互；如果有类似软件的做法也可以参考。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 你目前怎么绕过
+      description: 现在有没有手动办法？如果有，写下来可以帮助判断这个需求有多重要。
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及的部分
+      options:
+        - 安装、启动与设置
+        - 课程、讲与资料导入
+        - 转写与本地语音识别
+        - 笔记、总复习与考前报告
+        - 问答与附件
+        - 备份、诊断与数据安全
+        - 文档与开源协作
+        - 其他
+    validations:
+      required: true
+  - type: checkboxes
+    id: principles
+    attributes:
+      label: 与项目原则的兼容性
+      options:
+        - label: 这个建议不需要云端账号、自动上传数据或内置公共密钥。
+        - label: 这个建议不依赖前端构建工具或新增第三方依赖（如果依赖，请在正文里说明理由）。

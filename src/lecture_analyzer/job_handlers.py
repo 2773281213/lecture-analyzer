@@ -46,6 +46,20 @@ def _course_url(course: Course, anchor: str = "") -> str:
     return f"/courses/{course.id}{anchor}"
 
 
+def _stopped(library: Library, job_id: int) -> Callable[[], bool]:
+    """任务被暂停或取消时返回真（并发调用不再提交新的请求）。
+
+    平时任务系统会直接结束子进程；这里兜住另一种书架程序先改了任务状态、进程还没被结束的窗口。
+    任务记录已被清理（例如课程被删除）时也按停止处理。
+    """
+    def check() -> bool:
+        try:
+            return JobStore(library).get(job_id).state != "running"
+        except LibraryError:
+            return True
+    return check
+
+
 class _LectureReport:
     """处理多讲时，在进度前面加上正在处理的是第几讲。"""
 
@@ -78,7 +92,8 @@ def _run(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str
         return {"url": _course_url(course), "summary": "要处理的讲已被删除"}
     force = set(params.get("force") or [])
     options = RunOptions(force=frozenset(STEPS if "all" in force else force & set(STEPS)),
-                         model=params.get("model") or None, asr=params.get("asr") or None)
+                         model=params.get("model") or None, asr=params.get("asr") or None,
+                         stop=_stopped(library, job.id))
     progress = _LectureReport(report)
     try:
         processed = process_lectures(cfg, library, course, lectures or None, options, progress, progress.announce)
@@ -172,7 +187,7 @@ def _report(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
     params = job.params
     plan = build_plan(cfg, library, course, params.get("lectures", []), params.get("tag", ""),
                       params.get("materials", []), params.get("models", []))
-    result = generate_report(cfg, library, plan, report=report)
+    result = generate_report(cfg, library, plan, report=report, stop=_stopped(library, job.id))
     report_id, _ = save_report(library, cfg.data_dir, plan, result)
     return {"url": f"/reports/{report_id}", "report_id": report_id, "warnings": result["warnings"]}
 
@@ -191,7 +206,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
     needed = [p for p in planned if p.needed]
     if needed:
         report(f"将生成 {len(needed)} 章（共 {len(planned)} 章）")
-        generate_review(review_context(cfg, library, report), course, planned)
+        generate_review(review_context(cfg, library, report, stop=_stopped(library, job.id)), course, planned)
     with hold(memory_lock(cfg.data_dir, course.id), on_wait=lambda: report("等这门课的其他操作结束后导出…")):
         export_course(library, cfg.data_dir, course)
     return {"url": f"/courses/{course.id}/review", "chapters": len(needed)}

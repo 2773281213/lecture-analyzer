@@ -1,0 +1,80 @@
+name: 问题报告
+description: 报告使用中遇到的问题（安装、启动、处理、模型连接、界面等）
+title: "[问题] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈。提交前请先运行 `lec doctor` 做一次环境体检；如果问题与配置或日志有关，可以再运行
+        `lec doctor --bundle 诊断包.zip` 生成诊断包（设置页的「导出诊断包」按钮效果相同）。
+
+        **重要：** 诊断包只在本机生成，不会自动发送。分享前请先打开检查，确认里面没有不想公开的内容
+        （日志里可能仍有课程名、讲次标题等文字）。
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 简单描述问题现象、出现的步骤，以及你期望的结果。
+      placeholder: 例如：处理第 3 讲时在「整理笔记」一步失败，提示……
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      description: 按顺序写下怎样能再次遇到这个问题。
+      placeholder: |
+        1. 打开课程书架
+        2. 进入课程……
+        3. 点击……
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 设置页底部或状态栏显示的版本号，例如 v0.3.5。
+      placeholder: v0.3.5
+    validations:
+      required: true
+  - type: dropdown
+    id: build
+    attributes:
+      label: 运行方式
+      options:
+        - 安装版（setup.exe）
+        - 源码运行（uv run lec serve）
+        - 源码运行（uv run lec desktop）
+        - 其他
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: 系统与硬件
+      description: Windows 版本、是否有 NVIDIA 显卡、是否使用本地语音识别。
+      placeholder: Windows 11 23H2，RTX 4060 8GB，本地转写
+  - type: textarea
+    id: doctor
+    attributes:
+      label: 体检输出
+      description: 粘贴 `lec doctor` 的输出（请先确认其中没有敏感信息）。
+      render: text
+  - type: textarea
+    id: bundle
+    attributes:
+      label: 诊断包（可选）
+      description: 可以把 `lec doctor --bundle` 生成的 zip 拖到这里；请先打开检查，确认没有不想公开的内容。
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（可选）
+      description: 任务页的失败原因、`desktop.log` 末尾等；粘贴前请删掉密钥、中转站地址和课程隐私内容。
+      render: text
+  - type: checkboxes
+    id: privacy
+    attributes:
+      label: 隐私确认
+      options:
+        - label: 我已经检查过粘贴/上传的内容，其中没有 API 密钥、账号信息或不愿公开的课程材料。
+          required: true

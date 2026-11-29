@@ -37,14 +37,22 @@ _ITEM = re.compile(r"[^、，,；;]+")
 _SEPARATORS = "、，,；;"
 # 条目开头引出外语说法的词（「称 eclipse」「英文：virus」），去掉它再判断是不是只有外语
 _NAMING = re.compile(r"^(?:又称|也称|简称|俗称|称为|称|即|英文|英语|韩文|韩语|原文|原词)[:：\s]*")
+# 语言标签明确表示后面是外语原文，不能因为首字母大写就当成专有名词保留
+_LANGUAGE_NAMING = re.compile(r"^(?:英文|英语|韩文|韩语|原文|原词)[:：\s]*")
+# 这些不是语言标签，只表示「又叫什么」；后面的词仍按专有名词规则判断
+_NON_LANGUAGE_NAMING = re.compile(r"^(?:又称|也称|简称|俗称|称为|称|即)[:：\s]*")
 # 引用输入编号的条目：「Q3」「见 Q6」「见例题 E2」「L2N3」，后面可以带句号
 _CITATION = re.compile(r"(?:参见|详见|见例题|见)?\s*([KQE]\s*\d+|L\s*\d+\s*N\s*\d+)\s*[。.]?")
 
 
 def strip_foreign_asides(text: str) -> str:
-    """去掉括号里只有外语的旁注（分析结果全中文，M4 修订）：全是韩文的；英文单词或短语；中外文混排的括号
+    """去掉括号里只有外语的旁注（分析结果全中文，M4 修订）：全是韩文的；普通英文单词或短语；中外文混排的括号
     去掉其中只有外语的条目（如「（又称痘疮、마마）」→「（又称痘疮）」）。
-    DNA、mRNA、HDV、AmpC 这类缩写，单个字母的选项，带数字、公式、链接或中文的括号都保留。"""
+
+    DNA、mRNA、HDV、AmpC 这类缩写，单个字母的选项，带数字、公式、链接或中文的括号都保留；
+    单个首字母大写的专有名词（Linux、Docker、Softmax、Gag、Ras、PyTorch）和带连字符的专有名词
+    （Kaplan-Meier）也保留；但带「英文：」「原文：」等语言标签的括注一律删除。
+    多个单词组成的普通短语（Receptor desensitization、cell membrane）照旧删除。"""
     return _strip_asides(text, _foreign_item)
 
 
@@ -178,6 +186,12 @@ def _strip_aside(match: re.Match[str], drop: Callable[[str], bool]) -> str:
 
 
 def _foreign_item(text: str) -> bool:
+    # 先看有没有语言标签：括注明确写了「英文：」「原文：」，无论后面是不是首字母大写都算外语旁注。
+    # 允许前面再带「又称」这类非语言前缀（如「又称英文：Apoptosis」）。
+    after_non_language = _NON_LANGUAGE_NAMING.sub("", text)
+    if _LANGUAGE_NAMING.match(after_non_language):
+        return True
+    # 没有语言标签时才剥掉「又称/简称/即」等前缀，按专有名词规则判断；这样「又称 Linux」「简称 HIV」会保留。
     return _foreign_aside(_NAMING.sub("", text))
 
 
@@ -186,8 +200,23 @@ def _foreign_aside(inner: str) -> bool:
         return not _HANZI.search(inner)
     if not _LATIN_ONLY.fullmatch(inner):
         return False
+    if _is_proper_noun(inner):
+        return False
     # 有普通单词（3 个字母以上、大写字母少于 2 个）才算外语旁注；全是缩写的保留
     return any(len(word) >= 3 and sum(ch.isupper() for ch in word) < 2 for word in _WORD.findall(inner))
+
+
+def _is_proper_noun(inner: str) -> bool:
+    """括号里只有一个拉丁词且以大写字母开头时，按专有名词保留（含 PyTorch、Kaplan-Meier 这类写法）。
+
+    多个词组成的短语一律不算：这样 Receptor desensitization、cell membrane 这类普通外语短语仍然删除。
+    全大写的缩写不靠这里判断，仍走原来的「全是缩写就保留」规则。
+    """
+    words = inner.split()
+    if len(words) != 1:
+        return False
+    word = words[0]
+    return bool(word) and word[0].isupper()
 
 
 def cer(reference: str, hypothesis: str) -> float:

@@ -27,7 +27,7 @@ from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, bill
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
 from ..schemas import QAAnswer, QARetrieval
-from ..textnorm import split_code, strip_foreign_asides
+from ..textnorm import normalize_zh, split_code, strip_foreign_asides
 from ..timecode import format_ms
 from .extract import instructions_block
 from .integrate import parse_key
@@ -35,7 +35,8 @@ from .materials import MaterialHit, material_hits
 from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
 from .report import normalize_id
 from .report_input import Evidence, build_evidence, evidence_items, evidence_sections
-from .scoring import Scope, Scoring, score_course
+from .review import kp_priority
+from .scoring import KPScore, Scope, Scoring, score_course
 
 Report = Callable[[str], None]
 MAX_KPS = 8
@@ -186,6 +187,8 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     system = _prompt(ctx, "qa_retrieve")
     ask = f"学生的问题：{ctx.question}"
     hits = {} if ctx.lecture else material_hits(ctx.library, ctx.course)
+    scope = Scope(frozenset({ctx.lecture.id}), frozenset()) if ctx.lecture else Scope()
+    scored = score_course(ctx.library, ctx.course, ctx.cfg.scoring, scope).by_key()
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
         Section("最近几轮对话", _history_items(ctx.history, 200), trim_rank=2),
@@ -194,7 +197,7 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     if attachment_items:
         sections.append(Section("学生上传的附件", attachment_items, trim_rank=3))
     sections += [
-        Section("课程知识点", [Item(_catalog_line(kp, hits.get(kp.key, []))) for kp in tree]),
+        _catalog_section(ctx, tree, hits, scored),
         Section("各讲大纲", [Item(line) for line in _outlines(ctx, ctx.lectures)], trim_rank=1),
     ]
     assembled = assemble(sections, _attachment_budget(profile, ctx.attachments), profile,
@@ -229,6 +232,52 @@ def _catalog_line(kp: KnowledgePoint, hits: Sequence[MaterialHit]) -> str:
         parts.append("资料：" + "、".join(f"「{h.material.title}」{h.item.label or f'第 {h.item.idx} 条'}"
                                           for h in hits[:3]))
     return "｜".join(parts)
+
+
+def _catalog_section(
+    ctx: QAContext, tree: Sequence[KnowledgePoint], hits: dict[int, list[MaterialHit]],
+    scored: dict[int, KPScore],
+) -> Section:
+    """课程知识点目录；超出预算时按重要程度逐条裁掉，并在末尾注明漏列了多少个。
+
+    目录里有 30 讲大课的全部知识点，必须可裁。词法命中、资料命中、星级高、属于提问讲次的知识点
+    排在后面裁（keep 值越大越晚裁），其余按目录原顺序裁。预算够时每条都保留，输入与以前逐字一致。
+    """
+    question = normalize_zh(ctx.question)
+    lecture_seqs = {int(value) for value in re.findall(r"第\s*(\d+)\s*讲", ctx.question)}
+    items = []
+    for kp in tree:
+        score = scored.get(kp.key)
+        keep = 0
+        if score is not None:
+            keep += 10 * kp_priority(score.signals, len({a.seq for a in kp.appearances}), score.hits)
+        if hits.get(kp.key):
+            keep += 100
+        if _lexically_hits(kp, question):
+            keep += 100
+        if ctx.lecture is not None and any(a.lecture_id == ctx.lecture.id for a in kp.appearances):
+            keep += 20
+        elif lecture_seqs and any(a.seq in lecture_seqs for a in kp.appearances):
+            keep += 20
+        chapter = normalize_zh(kp.chapter)
+        if chapter and chapter in question:
+            keep += 20
+        items.append(Item(_catalog_line(kp, hits.get(kp.key, [])), short="", keep=keep))
+    return Section("课程知识点", items, trim_rank=4, trim_note="（另有 {count} 个知识点未列出）")
+
+
+def _lexically_hits(kp: KnowledgePoint, question: str) -> bool:
+    """问题与知识点名称/别名是否有足够长的公共片段；只用于决定大目录的裁剪顺序。"""
+    for name in kp.norm_names:
+        if len(name) < 2:
+            continue
+        if name in question:
+            return True
+        # 中文没有空格，按连续片段找：至少 4 个字相同才算命中，避免「的」「剂量」这类过宽的匹配
+        for size in range(min(len(name), 12), 3, -1):
+            if any(name[start:start + size] in question for start in range(len(name) - size + 1)):
+                return True
+    return False
 
 
 def _scope_text(ctx: QAContext) -> str:
@@ -346,7 +395,8 @@ def _answer(
         # 预算紧张时排在所有课程证据之后最后才裁剪，避免长附件直接撑爆上下文
         sections.append(Section("学生上传的附件", attachment_items, trim_rank=5))
     sections += [
-        Section("相关知识点", [Item(_kp_line(kp)) for kp in kps], empty_text="（没有找到相关的知识点）"),
+        Section("相关知识点", [Item(_kp_line(kp), short="") for kp in kps], trim_rank=4,
+                empty_text="（没有找到相关的知识点）", trim_note="（另有 {count} 个相关知识点未列出）"),
         Section("各讲大纲", [Item(line) for line in _outlines(ctx, [x for x in ctx.lectures if x.seq in seqs])]),
         Section("笔记要点", evidence_items(evidence, "N", _note_text), trim_rank=3),
         Section("转写片段（老师讲课的原文）", evidence_items(evidence, "T", _excerpt_text), trim_rank=1),

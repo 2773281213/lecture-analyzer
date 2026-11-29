@@ -39,6 +39,7 @@ class AsrConfig(BaseModel):
     model_dir: str = ""  # 本地模型的下载位置（相对配置文件所在目录）；不填用 ModelScope 默认的缓存目录
     llm_profile: str = "gemini"
     chunk_minutes: float = 10
+    llm_workers: int = 3  # 大模型转写时同时转写几片；1 表示串行（中转站限流时调小）
     llm_alternates: list[str] = []  # 切到最短仍被拦截的片段依次换用的型号（同一档案、同一接口）
     fallback: str = "auto"  # 换型号、对半切之后仍被拦截的片段用什么补转：auto / none / 具体方案
 
@@ -49,6 +50,7 @@ class MemoryConfig(BaseModel):
     integrate_budget: int = 60_000
     recent_lectures: int = 2  # 整合时带入最近几讲的笔记摘要
     review_budget: int = 60_000
+    review_workers: int = 2  # 总复习同时生成几章；1 表示串行（中转站限流时调小）
 
 
 class MaterialsConfig(BaseModel):
@@ -211,7 +213,13 @@ def load_env_file(path: Path) -> None:
     项目配置优先：例如在 Claude Code 里运行时，它自己设置的 ANTHROPIC_BASE_URL（官方地址）
     不应盖过 .env 里的中转地址和中转密钥；而 .env 里留空的项也不应清掉已有的有效值。
     """
-    for key, value in dotenv_values(path).items():
+    try:
+        items = list(dotenv_values(path).items())
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"环境变量文件 {path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
+    except OSError as exc:
+        raise ConfigError(f"无法读取环境变量文件 {path}：{exc}") from exc
+    for key, value in items:
         if value:
             os.environ[key] = value
 
@@ -272,5 +280,7 @@ def load_config(path: Path | None = None) -> AppConfig:
             steps=steps,
             effort={**DEFAULT_EFFORT, **raw.get("effort", {})},
         )
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"配置文件 {config_path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
     except (ValidationError, tomllib.TOMLDecodeError, OSError, TypeError, AttributeError) as exc:
         raise ConfigError(f"配置文件 {config_path} 有误：\n{exc}") from exc

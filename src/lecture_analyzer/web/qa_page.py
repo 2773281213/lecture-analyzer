@@ -10,6 +10,7 @@ from contextlib import suppress
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 
+from .. import dataflow
 from ..conversations import QAStore, ThreadSummary
 from ..job_runner import log_path
 from ..jobs import Job, JobStore
@@ -145,6 +146,7 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "scope": scope if scope in ready else 0, "ready": ready, "tutor_default": last_tutor,
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
+            "qa_hosts": dataflow.qa_hosts(request.app.state.cfg),
         }
     return request.app.state.templates.TemplateResponse(request, "qa.html", context)
 

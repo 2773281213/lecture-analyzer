@@ -18,7 +18,7 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from .library import Course, Library, LibraryError
+from .library import Course, Lecture, Library, LibraryError
 
 PlanSource = Literal["user", "material", "lecture"]
 SOURCE_LABELS = {"user": "考试说明", "material": "资料", "lecture": "课堂"}
@@ -234,6 +234,68 @@ class ExamPlanStore:
             (course.id, data, model or "", now, now, model),
         )
         self.conn.commit()
+
+
+# ---------- 笔记用的方案版本（判断哪些笔记按旧版方案整理） ----------
+# 版本记在 lecture.status 的 extract 一项里（JSON，不加表结构）：plan_fp 为整理笔记时已确认方案的指纹，
+# "" 表示当时没有方案（跳过或还没补录）。升级前整理的笔记没有这一项，按 None 处理——不臆测，避免把
+# 当时就按现行方案整理的旧笔记误标成过时。
+
+
+def notes_plan_fingerprint(lecture: Lecture) -> str | None:
+    """这一讲的笔记按哪一版考试方案整理；旧版本没有记录时返回 None。"""
+    value = (lecture.status.get("extract") or {}).get("plan_fp")
+    return value if isinstance(value, str) else None
+
+
+def confirmed_plan_fingerprint(library: Library, course: Course) -> str:
+    """这门课**已确认**的考试方案版本（未确认的「只保存」修改不算；没有时为空字符串）。"""
+    stored = ExamPlanStore(library).get(course)
+    return stored.confirmed_fingerprint if stored is not None else ""
+
+
+def plan_has_unconfirmed_edits(library: Library, course: Course) -> bool:
+    """当前保存的方案内容是否与上次确认的不同（例如点了「只保存」还没确认）。"""
+    stored = ExamPlanStore(library).get(course)
+    return bool(stored is not None and stored.plan is not None
+                and stored.plan.fingerprint() != stored.confirmed_fingerprint)
+
+
+def lecture_notes_stale(library: Library, course: Course, lecture: Lecture) -> bool:
+    """这一讲已有笔记、且是按旧版考试方案整理的。方案还在草稿阶段时先不提示（还没确认，不算旧版）。"""
+    if course.exam_plan != "confirmed" or lecture.id not in library.noted_lecture_ids(course.id):
+        return False
+    marker = notes_plan_fingerprint(lecture)
+    return marker is not None and marker != confirmed_plan_fingerprint(library, course)
+
+
+def stale_note_lectures(library: Library, course: Course) -> list[Lecture]:
+    """这门课里笔记按旧版考试方案整理的讲（按讲次顺序）。"""
+    if course.exam_plan != "confirmed":
+        return []
+    noted = library.noted_lecture_ids(course.id)
+    current = confirmed_plan_fingerprint(library, course)
+    stale = []
+    for lecture in library.lectures(course):
+        marker = notes_plan_fingerprint(lecture)
+        if lecture.id in noted and marker is not None and marker != current:
+            stale.append(lecture)
+    return stale
+
+
+def stamp_notes_plan(library: Library, course: Course, fingerprint: str) -> int:
+    """给没有记录方案版本的旧笔记补上「旧版本号」，返回补了几讲。
+
+    确认新方案时调用（两个选项都先补）：这些笔记从这一刻起明确属于上一版方案，页面才能温和提示并
+    提供「按新方案重新整理」的入口；选了重新整理的讲，重做完成后会改记成新版本。
+    """
+    noted = library.noted_lecture_ids(course.id)
+    stamped = 0
+    for lecture in library.lectures(course):
+        if lecture.id in noted and notes_plan_fingerprint(lecture) is None:
+            library.set_step_extra(lecture.id, "extract", plan_fp=fingerprint)
+            stamped += 1
+    return stamped
 
 
 def clean_user_text(text: str, limit: int = 6000) -> str:

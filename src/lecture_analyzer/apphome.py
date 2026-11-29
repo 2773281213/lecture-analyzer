@@ -18,6 +18,92 @@ APP_NAME = "LectureAnalyzer"
 CONFIG_NAME = "config.toml"
 ENV_HEADER = "# 接口地址和型号（由「课程书架」的设置页维护）；密钥保存在 Windows 凭据管理器，不写在这里\n"
 
+# 实时同步文件夹里的 SQLite WAL 可能被同步进程锁住或异步覆盖，导致数据库损坏。这里只做温和提醒，不阻止使用。
+SYNC_ENV_NAMES = ("OneDrive", "OneDriveConsumer", "OneDriveCommercial")
+_SYNC_FOLDER_MARKERS = (
+    ("onedrive", "OneDrive"),
+    ("dropbox", "Dropbox"),
+    ("icloud drive", "iCloud Drive"),
+    ("iclouddrive", "iCloud Drive"),
+    ("icloud", "iCloud Drive"),
+    ("nutstore", "坚果云"),
+    ("坚果云", "坚果云"),
+    ("baidunetdisk", "百度网盘"),
+    ("百度网盘", "百度网盘"),
+    ("google drive", "Google Drive"),
+    ("googledrive", "Google Drive"),
+    ("synology drive", "Synology Drive"),
+    ("synologydrive", "Synology Drive"),
+    ("aliyundrive", "阿里云盘"),
+    ("阿里云盘", "阿里云盘"),
+    ("quark", "夸克网盘"),
+    ("夸克网盘", "夸克网盘"),
+    ("weiyun", "腾讯微云"),
+    ("微云", "腾讯微云"),
+    ("wps云盘", "WPS 云盘"),
+)
+
+
+def _normalized_path(path: Path) -> str:
+    try:
+        resolved = path.expanduser().resolve(strict=False)
+    except OSError:
+        resolved = path.expanduser().absolute()
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
+def _under(path: str, root: str) -> bool:
+    """规范化后的 path 是否等于 root 或位于其下（Windows 下大小写不敏感）。"""
+    root = root.rstrip("\\/")
+    return path == root or path.startswith(root + os.sep)
+
+
+def _sync_marker(part: str) -> str | None:
+    """目录名是否符合常见同步盘名称；只认完整名称或「OneDrive - 公司」这类后缀明确的写法。"""
+    name = part.strip().casefold()
+    for marker, label in _SYNC_FOLDER_MARKERS:
+        if name == marker:
+            return label
+        for sep in (" - ", " (", "（"):
+            if name.startswith(marker + sep):
+                return label
+    return None
+
+
+def detect_sync_folder(path: Path) -> str | None:
+    """判断书库是否位于云同步文件夹；是则返回服务名（如 OneDrive），否则返回 None。
+
+    依据：OneDrive 环境变量（含个人版/商业版）指向的根目录，以及路径中常见的同步盘目录名。
+    只用于提醒，不影响建库或打开书库。
+    """
+    target = _normalized_path(path)
+    for name in SYNC_ENV_NAMES:
+        value = os.environ.get(name, "").strip()
+        if not value:
+            continue
+        root = Path(value)
+        root_norm = _normalized_path(root)
+        # 环境变量误设成盘符根目录时不要把所有路径都判成同步目录
+        if Path(root_norm).parent != Path(root_norm) and _under(target, root_norm):
+            return "OneDrive"
+
+    for part in Path(target).parts:
+        label = _sync_marker(part)
+        if label:
+            return label
+    return None
+
+
+def sync_warning(path: Path) -> str:
+    """书库在同步文件夹时的温和提醒；不在时返回空串。"""
+    service = detect_sync_folder(path)
+    if not service:
+        return ""
+    return (
+        f"书库位于 {service} 同步文件夹中。SQLite 的 WAL 文件在实时同步时可能被锁住或异步覆盖，"
+        "有损坏数据库的风险；建议把书库换到不做同步的本地文件夹（如 D:\\课程书架），或暂停同步。"
+    )
+
 
 def settings_file() -> Path:
     base = os.environ.get("APPDATA") or str(Path.home())

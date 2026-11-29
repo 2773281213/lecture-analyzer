@@ -183,6 +183,13 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -InnoSetup <ISCC.ex
 
 生成 `dist\LectureAnalyzer-Setup-<版本>.exe`（程序目录约 3.7GB，大部分是 PyTorch 的显卡运行库）。加 `-SkipInstaller` 只生成 `build\LectureAnalyzer`，可以直接双击里面的 `LectureAnalyzer.exe` 试用。Inno Setup 6.x 没有自带简体中文，把它官方仓库里的 `Files\Languages\Unofficial\ChineseSimplified.isl` 放进 Inno Setup 的 `Languages` 文件夹，安装向导就是中文。
 
+## 反馈与支持
+
+- 遇到问题时，先运行 `lec doctor`：它只读检查 Python、ffmpeg、7-Zip、配置、模型档案、磁盘、云同步、本地语音识别依赖和数据库备份，默认不联网。需要把结果发给作者时，用 `lec doctor --bundle 诊断包.zip`，或点设置页底部的「导出诊断包」；诊断包只在本机生成，包内已经去掉了密钥、用户主目录、素材绝对路径和中转站路径，但分享前仍请自己打开检查一遍。
+- 问题报告：<https://github.com/2773281213/lecture-analyzer/issues/new/choose>（模板会提示附上 `lec doctor` 输出或诊断包）。使用问题、模型配置和经验交流也可以到 [Issues](https://github.com/2773281213/lecture-analyzer/issues) 搜索或提问。
+- 安全问题请按 [SECURITY.md](SECURITY.md) 用 GitHub 的私密漏洞报告，不要在公开 Issue 里贴密钥或课程内容。
+- 本项目**不收集遥测**：没有静默埋点、行为上报或崩溃自动上传，所有诊断信息都只写本地文件，是否分享完全由你决定。
+
 ## 隐私与合规
 
 录音、转写、课件和资料只用于个人学习，不要公开传播。它们都保存在本地 `data/` 和 `experiments/output/` 目录（已被 git 忽略）；只有调用云端模型时，相关内容才会发给对应的模型服务商。

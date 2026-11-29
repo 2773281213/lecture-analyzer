@@ -58,6 +58,16 @@
       {% for t in tags %}<span class="tag">{{ t }}</span>{% endfor %}
     </p>
     {% if matched_pages %}<p class="meta">本讲对应课件（{{ "手动指定" if matched_manual else "自动匹配" }}）：{{ matched_pages }}</p>{% endif %}
+    {% if notes_stale %}
+    <div class="plan-stale no-print">
+      <span class="muted small">这一讲的笔记按旧版考试方案整理。</span>
+      <form method="post" action="/courses/{{ course.id }}/exam-plan/renotes" class="inline-form">
+        {{ csrf_field() }}
+        <input type="hidden" name="lecture" value="{{ lecture.id }}">
+        <button class="button button-quiet small">按新方案重新整理</button>
+      </form>
+    </div>
+    {% endif %}
     <div class="head-actions no-print">
       <form method="post" action="/lectures/{{ lecture.id }}/run" class="inline-form">
         {{ csrf_field() }}
@@ -295,56 +305,72 @@
 {% block insp %}
 <div class="player-box {{ media_kind }}">
   {% if parts %}
-  <script id="parts-data" type="application/json">{{ parts | tojson }}</script>
-  <div class="player-frame">
-    {% if media_kind == "video" %}
-    <video id="player" controls preload="metadata" src="{{ parts[0].src }}"></video>
-    {% else %}
-    <audio id="player" controls preload="metadata" src="{{ parts[0].src }}"></audio>
-    {% endif %}
-    {% if total_ms %}
-    {# 多节的讲：整讲一条进度条（原生控件只显示当前这一节），脚本启用后替换原生控件 #}
-    <div class="player-controls" id="player-controls" hidden>
-      <button type="button" class="pc-play">播放</button>
-      <span class="pc-time"><span class="pc-now">00:00</span> / {{ total_ms | ts }}</span>
-      <input type="range" class="pc-seek" min="0" max="{{ total_ms }}" step="1000" value="0" aria-label="整讲进度">
-      <select class="pc-rate" aria-label="播放速度">
-        {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}<option value="{{ rate }}"{{ " selected" if rate == "1" }}>{{ rate }}×</option>{% endfor %}
-      </select>
-      <button type="button" class="pc-mute">静音</button>
-      {% if media_kind == "video" %}<button type="button" class="pc-full">全屏</button>{% endif %}
+  <details class="player-details" id="player-details" open>
+    <summary>播放器 <span class="muted small">点击展开 / 收起</span></summary>
+    <script>
+      // 上次收起了播放器就保持收起；脚本紧挨着播放器，避免页面先绘制再跳一下
+      (function () {
+        try {
+          if (window.localStorage.getItem("lec_player_collapsed") === "1") {
+            document.getElementById("player-details").removeAttribute("open");
+          }
+        } catch (error) {}
+      })();
+    </script>
+    <script id="parts-data" type="application/json">{{ parts | tojson }}</script>
+    <div class="player-frame">
+      {% if media_kind == "video" %}
+      <video id="player" controls preload="metadata" src="{{ parts[0].src }}" data-vtt-base="/lectures/{{ lecture.id }}/vtt">
+        <track kind="subtitles" srclang="zh" label="转写" default id="player-track"
+               src="/lectures/{{ lecture.id }}/vtt?part=1">
+      </video>
+      {% else %}
+      <audio id="player" controls preload="metadata" src="{{ parts[0].src }}"></audio>
+      {% endif %}
+      {% if total_ms %}
+      {# 多节的讲：整讲一条进度条（原生控件只显示当前这一节），脚本启用后替换原生控件 #}
+      <div class="player-controls" id="player-controls" hidden>
+        <button type="button" class="pc-play">播放</button>
+        <span class="pc-time"><span class="pc-now">00:00</span> / {{ total_ms | ts }}</span>
+        <input type="range" class="pc-seek" min="0" max="{{ total_ms }}" step="1000" value="0" aria-label="整讲进度">
+        <select class="pc-rate" aria-label="播放速度">
+          {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}<option value="{{ rate }}"{{ " selected" if rate == "1" }}>{{ rate }}×</option>{% endfor %}
+        </select>
+        <button type="button" class="pc-mute">静音</button>
+        {% if media_kind == "video" %}<button type="button" class="pc-full">全屏</button>{% endif %}
+      </div>
+      {% endif %}
+    </div>
+    <div class="player-speed-bar" id="player-speed-bar">
+      {% if parts | length == 1 %}
+      <span class="speed-group" role="group" aria-label="播放倍速">
+        {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}
+        <button type="button" class="speed-btn" data-rate="{{ rate }}" aria-pressed="{{ 'true' if rate == '1' else 'false' }}">{{ rate }}×</button>
+        {% endfor %}
+      </span>
+      {% endif %}
+      <span class="player-keys muted small">空格 播放 · ←/→ ±5s · [/] 调速</span>
+    </div>
+    {% if span and notes %}
+    {# 时间轴：上方竖线是考点信号的位置，下方色条是各知识点讲到的时段；点击跳到对应时间 #}
+    <div class="timeline" id="timeline" data-total="{{ span }}" title="点击跳转：上方竖线是考点信号，下方色条是知识点">
+      <i class="tl-track"></i>
+      {% if notes %}{% for kp in notes.knowledge_points %}{% set t = time_of(kp.segment_ids) %}{% if t is not none %}
+      {% set left = 100 * t / span %}{% set width = [[100 * kp.minutes * 60000 / span, 0.6] | max, 100 - left] | min %}
+      <i class="tl-band" data-kp="{{ loop.index }}" style="left: {{ left | round(2) }}%; width: {{ width | round(2) }}%"></i>
+      {% endif %}{% endfor %}{% endif %}
+      {% for entry in key_signals %}{% set item = entry.item %}{% set t = time_of(item.segment_ids) %}{% if t is not none and item.valid %}
+      <i class="tl-mk sig-{{ item.signal.type }}" style="left: {{ (100 * t / span) | round(2) }}%"></i>
+      {% endif %}{% endfor %}
+      <i class="tl-fill"></i><i class="tl-head"></i>
+    </div>
+    <div class="timeline-legend" aria-hidden="true">
+      <span><i style="background: var(--sig-hint)"></i>提示考试 / 范围</span>
+      <span><i style="background: var(--sig-emph)"></i>强调 / 易错</span>
+      <span><i style="background: var(--sig-scope)"></i>其他信号</span>
     </div>
     {% endif %}
-  </div>
-  <div class="player-speed-bar" id="player-speed-bar">
-    {% if parts | length == 1 %}
-    <span class="speed-group" role="group" aria-label="播放倍速">
-      {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}
-      <button type="button" class="speed-btn" data-rate="{{ rate }}" aria-pressed="{{ 'true' if rate == '1' else 'false' }}">{{ rate }}×</button>
-      {% endfor %}
-    </span>
-    {% endif %}
-    <span class="player-keys muted small">空格 播放 · ←/→ ±5s · [/] 调速</span>
-  </div>
-  {% if span and notes %}
-  {# 时间轴：上方竖线是考点信号的位置，下方色条是各知识点讲到的时段；点击跳到对应时间 #}
-  <div class="timeline" id="timeline" data-total="{{ span }}" title="点击跳转：上方竖线是考点信号，下方色条是知识点">
-    <i class="tl-track"></i>
-    {% if notes %}{% for kp in notes.knowledge_points %}{% set t = time_of(kp.segment_ids) %}{% if t is not none %}
-    {% set left = 100 * t / span %}{% set width = [[100 * kp.minutes * 60000 / span, 0.6] | max, 100 - left] | min %}
-    <i class="tl-band" data-kp="{{ loop.index }}" style="left: {{ left | round(2) }}%; width: {{ width | round(2) }}%"></i>
-    {% endif %}{% endfor %}{% endif %}
-    {% for entry in key_signals %}{% set item = entry.item %}{% set t = time_of(item.segment_ids) %}{% if t is not none and item.valid %}
-    <i class="tl-mk sig-{{ item.signal.type }}" style="left: {{ (100 * t / span) | round(2) }}%"></i>
-    {% endif %}{% endfor %}
-    <i class="tl-fill"></i><i class="tl-head"></i>
-  </div>
-  <div class="timeline-legend" aria-hidden="true">
-    <span><i style="background: var(--sig-hint)"></i>提示考试 / 范围</span>
-    <span><i style="background: var(--sig-emph)"></i>强调 / 易错</span>
-    <span><i style="background: var(--sig-scope)"></i>其他信号</span>
-  </div>
-  {% endif %}
+  </details>
   {% else %}
   <p class="player-empty">这一讲还没有录音录像。</p>
   {% endif %}
@@ -364,7 +390,7 @@
   </div>
   <div class="lines">
     {% for s in segments %}
-    <p class="line" data-t="{{ s.start_ms }}"><span class="line-time">{{ s.start_ms | ts }}</span>{% if s.lang %}<span class="lang">{{ s.lang }}</span>{% endif %}<span class="line-text">{{ s.text }}</span></p>
+    <p class="line" data-t="{{ s.start_ms }}" tabindex="0"><span class="line-time">{{ s.start_ms | ts }}</span>{% if s.lang %}<span class="lang">{{ s.lang }}</span>{% endif %}<span class="line-text">{{ s.text }}</span></p>
     {% endfor %}
   </div>
   {% else %}

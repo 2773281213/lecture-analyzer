@@ -3,8 +3,12 @@
 - 分析前先保存来源讲和用户提供的考试说明，再提交「分析考试方案」任务；结果是待确认的草稿；
 - 表格每一行带着原来那一条的编号（ref）：内容没改的行保留原来的出处（课堂原话、资料），改过或新增的行记为
   用户填写；清空的行删除；
-- 确认：方案内容和上次确认的不同、且已有讲整理过笔记时，自动从「整理笔记」起重新处理全部讲；
-  第一次确认（或内容没变）时只接着处理还没完成的讲。跳过同样接着处理还没完成的讲。
+- 确认：方案内容和上次确认的不同、且已有讲整理过笔记时，让用户二选一——「只更新打分与总复习」（默认，
+  不重新整理笔记、不产生整理笔记的费用）或「按新方案重新整理全部讲的笔记」（显示费用与耗时的粗略预估）。
+  第一次补充方案（前几讲没有考法、后来才补）同样这样选；第一次确认且没有笔记、或内容没变时只接着处理
+  还没完成的讲。跳过同样接着处理还没完成的讲。
+- 选择保留旧笔记时，在进度里记下旧方案的版本，课程页和讲阅读页据此用一行灰字提示，并提供
+  「按新方案重新整理」的入口（只重做点了名的那几讲）。
 """
 
 from __future__ import annotations
@@ -15,12 +19,17 @@ from typing import Any, Callable, TypeVar
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
+from ..config import AppConfig
 from ..exam_plans import (
     MAX_ITEMS, MAX_TEXT, MAX_TYPES, QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanComponent,
-    PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text,
+    PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, plan_has_unconfirmed_edits,
+    stale_note_lectures, stamp_notes_plan,
 )
 from ..library import Course, Library
-from .forms import LONG_FORM_BYTES, Form, enqueue, flash, int_field, library_of, read_form, redirect, submit_job
+from ..pipeline.renotes import estimate_renotes
+from .forms import (
+    LONG_FORM_BYTES, Form, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job,
+)
 
 router = APIRouter()
 PLAN_FORM_FIELDS = 600  # 题型 12 行 × 7 列，答题要求、范围、成绩构成各 30 行 × 3 列
@@ -55,23 +64,78 @@ async def analyze(request: Request, course_id: int) -> RedirectResponse:
 
 @router.post("/courses/{course_id}/exam-plan/save")
 async def save(request: Request, course_id: int) -> RedirectResponse:
-    """保存表格；action=confirm 时同时确认，并按需要接着（重新）处理各讲。"""
+    """保存表格；action=confirm 时同时确认，并按用户选的方案处理已有笔记。"""
     form = await read_form(request, LONG_FORM_BYTES, PLAN_FORM_FIELDS)
     with library_of(request) as library:
         course = library.course_by_id(course_id)
         store = ExamPlanStore(library)
         stored = store.get(course)
         previous = stored.plan if stored and stored.plan else ExamPlan()
+        previous_fingerprint = stored.confirmed_fingerprint if stored else ""
         plan = parse_plan(form, previous)
         store.save_edit(course, plan)
         if form.get("action") != "confirm":
             flash(request, "已保存考试方案（还没有确认）")
             return redirect(_anchor(course_id))
         course, changed = store.confirm(course)
-        job = _continue(request, library, course, rerun=changed)
+        noted = library.noted_lecture_count(course.id)
+        # 页面只要已有笔记和有方案就会显示二选一；到底改没改以这里 confirm 返回的 changed 为准。
+        # 默认（没选或选了 keep）只更新打分与总复习；明确选 all 就一定重整（方案指纹没变也不静默忽略）。
+        requested = noted > 0 and form.get("renotes", "keep") == "all"
+        if changed and noted:
+            # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
+            stamp_notes_plan(library, course, previous_fingerprint)
+        if requested and course.slides == "unset":
+            flash(request, "已确认考试方案。这门课还没有选择是否提供课件，所以没有重新整理笔记；"
+                           "请先在课程页选择，再点「按新方案重新整理」")
+            return redirect(_anchor(course_id))
+        if requested:
+            # 方案变了：沿用原来的全课重整；方案没变（例如事后才点「重新整理」）：只重做过时的讲，
+            # 没有过时的讲时重做全部已有笔记的讲
+            ids = [] if changed else _renotes_lecture_ids(library, course)
+            job = enqueue(request, library, course, "run", {"lectures": ids, "force": ["extract"]})
+            return redirect(f"/jobs/{job}")
+        job = _continue(request, library, course)
     if job is None:
-        flash(request, "已确认考试方案" + ("" if changed else "（内容没有变化）"))
+        if changed and noted:
+            flash(request, "已确认考试方案：已有笔记保持不变（只更新打分与总复习，总复习里相关章节会提示待更新）；"
+                           "以后新处理的讲使用新方案")
+        else:
+            flash(request, "已确认考试方案" + ("" if changed else "（内容没有变化）"))
         return redirect(_anchor(course_id))
+    return redirect(f"/jobs/{job}")
+
+
+def _renotes_lecture_ids(library: Library, course: Course) -> list[int]:
+    """要按新方案重新整理的讲：优先只重做过时的讲；没有过时的讲时用全部已有笔记的讲。"""
+    stale = stale_note_lectures(library, course)
+    ids = [lecture.id for lecture in stale]
+    return ids or sorted(library.noted_lecture_ids(course.id))
+
+
+@router.post("/courses/{course_id}/exam-plan/renotes")
+async def renotes(request: Request, course_id: int) -> RedirectResponse:
+    """按新方案重新整理笔记：默认全部讲；带 lecture（可多个）时只重做这几讲。"""
+    form = await read_form(request, LONG_FORM_BYTES, 200)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        ids = numbers(form.getlist("lecture"), "讲的编号") if form.getlist("lecture") else []
+        for lecture_id in ids:
+            if library.lecture_by_id(lecture_id).course_id != course.id:
+                raise HTTPException(400, "所选的讲不属于这门课")
+        if course.exam_plan != "confirmed":
+            flash(request, "请先保存并确认考试方案，再按新方案重新整理笔记")
+            return redirect(_anchor(course_id))
+        if plan_has_unconfirmed_edits(library, course):
+            flash(request, "考试方案有未保存并确认的修改：请先保存并确认，再按新方案重新整理笔记")
+            return redirect(_anchor(course_id))
+        if course.slides == "unset":
+            flash(request, "先在这门课选择是否提供课件，再按新方案重新整理笔记")
+            return redirect(_anchor(course_id))
+        if not ids and not library.noted_lecture_count(course.id):
+            flash(request, "这门课还没有整理过笔记，不用重新整理")
+            return redirect(_anchor(course_id))
+        job = enqueue(request, library, course, "run", {"lectures": ids, "force": ["extract"]})
     return redirect(f"/jobs/{job}")
 
 
@@ -81,23 +145,20 @@ async def skip(request: Request, course_id: int) -> RedirectResponse:
     await read_form(request)
     with library_of(request) as library:
         course = ExamPlanStore(library).skip(library.course_by_id(course_id))
-        job = _continue(request, library, course, rerun=False)
+        job = _continue(request, library, course)
     if job is None:
         flash(request, "已跳过考试方案：后续分析不使用考试方案，可以随时回来分析或填写")
         return redirect(_anchor(course_id))
     return redirect(f"/jobs/{job}")
 
 
-def _continue(request: Request, library: Library, course: Course, rerun: bool) -> int | None:
-    """确认或跳过之后：有讲整理过笔记且方案变了时，从整理笔记起重新处理全部讲；否则只接着处理没完成的讲。
-    没有需要处理的讲时返回 None。"""
+def _continue(request: Request, library: Library, course: Course) -> int | None:
+    """确认或跳过之后：只接着处理还没完成的讲（已有笔记不重做）。没有需要处理的讲时返回 None。"""
     from ..pipeline.run import FINISHED, STEPS
 
     lectures = library.lectures(course)
     if not lectures or course.slides == "unset":  # 课件关卡还没过：等用户在课程页选择后再处理
         return None
-    if rerun and library.noted_lecture_count(course.id):
-        return enqueue(request, library, course, "run", {"lectures": [], "force": ["extract"]})
     if all(lecture.step_state(step) in FINISHED for lecture in lectures for step in STEPS):
         return None
     return enqueue(request, library, course, "run", {"lectures": [], "force": []})
@@ -214,20 +275,44 @@ def _number(value: str, label: str) -> float:
     return number
 
 
-def plan_context(library: Library, course: Course) -> dict[str, Any]:
-    """课程页考试方案卡片要用的数据。"""
+def plan_context(library: Library, course: Course, cfg: AppConfig | None = None) -> dict[str, Any]:
+    """课程页考试方案卡片要用的数据（cfg 给出时才计算「重新整理全部笔记」的费用与耗时预估）。"""
     stored = ExamPlanStore(library).get(course)
     lectures = library.lectures(course)
     noted = library.noted_lecture_count(course.id)
     source_id = stored.source_lecture_id if stored and stored.source_lecture_id else (
         lectures[0].id if lectures else None)
     plan = stored.plan if stored else None
+    changed = bool(stored and plan and plan.fingerprint() != stored.confirmed_fingerprint)
+    # 只要有笔记、有方案就显示二选一：这张表单正是修改已确认方案的地方，不能等「changed」算出来才显示
+    choice = bool(noted and plan)
+    stale = stale_note_lectures(library, course)
+    estimate = None
+    if choice and cfg is not None:
+        try:
+            estimate = estimate_renotes(cfg, library, course).describe()
+        except Exception:  # 档案没配好等：不挡住页面，只是不显示预估
+            estimate = None
     return {
         "exam_plan": plan,
         "exam_plan_stored": stored,
         "exam_plan_source": source_id,
         "exam_plan_noted": noted,
-        "exam_plan_changed": bool(stored and plan and plan.fingerprint() != stored.confirmed_fingerprint),
+        "exam_plan_changed": changed,
+        # 确认时给用户的二选一：只在已有笔记、且方案是新的或改过时出现
+        "exam_plan_choice": choice,
+        "exam_plan_estimate": estimate,
+        # 笔记按旧版方案整理的讲：课程页一行灰字提示 + 「按新方案重新整理」入口
+        "exam_plan_stale_notes": stale,
+        "exam_plan_stale_label": _stale_label([lecture.seq for lecture in stale]),
         "QUESTION_TYPES": QUESTION_TYPES,
         "SCOPE_LABELS": SCOPE_LABELS,
     }
+
+
+def _stale_label(seqs: list[int]) -> str:
+    """「第 3、5 讲」；讲太多时只列前几讲，避免一行字过长。"""
+    if not seqs:
+        return ""
+    shown = "、".join(str(seq) for seq in seqs[:5])
+    return f"第 {shown} 讲" + (f"等 {len(seqs)} 讲" if len(seqs) > 5 else "")

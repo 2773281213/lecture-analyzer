@@ -22,6 +22,7 @@ from dotenv import dotenv_values
 from .asr import ASR_BACKENDS
 from .config import AppConfig, ConfigError, load_config
 from .credentials import check_name, set_secret
+from .llm import ModelProfile
 
 STEP_LABELS = {
     "page_digest": "课件和资料逐页识别（需要能看图）", "match": "课件匹配到各讲", "exam_plan": "分析考试方案",
@@ -51,6 +52,20 @@ def config_file(cfg: AppConfig) -> Path:
     return cfg.source
 
 
+def _save_document(cfg: AppConfig, doc: Any) -> AppConfig:
+    """把改好的 tomlkit 文档原子写回 config.toml，先写临时文件试读，成功后再替换。"""
+    path = config_file(cfg)
+    fd, temp = tempfile.mkstemp(prefix=".config-", suffix=".toml", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
+            file.write(tomlkit.dumps(doc))
+        load_config(Path(temp))  # 试读：配置有误时抛出 ConfigError，原文件不动
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+    return load_config(path)
+
+
 def update_config(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> AppConfig:
     """按 {(表, …, 键): 值} 修改 config.toml（值为 None 表示删掉这一项），返回重新读取的配置。"""
     path = config_file(cfg)
@@ -65,15 +80,7 @@ def update_config(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> AppCon
             table.pop(keys[-1], None)
         else:
             table[keys[-1]] = value
-    fd, temp = tempfile.mkstemp(prefix=".config-", suffix=".toml", dir=path.parent)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
-            file.write(tomlkit.dumps(doc))
-        load_config(Path(temp))  # 试读：配置有误时抛出 ConfigError，原文件不动
-        os.replace(temp, path)
-    finally:
-        Path(temp).unlink(missing_ok=True)
-    return load_config(path)
+    return _save_document(cfg, doc)
 
 
 def set_steps(cfg: AppConfig, steps: dict[str, str]) -> AppConfig:
@@ -189,6 +196,75 @@ def set_profile_base_url(cfg: AppConfig, name: str, url: str) -> AppConfig:
         set_env(cfg, profile.base_url_env, value)
         return load_config(config_file(cfg))
     return update_config(cfg, {("models", name, "base_url"): value or None})
+
+
+GEMINI_ACCESS_MODES = {
+    "relay": {"adapter": "openai_compat", "structured": "json_object"},  # 中转站：OpenAI 兼容 /v1
+    "official": {"adapter": "gemini", "structured": "native"},  # Google 官方直连：原生 /v1beta
+}
+
+
+def is_gemini_profile(profile: ModelProfile) -> bool:
+    """是不是 Gemini 类档案（名称/型号/地址里带 gemini 或 googleapis，或已经在用原生适配器）。"""
+    text = " ".join((profile.name, profile.model, profile.base_url or "")).lower()
+    return profile.adapter == "gemini" or "gemini" in text or "googleapis.com" in text
+
+
+def _options_insert_stream(options: Any) -> None:
+    """在 options 表开头插入默认 stream=true；插在表尾的注释（属于下一个表）之前。"""
+    stream = tomlkit.item(True)
+    stream.comment("流式请求：中转站前面有 Cloudflare 时，长请求不会因 120 秒等待上限返回 524")
+    if isinstance(options, tomlkit.items.InlineTable):
+        options["stream"] = stream
+        return
+    body = getattr(getattr(options, "value", None), "_body", None)
+    if isinstance(body, list):
+        body[:] = [(key, value) for key, value in body if not (key is None and type(value).__name__ == "Null")]
+        body.insert(0, (tomlkit.key("stream"), stream))
+        return
+    options["stream"] = stream
+
+
+def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> AppConfig:
+    """切换 Gemini 类档案的接入方式，保留 config.toml 的注释和顺序。
+
+    - relay：adapter=openai_compat、structured=json_object；只在 options 里没有 stream 时补
+      stream=true（带示例注释），用户自己设置的 stream 值不覆盖；
+    - official：adapter=gemini、structured=native；只删中转站默认的 options.stream=true，
+      stream=false 的用户设置保留。options 表和其中被注释掉的自定义项都不删除；
+    - 已经是目标 adapter 且 structured 也一致时直接返回，不写盘（重复点“切换”是幂等的）。
+    其他档案和 config.example.toml 的默认值都不动。
+    """
+    if mode not in GEMINI_ACCESS_MODES:
+        raise ConfigError("接入方式只能是 relay（中转站）或 official（Google 官方直连）")
+    profile = cfg.profile(name)
+    if not is_gemini_profile(profile):
+        raise ConfigError(f"「{name}」不是 Gemini 类档案，不能切换接入方式")
+    values = GEMINI_ACCESS_MODES[mode]
+    if profile.adapter == values["adapter"]:
+        if profile.structured == values["structured"]:
+            return cfg  # 已经是这个接入方式：不覆盖用户选项
+    path = config_file(cfg)
+    doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    models = doc.get("models")
+    table = models.get(name) if models is not None else None
+    if table is None:
+        raise ConfigError(f"config.toml 里没有 [models.{name}]")
+    table["adapter"] = values["adapter"]
+    table["structured"] = values["structured"]
+    options = table.get("options")
+    if mode == "official":
+        if options is not None:
+            stream = options.get("stream")
+            if stream is not None and bool(getattr(stream, "value", stream)):
+                options.pop("stream", None)
+        # 空的 [models.gemini.options] 也保留：里面可能有用户写的注释或被注释掉的备用项
+    elif options is None or options.get("stream") is None:
+        if options is None:
+            options = tomlkit.table()
+            table["options"] = options
+        _options_insert_stream(options)
+    return _save_document(cfg, doc)
 
 
 # ---------- .env 与密钥 ----------

@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..books import export_course
+from ..lecture_batch import plan_batch_lectures
 from ..library import LECTURE_KINDS, LibraryError, PageRef
 from ..locks import UI_WAIT, hold, lecture_lock, memory_lock
 from ..materials import MaterialStore
@@ -56,6 +58,65 @@ async def add_lecture(request: Request, course_id: int) -> RedirectResponse:
                 return redirect(gate_url(f"/lectures/{lecture.id}", params))
             enqueue(request, library, course, "run", params)
     return redirect(f"/lectures/{lecture.id}")
+
+
+@router.post("/courses/{course_id}/lectures/batch/preview", response_class=HTMLResponse)
+async def preview_batch_lectures(request: Request, course_id: int) -> HTMLResponse:
+    """批量添加多讲：先把文件按命名归组，显示预览表，用户确认后再真正创建。"""
+    form = await read_form(request, LONG_FORM_BYTES)
+    media = path_list(form.get("paths", ""), "录音或录像文件", files_only=True)
+    fields = _lecture_fields(form)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        existing = {lecture.seq for lecture in library.lectures(course)}
+        rows = plan_batch_lectures(media, next_free_seq(library, course), existing)
+    context = {
+        "course": course, "rows": rows, "kind": fields["kind"], "date": fields["date"],
+        "run": form.get("run") == "1",
+    }
+    return request.app.state.templates.TemplateResponse(request, "batch_preview.html", context)
+
+
+@router.post("/courses/{course_id}/lectures/batch")
+async def add_batch_lectures(request: Request, course_id: int) -> RedirectResponse:
+    """确认批量添加：逐行创建讲；任何讲次冲突都在创建前拒绝，不会静默覆盖。"""
+    form = await read_form(request, LONG_FORM_BYTES, max_fields=2000)
+    row_count = int_field(form, "row_count", "预览行数") or 0
+    if row_count > 200:
+        raise HTTPException(400, "一次最多添加 200 讲")
+    fields = _lecture_fields(form)
+    rows: list[tuple[int, str, list[Path]]] = []
+    for index in range(row_count):
+        if form.get(f"include{index}") != "1":
+            continue
+        seq = int_field(form, f"seq{index}", f"第 {index + 1} 行的讲次")
+        if seq > 9999:
+            raise HTTPException(400, "讲次不能超过 9999")
+        title = text_field(form, f"title{index}", "标题")
+        files = path_list("\n".join(form.getlist(f"files{index}")), "录音或录像文件", files_only=True)
+        rows.append((seq, title, files))
+    if not rows:
+        raise HTTPException(400, "请至少保留一行要添加的讲")
+    seqs = [seq for seq, _, _ in rows]
+    if len(set(seqs)) != len(seqs):
+        raise HTTPException(400, "预览表里有重复的讲次，请修改后再提交")
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        existing = {lecture.seq for lecture in library.lectures(course)}
+        conflicts = sorted(set(seqs) & existing)
+        if conflicts:
+            raise HTTPException(400, f"课程已有第 {'、'.join(str(seq) for seq in conflicts)} 讲，请修改讲次后再提交")
+        created = library.add_lectures(course, [
+            (seq, files, title, fields["date"], fields["kind"]) for seq, title, files in rows
+        ])
+        if form.get("run") == "1":
+            if course.slides == "unset":
+                flash(request, f"已添加 {len(created)} 讲；请先选择这门课是否提供课件，再处理")
+                return redirect(f"/courses/{course_id}#chapters")
+            enqueue(request, library, course, "run", {"lectures": [lecture.id for lecture in created], "force": []})
+    parts = sum(len(lecture.parts) for lecture in created)
+    flash(request, f"已添加 {len(created)} 讲（共 {parts} 节）" + ("，已提交后台处理" if form.get("run") == "1" else ""))
+    return redirect(f"/courses/{course_id}#chapters")
 
 
 @router.post("/lectures/{lecture_id}/edit")

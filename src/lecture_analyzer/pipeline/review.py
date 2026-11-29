@@ -22,8 +22,9 @@ from ..config import AppConfig
 from ..exam_plans import ExamPlanStore, plan_block
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache, StoredReview
 from ..library import Course, Library
-from ..llm import LLMError, LLMProvider, TextPart, Usage, billed_profile, create_provider
+from ..llm import LLMError, LLMProvider, LLMResult, TextPart, Usage, billed_profile, create_provider
 from ..llm.base import Effort
+from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, SIGNAL_LABELS, group_by_chapter, quote_html, zh_aliases
 from ..schemas import LectureNotes, ReviewChapter, WorkedExample
@@ -304,18 +305,25 @@ class ReviewContext:
     effort: Effort | None = None
     budget: int = 60_000
     report: Callable[[str], None] = lambda _: None  # 每章生成完的进度说明
+    workers: int = 1  # 同时生成几章；1 表示串行
+    # 每章在线程里单独建适配器（不在线程之间共用连接）；不给时共用 provider，方便直接构造
+    provider_factory: Callable[[], LLMProvider] | None = None
+    stop: Callable[[], bool] | None = None  # 任务被暂停或取消时返回真，不再提交新的章节
 
 
 def review_context(cfg: AppConfig, library: Library, report: Callable[[str], None],
-                   model: str | None = None) -> ReviewContext:
+                   model: str | None = None, stop: Callable[[], bool] | None = None) -> ReviewContext:
     """按 [steps] review（或指定的模型档案）、推理强度和输入预算生成复习讲义（命令行、总复习任务和考前报告共用）。"""
     profile = cfg.profile_for_step("review", model)
     return ReviewContext(library, create_provider(profile), effort=cfg.effort_for_step("review"),
-                         budget=cfg.memory.review_budget, report=report)
+                         budget=cfg.memory.review_budget, report=report,
+                         workers=max(cfg.memory.review_workers, 1),
+                         provider_factory=lambda: create_provider(profile), stop=stop)
 
 
 def update_review_for(cfg: AppConfig, library: Library, course: Course, keys: Sequence[int],
-                      report: Callable[[str], None], generate: bool = True) -> dict[int, EntryView]:
+                      report: Callable[[str], None], generate: bool = True,
+                      stop: Callable[[], bool] | None = None) -> dict[int, EntryView]:
     """先把这些知识点所在、需要（重新）生成的章节生成好（generate 为假时不生成），再返回它们的复习条目。
 
     传给 generate_review 的是完整的章节列表，只把相关章节标为需要生成——它会删掉列表里没有的章节。
@@ -327,29 +335,37 @@ def update_review_for(cfg: AppConfig, library: Library, course: Course, keys: Se
     needed = sum(p.needed for p in planned)
     if needed:
         report(f"正在更新总复习里相关的 {needed} 章…")
-        generate_review(review_context(cfg, library, report), course, planned)
+        generate_review(review_context(cfg, library, report, stop=stop), course, planned)
     return {entry.key: entry for chapter in review_book(library, course) for entry in chapter.entries
             if entry.key in wanted}
 
 
 def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[PlannedChapter]) -> list[str]:
-    """生成需要更新的章节，返回各章的处理说明；已经不存在的章节一并删除。"""
+    """生成需要更新的章节，返回各章的处理说明；已经不存在的章节一并删除。
+
+    各章互不依赖，可按 ctx.workers 同时生成：只有模型调用在线程里，落库、记账和进度都在本线程
+    （书库连接不能跨线程）。完成一章就存一章，中途失败、暂停或取消时已生成的章节不丢、下次不重做。
+    """
     memory = CourseMemory(ctx.library)
     profile = ctx.provider.profile
     system = course_system_prompt(ctx.library, course)
-    notes = []
-    for item in (p for p in planned if p.needed):
+    notes: dict[int, str] = {}
+    needed = [(index, item) for index, item in enumerate(planned) if item.needed]
+
+    def write(pair: tuple[int, PlannedChapter]) -> tuple[PlannedChapter, LLMResult[ReviewChapter]]:
+        """在线程里只调用模型；输入组装是纯计算，不碰书库。"""
+        _index, item = pair
         ask = f"请为「{item.input.chapter}」这一章写复习讲义。"
         assembled = assemble(item.input.sections, input_budget(profile, ctx.budget), profile,
                              fixed_chars=len(system) + len(ask))
-        try:
-            result = ctx.provider.generate_structured(
-                [TextPart(assembled.text), TextPart(ask)], ReviewChapter, system=system, effort=ctx.effort
-            )
-        except LLMError as exc:
-            if exc.usage != Usage():
-                ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
-            raise
+        provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
+        result = provider.generate_structured(
+            [TextPart(assembled.text), TextPart(ask)], ReviewChapter, system=system, effort=ctx.effort
+        )
+        return item, result
+
+    def done(index: int, outcome: tuple[PlannedChapter, LLMResult[ReviewChapter]]) -> None:
+        item, result = outcome
         stored = resolve_review(result.output, item.input)
         used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
         memory.save_review(course.id, item.input.chapter, item.fingerprint, stored.model_dump_json(), used)
@@ -357,9 +373,18 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
         missing = sum(not entry.generated for entry in stored.entries)
         note = f"{item.input.chapter}：{len(stored.entries)} 个知识点" + (f"（{missing} 个由程序补全）" if missing else "")
         ctx.report(note)
-        notes.append(note)
-    memory.prune_reviews(course.id, [p.input.chapter for p in planned])
-    return notes
+        notes[index] = note
+
+    def failed(_index: int, exc: BaseException) -> None:
+        # 失败请求已消耗的用量也要记账；0 用量由 log_call 跳过
+        if isinstance(exc, LLMError) and exc.usage != Usage():
+            ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
+
+    try:
+        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed, stop=ctx.stop)
+    finally:
+        memory.prune_reviews(course.id, [p.input.chapter for p in planned])
+    return [notes[index] for index in sorted(notes)]
 
 
 def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapter:

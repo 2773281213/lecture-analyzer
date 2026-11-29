@@ -138,6 +138,8 @@ class Section:
     items: list[Item] = field(default_factory=list)
     trim_rank: int | None = None  # 不同部分的裁剪顺序：数字小的先裁；None 表示不能裁剪
     empty_text: str = "（无）"
+    # 条目被裁掉后追加的说明（{count} 替换为裁掉的条数）；只有真的裁过才出现
+    trim_note: str = ""
 
 
 @dataclass
@@ -151,15 +153,24 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
     """按预算拼出输入文本。超出预算时按 (trim_rank, keep) 从小到大逐条裁剪；全部裁完仍超出就报错。"""
     fixed = math.ceil(fixed_chars * profile.tokens_per_char)
     current = [[item.full for item in section.items] for section in sections]
-    # 逐段精确维护渲染后的字数（含换行、空段占位符和段间空行），避免估算漂移导致提前停裁或误报超预算
+    # 逐段精确维护渲染后的字数（含换行、空段占位符、裁剪说明和段间空行），避免估算漂移导致提前停裁或误报超预算
     non_empty = [sum(bool(text) for text in texts) for texts in current]
     char_sums = [sum(len(text) for text in texts if text) for texts in current]
+    trim_counts = [0] * len(sections)
+
+    def trim_note(index: int) -> str:
+        section = sections[index]
+        return section.trim_note.format(count=trim_counts[index]) if section.trim_note and trim_counts[index] else ""
 
     def section_chars(index: int) -> int:
         section = sections[index]
         header = len(section.heading) + 4  # "## " + heading + "\n"
         count = non_empty[index]
-        return header + (char_sums[index] + count - 1 if count else len(section.empty_text))
+        body = char_sums[index] + count - 1 if count else len(section.empty_text)
+        note = trim_note(index)
+        if note:
+            body = len(note) if not count else body + 1 + len(note)
+        return header + body
 
     total_chars = sum(section_chars(i) for i in range(len(sections))) + max(len(sections) - 1, 0) * 2
     order = sorted(
@@ -182,10 +193,11 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
         if new:
             non_empty[si] += 1
             char_sums[si] += len(new)
+        trim_counts[si] += 1
         total_chars += section_chars(si) - before
         current[si][ii] = new
         trimmed[sections[si].heading] = trimmed.get(sections[si].heading, 0) + 1
-    text = "\n\n".join(_render(s, texts) for s, texts in zip(sections, current))
+    text = "\n\n".join(_render(s, texts, trim_counts[i]) for i, (s, texts) in enumerate(zip(sections, current)))
     tokens = fixed + estimate_tokens(text, profile)
     if tokens > budget:
         raise BudgetError(
@@ -194,9 +206,13 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
     return Assembled(text, tokens, trimmed)
 
 
-def _render(section: Section, texts: Sequence[str]) -> str:
+def _render(section: Section, texts: Sequence[str], trim_count: int = 0) -> str:
     lines = [text for text in texts if text]
-    return f"## {section.heading}\n" + ("\n".join(lines) if lines else section.empty_text)
+    body = "\n".join(lines) if lines else section.empty_text
+    if section.trim_note and trim_count:
+        note = section.trim_note.format(count=trim_count)
+        body = note if not lines else f"{body}\n{note}"
+    return f"## {section.heading}\n{body}"
 
 
 def trimmed_note(trimmed: dict[str, int]) -> str:

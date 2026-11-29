@@ -12,6 +12,8 @@ from rich.markup import escape
 from rich.table import Table
 
 from .cli_common import ConfigOption, console, friendly_errors, load_cfg, open_library, progress
+from .cli_backup import backup_app
+from .cli_diagnostics import doctor_command
 from .cli_materials import lecture_pages, material_app, report
 from .cli_plan import plan_app
 from .asr import language_problem
@@ -28,8 +30,10 @@ app.add_typer(course_app, name="course")
 app.add_typer(lecture_app, name="lecture")
 app.add_typer(material_app, name="material")
 app.add_typer(plan_app, name="plan")
+app.add_typer(backup_app, name="backup")
 lecture_app.command("pages")(lecture_pages)
 app.command("report")(report)
+app.command("doctor")(doctor_command)
 
 
 @app.callback()
@@ -277,8 +281,8 @@ MediaOption = Annotated[
 @lecture_app.command("add")
 def lecture_add(
     course: Annotated[str, typer.Argument(help="课程名")],
-    seq: Annotated[int, typer.Option("--seq", help="第几讲")],
     media: MediaOption,
+    seq: Annotated[Optional[int], typer.Option("--seq", help="第几讲；不填则自动接在最后一讲之后")] = None,
     slides: Annotated[
         Optional[Path],
         typer.Option(exists=True, dir_okay=False, help="这一讲的课件（PPTX/PDF 等）：导入课程资料，并固定对应到这一讲"),
@@ -290,17 +294,18 @@ def lecture_add(
 ) -> None:
     """添加一讲。原始音视频不会被复制，只记录路径；课件会复制进课程资料库。"""
     from .pipeline.ingest import import_materials, pin_lecture_pages
+    from .pipeline.organize import next_free_seq
 
     cfg = load_cfg(config)
     with friendly_errors(), open_library(cfg) as library:
         target = library.course(course)
-        lecture = library.add_lecture(target, seq, [path.resolve() for path in media], title=title, date=date,
-                                      kind=kind.value)
+        lecture = library.add_lecture(target, seq if seq is not None else next_free_seq(library, target),
+                                      [path.resolve() for path in media], title=title, date=date, kind=kind.value)
         if slides is not None:
             imported = import_materials(library, cfg.data_dir, target, [slides.resolve()], "slides", report=progress)
             pin_lecture_pages(library, lecture.id, imported.materials[0])
     parts = f"（{len(lecture.parts)} 节）" if len(lecture.parts) > 1 else ""
-    console.print(f"已添加「{escape(course)}」第 {lecture.seq} 讲{parts}，运行 `lec run {escape(course)} {seq}` 开始处理")
+    console.print(f"已添加「{escape(course)}」第 {lecture.seq} 讲{parts}，运行 `lec run {escape(course)} {lecture.seq}` 开始处理")
 
 
 @lecture_app.command("add-part")

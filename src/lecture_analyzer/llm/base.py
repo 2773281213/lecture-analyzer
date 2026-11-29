@@ -143,9 +143,11 @@ class ModelProfile(BaseModel):
         if url:
             return url
         if self.adapter == "anthropic":
-            return "Anthropic 官方"
+            env_anthropic = os.environ.get("ANTHROPIC_BASE_URL", "").strip()
+            return f"{env_anthropic}（来自 ANTHROPIC_BASE_URL）" if env_anthropic else "Anthropic 官方"
         if self.adapter == "gemini":
-            return "Google 官方"
+            env_gemini = os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+            return f"{env_gemini}（来自 GOOGLE_GEMINI_BASE_URL）" if env_gemini else "Google 官方"
         env_openai = os.environ.get("OPENAI_BASE_URL", "").strip()
         if env_openai:
             return f"{env_openai}（来自 OPENAI_BASE_URL）"
@@ -403,14 +405,18 @@ class LLMProvider(ABC):
         system: str | None = None,
         effort: Effort | None = None,
         max_tokens: int | None = None,
+        retry_invalid: bool = True,
     ) -> LLMResult[SchemaT]:
-        """要求模型输出符合 schema 的 JSON；校验失败时附上错误信息重试一次。"""
+        """要求模型输出符合 schema 的 JSON；retry_invalid 为真时校验失败附错误信息重试一次。
+
+        探活类请求传 retry_invalid=False，确保一次请求就能判断服务端是否支持结构化输出。
+        """
         self._check_parts(parts)
         limit = max_tokens or self.profile.max_output
         usage = Usage()
         attempt_parts: Sequence[Part] = parts
         failure: ValueError | None = None
-        for _ in range(2):
+        for _ in range(2 if retry_invalid else 1):
             try:
                 text, call_usage = self._complete(
                     attempt_parts, system=system, schema=schema, effort=effort, max_tokens=limit
