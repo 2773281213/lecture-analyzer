@@ -131,6 +131,48 @@ def test_qa_page_asks_and_links_sources(m1_env, monkeypatch):
     assert "还没有对话" in client.get(f"/courses/{m1_env.course_id}/qa").text
 
 
+def test_qa_page_warns_when_answer_has_no_citations(m1_env, monkeypatch):
+    """M4 之后新增：模型声称找到依据、却没有引用任何有效编号时，页面要提醒无法核对。"""
+    _run(m1_env)
+    routes = {"QARetrieval": [json.dumps({"knowledge_points": ["K1"], "lectures": []})],
+              "QAAnswer": [json.dumps({"found": True, "answer_md": "阿司匹林小剂量抗血凝。",
+                                       "supplement_md": ""}, ensure_ascii=False)]}
+    monkeypatch.setattr(qa_module, "create_provider",
+                        lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
+    client = _client(m1_env)
+    asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="阿司匹林的剂量怎么分？", lecture="")
+    page = client.get(asked.headers["location"]).text
+    assert "这条回答没有引用任何课程证据" in page and "出处（" not in page
+
+
+def test_qa_not_found_shows_next_steps(m1_env, monkeypatch):
+    """找不到依据时不只显示结论，还要给出换问法、改范围、传附件等可操作提示。"""
+    _run(m1_env)
+    routes = {"QARetrieval": [json.dumps({"knowledge_points": [], "lectures": []})],
+              "QAAnswer": [json.dumps({"found": False, "answer_md": "课程内容里没有提到。",
+                                       "supplement_md": ""}, ensure_ascii=False)]}
+    monkeypatch.setattr(qa_module, "create_provider",
+                        lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
+    client = _client(m1_env)
+    asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="期中考试在哪天？", lecture="")
+    page = client.get(asked.headers["location"]).text
+    assert "换一种问法再问一次" in page and "把课件、题目或笔记作为附件" in page
+    assert 'id="qa-ask"' in page and "课程内容里没有找到答案" in page
+
+
+def test_qa_not_found_without_memory_has_no_dead_form_link(m1_env):
+    """课程记忆被重置时没有提问表单，found=false 的提示不能用指向 #qa-ask 的链接。"""
+    result = {"question": "期中考试在哪天？", "answer_md": "课程内容里没有提到。", "supplement_md": "",
+              "found": False, "kps": [], "lectures": [], "scope": None, "evidence": {},
+              "attachments": [], "models": {"retrieve": "fake", "answer": "fake"}, "note": ""}
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        QAStore(library).add(course, None, 1, "期中考试在哪天？", result, ["fake"])
+    page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
+    assert "还没有可用的课程记忆" in page
+    assert 'href="#qa-ask"' not in page
+
+
 def test_failed_question_stays_in_thread_and_can_be_asked_again(m1_env, monkeypatch):
     # M4 验收实测：问答任务失败（中转站容量不足）后，问题在对话页上直接消失
     _run(m1_env)
@@ -142,15 +184,16 @@ def test_failed_question_stays_in_thread_and_can_be_asked_again(m1_env, monkeypa
                         lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
     client = _client(m1_env)
     course_qa = f"/courses/{m1_env.course_id}/qa"
-    asked = _post(client, course_qa, question="阿司匹林的剂量怎么分？", lecture=str(m1_env.lecture_id))
+    failed_question = "考试安排是什么？"  # 不含知识点名称，检索失败时不会走词法兜底
+    asked = _post(client, course_qa, question=failed_question, lecture=str(m1_env.lecture_id))
     page = client.get(asked.headers["location"]).text
     assert "没有答成" in page and "暂时不可用" in page and "重新提问" in page and "接着问" in page
-    assert 'name="question" value="阿司匹林的剂量怎么分？"' in page and f'name="lecture" value="{m1_env.lecture_id}"' in page
+    assert f'name="question" value="{failed_question}"' in page and f'name="lecture" value="{m1_env.lecture_id}"' in page
 
     other = _post(client, course_qa, question="另一个问题")
     assert other.headers["location"] == f"{course_qa}?thread=2"  # 新对话不复用没答成的问题占用的编号
 
-    _post(client, course_qa, question="阿司匹林的剂量怎么分？", thread="1", lecture=str(m1_env.lecture_id))
+    _post(client, course_qa, question=failed_question, thread="1", lecture=str(m1_env.lecture_id))
     page = client.get(asked.headers["location"]).text
     assert "抗血凝" in page and "重新提问" not in page  # 答成之后，之前的失败不再显示
 

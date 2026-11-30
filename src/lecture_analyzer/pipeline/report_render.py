@@ -48,7 +48,18 @@ def render_report_markdown(title: str, result: dict[str, Any]) -> str:
             row = next((t for t in result["plan_table"] if t["name"] == group["type"]), None)
             lines += ["", f"## {group['type']}" + (f"（{type_brief(row)}）" if row and type_brief(row) else "")]
             if not group["ranks"]:
-                lines += ["", "（这种题型没有排进前列的考点）"]
+                candidates = group.get("candidates")
+                elsewhere = group.get("assigned_elsewhere")
+                if candidates is None:
+                    lines += ["", "（这种题型没有排进前列的考点）"]
+                elif candidates > 0:
+                    lines += ["", f"（有 {candidates} 个知识点适合这种题型，但没排进本次报告的前 "
+                                  f"{len(result['points'])} 个，可以在总复习里查看）"]
+                elif elsewhere is not None and elsewhere > 0:
+                    lines += ["", f"（有 {elsewhere} 个知识点适合这种题型，但已经按其他题型排进本次报告）"]
+                else:
+                    lines += ["", "（方案里有这种题型，但所选范围的笔记里没有标注适合它的知识点；"
+                                  "可以扩大范围，或按方案重新整理笔记）"]
             for rank in group["ranks"]:
                 lines += _point_lines(by_rank[rank], "###")
     else:

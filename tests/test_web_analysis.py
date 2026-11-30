@@ -4,6 +4,7 @@ from fastapi.testclient import TestClient
 
 from lecture_analyzer.job_handlers import run_job
 from lecture_analyzer.jobs import JobStore
+from lecture_analyzer.knowledge import KnowledgePoint, KPAppearance
 from lecture_analyzer.library import Library
 from lecture_analyzer.materials import MaterialStore
 from lecture_analyzer.pipeline import report as report_module
@@ -11,9 +12,11 @@ from lecture_analyzer.pipeline import review as review_module
 from lecture_analyzer.reports import ReportStore
 from lecture_analyzer.pipeline.ingest import import_materials
 from lecture_analyzer.web import create_app
+import lecture_analyzer.web.views as views_module
 
 from .conftest import RoutingProvider
 from .test_materials import _pdf
+from .test_pipeline_run import _run
 from .test_report import _prepare
 from .test_web import BASE, _post
 
@@ -223,6 +226,67 @@ def test_job_pause_resume_retry_buttons(m1_env):
     _post(client, "/jobs/retry-all")
     assert "没有需要重试的任务" in client.get("/jobs").text
     assert _post(client, "/jobs/999/pause").status_code == 400
+
+
+def test_report_page_shows_review_progress(m1_env):
+    """报告页顶部显示本报告考点的复习进度；找不到 key 的旧知识不计入分母。"""
+    _run(m1_env)
+    points = [
+        {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "要点"},
+        {"rank": 2, "key": 999, "name": "已删除的知识点", "priority": 2, "types": [], "summary_md": "要点"},
+    ]
+    result = {"version": 2, "course": "药理学", "generated_at": "2026-10-22T23:30:00", "models": [], "warnings": [],
+              "scope": {"lectures": [], "materials": []}, "points": points, "excluded": []}
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        library.set_reviewed(course.id, "阿司匹林的剂量分段", True)
+        report_id = ReportStore(library).add(course, "考前报告", {}, result, ["claude"])
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "复习进度：已复习 1/1 个考点" in page and "去总复习" in page
+
+
+def test_report_progress_checks_name_when_key_was_reused(m1_env, monkeypatch):
+    """重建课程记忆后旧报告的 K 编号可能被别的知识点占用：名称对不上时按名称/别名重新找。"""
+    _run(m1_env)
+    first = KnowledgePoint(1, "阿司匹林的剂量分段", "总论", (), (KPAppearance(1, 1, 1, "first", 1),))
+    reused = KnowledgePoint(2, "后来新建的知识点", "总论", (), (KPAppearance(1, 1, 1, "first", 1),))
+
+    class FakeMemory:
+        def __init__(self, library):
+            pass
+
+        def tree(self, course):
+            return [first, reused]
+
+    monkeypatch.setattr(views_module, "CourseMemory", FakeMemory)
+    result = {"version": 2, "course": "药理学", "generated_at": "2026-10-22T23:30:00", "models": [], "warnings": [],
+              "scope": {"lectures": [], "materials": []},
+              "points": [{"rank": 1, "key": 2, "name": "阿司匹林的剂量分段", "priority": 3,
+                          "types": [], "summary_md": "要点"}],
+              "excluded": []}
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        library.set_reviewed(course.id, "阿司匹林的剂量分段", True)
+        report_id = ReportStore(library).add(course, "考前报告", {}, result, ["claude"])
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "复习进度：已复习 1/1 个考点" in page
+
+
+def test_old_plan_report_without_candidates_keeps_old_text(m1_env):
+    """旧 version 3 报告没有 candidates 字段时，仍显示原来的空组说明，不误报「笔记没标注」。"""
+    result = {
+        "version": 3, "course": "药理学", "generated_at": "2026-10-22T23:30:00", "models": [], "warnings": [],
+        "scope": {"lectures": [], "materials": []}, "points": [], "excluded": [],
+        "plan_table": [{"name": "名词解释", "count": 5, "points_each": 4, "total_points": 20, "share": 1, "note": ""}],
+        "plan_form": "", "answer_rules": [], "groups": [{"type": "名词解释", "ranks": []}],
+    }
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        report_id = ReportStore(library).add(library.course_by_id(m1_env.course_id), "旧报告", {}, result, ["claude"])
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "这种题型没有排进前列的考点" in page
+    assert "没有标注适合它的知识点" not in page
+    markdown = _client(m1_env).get(f"/reports/{report_id}/markdown").text
+    assert "（这种题型没有排进前列的考点）" in markdown
 
 
 def test_report_shows_must_points_and_folds_the_rest(m1_env):

@@ -23,7 +23,7 @@ from ..pipeline.integrate import match_signal_note
 from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
-    REVIEW_STALE_DAYS, kp_priority, review_age_days, review_book, signal_priority,
+    REVIEW_STALE_DAYS, kp_priority, review_book, review_state, signal_priority,
 )
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
@@ -205,9 +205,8 @@ def _kp_row(
     ]
     signals = [(SIGNAL_LABELS.get(t, t), v["count"]) for t, v in stats.items()]
     priority = kp_priority(history, len({a.seq for a in kp.appearances}), hits)
-    stamps = [reviewed_times[name] for name in kp.norm_names if name in reviewed_times]
-    days = review_age_days(max(stamps)) if stamps else None
-    return KPRow(kp, normalize_zh(kp.name), appearances, signals, is_reviewed(kp, reviewed), priority, days)
+    reviewed_state, days, _ = review_state(kp, reviewed, reviewed_times)
+    return KPRow(kp, normalize_zh(kp.name), appearances, signals, reviewed_state, priority, days)
 
 
 # ---------- 总复习页 ----------
@@ -416,8 +415,34 @@ def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list
 def report_view(library: Library, report_id: int) -> dict[str, Any]:
     report = ReportStore(library).get(report_id)
     course = library.course_by_id(report.course_id)
+    # 复习进度按 point 的 key 和名称核对：重建课程记忆后 key 可能被别的知识点占用，
+    # 名称对不上时再按归一化名称/别名找一次；两者都找不到的旧知识不计入分母。
+    tree = CourseMemory(library).tree(course)
+    by_key = {kp.key: kp for kp in tree}
+    by_name: dict[str, KnowledgePoint] = {}
+    for kp in tree:
+        for name in kp.norm_names:
+            by_name.setdefault(name, kp)
+
+    def point_kp(point: dict[str, Any]) -> KnowledgePoint | None:
+        name = normalize_zh(str(point.get("name", "")))
+        kp = by_key.get(point.get("key"))
+        if kp is not None and name in kp.norm_names:
+            return kp
+        return by_name.get(name) if name else None
+
+    reviewed = library.reviewed_names(course.id)
+    reviewed_times = library.reviewed_times(course.id)
+    statuses = [review_state(kp, reviewed, reviewed_times)
+                for point in report.result.get("points", []) if (kp := point_kp(point)) is not None]
+    review_progress = {
+        "reviewed": sum(1 for state, _, _ in statuses if state),
+        "total": len(statuses),
+        "stale": sum(1 for _, _, stale in statuses if stale),
+    }
     return {"course": course, "report": report, "result": report.result, "spine": spine_color(course),
-            "legacy": report.result.get("version", 1) < 2, "legend": PRIORITY_LEGEND}
+            "legacy": report.result.get("version", 1) < 2, "legend": PRIORITY_LEGEND,
+            "review_progress": review_progress}
 
 
 MAX_JOB_LOG_BYTES = 64 * 1024  # 任务日志页面只读末尾 64 KB，避免大日志撑爆内存与页面

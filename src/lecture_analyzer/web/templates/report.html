@@ -25,6 +25,9 @@
       范围：{% if result.scope.lectures %}第 {{ result.scope.lectures | join("、") }} 讲{% else %}全部讲{% endif %}；{% if result.scope.materials %}{{ result.scope.materials | join("、") }}{% else %}全部资料{% endif %}
       · 模型：{% for m in result.models %}{{ m.profile }}（{{ m.model or "失败" }}）{% if not loop.last %}、{% endif %}{% endfor %}
     </p>
+    {% if review_progress.total %}
+    <p class="meta">复习进度：已复习 {{ review_progress.reviewed }}/{{ review_progress.total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a></p>
+    {% endif %}
     <p class="head-actions no-print">
       {% include "_recall_toggle.html" %}
       <button class="button" type="button" onclick="window.print()">打印 / 另存为 PDF</button>
@@ -60,7 +63,17 @@
   <section class="block report-group" id="g-{{ loop.index }}">
     <h2 class="report-section">{{ group.type }}{% if row and type_brief(row) %}<span class="muted small">（{{ type_brief(row) }}）</span>{% endif %} · {{ members | length }} 个考点</h2>
     {% for point in must %}{% include "_report_point.html" %}{% endfor %}
-    {% if not members %}<p class="muted">这种题型没有排进前列的考点。</p>{% elif not must %}<p class="muted small">这一组没有 ★★★ 必考考点，候选考点折叠在下面。</p>{% endif %}
+    {% if not members %}
+      {% if group.get("candidates") is not none and group.get("candidates") > 0 %}
+      <p class="muted">有 {{ group.get("candidates") }} 个知识点适合这种题型，但没排进本次报告的前 {{ result.points | length }} 个，<a href="/courses/{{ course.id }}/review">可以在总复习里查看</a>。</p>
+      {% elif group.get("assigned_elsewhere") is not none and group.get("assigned_elsewhere") > 0 %}
+      <p class="muted">有 {{ group.get("assigned_elsewhere") }} 个知识点适合这种题型，但已经按其他题型排进本次报告。</p>
+      {% elif group.get("candidates") is not none %}
+      <p class="muted">方案里有这种题型，但所选范围的笔记里没有标注适合它的知识点；可以扩大范围，或按方案重新整理笔记。</p>
+      {% else %}
+      <p class="muted">这种题型没有排进前列的考点。</p>
+      {% endif %}
+    {% elif not must %}<p class="muted small">这一组没有 ★★★ 必考考点，候选考点折叠在下面。</p>{% endif %}
     {% if rest %}
     <details class="rest-points">
       <summary>本题型其余 {{ rest | length }} 个考点（★★ 及以下），点开查看</summary>

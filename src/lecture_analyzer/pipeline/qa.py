@@ -43,6 +43,7 @@ MAX_KPS = 8
 MAX_LECTURES = 3
 MAX_APPEARANCES = 3  # 每个知识点最多取几讲的笔记和转写
 HISTORY_TURNS = 3  # 追问时带上最近几轮对话
+HISTORY_ANSWER_CHARS = 600  # 追问时每轮回答的摘要长度；引导思考优先取完整答案
 EXCERPT_CHARS = 800  # 转写片段的长度
 QA_BUDGET = 40_000  # 每次请求的输入上限（token），还受模型上下文约束
 MAX_QUESTION_CHARS = 2000
@@ -91,7 +92,7 @@ def answer_question(
         ctx.attachments = read_attachments(attachments, cfg.data_dir / "qa_attachments" / "_work", report)
         # 只有回答步骤必须能看纯图片/扫描件附件；检索档案不支持看图时在 _retrieve 中降级跳过图片、只用文字
         _require_attachment_vision(ctx.attachments, cfg.profile_for_step("qa"), "问答")
-    keys, seqs, retrieve_model = _retrieve(ctx, tree, report)
+    keys, seqs, retrieve_model, retrieval_fallback = _retrieve(ctx, tree, report)
     evidence, kps = _collect(ctx, keys, seqs)
     answer, answer_model, note = _answer(ctx, evidence, kps, seqs, report, tutor)
     text, cited = clean_citations(strip_foreign_asides(answer.answer_md), set(evidence.views))
@@ -114,9 +115,14 @@ def answer_question(
         "models": {"retrieve": retrieve_model, "answer": answer_model},
         "note": note,
     }
+    if retrieval_fallback:
+        result["retrieval_fallback"] = True
     if tutor:
         result["tutor"] = True
         result["final_answer_md"] = final_answer_md
+    if answer.found and not cited:
+        # 模型声称找到了依据，却没有任何可核对的编号：保留回答，但让页面明确提示，不伪装成有依据。
+        result["citation_ok"] = False
     return result
 
 
@@ -181,8 +187,11 @@ def _scoped_tree(ctx: QAContext) -> list[KnowledgePoint]:
     return [kp for kp in tree if any(a.lecture_id == ctx.lecture.id for a in kp.appearances)]
 
 
-def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tuple[list[int], list[int], str]:
-    """返回（相关知识点的 K 编号，针对整讲提问时的讲次，模型型号）；只保留范围内存在的。"""
+def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tuple[list[int], list[int], str, bool]:
+    """返回（相关知识点的 K 编号，针对整讲提问时的讲次，模型型号，是否走了词法兜底）。
+
+    只保留范围内存在的编号；检索调用失败时用问题里的知识点名称兜底，其余异常照常抛出。
+    """
     profile = ctx.cfg.profile_for_step("qa_retrieve")
     system = _prompt(ctx, "qa_retrieve")
     ask = f"学生的问题：{ctx.question}"
@@ -191,7 +200,7 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     scored = score_course(ctx.library, ctx.course, ctx.cfg.scoring, scope).by_key()
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
-        Section("最近几轮对话", _history_items(ctx.history, 200), trim_rank=2),
+        Section("最近几轮对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2),
     ]
     attachment_items = _attachment_items(ctx.attachments, full=False, vision=profile.vision)
     if attachment_items:
@@ -211,7 +220,13 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     except LLMError as exc:
         if exc.usage != Usage():
             ctx.library.log_call(None, "qa_retrieve", profile, exc.usage, course_id=ctx.course.id)
-        raise
+        keys = _lexical_fallback(tree, ctx.question, scored)
+        if not keys:  # 没有任何词法命中时不硬凑：保留原来的失败，让用户重新提问
+            raise
+        report(f"检索模型不可用（{type(exc).__name__}: {exc}），改用问题中的知识点名称查找")
+        in_scope = {lecture.seq for lecture in ctx.lectures}
+        seqs = [seq for seq in sorted(_lecture_seqs_in_question(ctx.question)) if seq in in_scope]
+        return keys, seqs[:MAX_LECTURES], profile.model, True
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
     ctx.library.log_call(None, "qa_retrieve", used, result.usage, course_id=ctx.course.id)
     valid = {kp.key for kp in tree}
@@ -219,7 +234,28 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
     keys = [key for key in parsed if key is not None and key in valid]
     in_scope = {lecture.seq for lecture in ctx.lectures}
     seqs = [seq for seq in dict.fromkeys(result.output.lectures) if seq in in_scope]
-    return keys[:MAX_KPS], seqs[:MAX_LECTURES], used.model
+    return keys[:MAX_KPS], seqs[:MAX_LECTURES], used.model, False
+
+
+def _lecture_seqs_in_question(question: str) -> set[int]:
+    """问题里明确写出的讲次，如「第 3 讲」；供目录排序和检索兜底共用。"""
+    return {int(value) for value in re.findall(r"第\s*(\d+)\s*讲", question)}
+
+
+def _lexical_fallback(tree: Sequence[KnowledgePoint], question: str, scored: dict[int, KPScore]) -> list[int]:
+    """检索模型不可用时，按问题中的知识点名称/别名找候选，按参考分、最早讲次、K 编号排序。
+
+    只使用调用方已经算好的 scored，不重复打分；问题里没有词法命中时返回空列表。
+    """
+    normalized = normalize_zh(question)
+    candidates = [kp for kp in tree if _lexically_hits(kp, normalized)]
+
+    def sort_key(kp: KnowledgePoint) -> tuple[float, int, int]:
+        item = scored.get(kp.key)
+        score = item.score if item is not None else 0.0
+        return (-score, min((a.seq for a in kp.appearances), default=10**6), kp.key)
+
+    return [kp.key for kp in sorted(candidates, key=sort_key)[:MAX_KPS]]
 
 
 def _catalog_line(kp: KnowledgePoint, hits: Sequence[MaterialHit]) -> str:
@@ -244,7 +280,7 @@ def _catalog_section(
     排在后面裁（keep 值越大越晚裁），其余按目录原顺序裁。预算够时每条都保留，输入与以前逐字一致。
     """
     question = normalize_zh(ctx.question)
-    lecture_seqs = {int(value) for value in re.findall(r"第\s*(\d+)\s*讲", ctx.question)}
+    lecture_seqs = _lecture_seqs_in_question(ctx.question)
     items = []
     for kp in tree:
         score = scored.get(kp.key)
@@ -290,7 +326,9 @@ def _history_items(history: Sequence[QATurn], answer_chars: int) -> list[Item]:
     items = []
     for turn in history:
         kps = "、".join(f"K{kp['key']}" for kp in turn.result.get("kps", []))
-        text = f"问：{turn.question}\n答：{snippet(turn.result.get('answer_md', ''), answer_chars)}"
+        # 引导思考的完整答案单独存放在 final_answer_md；追问时它比引导语更有用，旧记录没有这一项时用 answer_md。
+        answer = turn.result.get("final_answer_md") or turn.result.get("answer_md", "")
+        text = f"问：{turn.question}\n答：{snippet(answer, answer_chars)}"
         items.append(Item(text + (f"\n涉及知识点：{kps}" if kps else ""), f"问：{turn.question}"))
     return items
 
@@ -388,7 +426,7 @@ def _answer(
     ask = f"学生的问题：{ctx.question}"
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
-        Section("之前的对话", _history_items(ctx.history, 600), trim_rank=2),
+        Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2),
     ]
     attachment_items = _attachment_items(ctx.attachments, full=True, vision=profile.vision)
     if attachment_items:

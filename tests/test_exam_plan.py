@@ -274,8 +274,9 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert result["version"] == 3 and result["plan_form"] == "闭卷笔试"
     assert [row["name"] for row in result["plan_table"]] == ["名词解释", "简答题", "A1 型选择题"]
     assert result["points"][0]["types"] == ["简答题"] and result["points"][0]["group"] == "简答题"
-    assert result["groups"] == [{"type": "名词解释", "ranks": []}, {"type": "简答题", "ranks": [1]},
-                                {"type": "A1 型选择题", "ranks": []}]
+    assert result["groups"] == [{"type": "名词解释", "ranks": [], "candidates": 0, "assigned_elsewhere": 1},
+                                {"type": "简答题", "ranks": [1], "candidates": 0, "assigned_elsewhere": 1},
+                                {"type": "A1 型选择题", "ranks": [], "candidates": 0, "assigned_elsewhere": 0}]
     rank_calls = [c for p in created for c in p.calls if c["schema"].__name__ == "KPRanking"]
     assert "本课程的考试方案" in rank_calls[0]["system"] and "最可能考的 24 个" in rank_calls[0]["system"]
     assert "适合题型：名词解释、简答题" in rank_calls[0]["parts"][0].text
@@ -283,10 +284,11 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "名词解释写成一两句" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
-    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "（这种题型没有排进前列的考点）" in markdown
+    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "已经按其他题型排进本次报告" in markdown
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
     assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
-    assert page.index('id="g-2"') < page.index('id="p-1"') and "这种题型没有排进前列的考点" in page
+    assert page.index('id="g-2"') < page.index('id="p-1"')
+    assert "已经按其他题型排进本次报告" in page and "没有标注适合它的知识点" in page
     assert (path.parent / "考试方案.md").read_text(encoding="utf-8").startswith("# 药理学 · 考试方案（已确认）")
 
 

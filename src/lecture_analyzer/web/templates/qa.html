@@ -59,8 +59,22 @@
         {% if r.get("tutor") %}<span class="chip">引导思考</span>{% endif %}
       </p>
       {{ saved_files(r.get("attachments", []), course.id) }}
-      {% if not r.found %}<p><span class="chip state-stale">{{ "课程内容和附件里都没有找到答案" if r.get("attachments") else "课程内容里没有找到答案" }}</span></p>{% endif %}
+      {% if r.get("retrieval_fallback") %}<p class="muted small">检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
+      {% if not r.found %}
+      <p class="notice qa-not-found">
+        {{ "课程内容和附件里都没有找到答案" if r.get("attachments") else "课程内容里没有找到答案" }}。
+        {% if has_memory %}
+        可以<a href="#qa-ask">换一种问法再问一次</a>{% if r.scope %}，或<a href="#qa-ask">把范围改为整门课</a>{% endif %}，
+        也可以<a href="#qa-ask">把课件、题目或笔记作为附件</a>{% if r.kps %}，或先看下面的相关知识点{% endif %}。
+        {% else %}
+        这门课还没有可用的课程记忆，先处理至少一讲，再重新提问。
+        {% endif %}
+      </p>
+      {% endif %}
       <div class="prose">{{ r.answer_md | md | cite(r.evidence) }}</div>
+      {% if r.get("citation_ok") is sameas false %}
+      <p class="notice">这条回答没有引用任何课程证据，请结合课程内容核对后再使用。</p>
+      {% endif %}
       {% if r.get("final_answer_md") %}
       <details class="qa-final-answer">
         <summary>完整答案</summary>
@@ -120,7 +134,7 @@
     {% endfor %}
 
     {% if has_memory %}
-    <form method="post" action="/courses/{{ course.id }}/qa" class="form-card qa-ask" data-qa-ask
+    <form method="post" action="/courses/{{ course.id }}/qa" class="form-card qa-ask" data-qa-ask id="qa-ask"
           data-upload-url="/courses/{{ course.id }}/qa/attachments" data-max-files="{{ max_files }}"
           data-max-bytes="{{ max_file_bytes }}" data-max-size="{{ max_file_size }}">
       {{ csrf_field() }}

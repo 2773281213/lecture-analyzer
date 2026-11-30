@@ -64,6 +64,7 @@ class ModelRun:
     ranking: list[RankedEntry] = field(default_factory=list)
     error: str = ""
     note: str = ""  # 输入被精简时的说明
+    demoted: int = 0  # 没有有效证据、被排到该模型排名末尾的候选数
 
 
 @dataclass
@@ -103,6 +104,8 @@ class ReportContext:
         rankings = {run.name: [entry.key for entry in run.ranking] for run in self.runs}
         tiebreak = {item.kp.key: item.score for item in self.scoring.ranked}
         self.consensus = borda(rankings, self.top_n, tiebreak)
+        if not self.consensus:
+            raise LLMError("模型没有给出所选范围里的有效考点：请换一个模型重新生成，或检查所选的讲和资料范围")
 
     def entries(self, key: int) -> list[RankedEntry]:
         return [e for run in self.runs for e in run.ranking if e.key == key]
@@ -153,6 +156,8 @@ def generate_report(
     runs = [runs_by_index[index] for index in range(count)]
     ctx.use_runs(runs)
     warnings = [f"{run.name} 没有给出排名：{run.error}" for run in runs if run.error]
+    warnings += [f"{run.name} 有 {run.demoted} 个候选考点没给出有效证据，已排在它的排名末尾"
+                 for run in runs if run.demoted]
     try:
         entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report, stop=stop)
     except ParallelStopped:  # 暂停或取消：不再整理要点，也不出半份报告
@@ -243,27 +248,37 @@ def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _Ra
     used = billed_profile(task.result, task.profile)
     library.log_call(None, "report", used, task.result.usage, course_id=ctx.course.id)
     valid = {item.kp.key for item in ctx.scoring.ranked}
-    ranking = resolve_ranking(task.result.output, valid, set(ctx.evidence.views), ctx.top_n, ctx.plan)
-    return ModelRun(task.name, used.model, ranking, note=task.note)
+    stats: dict[str, int] = {}
+    ranking = resolve_ranking(task.result.output, valid, set(ctx.evidence.views), ctx.top_n, ctx.plan, stats)
+    return ModelRun(task.name, used.model, ranking, note=task.note, demoted=stats.get("demoted", 0))
 
 
 def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str], top_n: int,
-                    plan: ExamPlan | None = None) -> list[RankedEntry]:
-    """只保留有效且不重复的知识点（老师说不考的不在 valid_keys 里），证据编号必须存在，最多 top_n 个。
-    有考试方案时，题型归到方案里的题型名称（认不出的去掉，保留模型给出的首选顺序）。"""
-    entries: list[RankedEntry] = []
+                    plan: ExamPlan | None = None, stats: dict[str, int] | None = None) -> list[RankedEntry]:
+    """只保留有效且不重复的知识点（老师说不考的不在 valid_keys 里），证据编号必须存在。
+
+    有考试方案时，题型归到方案里的题型名称（认不出的去掉，保留模型给出的首选顺序）。
+    没有有效证据的候选不丢弃，而是按模型给出的顺序排到有证据的候选之后；这样只有录音、
+    没有课件和资料的课程仍然能出报告（只是把没有引用的候选放在后面）。
+    stats["demoted"] 记录有多少个候选因为没有有效证据被排到了后面。
+    """
+    with_evidence: list[RankedEntry] = []
+    without_evidence: list[RankedEntry] = []
+    seen: set[int] = set()
     for item in output.ranking:
         key = parse_key(item.kp)
-        if key not in valid_keys or any(e.key == key for e in entries):
+        if key not in valid_keys or key in seen:
             continue
+        seen.add(key)
         ids = [eid for eid in dict.fromkeys(normalize_id(text) for text in item.evidence) if eid in valid_ids]
         types = [t.strip() for t in item.question_types if t.strip()]
         if plan is not None:
             types = plan_types(plan, types, keep_order=True) if plan.question_types else types
-        entries.append(RankedEntry(key, item.reason.strip(), types, ids))
-        if len(entries) >= top_n:
-            break
-    return entries
+        entry = RankedEntry(key, item.reason.strip(), types, ids)
+        (with_evidence if ids else without_evidence).append(entry)
+    if stats is not None:
+        stats["demoted"] = len(without_evidence)
+    return (with_evidence + without_evidence)[:top_n]
 
 
 def normalize_id(text: str) -> str:
@@ -298,13 +313,24 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
         "warnings": list(warnings),
     }
     if ctx.plan is not None and ctx.plan.question_types:
-        result.update(plan_sections(ctx.plan, result["points"]))
+        result.update(plan_sections(ctx.plan, result["points"], ctx.scoring))
     return result
 
 
-def plan_sections(plan: ExamPlan, points: list[dict[str, Any]]) -> dict[str, Any]:
-    """version 3：题型分值表、答题要求，以及按题型分组（每个考点归到它最可能的题型，组内保持共识顺序）。"""
+def plan_sections(plan: ExamPlan, points: list[dict[str, Any]], scoring: Scoring) -> dict[str, Any]:
+    """version 3：题型分值表、答题要求，以及按题型分组（每个考点归到它最可能的题型，组内保持共识顺序）。
+
+    groups 里的 candidates 是当前范围里还没进入报告、笔记标注为这种题型的知识点数；
+    assigned_elsewhere 是已进入报告、但归到别的题型组的同题型知识点数。两者供页面说明空组原因。
+    """
     names = plan.type_names()
+    in_report = {point.get("key") for point in points}
+    # candidates：还没进本次报告的候选；assigned_elsewhere：已在报告里、但归到别的题型组的考点。
+    # 两者分开统计，避免把「报告第 1 名」说成「没排进前 N 个」。
+    candidate_counts = Counter(name for item in scoring.ranked
+                               if item.kp.key not in in_report for name in item.types)
+    elsewhere_counts = Counter(name for item in scoring.ranked
+                               if item.kp.key in in_report for name in item.types)
     groups: dict[str, list[int]] = {name: [] for name in names}
     groups[OTHER_GROUP] = []
     for point in points:
@@ -318,7 +344,10 @@ def plan_sections(plan: ExamPlan, points: list[dict[str, Any]]) -> dict[str, Any
         "plan_table": table,
         "plan_form": plan.exam_form,
         "answer_rules": [{"type": r.question_type, "text": r.text} for r in plan.answer_rules],
-        "groups": [{"type": name, "ranks": ranks} for name, ranks in groups.items() if ranks or name != OTHER_GROUP],
+        "groups": [{"type": name, "ranks": ranks,
+                    "candidates": candidate_counts.get(name, 0) if name != OTHER_GROUP else 0,
+                    "assigned_elsewhere": elsewhere_counts.get(name, 0) if name != OTHER_GROUP else 0}
+                   for name, ranks in groups.items() if ranks or name != OTHER_GROUP],
     }
 
 

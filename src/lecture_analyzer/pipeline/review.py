@@ -58,6 +58,18 @@ def review_age_days(reviewed_at: str, now: datetime | None = None) -> int | None
     return max(((now or datetime.now()) - moment).days, 0)
 
 
+def review_state(
+    kp: KnowledgePoint, reviewed: set[str], reviewed_times: dict[str, str] | None = None
+) -> tuple[bool, int | None, bool]:
+    """知识点的复习状态：是否已复习、距上次几天、是否超过 REVIEW_STALE_DAYS。
+
+    课程页、总复习页和考前报告页共用这一处判断，避免同一知识点在不同页面得出不同结论。
+    """
+    stamps = [reviewed_times[name] for name in kp.norm_names if reviewed_times and name in reviewed_times]
+    days = review_age_days(max(stamps)) if stamps else None
+    return bool(kp.norm_names & reviewed), days, days is not None and days > REVIEW_STALE_DAYS
+
+
 class StoredEntry(BaseModel):
     key: int
     summary_md: str
@@ -336,8 +348,8 @@ def update_review_for(cfg: AppConfig, library: Library, course: Course, keys: Se
     if needed:
         report(f"正在更新总复习里相关的 {needed} 章…")
         generate_review(review_context(cfg, library, report, stop=stop), course, planned)
-    return {entry.key: entry for chapter in review_book(library, course) for entry in chapter.entries
-            if entry.key in wanted}
+    return {entry.key: entry for chapter in review_book(library, course, only_current=not generate)
+            for entry in chapter.entries if entry.key in wanted}
 
 
 def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[PlannedChapter]) -> list[str]:
@@ -475,8 +487,12 @@ class ChapterView:
     model: str
 
 
-def review_book(library: Library, course: Course) -> list[ChapterView]:
-    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。"""
+def review_book(library: Library, course: Course, *, only_current: bool = False) -> list[ChapterView]:
+    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。
+
+    only_current 为真时只使用与当前材料指纹一致的章节；过时的旧讲义当作没有生成，改用各讲笔记原文。
+    考前报告更新总复习失败后的回退用这个模式，保证页面提示的「暂用各讲笔记原文」与实际内容一致。
+    """
     material = CourseMaterial(library, course)
     system = course_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
@@ -485,13 +501,14 @@ def review_book(library: Library, course: Course) -> list[ChapterView]:
     views = []
     for chapter in chapter_inputs(material):
         record = stored.get(chapter.chapter)
-        data = StoredChapter.model_validate_json(record.result_json) if record else None
+        state = _chapter_state(record, chapter.fingerprint(system))
+        data = (StoredChapter.model_validate_json(record.result_json)
+                if record and (not only_current or state == "ready") else None)
         by_key = {entry.key: entry for entry in data.entries} if data else {}
         entries = [_entry_view(material, kp, by_key.get(kp.key), reviewed, reviewed_times)
                    for kp in chapter.points]
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
-        views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries,
-                                 _chapter_state(record, chapter.fingerprint(system)),
+        views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries, state,
                                  record.created_at if record else "", record.model if record else ""))
     return views
 
@@ -510,20 +527,19 @@ def _entry_view(
     entry = entry if entry and entry.generated else None
     signals = material.signals.get(kp.key, [])
     hits = material.hits.get(kp.key, [])
-    stamps = [reviewed_times[name] for name in kp.norm_names if reviewed_times and name in reviewed_times]
-    days = review_age_days(max(stamps)) if stamps else None
+    reviewed_state, days, review_stale = review_state(kp, reviewed, reviewed_times)
     return EntryView(
         key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
         priority=kp_priority(signals, len({a.seq for a in kp.appearances}), hits),
         summary_md=(entry.summary_md if entry else "") or material.fallback_summary(kp),
-        generated=entry is not None, reviewed=bool(kp.norm_names & reviewed),
+        generated=entry is not None, reviewed=reviewed_state,
         sources=[view for source in _entry_sources(kp, entry)
                  if (view := _source_view(material, kp, *source)) is not None],
         quotes=[_quote_view(material, s) for s in _ordered_quotes(signals, entry.signals if entry else [])],
         examples=_example_views(material, kp, entry),
         materials=[hit_view(hit, include_answer=True) for hit in hits],
         review_days=days,
-        review_stale=days is not None and days > REVIEW_STALE_DAYS,
+        review_stale=review_stale,
     )
 
 

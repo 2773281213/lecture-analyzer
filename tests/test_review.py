@@ -4,12 +4,12 @@ from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.knowledge import CourseMemory, HistorySignal, KnowledgePoint, KPAppearance
+from lecture_analyzer.knowledge import CourseMemory, HistorySignal, KnowledgePoint, KPAppearance, LectureCache
 from lecture_analyzer.library import Course, Library
 from lecture_analyzer.pipeline.integrate import integrate_through
 from lecture_analyzer.pipeline.review import (
     ChapterInput, ReviewContext, build_system_prompt, generate_review, kp_priority, plan_review,
-    render_review_markdown, resolve_review, review_book,
+    render_review_markdown, resolve_review, review_book, update_review_for,
 )
 from lecture_analyzer.pipeline.run import LectureRunner
 from lecture_analyzer.schemas import ReviewChapter
@@ -127,6 +127,31 @@ def test_review_progress_survives_rebuild_by_name(course_env):  # noqa: F811
     for seq in (1, 2, 3):
         memory.apply(course, ids[seq], memory.log(ids[seq]))
     assert [e.reviewed for c in review_book(library, course) for e in c.entries if e.key == 2] == [True]
+
+
+def test_review_book_only_current_uses_notes_for_stale_chapter(m1_env, monkeypatch):
+    """报告失败回退用 only_current：过时章节不再拿旧讲义，改用当前各讲笔记原文。"""
+    from lecture_analyzer.pipeline import review as review_module
+    from .test_pipeline_run import _run
+
+    _run(m1_env)
+    review = {"overview_md": "", "entries": [
+        {"kp": "K1", "summary_md": "旧要点", "sources": ["L3N1"], "emphasis": [], "examples": []}]}
+    monkeypatch.setattr(review_module, "create_provider",
+                        lambda profile: RoutingProvider({"ReviewChapter": [json.dumps(review, ensure_ascii=False)]},
+                                                        profile.model_copy(update={"model": "fake"})))
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        update_review_for(m1_env.cfg, library, course, [1], lambda _: None)
+        notes = LectureCache(library).notes(m1_env.lecture_id)
+        notes.knowledge_points[0].summary_md = "新笔记原文"
+        library.save_notes(m1_env.lecture_id, notes, "fake", "fake-model")
+        chapters = {chapter.chapter: chapter for chapter in review_book(library, course)}
+        assert chapters["药理学总论"].state == "stale"
+        assert "旧要点" in chapters["药理学总论"].entries[0].summary_md
+        fresh = {chapter.chapter: chapter for chapter in review_book(library, course, only_current=True)}
+        assert "旧要点" not in fresh["药理学总论"].entries[0].summary_md
+        assert "新笔记原文" in fresh["药理学总论"].entries[0].summary_md
 
 
 def test_review_page_and_command(m1_env, monkeypatch):

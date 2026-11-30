@@ -10,6 +10,7 @@ from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.job_handlers import run_job
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.library import Library, LibraryError
+from lecture_analyzer.llm import LLMError
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.qa import answer_question, clean_citations, transcript_excerpt
 
@@ -117,6 +118,91 @@ def test_qa_jobs_continue_a_thread(m1_env, monkeypatch):
     follow_up_retrieval = [call["parts"][0].text for provider in created for call in provider.calls
                            if call["schema"].__name__ == "QARetrieval"][-1]
     assert "问：阿司匹林的剂量怎么分？" in follow_up_retrieval  # 追问时带上之前的对话
+
+
+def test_retrieval_failure_falls_back_to_lexical_hits(m1_env, monkeypatch):
+    """检索模型不可用时，用问题里的知识点名称兜底；问题点名第 3 讲时补上范围。"""
+    _run(m1_env)
+    routes = {
+        "QARetrieval": [LLMError("检索模型暂时不可用")],
+        "QAAnswer": [json.dumps({"found": True, "answer_md": "见 [N1]", "supplement_md": ""}, ensure_ascii=False)],
+    }
+    monkeypatch.setattr(qa_module, "create_provider",
+                        lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
+    messages: list[str] = []
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        result = answer_question(m1_env.cfg, library, course, "第 3 讲的阿司匹林的剂量分段怎么复习？",
+                                 report=messages.append)
+    assert result["retrieval_fallback"] is True
+    assert result["kps"] == [{"key": 1, "name": "阿司匹林的剂量分段"}]
+    assert result["lectures"] == [3] and "N1" in result["evidence"]
+    assert any("检索模型不可用" in message and "检索模型暂时不可用" in message for message in messages)
+
+
+def test_retrieval_failure_without_lexical_hits_still_fails(m1_env, monkeypatch):
+    """没有词法命中时不做兜底：保留原来的失败，不静默生成没有课程依据的回答。"""
+    _run(m1_env)
+    routes = {"QARetrieval": [LLMError("检索模型暂时不可用")],
+              "QAAnswer": [json.dumps({"found": True, "answer_md": "见 [N1]", "supplement_md": ""},
+                                      ensure_ascii=False)]}
+    monkeypatch.setattr(qa_module, "create_provider",
+                        lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        with pytest.raises(LLMError, match="检索模型暂时不可用"):
+            answer_question(m1_env.cfg, library, course, "期中考试在哪天？", report=lambda _: None)
+
+
+def test_found_without_citations_is_flagged(m1_env, monkeypatch):
+    """声称找到依据却没有任何有效编号时保留回答，但结果要标记出来，供页面警告。"""
+    _run(m1_env)
+    _fake_models(
+        monkeypatch, {"knowledge_points": ["K1"], "lectures": []},
+        {"found": True, "answer_md": "阿司匹林小剂量抗血凝。", "supplement_md": ""},
+    )
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        result = answer_question(m1_env.cfg, library, course, "阿司匹林的剂量怎么分？", report=lambda _: None)
+    assert result["found"] is True and result["evidence"] == {} and result["citation_ok"] is False
+
+
+def test_follow_up_uses_tutor_final_answer_and_keeps_more_than_200_chars(m1_env, monkeypatch):
+    """引导思考的完整答案要进入追问上下文；普通回答的摘要也不能只取前 200 字。"""
+    _run(m1_env)
+    tutor_history = [QATurn(
+        1, m1_env.course_id, None, 1, "阿司匹林的剂量怎么分？",
+        {"answer_md": "先想想剂量分段。", "final_answer_md": "完整答案：小剂量抗血凝，大剂量解热镇痛。",
+         "kps": [{"key": 1, "name": "阿司匹林的剂量分段"}]},
+        ["fake"], "2026-10-15T10:00:00",
+    )]
+    created = _fake_models(
+        monkeypatch, {"knowledge_points": ["K1"], "lectures": []},
+        {"found": False, "answer_md": "课程内容里没有提到。", "supplement_md": ""},
+    )
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        answer_question(m1_env.cfg, library, course, "那大剂量呢？", None, tutor_history, report=lambda _: None)
+
+    retrieval_input, answer_input = _inputs(created)
+    assert "完整答案：小剂量抗血凝" in retrieval_input  # 不是只看到引导语
+    assert "完整答案：小剂量抗血凝" in answer_input
+
+    long_answer = "开头。" + "铺" * 260 + "第 200 字之后的关键词。"
+    normal_history = [QATurn(
+        2, m1_env.course_id, None, 2, "上一问", {"answer_md": long_answer, "kps": []}, ["fake"],
+        "2026-10-15T10:01:00",
+    )]
+    created = _fake_models(
+        monkeypatch, {"knowledge_points": ["K1"], "lectures": []},
+        {"found": False, "answer_md": "课程内容里没有提到。", "supplement_md": ""},
+    )
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        answer_question(m1_env.cfg, library, course, "继续问", None, normal_history, report=lambda _: None)
+
+    retrieval_input, _ = _inputs(created)
+    assert "第 200 字之后的关键词" in retrieval_input
 
 
 def test_clean_citations_and_excerpt():

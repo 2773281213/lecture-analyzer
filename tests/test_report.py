@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from lecture_analyzer.config import ScoringConfig
+from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType
 from lecture_analyzer.knowledge import HistorySignal, KnowledgePoint, KPAppearance
 from lecture_analyzer.library import Library, LibraryError
 from lecture_analyzer.llm import LLMError
@@ -13,9 +14,9 @@ from lecture_analyzer.knowledge import CourseMemory
 from lecture_analyzer.pipeline import report as report_module
 from lecture_analyzer.pipeline import review as review_module
 from lecture_analyzer.pipeline.report import (
-    borda, build_plan, generate_report, normalize_id, parse_numbers, resolve_ranking, save_report,
+    borda, build_plan, generate_report, normalize_id, parse_numbers, plan_sections, resolve_ranking, save_report,
 )
-from lecture_analyzer.pipeline.scoring import KPScore, is_excluded, score_parts
+from lecture_analyzer.pipeline.scoring import KPScore, Scoring, is_excluded, score_parts
 from lecture_analyzer.reports import ReportStore
 from lecture_analyzer.schemas import KPRanking, PageDigest
 
@@ -41,6 +42,32 @@ def test_resolve_ranking_validates_keys_and_evidence():
         (2, "老师说必考", ["简答题"], ["Q1", "M2"]), (3, "第二", [], ["P1"])
     ]
     assert normalize_id(" e 12 ") == "E12" and normalize_id("K3") == ""
+
+
+def test_resolve_ranking_demotes_entries_without_valid_evidence():
+    """没有有效证据的候选不能消失，但必须排在有证据的候选之后；无效/重复编号照旧过滤。"""
+    output = KPRanking.model_validate({"ranking": [
+        {"kp": "K1", "reason": "没有证据", "question_types": [], "evidence": []},
+        {"kp": "K2", "reason": "有证据", "question_types": [], "evidence": ["Q1"]},
+        {"kp": "K9", "reason": "不存在的知识点", "question_types": [], "evidence": ["Q1"]},
+    ]})
+    stats: dict[str, int] = {}
+    entries = resolve_ranking(output, {1, 2}, {"Q1"}, top_n=5, stats=stats)
+    assert [entry.key for entry in entries] == [2, 1]
+    assert stats["demoted"] == 1
+
+    # 全部候选都没有证据时也不消失（与旧行为一致，只是排到后面）
+    no_evidence = KPRanking.model_validate({"ranking": [
+        {"kp": "K1", "reason": "一", "question_types": [], "evidence": []},
+        {"kp": "K2", "reason": "二", "question_types": [], "evidence": []},
+    ]})
+    stats = {}
+    entries = resolve_ranking(no_evidence, {1, 2}, {"Q1"}, top_n=5, stats=stats)
+    assert [entry.key for entry in entries] == [1, 2] and stats["demoted"] == 2
+
+    # 先收集再截断：无证据的 K1 在前，也不会挤掉有证据的 K2
+    stats = {}
+    assert [entry.key for entry in resolve_ranking(output, {1, 2}, {"Q1"}, top_n=1, stats=stats)] == [2]
 
 
 def _kp(key, seqs=(1,), minutes=12.0):
@@ -88,6 +115,24 @@ def test_parse_numbers():
 
 
 # ---------- 端到端（假模型） ----------
+
+
+def test_plan_sections_reports_candidate_counts_for_empty_groups():
+    """空组要区分「有未进报告的候选」「已在报告但分到别组」和「笔记没有标注」。"""
+    plan = ExamPlan(question_types=[
+        PlanQuestionType(name="名词解释", count=5), PlanQuestionType(name="简答题", count=2)]).computed()
+    in_report = KPScore(_kp(1), [], [])
+    in_report.types = ["简答题", "名词解释"]
+    points = [{"rank": 1, "key": 1, "types": ["简答题"]}]
+    only_in_report = plan_sections(plan, points, Scoring([in_report], []))["groups"]
+    assert only_in_report == [{"type": "名词解释", "ranks": [], "candidates": 0, "assigned_elsewhere": 1},
+                              {"type": "简答题", "ranks": [1], "candidates": 0, "assigned_elsewhere": 1}]
+
+    outside = KPScore(_kp(2), [], [])
+    outside.types = ["名词解释"]
+    groups = plan_sections(plan, points, Scoring([in_report, outside], []))["groups"]
+    assert groups == [{"type": "名词解释", "ranks": [], "candidates": 1, "assigned_elsewhere": 1},
+                      {"type": "简答题", "ranks": [1], "candidates": 0, "assigned_elsewhere": 1}]
 
 
 def _prepare(m1_env, monkeypatch):
@@ -185,6 +230,59 @@ def test_report_scope_and_all_models_failing(m1_env, monkeypatch):
         assert plan.lecture_seqs == [3] and plan.profiles == ["claude"]
         with pytest.raises(LLMError, match="所有模型都没能给出排名"):
             generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+
+
+def test_report_warns_when_model_demotes_candidates_without_evidence(m1_env, monkeypatch):
+    """模型漏写证据时候选不消失，但报告要说明它被排到了该模型排名的末尾。"""
+    _prepare(m1_env, monkeypatch)
+    ranking = {"ranking": [{"kp": "K1", "reason": "没有给出证据", "question_types": ["简答题"], "evidence": []}]}
+    _fake_models(monkeypatch, {"KPRanking": [json.dumps(ranking, ensure_ascii=False)],
+                               "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)]})
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        plan = build_plan(m1_env.cfg, library, library.course_by_id(m1_env.course_id))
+        result = generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+    assert result["points"][0]["name"] == "阿司匹林的剂量分段"  # 旧课程仍能出报告
+    assert any("没给出有效证据，已排在它的排名末尾" in warning for warning in result["warnings"])
+
+
+def test_report_raises_when_no_valid_ranking_entries(m1_env, monkeypatch):
+    """所有模型都没有给出有效知识点时，不生成空报告。"""
+    _prepare(m1_env, monkeypatch)
+    _fake_models(monkeypatch, {"KPRanking": [json.dumps({"ranking": []})],
+                               "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)]})
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        plan = build_plan(m1_env.cfg, library, library.course_by_id(m1_env.course_id))
+        with pytest.raises(LLMError, match="没有给出所选范围里的有效考点"):
+            generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+
+
+def test_report_review_failure_uses_notes_even_with_old_review(m1_env, monkeypatch):
+    """已有旧复习记录时，复习更新失败后的报告应回退到当前笔记原文，而不是继续用旧要点。"""
+    _prepare(m1_env, monkeypatch)
+    from lecture_analyzer.knowledge import LectureCache
+    from lecture_analyzer.pipeline.review import update_review_for
+
+    old_review = {"overview_md": "", "entries": [
+        {"kp": "K1", "summary_md": "旧要点", "sources": ["L3N1"], "emphasis": [], "examples": []}]}
+    monkeypatch.setattr(review_module, "create_provider",
+                        lambda profile: RoutingProvider({"ReviewChapter": [json.dumps(old_review, ensure_ascii=False)]},
+                                                        profile.model_copy(update={"model": "fake"})))
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        update_review_for(m1_env.cfg, library, course, [1], lambda _: None)
+        notes = LectureCache(library).notes(m1_env.lecture_id)
+        notes.knowledge_points[0].summary_md = "新笔记原文"
+        library.save_notes(m1_env.lecture_id, notes, "fake", "fake-model")
+
+    ranking = {"ranking": [{"kp": "K1", "reason": "老师说会考", "question_types": [], "evidence": ["Q1"]}]}
+    _fake_models(monkeypatch, {"KPRanking": [json.dumps(ranking, ensure_ascii=False)],
+                               "ReviewChapter": [LLMError("中转站不可用")]})
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        plan = build_plan(m1_env.cfg, library, library.course_by_id(m1_env.course_id))
+        result = generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+    point = result["points"][0]
+    assert "新笔记原文" in point["summary_md"] and "旧要点" not in point["summary_md"]
+    assert any("知识点要点没能整理成复习讲义" in warning for warning in result["warnings"])
 
 
 def test_review_failure_falls_back_to_lecture_notes(m1_env, monkeypatch):
