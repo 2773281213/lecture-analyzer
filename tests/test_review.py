@@ -7,12 +7,14 @@ from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.knowledge import CourseMemory, HistorySignal, KnowledgePoint, KPAppearance, LectureCache
 from lecture_analyzer.library import Course, Library
 from lecture_analyzer.pipeline.integrate import integrate_through
+from lecture_analyzer.pipeline.memory import Item, Section, assemble
 from lecture_analyzer.pipeline.review import (
-    ChapterInput, ReviewContext, build_system_prompt, generate_review, kp_priority, plan_review,
+    ChapterInput, CourseMaterial, PlannedChapter, ReviewContext, StoredChapter, build_system_prompt,
+    chapter_inputs, course_system_prompt, generate_review, kp_priority, plan_review,
     render_review_markdown, resolve_review, review_book, update_review_for,
 )
 from lecture_analyzer.pipeline.run import LectureRunner
-from lecture_analyzer.schemas import ReviewChapter
+from lecture_analyzer.schemas import LectureNotes, ReviewChapter
 from lecture_analyzer.web import create_app
 
 from .conftest import RoutingProvider, make_profile
@@ -70,7 +72,7 @@ def test_generate_review_by_chapter_with_validated_references(course_env):  # no
     assert (k2.name, k2.priority, k2.summary_md, k2.generated) == ("ICTV 分类", 2, "ICTV 按复制方式分类", True)
     assert [s["seq"] for s in k2.sources] == [1]  # 无效的 L9N9 被丢弃
     assert [q["quote"] for q in k2.quotes] == ["复制方式很重要", "昨天学过分类"]  # 引用的在前，其余按强度
-    assert not k3.generated and "**第2讲**：卫星病毒的要点" in k3.summary_md  # 漏写的用各讲笔记原文
+    assert not k3.generated and "卫星病毒的要点" in k3.summary_md and "**第2讲**：" not in k3.summary_md  # 单讲原文不加讲次前缀
     assert chapters["形态"].entries[0].quotes[0]["quote"] == "衣壳一定要记住"
 
     markdown = render_review_markdown(course, list(chapters.values()))
@@ -177,3 +179,103 @@ def test_review_page_and_command(m1_env, monkeypatch):
     assert "药理学总论导语" in exported and "### 阿司匹林的剂量分段 ★★★" in exported
     page = client.get(f"/courses/{m1_env.course_id}/review").text
     assert "药理学总论导语" in page and "<strong>三段剂量</strong>" in page
+
+
+def test_fallback_summary_single_vs_multi_lecture_markdown(tmp_path):
+    """单讲笔记原文不加讲次前缀；多讲用「**第N讲**」独立成段分隔。"""
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    l1 = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    l2 = library.add_lecture(course, 2, [tmp_path / "2.wav"])
+    notes1 = LectureNotes(title="t", outline=["o"], examples=[], homework=[],
+                          knowledge_points=[{"name": "阿司匹林", "summary_md": "- 要点：小剂量抗血凝",
+                                              "slide_pages": [], "segment_ids": [1], "minutes": 5}],
+                          signals=[])
+    notes2 = LectureNotes(title="t", outline=["o"], examples=[], homework=[],
+                          knowledge_points=[{"name": "阿司匹林", "summary_md": "- 要点：大剂量解热镇痛",
+                                              "slide_pages": [], "segment_ids": [1], "minutes": 5}],
+                          signals=[])
+    library.save_notes(l1.id, notes1, "fake", "fake-model")
+    library.save_notes(l2.id, notes2, "fake", "fake-model")
+    material = CourseMaterial(library, course)
+    single = KnowledgePoint(key=1, name="阿司匹林", chapter="总论", aliases=(),
+                            appearances=(KPAppearance(lecture_id=l1.id, seq=1, note_index=1, role="first", minutes=5),))
+    assert material.fallback_summary(single) == "- 要点：小剂量抗血凝"
+    both = KnowledgePoint(key=1, name="阿司匹林", chapter="总论", aliases=(),
+                          appearances=(KPAppearance(lecture_id=l1.id, seq=1, note_index=1, role="first", minutes=5),
+                                       KPAppearance(lecture_id=l2.id, seq=2, note_index=1, role="deepen", minutes=5)))
+    assert material.fallback_summary(both) == "**第1讲**\n\n- 要点：小剂量抗血凝\n\n**第2讲**\n\n- 要点：大剂量解热镇痛"
+
+
+def test_chapter_input_marks_priority_and_protects_high_priority_on_trim(tmp_path):
+    """输入行标星级，高星级知识点的讲解 keep 值更大，在紧预算下更晚被裁剪。"""
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(title="t", outline=["o"], examples=[], homework=[],
+                                                knowledge_points=[
+                                                    {"name": "重点", "summary_md": "重点要点", "slide_pages": [],
+                                                     "segment_ids": [1], "minutes": 5},
+                                                    {"name": "一般", "summary_md": "一般要点", "slide_pages": [],
+                                                     "segment_ids": [2], "minutes": 5},
+                                                ], signals=[]), "fake", "fake-model")
+    material = CourseMaterial(library, course)
+    material.signals = {1: [HistorySignal(key=1, lecture_id=lecture.id, seq=1, type="exam_hint", strength=1,
+                                          quote="q", segment_ids=[1])]}
+    material.hits = {}
+    material.tree = [
+        KnowledgePoint(key=1, name="重点", chapter="总论", aliases=(),
+                       appearances=(KPAppearance(lecture_id=lecture.id, seq=1, note_index=1, role="first", minutes=5),)),
+        KnowledgePoint(key=2, name="一般", chapter="总论", aliases=(),
+                       appearances=(KPAppearance(lecture_id=lecture.id, seq=1, note_index=2, role="first", minutes=5),)),
+    ]
+    [chapter] = chapter_inputs(material)
+    assert "｜★★★" in chapter.sections[0].items[0].full
+    assert "｜★" in chapter.sections[0].items[1].full
+    assert chapter.sections[1].items[0].keep == 3
+    assert chapter.sections[1].items[1].keep == 1
+
+    assembled = assemble([Section("各讲讲解", [
+        Item("高优先级讲解", "高优先级短", keep=3),
+        Item("低优先级讲解", "低优先级短", keep=1),
+    ], trim_rank=1)], 20, make_profile())
+    assert "高优先级讲解" in assembled.text and "低优先级短" in assembled.text
+    assert "低优先级讲解" not in assembled.text
+
+
+def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
+    """18 个知识点的大章按每批 15 个拆成两次调用，结果合并成 18 条并只落库 1 条 review_chapter。"""
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": f"要点{i}", "slide_pages": [],
+                           "segment_ids": [i], "minutes": 5} for i in range(1, 19)],
+        signals=[]), "fake", "fake-model")
+    material = CourseMaterial(library, course)
+    material.hits = {}
+    material.tree = [KnowledgePoint(key=i, name=f"知识点{i}", chapter="总论", aliases=(),
+                                    appearances=(KPAppearance(lecture_id=lecture.id, seq=1, note_index=i,
+                                                              role="first", minutes=5),))
+                     for i in range(1, 19)]
+    [chapter] = chapter_inputs(material)
+    assert len(chapter.points) == 18
+    assert [len(batch.points) for batch in chapter.batches] == [15, 3]
+
+    responses = [
+        _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 16)]),
+        _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(16, 19)]),
+    ]
+    provider = RoutingProvider({"ReviewChapter": responses}, make_profile())
+    planned = [PlannedChapter(input=chapter,
+                              fingerprint=chapter.fingerprint(course_system_prompt(library, course)),
+                              needed=True)]
+    notes = generate_review(ReviewContext(library, provider), course, planned)
+    assert len(provider.calls) == 2
+    assert "请继续为「总论」" in provider.calls[1]["parts"][1].text
+    stored = CourseMemory(library).reviews(course.id)["总论"]
+    parsed = StoredChapter.model_validate_json(stored.result_json)
+    assert [entry.key for entry in parsed.entries] == list(range(1, 19))
+    assert all(entry.generated for entry in parsed.entries)
+    assert notes == ["总论：18 个知识点"]

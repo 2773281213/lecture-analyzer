@@ -22,6 +22,7 @@ from lecture_analyzer.cli import app
 from lecture_analyzer.config import AppConfig, load_config
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.library import Library
+from lecture_analyzer.library_schema import SCHEMA_VERSION
 from lecture_analyzer.web import create_app
 from lecture_analyzer.web import settings_page as settings_module
 
@@ -445,7 +446,7 @@ def test_bundle_has_expected_files_and_no_secrets(example_config: Path, tmp_path
         assert str(Path.home()) not in all_text
         readme = bundle.read("README.txt").decode("utf-8")
         assert "脱敏" in readme and "自行检查" in readme
-        assert "schema 版本：5" in bundle.read("database.txt").decode("utf-8")
+        assert f"schema 版本：{SCHEMA_VERSION}" in bundle.read("database.txt").decode("utf-8")
         assert "- course: 0" in bundle.read("database.txt").decode("utf-8")
         assert "RELAY_API_KEY" in bundle.read("env.keys.txt").decode("utf-8")
 

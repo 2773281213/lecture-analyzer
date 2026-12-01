@@ -316,3 +316,33 @@ def test_report_shows_must_points_and_folds_the_rest(m1_env):
         report_id = ReportStore(library).add(library.course_by_id(m1_env.course_id), "考前报告 2", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
     assert "没有找到 ★★★ 必考考点" in page and "其余 1 个考点" in page
+
+
+def test_review_types_job_and_export(m1_env, monkeypatch):
+    """按题型总复习任务：mode=types 入队，生成后导出 总复习-按题型.md，book.json 带 review_by_type。"""
+    _run(m1_env)
+    classify = {"assignments": [{"kp": "K1", "question_types": ["简答题"]}]}
+    group = {"strategy_md": "先解释机制，再分点作答", "entries": [
+        {"kp": "K1", "answer_md": "**三段剂量**：小剂量抗血凝", "emphasis": [], "examples": []}]}
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider(
+        {"KPTypeClassification": [json.dumps(classify, ensure_ascii=False)],
+         "TypeReviewGroup": [json.dumps(group, ensure_ascii=False)]},
+        profile.model_copy(update={"model": "fake"})))
+    client = _client(m1_env)
+    submitted = _post(client, f"/courses/{m1_env.course_id}/review/generate", mode="types")
+    assert submitted.status_code == 303
+    job_id = int(submitted.headers["location"].rsplit("/", 1)[1])
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        assert JobStore(library).get(job_id).params == {"mode": "types", "all": False}
+    status = client.get(f"/api/jobs/{job_id}").json()
+    assert status["state"] == "done"
+    assert status["url"] == f"/courses/{m1_env.course_id}/review?mode=types"
+
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    markdown = (folder / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "简答题" in markdown and "三段剂量" in markdown
+    book = json.loads((folder / "book.json").read_text(encoding="utf-8"))
+    assert "review_by_type" in book
+    types = {row["question_type"]: row for row in book["review_by_type"]}
+    assert types["简答题"]["state"] == "ready"
+    assert types["简答题"]["entries"][0]["answer_md"] == "**三段剂量**：小剂量抗血凝"

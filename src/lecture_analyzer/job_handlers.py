@@ -194,11 +194,27 @@ def _report(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
 
 def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
     from .books import export_course
+    from .knowledge import CourseMemory
     from .locks import hold, memory_lock
     from .pipeline.materials import ensure_mapped
     from .pipeline.review import generate_review, plan_review, review_context
 
     course = _course(library, job)
+    mode = job.params.get("mode", "points")
+    if mode == "types":
+        from .pipeline.review_types import generate_type_review
+
+        ensure_mapped(cfg, library, course, report)
+        if not CourseMemory(library).tree(course):
+            raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
+        # 只生成需要更新的题型、归类有缓存时不重做；都是最新时不调用模型
+        notes = generate_type_review(review_context(cfg, library, report, stop=_stopped(library, job.id)),
+                                     course, regenerate_all=bool(job.params.get("all")))
+        with hold(memory_lock(cfg.data_dir, course.id),
+                  on_wait=lambda: report("等这门课的其他操作结束后导出…")):
+            export_course(library, cfg.data_dir, course)
+        return {"url": f"/courses/{course.id}/review?mode=types", "groups": len(notes)}
+
     ensure_mapped(cfg, library, course, report)
     planned = plan_review(library, course, bool(job.params.get("all")))
     if not planned:

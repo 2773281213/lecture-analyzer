@@ -25,6 +25,7 @@ from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
     REVIEW_STALE_DAYS, kp_priority, review_book, review_state, signal_priority,
 )
+from ..pipeline.review_types import type_review_book
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
 from ..pipeline.report_render import PRIORITY_LEGEND
@@ -212,18 +213,54 @@ def _kp_row(
 # ---------- 总复习页 ----------
 
 
-def review_view(library: Library, course: Course, focus: bool) -> dict[str, Any]:
-    """focus 为真时只看重点（三星）知识点。"""
+def review_view(library: Library, course: Course, focus: bool, mode: str = "points") -> dict[str, Any]:
+    """总复习页数据：mode 为 "types" 时按题型展示，其余按章节；focus 为真时只看重点（★★ 及以上）知识点。"""
+    mode = "types" if mode == "types" else "points"
+    active_jobs = JobStore(library).active_jobs(course)
+    if mode == "types":
+        book = type_review_book(library, course)
+        active_groups = [group for group in book.groups if group.entries]
+        missing_types = [group.question_type for group in active_groups if group.state == "missing"]
+        stale_types = [group.question_type for group in active_groups if group.state == "stale"]
+        ready_type_count = sum(group.state == "ready" for group in active_groups)
+        pending_type_count = len(missing_types) + len(stale_types)
+        type_groups = active_groups
+        if focus:
+            type_groups = [replace(group, entries=[entry for entry in group.entries if entry.priority >= 2],
+                                   extra_entries=[])
+                           for group in active_groups]
+            type_groups = [group for group in type_groups if group.entries]
+        return {
+            "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
+            "active_jobs": active_jobs,
+            **course_progress(library, course),
+            "chapters": [], "generated": ready_type_count > 0, "stale": stale_types,
+            "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
+            "type_book": book, "type_groups": type_groups, "missing_types": missing_types,
+            "stale_types": stale_types, "ready_type_count": ready_type_count,
+            "pending_type_count": pending_type_count,
+        }
     chapters = review_book(library, course)
-    summary = {
-        "generated": any(c.state != "missing" for c in chapters),
-        "stale": [c.chapter for c in chapters if c.state == "stale"],
-        **progress([entry for chapter in chapters for entry in chapter.entries]),
-    }
+    missing = [chapter.chapter for chapter in chapters if chapter.state == "missing"]
+    stale = [chapter.chapter for chapter in chapters if chapter.state == "stale"]
+    ready_count = sum(chapter.state == "ready" for chapter in chapters)
+    pending_count = len(missing) + len(stale)
+    total_chapters = len(chapters)
+    summary = progress([entry for chapter in chapters for entry in chapter.entries])
     if focus:
-        chapters = [replace(c, entries=[e for e in c.entries if e.priority == 3]) for c in chapters]
-        chapters = [c for c in chapters if c.entries]
-    return {"course": course, "spine": spine_color(course), "chapters": chapters, "focus": focus, **summary}
+        chapters = [replace(chapter, entries=[entry for entry in chapter.entries if entry.priority >= 2])
+                    for chapter in chapters]
+        chapters = [chapter for chapter in chapters if chapter.entries]
+    return {
+        "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
+        "active_jobs": active_jobs,
+        **summary,
+        "chapters": chapters, "generated": ready_count > 0, "stale": stale,
+        "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
+        "total_chapters": total_chapters,
+        "type_book": None, "type_groups": [], "missing_types": [], "stale_types": [],
+        "ready_type_count": 0, "pending_type_count": 0,
+    }
 
 
 # ---------- 讲（章）的阅读页 ----------

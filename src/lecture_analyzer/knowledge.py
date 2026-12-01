@@ -110,6 +110,28 @@ class StoredReview:
     created_at: str
 
 
+@dataclass(frozen=True)
+class StoredTypeReview:
+    """按题型生成的一份总复习讲义（一门课每种题型一份）。"""
+
+    question_type: str
+    type_key: str
+    fingerprint: str
+    result_json: str
+    model: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class StoredTypeMap:
+    """轻量的题型归类缓存：哪些知识点适合哪些题型（整门课一份）。"""
+
+    fingerprint: str
+    result_json: str
+    model: str
+    created_at: str
+
+
 class LectureCache:
     """按需读取并缓存各讲的笔记和转写：整合、总复习、网页展示时会反复查各讲知识点的位置和时间。"""
 
@@ -359,6 +381,53 @@ class CourseMemory:
         keep = set(chapters)
         removed = [(course_id, chapter) for chapter in self.reviews(course_id) if chapter not in keep]
         self.conn.executemany("DELETE FROM review_chapter WHERE course_id = ? AND chapter = ?", removed)
+        self.conn.commit()
+
+    # ---------- 总复习（按题型） ----------
+
+    def type_reviews(self, course_id: int) -> dict[str, StoredTypeReview]:
+        """这门课按题型生成的复习讲义，键是题型展示名。"""
+        rows = self.conn.execute("SELECT * FROM review_by_type WHERE course_id = ?", (course_id,))
+        return {
+            row["question_type"]: StoredTypeReview(row["question_type"], row["type_key"], row["fingerprint"],
+                                                   row["result_json"], row["model"], row["created_at"])
+            for row in rows
+        }
+
+    def save_type_review(
+        self, course_id: int, question_type: str, type_key: str, fingerprint: str, result_json: str,
+        profile: ModelProfile,
+    ) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO review_by_type (course_id, question_type, type_key, fingerprint, result_json,"
+            " model_profile, model, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (course_id, question_type, type_key, fingerprint, result_json, profile.name, profile.model, _now()),
+        )
+        self.conn.commit()
+
+    def prune_type_reviews(self, course_id: int, question_types: Sequence[str]) -> None:
+        """删掉已经不存在的题型的复习讲义。"""
+        keep = set(question_types)
+        removed = [(course_id, name) for name in self.type_reviews(course_id) if name not in keep]
+        self.conn.executemany("DELETE FROM review_by_type WHERE course_id = ? AND question_type = ?", removed)
+        self.conn.commit()
+
+    def type_map(self, course_id: int) -> StoredTypeMap | None:
+        """这门课的题型归类缓存；还没归类过时为 None。"""
+        row = self.conn.execute("SELECT * FROM review_type_map WHERE course_id = ?", (course_id,)).fetchone()
+        return StoredTypeMap(row["fingerprint"], row["result_json"], row["model"], row["created_at"]) if row else None
+
+    def save_type_map(self, course_id: int, fingerprint: str, result_json: str, profile: ModelProfile) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO review_type_map (course_id, fingerprint, result_json, model_profile, model,"
+            " created_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (course_id, fingerprint, result_json, profile.name, profile.model, _now()),
+        )
+        self.conn.commit()
+
+    def clear_type_map(self, course_id: int) -> None:
+        """清掉题型归类缓存（知识点有变动、需要重新归类时）。"""
+        self.conn.execute("DELETE FROM review_type_map WHERE course_id = ?", (course_id,))
         self.conn.commit()
 
 
