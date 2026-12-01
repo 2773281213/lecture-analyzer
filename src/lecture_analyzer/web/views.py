@@ -165,7 +165,19 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         "cost_usd": sum(row["cost_usd"] or 0.0 for row in costs),
         "has_cost_price": any(row["cost_usd"] is not None for row in costs),
         **progress([row for _, rows in chapters for row in rows]),
+        **review_status(library, course, chapters),
         **plan_context(library, course, cfg),
+    }
+
+
+def review_status(library: Library, course: Course, chapters: list[tuple[str, list[KPRow]]]) -> dict[str, int]:
+    """课程页「总复习」状态条：只读已生成讲义的键（不跑 review_book，不查是否过时），耗时可忽略。"""
+    memory = CourseMemory(library)
+    names = {chapter for chapter, _ in chapters}
+    return {
+        "review_chapters_done": len(names & memory.reviews(course.id).keys()),
+        "review_chapters_total": len(names),
+        "review_types_done": len(memory.type_reviews(course.id)),
     }
 
 

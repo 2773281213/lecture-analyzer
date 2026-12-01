@@ -22,8 +22,8 @@ from fastapi.responses import RedirectResponse
 from ..config import AppConfig
 from ..exam_plans import (
     MAX_ITEMS, MAX_TEXT, MAX_TYPES, QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanComponent,
-    PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, plan_has_unconfirmed_edits,
-    stale_note_lectures, stamp_notes_plan,
+    PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, is_phantom_other_type,
+    plan_has_unconfirmed_edits, rebase_notes_plan, stale_note_lectures, stamp_notes_plan, strip_phantom_other_types,
 )
 from ..library import Course, Library
 from ..pipeline.renotes import estimate_renotes
@@ -104,6 +104,35 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
             flash(request, "已确认考试方案" + ("" if changed else "（内容没有变化）"))
         return redirect(_anchor(course_id))
     return redirect(f"/jobs/{job}")
+
+
+@router.post("/courses/{course_id}/exam-plan/clean-other")
+async def clean_other(request: Request, course_id: int) -> RedirectResponse:
+    """清理旧版本留下的空白「其他」题型行。
+
+    已确认且没有未确认修改的方案：直接把已确认版本同步成清理后的指纹，并让按旧指纹整理的笔记跟着改记，
+    所以不会出现「笔记过时」，也不会诱导用户花钱重整笔记（不调用 stamp_notes_plan）。
+    """
+    await read_form(request)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        store = ExamPlanStore(library)
+        stored = store.get(course)
+        if stored is None or stored.plan is None:
+            flash(request, "还没有考试方案，无需清理")
+            return redirect(_anchor(course_id))
+        plan, removed = strip_phantom_other_types(stored.plan)
+        if not removed:
+            flash(request, "没有需要清理的空白「其他」题型行")
+            return redirect(_anchor(course_id))
+        clean = course.exam_plan == "confirmed" and not plan_has_unconfirmed_edits(library, course)
+        old_fingerprint = stored.confirmed_fingerprint
+        store.save_edit(course, plan)
+        if clean:
+            new_fingerprint = store.sync_confirmed_fingerprint(course)
+            rebase_notes_plan(library, course, old_fingerprint, new_fingerprint)
+    flash(request, f"已清理 {removed} 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用")
+    return redirect(_anchor(course_id))
 
 
 def _renotes_lecture_ids(library: Library, course: Course) -> list[int]:
@@ -307,6 +336,8 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None)
         # 笔记按旧版方案整理的讲：课程页一行灰字提示 + 「按新方案重新整理」入口
         "exam_plan_stale_notes": stale,
         "exam_plan_stale_label": _stale_label([lecture.seq for lecture in stale]),
+        # 旧版本留下的空白「其他」题型行数：大于 0 时在题型表格上方提示一键清理
+        "exam_plan_phantom_other_count": sum(is_phantom_other_type(t) for t in plan.question_types) if plan else 0,
         "QUESTION_TYPES": QUESTION_TYPES,
         "SCOPE_LABELS": SCOPE_LABELS,
     }
