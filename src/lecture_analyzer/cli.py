@@ -19,7 +19,7 @@ from .cli_plan import plan_app
 from .asr import language_problem
 from .config import AppConfig, ConfigError
 from .course import CourseSettings, build_settings
-from .library import SLIDES_LABELS, LibraryError
+from .library import SLIDES_LABELS, Course, Library, LibraryError
 from .llm import LLMError, ModelProfile, create_provider
 from .timecode import format_ms
 
@@ -465,43 +465,109 @@ def rebuild(
     console.print(f"[green]完成[/green]：重放 {outcome.replayed} 讲、重新整合 {len(outcome.integrated)} 讲，已重新导出")
 
 
+class ReviewMode(str, Enum):
+    points = "points"
+    types = "types"
+    both = "both"
+
+
+def _export_course(cfg: AppConfig, library: Library, course: Course) -> None:
+    """持有课程记忆锁导出整门课，等别的操作结束后再写。"""
+    from .books import export_course
+    from .locks import hold, memory_lock
+
+    with hold(memory_lock(cfg.data_dir, course.id),
+              on_wait=lambda: progress("等这门课的其他操作结束后导出…")):
+        export_course(library, cfg.data_dir, course)
+
+
+def _review_points(cfg: AppConfig, library: Library, target: Course, regenerate_all: bool,
+                   model: str | None, *, export: bool = True) -> str:
+    """按章节生成总复习：内容没变的章节不重新生成。返回 no_memory / latest / generated。"""
+    from .pipeline.materials import ensure_mapped
+    from .pipeline.review import generate_review, plan_review, review_context
+
+    remapped = ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
+    planned = plan_review(library, target, regenerate_all)
+    if not planned:
+        console.print("这门课还没有课程记忆：先处理至少一讲")
+        return "no_memory"
+    needed = [p for p in planned if p.needed]
+    if not needed:
+        if export and remapped:
+            _export_course(cfg, library, target)
+        note = "，已按课程资料更新星级并重新导出" if remapped else ""
+        console.print(f"复习讲义已是最新，不需要重新生成{note}（要全部重写请加 --all）")
+        return "latest"
+    console.print(f"将调用模型生成 {len(needed)} 章（共 {len(planned)} 章）："
+                  + "、".join(escape(p.input.chapter) for p in needed))
+    generate_review(review_context(cfg, library, progress, model), target, planned)
+    if export:
+        _export_course(cfg, library, target)
+    return "generated"
+
+
+def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_all: bool,
+                  model: str | None, *, export: bool = True) -> str:
+    """按题型生成总复习：先把没标注题型归好类，再按题型生成。返回 no_memory / latest / generated。"""
+    from .knowledge import CourseMemory
+    from .pipeline.materials import ensure_mapped
+    from .pipeline.review import review_context
+    from .pipeline.review_types import generate_type_review, plan_type_review, type_review_book
+
+    ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
+    if not CourseMemory(library).tree(target):
+        console.print("这门课还没有课程记忆：先处理至少一讲")
+        return "no_memory"
+    planned = plan_type_review(library, target, regenerate_all)
+    needed = [p for p in planned if p.needed]
+    pending = type_review_book(library, target).unclassified_pending
+    if needed:
+        console.print(f"将调用模型生成 {len(needed)} 种题型（共 {len(planned)} 种）："
+                      + "、".join(escape(p.input.target.name) for p in needed))
+        notes = generate_type_review(review_context(cfg, library, progress, model), target,
+                                     regenerate_all=regenerate_all)
+    elif pending:
+        console.print(f"将调用模型归类 {pending} 个未标注知识点的题型，再按题型生成…")
+        notes = generate_type_review(review_context(cfg, library, progress, model), target,
+                                     regenerate_all=regenerate_all)
+    else:
+        console.print("按题型复习已是最新，不需要重新生成（要全部重写请加 --all）")
+        notes = []
+    if export:
+        _export_course(cfg, library, target)
+    return "generated" if notes else "latest"
+
+
 @app.command()
 def review(
     course: Annotated[str, typer.Argument(help="课程名")],
     regenerate_all: Annotated[bool, typer.Option("--all", help="所有章节都重新生成")] = False,
     model: Annotated[Optional[str], typer.Option(help="临时指定写复习讲义用的模型档案")] = None,
+    mode: Annotated[ReviewMode, typer.Option("--mode", help="复习模式：points 按章节 / types 按题型 / both 两种都生成")] = ReviewMode.points,
     config: ConfigOption = None,
 ) -> None:
-    """生成或更新这门课的总复习讲义：按章节调用模型，内容没变的章节不重新生成。"""
-    from .books import export_course
-    from .locks import hold, memory_lock
-    from .pipeline.materials import ensure_mapped
-    from .pipeline.review import generate_review, plan_review, review_context
-
+    """生成或更新这门课的总复习讲义：按章节或按题型调用模型，内容没变的不会重新生成。"""
     cfg = load_cfg(config)
     with friendly_errors(), open_library(cfg) as library:
         target = library.course(course)
-        remapped = ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
-        planned = plan_review(library, target, regenerate_all)
-        if not planned:
-            console.print("这门课还没有课程记忆：先处理至少一讲")
-            return
-        needed = [p for p in planned if p.needed]
-        if not needed:
-            if remapped:
-                with hold(memory_lock(cfg.data_dir, target.id),
-                          on_wait=lambda: progress("等这门课的其他操作结束后导出…")):
-                    export_course(library, cfg.data_dir, target)
-            note = "，已按课程资料更新星级并重新导出" if remapped else ""
-            console.print(f"复习讲义已是最新，不需要重新生成{note}（要全部重写请加 --all）")
-            return
-        console.print(f"将调用模型生成 {len(needed)} 章（共 {len(planned)} 章）："
-                      + "、".join(escape(p.input.chapter) for p in needed))
-        generate_review(review_context(cfg, library, progress, model), target, planned)
-        with hold(memory_lock(cfg.data_dir, target.id),
-                  on_wait=lambda: progress("等这门课的其他操作结束后导出…")):
-            export_course(library, cfg.data_dir, target)
-    console.print("[green]完成[/green]：在书架上打开这门课的「总复习」，或查看导出的 总复习.md")
+        if mode == ReviewMode.points:
+            if _review_points(cfg, library, target, regenerate_all, model) != "generated":
+                return
+            done = "[green]完成[/green]：在书架上打开这门课的「总复习」，或查看导出的 总复习.md"
+        elif mode == ReviewMode.types:
+            if _review_types(cfg, library, target, regenerate_all, model) != "generated":
+                return
+            done = "[green]完成[/green]：在书架上打开这门课的「按题型」总复习，或查看导出的 总复习-按题型.md"
+        else:
+            if _review_points(cfg, library, target, regenerate_all, model, export=False) == "no_memory":
+                return
+            if _review_types(cfg, library, target, regenerate_all, model, export=False) == "no_memory":
+                return
+            _export_course(cfg, library, target)
+            done = "[green]完成[/green]：在书架上打开这门课的「总复习」和「按题型」总复习，"
+            done += "或查看导出的 总复习.md 与 总复习-按题型.md"
+    console.print(done)
 
 
 @app.command()

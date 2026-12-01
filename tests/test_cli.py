@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -197,3 +198,25 @@ def test_material_commands_and_lecture_pages(example_config: Path, tmp_path: Pat
     assert "未选择" in runner.invoke(app, ["material", "list", "病毒学", *args]).output
     missing = runner.invoke(app, ["material", "add", "病毒学", str(tmp_path / "1.mp4"), "--kind", "slides", *args])
     assert missing.exit_code == 1 and "没有找到可以导入的文档" in missing.output
+
+
+def test_cli_review_mode_types(m1_env, monkeypatch):
+    """lec review --mode types 按题型生成总复习，并写出 总复习-按题型.md。"""
+    from .conftest import RoutingProvider
+    from .test_pipeline_run import _run
+
+    _run(m1_env)
+    classify = {"assignments": [{"kp": "K1", "question_types": ["简答题"]}]}
+    group = {"strategy_md": "先解释机制，再分点作答", "entries": [
+        {"kp": "K1", "answer_md": "**三段剂量**：小剂量抗血凝", "emphasis": [], "examples": []}]}
+    monkeypatch.setattr("lecture_analyzer.pipeline.review.create_provider", lambda profile: RoutingProvider(
+        {"KPTypeClassification": [json.dumps(classify, ensure_ascii=False)],
+         "TypeReviewGroup": [json.dumps(group, ensure_ascii=False)]},
+        profile))
+    args = ["--config", str(m1_env.cfg.root / "config.toml")]
+    result = CliRunner().invoke(cli.app, ["review", "药理学", "--mode", "types", *args])
+    assert result.exit_code == 0, result.output
+    assert "简答题：1 个知识点" in result.output
+    assert "总复习-按题型.md" in result.output
+    exported = (m1_env.cfg.data_dir / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "简答题" in exported and "三段剂量" in exported

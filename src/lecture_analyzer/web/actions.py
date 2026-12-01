@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
@@ -87,6 +89,8 @@ async def reviewed(request: Request, course_id: int) -> Response:
             library.clear_reviewed(course_id, names)
         if "application/json" in request.headers.get("accept", "").lower():
             return JSONResponse({"ok": True, "key": key, "reviewed": state, **course_progress(library, course)})
+    if form.get("back") == "review" and form.get("mode") == "types":
+        return redirect(f"/courses/{course_id}/review?mode=types")
     page = f"/courses/{course_id}/review" if form.get("back") == "review" else f"/courses/{course_id}"
     return redirect(f"{page}#k-{key}")
 
@@ -129,7 +133,11 @@ async def submit_review(request: Request, course_id: int) -> RedirectResponse:
     form = await read_form(request)
     with library_of(request) as library:
         course = library.course_by_id(course_id)
-        return submit_job(request, library, course, "review", {"all": form.get("all") == "1"})
+        mode = form.get("mode", "points")
+        params: dict[str, Any] = {"all": form.get("all") == "1"}
+        if mode == "types":
+            params["mode"] = "types"
+        return submit_job(request, library, course, "review", params)
 
 
 # ---------- 后台任务：取消、暂停、继续、重试 ----------
