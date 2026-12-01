@@ -222,6 +222,32 @@ class ReviewChapter(BaseModel):
     entries: list[ReviewEntry]
 
 
+# ---------- 总复习（按题型）：轻量归类与按题型生成 ----------
+
+
+class KPTypeAssign(BaseModel):
+    kp: str = Field(description="课程知识点编号，如 K3")
+    question_types: list[str] = Field(
+        description="最适合出成的 1–3 种题型，只能从输入给定的题型列表里选；都不适合时为空列表"
+    )
+
+
+class KPTypeClassification(BaseModel):
+    assignments: list[KPTypeAssign]
+
+
+class TypeReviewEntry(BaseModel):
+    kp: str = Field(description="课程知识点编号，如 K3")
+    answer_md: str = Field(description="按本题型答题方式整理的复习内容，Markdown，公式用 LaTeX")
+    emphasis: list[str] = Field(description="引用的老师原话编号，如 Q5；没有则为空列表")
+    examples: list[str] = Field(description="相关例题编号，如 E2；没有则为空列表")
+
+
+class TypeReviewGroup(BaseModel):
+    strategy_md: str = Field(description="本题型的总体答题思路与备考提醒（2–3 句话）")
+    entries: list[TypeReviewEntry]
+
+
 # ---------- 考试方案（先于知识点分析：考核方式、题型分值、答题要求、考试范围） ----------
 
 PlanSourceType = Literal["user", "material", "lecture"]
