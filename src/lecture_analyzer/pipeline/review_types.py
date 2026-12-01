@@ -19,7 +19,7 @@ from ..config import ScoringConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library
-from ..llm import LLMError, TextPart, Usage, billed_profile
+from ..llm import LLMError, LLMResult, TextPart, Usage, billed_profile
 from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, zh_aliases
@@ -27,7 +27,7 @@ from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import normalize_zh
 from .extract import instructions_block
 from .integrate import parse_key
-from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
+from .memory import Assembled, Item, Section, assemble, input_budget, snippet, trimmed_note
 from .report_render import type_brief
 from .review import (
     CourseMaterial,
@@ -470,3 +470,229 @@ def plan_type_review(
         needed = bool(primary) and (regenerate_all or record is None or record.fingerprint != fingerprint)
         planned.append(PlannedTypeGroup(data, fingerprint, needed))
     return planned
+
+
+def resolve_type_group(output: TypeReviewGroup, group: TypeGroupInput) -> StoredTypeGroup:
+    """只保留本题型 primary 里的知识点；引用换成书库位置，无效的丢弃；模型漏写的知识点由代码补上。"""
+    names = {kp.key: kp.name for kp in group.primary}
+    labels = group.labels()
+    entries: dict[int, StoredTypeEntry] = {}
+    for entry in output.entries:
+        key = parse_key(entry.kp)
+        if key not in names or key in entries:
+            continue
+        entries[key] = StoredTypeEntry(
+            key=key,
+            answer_md=strip_repeated_title(clean_review_text(entry.answer_md, labels), names[key]),
+            signals=list(dict.fromkeys(
+                group.quotes[n] for n in extract_numbers(typed_references(entry.emphasis, "Q")) if n in group.quotes
+            )),
+            examples=[list(ex) for ex in dict.fromkeys(
+                group.examples[n] for n in extract_numbers(typed_references(entry.examples, "E")) if n in group.examples
+            )],
+            generated=True,
+        )
+    ordered = [entries.get(kp.key) or StoredTypeEntry(key=kp.key, answer_md="", signals=[], examples=[],
+                                                       generated=False)
+               for kp in group.primary]
+    return StoredTypeGroup(strategy_md=clean_review_text(output.strategy_md, labels), entries=ordered)
+
+
+def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: bool = False) -> list[str]:
+    """生成需要更新的题型，返回各题型的处理说明；已经不存在的题型一并删除。
+
+    与模式一同一套并发约定：只有模型调用在线程里，落库、记账和进度都在本线程；题型互不依赖，
+    先归并笔记与归类缓存，再按题型并发生成。完成一个题型就存一个，中途失败不丢已生成的。
+    """
+    memory = CourseMemory(ctx.library)
+    material = CourseMaterial(ctx.library, course)
+    assign_plan = build_assignment_plan(ctx.library, course, material)
+    if assign_plan.unclassified:
+        ctx.report(f"正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
+        assignments, _ = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
+    else:
+        assignments = dict(assign_plan.note_map)
+    planned = plan_type_review(ctx.library, course, regenerate_all, assignments=assignments, material=material)
+    profile = ctx.provider.profile
+    notes: dict[int, str] = {}
+    needed = [(index, item) for index, item in enumerate(planned) if item.needed and item.input.primary]
+
+    def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]]]:
+        """在线程里只调用模型；输入组装是纯计算，不碰书库。大题型按预切好的批次逐批调用。"""
+        _index, item = pair
+        batches = item.input.batches or [item.input]
+        system = build_type_system_prompt(course, item.input.target)
+        results: list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]] = []
+        for position, batch in enumerate(batches):
+            ask = (f"请为题型「{item.input.target.name}」整理复习内容。" if position == 0
+                   else f"请继续为题型「{item.input.target.name}」整理复习内容（本批只写输入里的知识点）。")
+            assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
+                                 fixed_chars=len(system) + len(ask))
+            provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
+            result = provider.generate_structured(
+                [TextPart(assembled.text), TextPart(ask)], TypeReviewGroup, system=system, effort=ctx.effort
+            )
+            results.append((batch, assembled, result))
+        return item, results
+
+    def done(index: int, outcome: tuple[PlannedTypeGroup, list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]]]) -> None:
+        item, results = outcome
+        entries: dict[int, StoredTypeEntry] = {}
+        strategy_md = ""
+        trimmed_notes: list[str] = []
+        save_profile = None
+        for position, (batch, assembled, result) in enumerate(results):
+            stored = resolve_type_group(result.output, batch)
+            if position == 0:
+                strategy_md = stored.strategy_md
+            entries.update({entry.key: entry for entry in stored.entries})
+            used = billed_profile(result, profile)
+            if save_profile is None:
+                save_profile = used
+            ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
+            if assembled.trimmed:
+                trimmed_notes.append(trimmed_note(assembled.trimmed))
+        ordered = [entries.get(kp.key) or StoredTypeEntry(key=kp.key, answer_md="", signals=[], examples=[],
+                                                           generated=False)
+                   for kp in item.input.primary]
+        memory.save_type_review(course.id, item.input.target.name, item.input.target.key, item.fingerprint,
+                                StoredTypeGroup(strategy_md=strategy_md, entries=ordered).model_dump_json(), save_profile)
+        missing = sum(not entry.generated for entry in ordered)
+        note = f"{item.input.target.name}：{len(ordered)} 个知识点" + (f"（{missing} 个由程序补全）" if missing else "")
+        note += "".join(trimmed_notes)
+        ctx.report(note)
+        notes[index] = note
+
+    def failed(_index: int, exc: BaseException) -> None:
+        # 失败请求已消耗的用量也要记账；0 用量由 log_call 跳过
+        if isinstance(exc, LLMError) and exc.usage != Usage():
+            ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
+
+    try:
+        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed, stop=ctx.stop)
+    finally:
+        memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
+    return [notes[index] for index in sorted(notes)]
+
+
+def _type_entry_view(
+    material: CourseMaterial, kp: KnowledgePoint, entry: StoredTypeEntry | None, reviewed: set[str],
+    reviewed_times: dict[str, str] | None, fallback: str,
+) -> TypeEntryView:
+    """按题型的复习条目：已生成用模型写的答题内容，没生成的复用模式一要点或笔记原文。"""
+    entry = entry if entry and entry.generated else None
+    signals = material.signals.get(kp.key, [])
+    hits = material.hits.get(kp.key, [])
+    reviewed_state, days, review_stale = review_state(kp, reviewed, reviewed_times)
+    return TypeEntryView(
+        key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
+        priority=kp_priority_of(material, kp),
+        answer_md=(entry.answer_md if entry else "") or fallback,
+        generated=entry is not None, reviewed=reviewed_state,
+        sources=[view for source in entry_sources(kp)
+                 if (view := source_view(material, kp, *source)) is not None],
+        quotes=[quote_view(material, s) for s in ordered_quotes(signals, entry.signals if entry else [])],
+        examples=example_views(material, kp, entry.examples if entry else ()),
+        materials=[hit_view(hit, include_answer=True) for hit in hits],
+        review_days=days,
+        review_stale=review_stale,
+    )
+
+
+def type_review_book(library: Library, course: Course) -> TypeReviewBook:
+    """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
+    memory = CourseMemory(library)
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    stored_map = memory.type_map(course.id)
+    assignments = dict(assign_plan.note_map)
+    classified = 0
+    unclassified_pending = 0
+    if assign_plan.unclassified:
+        cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) \
+            if stored_map is not None else None
+        unclassified_pending = len(assign_plan.unclassified) \
+            if (stored_map is None or stored_map.fingerprint != assign_plan.classify_fp) else 0
+        if cached is not None:
+            assignments.update(cached)
+            classified = len(cached)
+
+    planned = plan_type_review(library, course, assignments=assignments, material=material)
+    points_by_key = {entry.key: entry.summary_md for chapter in review_book(library, course)
+                     for entry in chapter.entries}
+    stored_reviews = memory.type_reviews(course.id)
+    reviewed = library.reviewed_names(course.id)
+    reviewed_times = library.reviewed_times(course.id)
+    groups: list[TypeGroupView] = []
+    for p in planned:
+        target = p.input.target
+        record = stored_reviews.get(target.name)
+        if assign_plan.generic and not p.input.primary and not p.input.extra and record is None:
+            continue  # 没有考试方案时跳过既无候选也无历史记录的空题型
+        state = chapter_state(record, p.fingerprint)
+        data = StoredTypeGroup.model_validate_json(record.result_json) if record else None
+        by_key = {entry.key: entry for entry in data.entries} if data else {}
+
+        def fallback(kp: KnowledgePoint) -> str:
+            return points_by_key.get(kp.key) or material.fallback_summary(kp)
+
+        entries = [_type_entry_view(material, kp, by_key.get(kp.key), reviewed, reviewed_times, fallback(kp))
+                   for kp in p.input.primary]
+        extra_entries = [_type_entry_view(material, kp, None, reviewed, reviewed_times, fallback(kp))
+                         for kp in p.input.extra]
+        groups.append(TypeGroupView(
+            question_type=target.name, type_key=target.key, plan_row=target.plan_row, rules=target.rules,
+            strategy_md=data.strategy_md if data else "", entries=entries, extra_entries=extra_entries,
+            state=state, generated_at=record.created_at if record else "", model=record.model if record else "",
+        ))
+    return TypeReviewBook(
+        groups=groups, generic=assign_plan.generic, classified=classified,
+        unclassified_pending=unclassified_pending,
+        single_type_hint=(not assign_plan.generic) and len(assign_plan.targets) == 1,
+    )
+
+
+def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
+    """总复习（按题型）.md：按题型列出答题思路、答题要求和各知识点的答题内容。"""
+    lines = [f"# {course.name} · 总复习（按题型）", ""]
+    if book.generic:
+        lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
+    elif book.classified:
+        lines += ["> 部分知识点的题型由模型按内容轻量归类。", ""]
+    for group in book.groups:
+        brief = type_brief(group.plan_row) if group.plan_row else ""
+        lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
+        if group.state == "stale":
+            lines.append("> 本题型内容有更新，复习内容待重新生成。")
+        elif group.state == "missing":
+            lines.append("> 本题型还没有生成复习内容，下面是各讲笔记原文。")
+        if group.rules:
+            lines += ["", "**答题要求**", ""] + [f"- {rule}" for rule in group.rules]
+        if group.strategy_md:
+            lines += ["", group.strategy_md]
+        for entry in group.entries:
+            stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
+            shown = zh_aliases(entry.aliases)
+            lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
+                      entry.answer_md]
+            if entry.quotes:
+                lines += ["", *(format_quote_line(q) for q in entry.quotes)]
+            for example in entry.examples:
+                lines += ["", f"#### 例题：{example['title']}（第{example['seq']}讲）"]
+                if example.get("problem_md"):
+                    lines += ["", example["problem_md"].strip()]
+                if example.get("solution_md"):
+                    lines += ["", "**解答**", "", example["solution_md"].strip()]
+            if entry.materials:
+                lines.append("")
+                for mat in entry.materials:
+                    lines.append(f"- 资料：「{mat['title']}」{mat['label']}（{mat['type']}）")
+                    content = (mat.get("content_md") or "").strip()
+                    if content:
+                        lines += [f"  > {row}" if row else "  >" for row in content.splitlines()]
+        if group.extra_entries:
+            lines += ["", "### 其余候选知识点"]
+            for entry in group.extra_entries:
+                stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
+                lines += ["", f"#### {entry.name} {stars}", "", entry.answer_md]
+    return "\n".join(lines) + "\n"
