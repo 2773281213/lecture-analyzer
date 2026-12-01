@@ -130,9 +130,9 @@ def kp_priority_of(material: CourseMaterial, kp: KnowledgePoint) -> int:
 
 
 def usable_question_types(types: Sequence[str], plan: ExamPlan | None = None) -> list[str]:
-    """适合题型：去掉「其他」；有已确认方案且方案里有有效题型时，归到方案里的题型名（认不出的去掉，按方案顺序）。"""
-    filtered = [t for t in types if not (normalize_type(t) == "other" and t == "其他")]
-    if plan is not None and any(item.key != "other" for item in plan.question_types):
+    """适合题型：去掉空白与「其他」；有已确认方案且方案里有有效题型时，归到方案里的题型名（认不出的去掉，按方案顺序）。"""
+    filtered = [text for t in types if (text := t.strip()) and not (normalize_type(text) == "other" and text == "其他")]
+    if plan is not None and any(not (item.key == "other" and item.name.strip() == "其他") for item in plan.question_types):
         return plan_types(plan, filtered)
     return list(dict.fromkeys(filtered))
 

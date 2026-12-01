@@ -3,24 +3,25 @@
 import json
 import sqlite3
 from pathlib import Path
-from types import SimpleNamespace
 
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType
+from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanRule
 from lecture_analyzer.knowledge import (
     CourseMemory, HistorySignal, KPAppearance, KnowledgePoint, ResolvedIntegration, ResolvedKP,
 )
 from lecture_analyzer.library import Library
 from lecture_analyzer.library_schema import MIGRATIONS, SCHEMA_VERSION
 from lecture_analyzer.pipeline import review_types
-from lecture_analyzer.pipeline.review import CourseMaterial, ReviewContext
+from lecture_analyzer.pipeline.review import (
+    CourseMaterial, ReviewContext, StoredChapter, StoredEntry, usable_question_types,
+)
 from lecture_analyzer.pipeline.review_types import (
-    DEFAULT_QUESTION_TYPES, StoredTypeGroup, TargetType, TypeGroupInput, build_assignment_plan,
-    ensure_type_assignments, generate_type_review, map_note_types, plan_type_review, render_type_review_markdown,
-    resolve_target_types, resolve_type_group, type_review_book,
+    DEFAULT_QUESTION_TYPES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType, TypeGroupInput,
+    build_assignment_plan, cached_assignments, ensure_type_assignments, generate_type_review, map_note_types,
+    plan_type_review, render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
-from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup
+from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
 
 from .conftest import RoutingProvider, make_profile
 
@@ -387,12 +388,15 @@ def test_resolve_type_group_strips_citations_foreign_asides_and_repeated_title()
     assert k2.key == 2 and not k2.generated and k2.answer_md == ""
 
 
-def test_type_review_book_extra_uses_mode1_summary_and_renders_markdown(tmp_path, monkeypatch):
+def test_type_review_book_extra_uses_mode1_summary_and_renders_markdown(tmp_path):
     library, course = _twelve_kp_course(tmp_path)
-    summaries = {key: f"模式一要点{key}" for key in range(1, 13)}
-    monkeypatch.setattr(review_types, "review_book",
-                        lambda library, course: [SimpleNamespace(entries=[
-                            SimpleNamespace(key=key, summary_md=summaries[key]) for key in summaries])])
+    stored_chapter = StoredChapter(
+        overview_md="本章导语",
+        entries=[StoredEntry(key=key, summary_md=f"模式一要点{key}", sources=[], signals=[], examples=[],
+                             generated=True)
+                 for key in range(1, 13)],
+    )
+    CourseMemory(library).save_review(course.id, "总论", "fp", stored_chapter.model_dump_json(), make_profile())
     book = type_review_book(library, course)
     [group] = book.groups
     assert [entry.key for entry in group.entries] == list(range(1, 11))
@@ -426,3 +430,174 @@ def test_generic_course_skips_empty_types_after_classification(tmp_path):
     book = type_review_book(library, course)
     assert book.generic and book.classified == 1
     assert [group.question_type for group in book.groups] == ["简答题"]
+
+
+def test_stale_type_map_still_displays_generated_groups_and_marks_stale(tmp_path):
+    """[高-1] 归类指纹变化后，只读展示与导出仍沿用旧归类显示已生成题型，状态标为待更新且保留待归类计数。"""
+    library, course = _single_kp_course(tmp_path)
+    provider = RoutingProvider({
+        "KPTypeClassification": [json.dumps({"assignments": [
+            {"kp": "K1", "question_types": ["简答题"]}]}, ensure_ascii=False)],
+        "TypeReviewGroup": [_type_group_response([1], "旧思路")],
+    }, make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+
+    # 模拟归类指纹失效（例如新增讲次或方案变更）
+    memory = CourseMemory(library)
+    stored_map = memory.type_map(course.id)
+    assert stored_map is not None
+    memory.save_type_map(course.id, "stale-fp", stored_map.result_json, make_profile())
+
+    # 严格读取仍返回 None；只读 allow_stale 恢复旧映射
+    plan = build_assignment_plan(library, course, CourseMaterial(library, course))
+    assert cached_assignments(memory.type_map(course.id), plan.classify_fp, plan.targets) is None
+    assert cached_assignments(memory.type_map(course.id), plan.classify_fp, plan.targets, allow_stale=True) == {
+        1: ["简答题"]
+    }
+
+    book = type_review_book(library, course)
+    assert book.unclassified_pending == 1 and book.classified == 1
+    assert len(book.groups) == 1
+    group = book.groups[0]
+    assert group.question_type == "简答题" and group.state == "stale"
+    assert len(group.entries) == 1 and group.entries[0].answer_md == "要点1"
+    markdown = render_type_review_markdown(course, book)
+    assert "要点1" in markdown and "待重新生成" in markdown
+
+
+def test_mode2_filters_cross_kp_example_pollution_on_write_and_read(tmp_path):
+    """[高-2] 跨知识点引用同批其他知识点的例题 E{n}，写入与展示两端都不得串挂。"""
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    memory = CourseMemory(library)
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], homework=[], signals=[],
+        examples=[WorkedExample(title="阿司匹林剂量计算", problem_md="题干", solution_md="解答",
+                                slide_pages=[], segment_ids=[1])],
+        knowledge_points=[
+            {"name": "阿司匹林", "summary_md": "要点1", "slide_pages": [], "segment_ids": [1],
+             "minutes": 5, "question_types": ["简答题"]},
+            {"name": "布洛芬", "summary_md": "要点2", "slide_pages": [], "segment_ids": [2],
+             "minutes": 5, "question_types": ["简答题"]},
+        ],
+    ), "fake", "fake-model")
+    memory.apply(course, lecture.id, ResolvedIntegration(
+        kps=[
+            ResolvedKP(note_index=1, key=1, is_new=True, name="阿司匹林", chapter="第一章", aliases=[], role="first",
+                       minutes=5),
+            ResolvedKP(note_index=2, key=2, is_new=True, name="布洛芬", chapter="第二章", aliases=[], role="first",
+                       minutes=5),
+        ],
+        signal_keys=[], references=[],
+    ))
+
+    # 模型错误地把 K1 的例题 E1 同时引给了 K2
+    bad_response = json.dumps({
+        "strategy_md": "思路",
+        "entries": [
+            {"kp": "K1", "answer_md": "答案1", "emphasis": [], "examples": ["E1"]},
+            {"kp": "K2", "answer_md": "答案2", "emphasis": [], "examples": ["E1"]},
+        ],
+    }, ensure_ascii=False)
+    provider = RoutingProvider({"TypeReviewGroup": [bad_response]}, make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+
+    stored = StoredTypeGroup.model_validate_json(memory.type_reviews(course.id)["简答题"].result_json)
+    by_key = {entry.key: entry for entry in stored.entries}
+    assert by_key[1].examples == [[lecture.id, 1]]
+    assert by_key[2].examples == []
+
+    # 即便库里已有旧版写入的污染例题，只读展示也要过滤掉
+    polluted = StoredTypeGroup(strategy_md="思路", entries=[
+        StoredTypeEntry(key=1, answer_md="答案1", signals=[], examples=[[lecture.id, 1]], generated=True),
+        StoredTypeEntry(key=2, answer_md="答案2", signals=[], examples=[[lecture.id, 1]], generated=True),
+    ])
+    record = memory.type_reviews(course.id)["简答题"]
+    memory.save_type_review(course.id, "简答题", "short", record.fingerprint, polluted.model_dump_json(), make_profile())
+    book = type_review_book(library, course)
+    entries = {entry.key: entry for entry in book.groups[0].entries}
+    assert len(entries[1].examples) == 1 and entries[2].examples == []
+
+
+def test_rules_matching_by_normalized_type_and_dedup_targets():
+    """[7b] 答题要求按归一化题型匹配，且同名题型自动去重。"""
+    plan = ExamPlan(
+        question_types=[
+            PlanQuestionType(name="A1 型选择题", key="choice"),
+            PlanQuestionType(name="A1 型选择题", key="choice"),
+        ],
+        answer_rules=[
+            PlanRule(question_type="", text="字迹工整"),
+            PlanRule(question_type="选择题", text="排除绝对化干扰项"),
+            PlanRule(question_type="简答题", text="分点作答"),
+        ],
+    )
+    targets, generic = resolve_target_types(plan)
+    assert not generic and [t.name for t in targets] == ["A1 型选择题"]
+    assert targets[0].rules == ("字迹工整", "排除绝对化干扰项")
+
+
+def test_generate_type_review_clears_stale_type_map_and_handles_empty_course(tmp_path):
+    """[7a][7f] 全部知识点已有笔记题型时清掉旧归类缓存；没有知识点时不误报「已是最新」。"""
+    library, course = _two_type_course(tmp_path)
+    memory = CourseMemory(library)
+    memory.save_type_map(course.id, "old-fp",
+                         StoredTypeAssignments(assignments={1: ["选择题"]}).model_dump_json(), make_profile())
+    provider = RoutingProvider({"TypeReviewGroup": [_type_group_response([1]), _type_group_response([2])]},
+                               make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+    assert memory.type_map(course.id) is None
+
+    empty_course = library.add_course("空课", CourseSettings(subject="空课"))
+    messages: list[str] = []
+    notes = generate_type_review(ReviewContext(library, RoutingProvider({}, make_profile()), report=messages.append),
+                                 empty_course)
+    assert notes == [] and any("没有可以按题型整理的知识点" in msg for msg in messages)
+
+
+def test_classified_excludes_empty_entries_and_include_batches_flag(tmp_path):
+    """[7d] 归类为空列表的知识点不计入 classified；include_batches=False 跳过子批组装。"""
+    library, course = _many_kp_course(tmp_path, 25)
+    planned_full = plan_type_review(library, course)
+    planned_read = plan_type_review(library, course, include_batches=False)
+    group_full = next(p for p in planned_full if p.input.target.name == "简答题")
+    group_read = next(p for p in planned_read if p.input.target.name == "简答题")
+    assert len(group_full.input.batches) == 2 and group_read.input.batches == []
+    assert group_read.fingerprint == group_full.fingerprint
+
+    # 归类结果含空列表时只统计非空项
+    sub = tmp_path / "c2"
+    sub.mkdir()
+    lib2, course2 = _course_with_points(sub, [[(1, "概念A", []), (2, "概念B", [])]])
+    plan2 = build_assignment_plan(lib2, course2, CourseMaterial(lib2, course2))
+    CourseMemory(lib2).save_type_map(
+        course2.id, plan2.classify_fp,
+        StoredTypeAssignments(assignments={1: ["名词解释"], 2: []}).model_dump_json(), make_profile(),
+    )
+    book = type_review_book(lib2, course2)
+    assert book.classified == 1 and book.unclassified_pending == 0
+
+
+def test_usable_question_types_trims_and_accepts_custom_other_type():
+    """[7e] 去掉空白与「其他」，并允许方案里非「其他」的自定义题型。"""
+    custom_plan = ExamPlan(question_types=[PlanQuestionType(name="实验设计题", key="other")])
+    assert usable_question_types([" 实验设计题 ", "其他", ""], custom_plan) == ["实验设计题"]
+    dirty_plan = ExamPlan(question_types=[PlanQuestionType(name="其他", key="other")])
+    assert usable_question_types([" 简答题 ", " 其他 "], dirty_plan) == ["简答题"]
+
+
+def test_cli_review_types_skips_export_when_already_latest(tmp_path, monkeypatch):
+    """[7f] 已是最新且未重映射资料时，CLI 不执行耗时的全课导出。"""
+    from lecture_analyzer import cli
+    from lecture_analyzer.pipeline import materials
+
+    library, course = _two_type_course(tmp_path)
+    exported: list[str] = []
+    monkeypatch.setattr(materials, "ensure_mapped", lambda *a, **kw: False)
+    monkeypatch.setattr(review_types, "generate_type_review", lambda *a, **kw: [])
+    monkeypatch.setattr(cli, "_export_course", lambda *a, **kw: exported.append("called"))
+    monkeypatch.setattr("lecture_analyzer.pipeline.review.review_context", lambda *a, **kw: object())
+
+    assert cli._review_types(object(), library, course, False, None) == "latest"
+    assert exported == []
