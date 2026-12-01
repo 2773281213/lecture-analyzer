@@ -122,11 +122,11 @@
         {% if group.strategy_md %}<div class="prose">{{ group.strategy_md | md }}</div>{% endif %}
       </div>
       {% endif %}
-      {% for entry in group.entries %}{% include "_review_type_entry.html" %}{% endfor %}
+      {% for entry in group.entries %}{% include "_review_entry.html" %}{% endfor %}
       {% if group.extra_entries %}
       <details class="rest-points">
         <summary>本题型其余 {{ group.extra_entries | length }} 个一般知识点（★，点开查看）</summary>
-        {% for entry in group.extra_entries %}{% with type_idx = type_idx ~ "-extra" %}{% include "_review_type_entry.html" %}{% endwith %}{% endfor %}
+        {% for entry in group.extra_entries %}{% with type_idx = type_idx ~ "-extra" %}{% include "_review_entry.html" %}{% endwith %}{% endfor %}
       </details>
       {% endif %}
     </section>
