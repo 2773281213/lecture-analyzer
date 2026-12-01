@@ -66,11 +66,12 @@
       <div class="notice"><p>当前考试方案只有「{{ type_book.groups[0].question_type }}」一种题型；如实际考试还有其他题型，可在<a href="/courses/{{ course.id }}#exam-plan">考试方案</a>补充。</p></div>
       {% endif %}
       {% if type_book.classified > 0 %}<p class="meta">其中 {{ type_book.classified }} 个知识点由模型自动归类。</p>{% endif %}
-      {% if ready_type_count == 0 %}
+      {% if not type_book.groups and not type_book.unclassified_pending %}
+      {% elif ready_type_count == 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">
-        <span>按题型复习还没有生成，下面先按题型列出各讲笔记原文和老师原话。</span>
+        <span>按题型复习还没有生成，下面先按题型列出知识点和现有的复习要点。</span>
         <button class="button">{{ "自动归类并生成按题型复习" if type_book.unclassified_pending else "生成按题型复习" }}</button>
       </form>
       {% elif pending_type_count > 0 or type_book.unclassified_pending > 0 %}
@@ -89,7 +90,7 @@
       </form>
       {% endif %}
       {% else %}
-      {% if ready_count == 0 %}
+      {% if ready_count == 0 and not stale %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>还没有生成复习讲义，下面先按章节列出各讲笔记原文和老师原话。</span>
@@ -131,7 +132,7 @@
       {% endif %}
     </section>
     {% else %}
-    <p class="notice">{{ "没有标为重点的知识点" if focus else "还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。" }}</p>
+    <p class="notice">{% if focus %}没有标为重点的知识点{% elif type_book.unclassified_pending %}这门课的知识点还没有标注适合的题型：点上面的「自动归类并生成按题型复习」，先按内容归类再整理。{% else %}还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。{% endif %}</p>
     {% endfor %}
     {% else %}
     {% for chapter in chapters %}
