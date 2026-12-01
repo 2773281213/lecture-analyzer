@@ -21,6 +21,7 @@ from .locks import UI_WAIT, hold, memory_lock
 from .materials import MaterialStore
 from .pipeline.report_render import render_report_markdown
 from .pipeline.review import ChapterView, render_review_markdown, review_book
+from .pipeline.review_types import TypeReviewBook, render_type_review_markdown, type_review_book
 from .pipeline.validate import pass_rate
 from .render import render_notes, render_overview, signal_stats
 from .reports import ReportStore, StoredReport
@@ -136,7 +137,7 @@ def build_course_book(
     library: Library, memory: CourseMemory, course: Course, review: list[ChapterView] | None = None,
     *, lectures: list[Lecture] | None = None, tree: list[KnowledgePoint] | None = None,
     stats: dict[int, dict[str, Any]] | None = None, stored_plan: StoredPlan | None = None,
-    plan_loaded: bool = False,
+    plan_loaded: bool = False, type_review: TypeReviewBook | None = None,
 ) -> dict[str, Any]:
     tree = tree if tree is not None else memory.tree(course)
     stats = stats if stats is not None else signal_stats(memory.history_signals(course))
@@ -144,7 +145,7 @@ def build_course_book(
     tags = library.course_tags(course)
     review = review if review is not None else review_book(library, course)
     plan_record = stored_plan if plan_loaded else ExamPlanStore(library).get(course)
-    return {
+    book = {
         "schema_version": BOOK_SCHEMA_VERSION,
         "course": {**_course_info(course), "instructions": course.instructions},
         "exam_plan": _exam_plan_info(course, plan_record),
@@ -174,6 +175,16 @@ def build_course_book(
             for chapter in review
         ],
     }
+    if type_review is not None and any(group.state != "missing" for group in type_review.groups):
+        book["review_by_type"] = [
+            {"question_type": group.question_type, "type_key": group.type_key, "state": group.state,
+             "generated_at": group.generated_at, "model": group.model, "strategy_md": group.strategy_md,
+             "entries": [{"kp_key": entry.key, "priority": entry.priority, "answer_md": entry.answer_md,
+                          "generated": entry.generated, "reviewed": entry.reviewed}
+                         for entry in group.entries]}
+            for group in type_review.groups
+        ]
+    return book
 
 
 def export_course(library: Library, data_dir: Path, course: Course) -> dict[int, Path]:
@@ -184,18 +195,23 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     lectures = library.lectures(course)
     folders = {lecture.id: export_lecture(library, memory, data_dir, course, lecture) for lecture in lectures}
     review = review_book(library, course)
+    type_book = type_review_book(library, course)
     tree = memory.tree(course)
     stats = signal_stats(memory.history_signals(course))
     stored = ExamPlanStore(library).get(course)
     book = build_course_book(
         library, memory, course, review, lectures=lectures, tree=tree, stats=stats,
-        stored_plan=stored, plan_loaded=True,
+        stored_plan=stored, plan_loaded=True, type_review=type_book,
     )
     (folder / "book.json").write_text(json.dumps(book, ensure_ascii=False, indent=1), encoding="utf-8")
     overview = render_overview(course, lectures, tree, stats)
     (folder / "课程总览.md").write_text(overview, encoding="utf-8")
     if any(chapter.state != "missing" for chapter in review):
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
+    if any(group.state != "missing" for group in type_book.groups):
+        (folder / "总复习-按题型.md").write_text(
+            render_type_review_markdown(course, type_book), encoding="utf-8"
+        )
     if stored is not None and stored.plan is not None:
         (folder / "考试方案.md").write_text(render_exam_plan_markdown(course, stored.plan), encoding="utf-8")
     return folders
