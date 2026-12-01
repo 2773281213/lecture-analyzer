@@ -22,7 +22,7 @@ from ..config import AppConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, normalize_type, plan_block
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import Course, Library
-from ..llm import LLMError, LLMProvider, LLMResult, TextPart, Usage, billed_profile, create_provider
+from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
 from ..llm.base import Effort
 from ..parallel import run_ordered
 from ..prompts import load_prompt
@@ -424,66 +424,94 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
     （书库连接不能跨线程）。完成一章就存一章，中途失败、暂停或取消时已生成的章节不丢、下次不重做。
     """
     memory = CourseMemory(ctx.library)
-    profile = ctx.provider.profile
     system = course_system_prompt(ctx.library, course)
     notes: dict[int, str] = {}
     needed = [(index, item) for index, item in enumerate(planned) if item.needed]
 
-    def write(pair: tuple[int, PlannedChapter]) -> tuple[PlannedChapter, list[tuple[ChapterInput, Assembled, LLMResult[ReviewChapter]]]]:
-        """在线程里只调用模型；输入组装是纯计算，不碰书库。大章按预切好的批次逐批调用。"""
+    def write(pair: tuple[int, PlannedChapter]) -> tuple[PlannedChapter, list[BatchResult]]:
         _index, item = pair
-        batches = item.input.batches or [item.input]
-        results: list[tuple[ChapterInput, Assembled, LLMResult[ReviewChapter]]] = []
-        for position, batch in enumerate(batches):
-            ask = (f"请为「{item.input.chapter}」这一章写复习讲义。" if position == 0
-                   else f"请继续为「{item.input.chapter}」这一章写复习讲义（本批只写输入里的知识点）。")
-            assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
-                                 fixed_chars=len(system) + len(ask))
-            provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
-            result = provider.generate_structured(
-                [TextPart(assembled.text), TextPart(ask)], ReviewChapter, system=system, effort=ctx.effort
-            )
-            results.append((batch, assembled, result))
-        return item, results
+        name = item.input.chapter
+        return item, call_batches(ctx, system, item.input.batches or [item.input], ReviewChapter,
+                                  f"请为「{name}」这一章写复习讲义。",
+                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点）。")
 
-    def done(index: int, outcome: tuple[PlannedChapter, list[tuple[ChapterInput, Assembled, LLMResult[ReviewChapter]]]]) -> None:
+    def done(index: int, outcome: tuple[PlannedChapter, list[BatchResult]]) -> None:
         item, results = outcome
-        entries: dict[int, StoredEntry] = {}
-        overview_md = ""
-        trimmed_notes: list[str] = []
-        save_profile = None
-        for position, (batch, assembled, result) in enumerate(results):
-            stored = resolve_review(result.output, batch)
-            if position == 0:
-                overview_md = stored.overview_md
-            entries.update({entry.key: entry for entry in stored.entries})
-            used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
-            if save_profile is None:
-                save_profile = used
-            ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
-            if assembled.trimmed:
-                trimmed_notes.append(trimmed_note(assembled.trimmed))
-        ordered = [entries.get(kp.key) or StoredEntry(key=kp.key, summary_md="", sources=[], signals=[],
-                                                       examples=[], generated=False)
-                   for kp in item.input.points]
+        first, entries, used, trimmed = merge_batches(ctx, course, results, resolve_review,
+                                                      [kp.key for kp in item.input.points], _blank_entry)
         memory.save_review(course.id, item.input.chapter, item.fingerprint,
-                           StoredChapter(overview_md=overview_md, entries=ordered).model_dump_json(), save_profile)
-        missing = sum(not entry.generated for entry in ordered)
-        note = f"{item.input.chapter}：{len(ordered)} 个知识点" + (f"（{missing} 个由程序补全）" if missing else "")
-        note += "".join(trimmed_notes)
-        ctx.report(note)
-        notes[index] = note
-
-    def failed(_index: int, exc: BaseException) -> None:
-        # 失败请求已消耗的用量也要记账；0 用量由 log_call 跳过
-        if isinstance(exc, LLMError) and exc.usage != Usage():
-            ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
+                           StoredChapter(overview_md=first.overview_md, entries=entries).model_dump_json(), used)
+        notes[index] = batch_note(item.input.chapter, entries, trimmed)
+        ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed, stop=ctx.stop)
+        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
+                    stop=ctx.stop)
     finally:
         memory.prune_reviews(course.id, [p.input.chapter for p in planned])
     return [notes[index] for index in sorted(notes)]
+
+
+# ---------- 分批调用模型（按章节与按题型共用） ----------
+
+BatchResult = tuple[Any, Assembled, LLMResult[Any]]  # (批输入, 组装好的输入, 模型结果)
+
+
+def call_batches(ctx: ReviewContext, system: str, batches: Sequence[Any], schema: type[BaseModel],
+                 first_ask: str, next_ask: str) -> list[BatchResult]:
+    """在线程里逐批调用模型：各批输入（带 sections）已在主线程组装好，这里只做纯计算和模型调用，不碰书库。"""
+    profile = ctx.provider.profile
+    provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
+    results: list[BatchResult] = []
+    for position, batch in enumerate(batches):
+        ask = first_ask if position == 0 else next_ask
+        assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
+                             fixed_chars=len(system) + len(ask))
+        result = provider.generate_structured(
+            [TextPart(assembled.text), TextPart(ask)], schema, system=system, effort=ctx.effort
+        )
+        results.append((batch, assembled, result))
+    return results
+
+
+def merge_batches(ctx: ReviewContext, course: Course, results: Sequence[BatchResult],
+                  resolve: Callable[[Any, Any], Any], keys: Sequence[int],
+                  blank: Callable[[int], Any]) -> tuple[Any, list[Any], ModelProfile, str]:
+    """在主线程逐批解析并记账，按 keys 的顺序合并条目（每个知识点恰好一条，模型漏写的用 blank 补）。
+
+    返回 (第 1 批的解析结果, 合并后的条目, 落库用的模型档案, 输入裁剪说明)。每批各自按实际接手的档案记账。
+    """
+    merged: dict[int, Any] = {}
+    first, save_profile, trimmed = None, None, []
+    for batch, assembled, result in results:
+        stored = resolve(result.output, batch)
+        first = stored if first is None else first
+        merged.update({entry.key: entry for entry in stored.entries})
+        used = billed_profile(result, ctx.provider.profile)  # 主模型拒答时由备用档案接手
+        save_profile = save_profile or used
+        ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
+        if assembled.trimmed:
+            trimmed.append(trimmed_note(assembled.trimmed))
+    return first, [merged.get(key) or blank(key) for key in keys], save_profile, "".join(trimmed)
+
+
+def batch_note(label: str, entries: Sequence[Any], trimmed: str) -> str:
+    """一章或一种题型生成完的进度说明。"""
+    missing = sum(not entry.generated for entry in entries)
+    return f"{label}：{len(entries)} 个知识点" + (f"（{missing} 个由程序补全）" if missing else "") + trimmed
+
+
+def failed_usage_logger(ctx: ReviewContext, course: Course) -> Callable[[int, BaseException], None]:
+    """失败请求已消耗的用量也要记账；0 用量由 log_call 跳过。"""
+    def failed(_index: int, exc: BaseException) -> None:
+        if isinstance(exc, LLMError) and exc.usage != Usage():
+            ctx.library.log_call(None, "review", ctx.provider.profile, exc.usage, course_id=course.id)
+    return failed
+
+
+def _blank_entry(key: int) -> StoredEntry:
+    """模型漏写的知识点：由代码补位，展示时用各讲笔记原文。"""
+    return StoredEntry(key=key, summary_md="", sources=[], signals=[], examples=[], generated=False)
 
 
 def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapter:
@@ -507,9 +535,7 @@ def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapte
             )],
             generated=True,
         )
-    ordered = [entries.get(kp.key) or StoredEntry(key=kp.key, summary_md="", sources=[], signals=[], examples=[],
-                                                  generated=False)
-               for kp in chapter.points]
+    ordered = [entries.get(kp.key) or _blank_entry(kp.key) for kp in chapter.points]
     return StoredChapter(overview_md=clean_review_text(output.overview_md, labels), entries=ordered)
 
 
@@ -720,20 +746,26 @@ def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> s
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = zh_aliases(entry.aliases)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
-                      entry.summary_md]
-            if entry.quotes:
-                lines += ["", *(format_quote_line(q) for q in entry.quotes)]
-            for example in entry.examples:
-                lines += ["", f"#### 例题：{example['title']}（第{example['seq']}讲）"]
-                if example.get("problem_md"):
-                    lines += ["", example["problem_md"].strip()]
-                if example.get("solution_md"):
-                    lines += ["", "**解答**", "", example["solution_md"].strip()]
-            if entry.materials:
-                lines.append("")
-                for mat in entry.materials:
-                    lines.append(f"- 资料：「{mat['title']}」{mat['label']}（{mat['type']}）")
-                    content = (mat.get("content_md") or "").strip()
-                    if content:
-                        lines += [f"  > {row}" if row else "  >" for row in content.splitlines()]
+                      entry.summary_md, *entry_detail_lines(entry)]
     return "\n".join(lines) + "\n"
+
+
+def entry_detail_lines(entry: Any) -> list[str]:
+    """.md 里一个知识点正文之后的部分：老师原话、例题与解答、课程资料题目（按章节与按题型两种总复习共用）。"""
+    lines: list[str] = []
+    if entry.quotes:
+        lines += ["", *(format_quote_line(q) for q in entry.quotes)]
+    for example in entry.examples:
+        lines += ["", f"#### 例题：{example['title']}（第{example['seq']}讲）"]
+        if example.get("problem_md"):
+            lines += ["", example["problem_md"].strip()]
+        if example.get("solution_md"):
+            lines += ["", "**解答**", "", example["solution_md"].strip()]
+    if entry.materials:
+        lines.append("")
+        for mat in entry.materials:
+            lines.append(f"- 资料：「{mat['title']}」{mat['label']}（{mat['type']}）")
+            content = (mat.get("content_md") or "").strip()
+            if content:
+                lines += [f"  > {row}" if row else "  >" for row in content.splitlines()]
+    return lines

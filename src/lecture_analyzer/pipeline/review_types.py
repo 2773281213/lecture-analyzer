@@ -19,31 +19,36 @@ from ..config import ScoringConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library
-from ..llm import LLMError, LLMResult, TextPart, Usage, billed_profile
+from ..llm import LLMError, TextPart, billed_profile
 from ..parallel import run_ordered
 from ..prompts import load_prompt
-from ..render import ROLE_LABELS, zh_aliases
+from ..render import zh_aliases
 from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import normalize_zh
 from .extract import instructions_block
 from .integrate import parse_key
-from .memory import Assembled, Item, Section, assemble, input_budget, snippet, trimmed_note
+from .memory import Item, Section, assemble, input_budget, snippet
 from .report_render import type_brief
 from .review import (
+    BatchResult,
     CourseMaterial,
     ReviewContext,
+    batch_note,
+    call_batches,
     chapter_state,
     clean_review_text,
+    entry_detail_lines,
     entry_sources,
     example_items,
     example_views,
     extract_numbers,
-    format_quote_line,
+    failed_usage_logger,
     hit_view,
     kp_line,
     kp_priority_of,
     lecture_items,
     material_items,
+    merge_batches,
     ordered_quotes,
     quote_items,
     quote_view,
@@ -492,10 +497,13 @@ def resolve_type_group(output: TypeReviewGroup, group: TypeGroupInput) -> Stored
             )],
             generated=True,
         )
-    ordered = [entries.get(kp.key) or StoredTypeEntry(key=kp.key, answer_md="", signals=[], examples=[],
-                                                       generated=False)
-               for kp in group.primary]
+    ordered = [entries.get(kp.key) or _blank_type_entry(kp.key) for kp in group.primary]
     return StoredTypeGroup(strategy_md=clean_review_text(output.strategy_md, labels), entries=ordered)
+
+
+def _blank_type_entry(key: int) -> StoredTypeEntry:
+    """模型漏写的知识点：由代码补位，展示时用模式一要点或各讲笔记原文。"""
+    return StoredTypeEntry(key=key, answer_md="", signals=[], examples=[], generated=False)
 
 
 def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: bool = False) -> list[str]:
@@ -513,63 +521,30 @@ def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: 
     else:
         assignments = dict(assign_plan.note_map)
     planned = plan_type_review(ctx.library, course, regenerate_all, assignments=assignments, material=material)
-    profile = ctx.provider.profile
     notes: dict[int, str] = {}
     needed = [(index, item) for index, item in enumerate(planned) if item.needed and item.input.primary]
+    systems = {index: build_type_system_prompt(course, item.input.target) for index, item in needed}
 
-    def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]]]:
-        """在线程里只调用模型；输入组装是纯计算，不碰书库。大题型按预切好的批次逐批调用。"""
-        _index, item = pair
-        batches = item.input.batches or [item.input]
-        system = build_type_system_prompt(course, item.input.target)
-        results: list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]] = []
-        for position, batch in enumerate(batches):
-            ask = (f"请为题型「{item.input.target.name}」整理复习内容。" if position == 0
-                   else f"请继续为题型「{item.input.target.name}」整理复习内容（本批只写输入里的知识点）。")
-            assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
-                                 fixed_chars=len(system) + len(ask))
-            provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
-            result = provider.generate_structured(
-                [TextPart(assembled.text), TextPart(ask)], TypeReviewGroup, system=system, effort=ctx.effort
-            )
-            results.append((batch, assembled, result))
-        return item, results
+    def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[BatchResult]]:
+        index, item = pair
+        name = item.input.target.name
+        return item, call_batches(ctx, systems[index], item.input.batches or [item.input], TypeReviewGroup,
+                                  f"请为题型「{name}」整理复习内容。",
+                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点）。")
 
-    def done(index: int, outcome: tuple[PlannedTypeGroup, list[tuple[TypeGroupInput, Assembled, LLMResult[TypeReviewGroup]]]]) -> None:
+    def done(index: int, outcome: tuple[PlannedTypeGroup, list[BatchResult]]) -> None:
         item, results = outcome
-        entries: dict[int, StoredTypeEntry] = {}
-        strategy_md = ""
-        trimmed_notes: list[str] = []
-        save_profile = None
-        for position, (batch, assembled, result) in enumerate(results):
-            stored = resolve_type_group(result.output, batch)
-            if position == 0:
-                strategy_md = stored.strategy_md
-            entries.update({entry.key: entry for entry in stored.entries})
-            used = billed_profile(result, profile)
-            if save_profile is None:
-                save_profile = used
-            ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
-            if assembled.trimmed:
-                trimmed_notes.append(trimmed_note(assembled.trimmed))
-        ordered = [entries.get(kp.key) or StoredTypeEntry(key=kp.key, answer_md="", signals=[], examples=[],
-                                                           generated=False)
-                   for kp in item.input.primary]
-        memory.save_type_review(course.id, item.input.target.name, item.input.target.key, item.fingerprint,
-                                StoredTypeGroup(strategy_md=strategy_md, entries=ordered).model_dump_json(), save_profile)
-        missing = sum(not entry.generated for entry in ordered)
-        note = f"{item.input.target.name}：{len(ordered)} 个知识点" + (f"（{missing} 个由程序补全）" if missing else "")
-        note += "".join(trimmed_notes)
-        ctx.report(note)
-        notes[index] = note
-
-    def failed(_index: int, exc: BaseException) -> None:
-        # 失败请求已消耗的用量也要记账；0 用量由 log_call 跳过
-        if isinstance(exc, LLMError) and exc.usage != Usage():
-            ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
+        target = item.input.target
+        first, entries, used, trimmed = merge_batches(ctx, course, results, resolve_type_group,
+                                                      [kp.key for kp in item.input.primary], _blank_type_entry)
+        memory.save_type_review(course.id, target.name, target.key, item.fingerprint,
+                                StoredTypeGroup(strategy_md=first.strategy_md, entries=entries).model_dump_json(), used)
+        notes[index] = batch_note(target.name, entries, trimmed)
+        ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed, stop=ctx.stop)
+        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
+                    stop=ctx.stop)
     finally:
         memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
     return [notes[index] for index in sorted(notes)]
@@ -674,22 +649,7 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = zh_aliases(entry.aliases)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
-                      entry.answer_md]
-            if entry.quotes:
-                lines += ["", *(format_quote_line(q) for q in entry.quotes)]
-            for example in entry.examples:
-                lines += ["", f"#### 例题：{example['title']}（第{example['seq']}讲）"]
-                if example.get("problem_md"):
-                    lines += ["", example["problem_md"].strip()]
-                if example.get("solution_md"):
-                    lines += ["", "**解答**", "", example["solution_md"].strip()]
-            if entry.materials:
-                lines.append("")
-                for mat in entry.materials:
-                    lines.append(f"- 资料：「{mat['title']}」{mat['label']}（{mat['type']}）")
-                    content = (mat.get("content_md") or "").strip()
-                    if content:
-                        lines += [f"  > {row}" if row else "  >" for row in content.splitlines()]
+                      entry.answer_md, *entry_detail_lines(entry)]
         if group.extra_entries:
             lines += ["", "### 其余候选知识点"]
             for entry in group.extra_entries:
