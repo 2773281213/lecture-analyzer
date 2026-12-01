@@ -132,7 +132,7 @@ def test_r1_stale_prefix_lecture_after_add_part_does_not_replay_old_log(tmp_path
 def test_r1_failed_or_paused_new_notes_after_add_part_does_not_replay_old_log(tmp_path: Path):
     """R1 场景 2：重跑 extract 写出新笔记后 integrate 失败或尚未跑就追加节，后续整合不得重放旧笔记的日志。"""
     segs = [Segment(0, 1000, "原话")]
-    assert SCHEMA_VERSION == 5  # 不得改变数据库 schema 版本
+    assert SCHEMA_VERSION >= 5  # R1 修复不引入额外迁移（v6 起新增按题型总复习表）
 
     for fail_integrate in (True, False):
         sub = tmp_path / ("failed" if fail_integrate else "paused")

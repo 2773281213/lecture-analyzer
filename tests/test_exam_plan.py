@@ -441,3 +441,18 @@ def test_moving_a_lecture_to_a_course_with_another_plan_rewrites_notes(m1_env):
         result = move_lecture(library, m1_env.cfg.data_dir, library.lecture_by_id(m1_env.lecture_id), target)
         moved = library.lecture_by_id(m1_env.lecture_id)
     assert result.rerun_from == "extract" and moved.step_state("extract") != "done"
+
+
+def test_blank_question_type_rows_do_not_create_other(m1_env):
+    """表格末尾 3 个空白新增行（默认选中「其他」）没填任何内容：保存时不得凭空生成「其他」题型。"""
+    client = _client(m1_env)
+    blank = ("", "", "")
+    saved = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **_plan_form(
+        qt_ref=("0", *blank), qt_name=("名词解释", *blank), qt_key=("term", "other", "other", "other"),
+        qt_count=("6", *blank), qt_points=("4", *blank), qt_total=("", "", "", ""), qt_note=("", "", "", ""),
+    ))
+    assert saved.status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [t.name for t in plan.question_types] == ["名词解释"]  # 只有填了内容的行才算一种题型
+    assert "其他" not in [t.name for t in plan.question_types]

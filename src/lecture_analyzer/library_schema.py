@@ -6,13 +6,14 @@ v3（M3）：授课语言通用化（现场翻译单独一列）、课件选择�
           每讲对应的课件页（取代 v1 每讲一份课件的 slides_path）、笔记所用课件页的快照、考前报告、后台任务。
 v4（M4）：问答（按课程的连续对话，可以限定某一讲）；考点信号的原话附笔记语言的意思（外语授课的课程）。
 v5：考试方案（考核方式、题型分值、答题要求、考试范围），课程上记录方案状态（未设置 / 待确认 / 已确认 / 已跳过）。
+v6：总复习「按题型」模式（按题型复习讲义 review_by_type、轻量题型归类缓存 review_type_map）。
 """
 
 from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _V1 = """
 BEGIN;
@@ -280,7 +281,32 @@ PRAGMA user_version = 5;
 COMMIT;
 """
 
-MIGRATIONS = {1: _V1, 2: _V2, 3: _V3, 4: _V4, 5: _V5}
+_V6 = """
+BEGIN;
+CREATE TABLE review_by_type (
+    course_id INTEGER NOT NULL REFERENCES course(id) ON DELETE CASCADE,
+    question_type TEXT NOT NULL,
+    type_key TEXT NOT NULL DEFAULT 'other',
+    fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    model_profile TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (course_id, question_type)
+);
+CREATE TABLE review_type_map (
+    course_id INTEGER PRIMARY KEY REFERENCES course(id) ON DELETE CASCADE,
+    fingerprint TEXT NOT NULL,
+    result_json TEXT NOT NULL,
+    model_profile TEXT NOT NULL,
+    model TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+PRAGMA user_version = 6;
+COMMIT;
+"""
+
+MIGRATIONS = {1: _V1, 2: _V2, 3: _V3, 4: _V4, 5: _V5, 6: _V6}
 
 
 def migrate(conn: sqlite3.Connection, backup_path_for: dict[int, str] | None = None) -> int:

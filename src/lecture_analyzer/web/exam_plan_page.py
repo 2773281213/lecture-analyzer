@@ -220,6 +220,8 @@ def _component(row: dict[str, str], old: PlanComponent | None) -> PlanComponent 
 def _question_type(row: dict[str, str], old: PlanQuestionType | None) -> PlanQuestionType | None:
     name = _text(row["name"], 40)
     key = row["key"] if row["key"] in QUESTION_TYPES else ""
+    if not name and key == "other" and not any(row[k] for k in ("count", "points", "total", "note")):
+        return None  # 表格里新增的空白行（默认选中「其他」）：没填任何内容就不算一种题型
     if not name and key:
         name = QUESTION_TYPES[key]
     if not name:
