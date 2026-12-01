@@ -68,8 +68,8 @@ def test_b1_4_review_fingerprint_unchanged_before_and_after(tmp_path):
     with library:
         ch = chapter_inputs(CourseMaterial(library, course))[0]
         fp = ch.fingerprint(course_system_prompt(library, course))
-        # 基线指纹是在本批修改 review.py 前对完全相同输入实测采集的
-        assert fp == "28f8a6051ef6a28e"
+        # v0.4.0 基线更新：模式一提示词升级 + 知识点行新增星级/资料命中标注，输入变了，指纹按新输入重新采集
+        assert fp == "75b28989fcad74f3"
 
 
 def test_b1_4_review_no_lecture_zero_no_duplicate_refs_and_includes_example_body(tmp_path):
