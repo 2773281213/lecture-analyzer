@@ -1,11 +1,13 @@
 """总复习 Web 视图层测试：视图上下文、mode=types 路由与按题型 Markdown 下载。"""
 
+import re
 from urllib.parse import quote
 
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline.review import ChapterView, EntryView
+from lecture_analyzer.pipeline.review_types import TypeEntryView, TypeGroupView, TypeReviewBook
 from lecture_analyzer.web import create_app
 from lecture_analyzer.web import views
 

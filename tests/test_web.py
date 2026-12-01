@@ -269,16 +269,18 @@ def test_review_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
     def with_minor_point(library, course):
         chapters = real(library, course)
         first = chapters[0]
+        second = replace(first.entries[0], key=98, name="次重点概念", priority=2)
         minor = replace(first.entries[0], key=99, name="肝药酶诱导", priority=1)
-        return [replace(first, entries=[*first.entries, minor]), *chapters[1:]]
+        return [replace(first, entries=[*first.entries, second, minor]), *chapters[1:]]
 
     monkeypatch.setattr(views, "review_book", with_minor_point)
     page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review").text
     folded = page.index('<details class="rest-points">')
-    assert page.index('id="k-1"') < folded < page.index('id="k-99"')
-    assert "其余 1 个知识点（★★ 及以下" in page and 'class="toc-rest"><a href="#k-99"' in page
+    assert page.index('id="k-1"') < folded and page.index('id="k-98"') < folded  # 默认展开 ★★ 及以上
+    assert folded < page.index('id="k-99"')
+    assert "其余 1 个知识点（★ 及以下" in page and 'class="toc-rest"><a href="#k-99"' in page
     focus = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review?focus=1").text
-    assert "肝药酶诱导" not in focus and "rest-points" not in focus  # 「只看重点」照旧只显示 ★★★
+    assert "次重点概念" in focus and "肝药酶诱导" not in focus and "rest-points" not in focus  # 只看重点保留 ★★
 
 
 def test_course_knowledge_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
