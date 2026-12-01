@@ -513,27 +513,16 @@ def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_a
     from .knowledge import CourseMemory
     from .pipeline.materials import ensure_mapped
     from .pipeline.review import review_context
-    from .pipeline.review_types import generate_type_review, plan_type_review, type_review_book
+    from .pipeline.review_types import generate_type_review
 
     ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
     if not CourseMemory(library).tree(target):
         console.print("这门课还没有课程记忆：先处理至少一讲")
         return "no_memory"
-    planned = plan_type_review(library, target, regenerate_all)
-    needed = [p for p in planned if p.needed]
-    pending = type_review_book(library, target).unclassified_pending
-    if needed:
-        console.print(f"将调用模型生成 {len(needed)} 种题型（共 {len(planned)} 种）："
-                      + "、".join(escape(p.input.target.name) for p in needed))
-        notes = generate_type_review(review_context(cfg, library, progress, model), target,
-                                     regenerate_all=regenerate_all)
-    elif pending:
-        console.print(f"将调用模型归类 {pending} 个未标注知识点的题型，再按题型生成…")
-        notes = generate_type_review(review_context(cfg, library, progress, model), target,
-                                     regenerate_all=regenerate_all)
-    else:
-        console.print("按题型复习已是最新，不需要重新生成（要全部重写请加 --all）")
-        notes = []
+    # 进度里会先说明要生成哪些题型；都是最新时不调用模型
+    notes = generate_type_review(review_context(cfg, library, progress, model), target, regenerate_all=regenerate_all)
+    if not notes:
+        console.print("要全部重写请加 --all")
     if export:
         _export_course(cfg, library, target)
     return "generated" if notes else "latest"

@@ -195,7 +195,8 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     lectures = library.lectures(course)
     folders = {lecture.id: export_lecture(library, memory, data_dir, course, lecture) for lecture in lectures}
     review = review_book(library, course)
-    type_book = type_review_book(library, course)
+    # 没生成过按题型复习时不计算（旧书库导出的速度和结果都不变）
+    type_book = type_review_book(library, course) if memory.type_reviews(course.id) else None
     tree = memory.tree(course)
     stats = signal_stats(memory.history_signals(course))
     stored = ExamPlanStore(library).get(course)
@@ -208,7 +209,7 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     (folder / "课程总览.md").write_text(overview, encoding="utf-8")
     if any(chapter.state != "missing" for chapter in review):
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
-    if any(group.state != "missing" for group in type_book.groups):
+    if type_book is not None and any(group.state != "missing" for group in type_book.groups):
         (folder / "总复习-按题型.md").write_text(
             render_type_review_markdown(course, type_book), encoding="utf-8"
         )

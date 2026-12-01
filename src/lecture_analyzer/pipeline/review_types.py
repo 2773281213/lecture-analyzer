@@ -523,6 +523,9 @@ def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: 
     planned = plan_type_review(ctx.library, course, regenerate_all, assignments=assignments, material=material)
     notes: dict[int, str] = {}
     needed = [(index, item) for index, item in enumerate(planned) if item.needed and item.input.primary]
+    active = sum(bool(item.input.primary) for item in planned)
+    ctx.report(f"将生成 {len(needed)} 种题型（共 {active} 种）：" + "、".join(item.input.target.name for _, item in needed)
+               if needed else "按题型复习已是最新，不需要重新生成")
     systems = {index: build_type_system_prompt(course, item.input.target) for index, item in needed}
 
     def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[BatchResult]]:
