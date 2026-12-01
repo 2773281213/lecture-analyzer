@@ -240,7 +240,7 @@ class TypeReviewEntry(BaseModel):
     kp: str = Field(description="课程知识点编号，如 K3")
     answer_md: str = Field(description="按本题型答题方式整理的复习内容，Markdown，公式用 LaTeX")
     emphasis: list[str] = Field(description="引用的老师原话编号，如 Q5；没有则为空列表")
-    examples: list[str] = Field(description="相关例题编号，如 E2；没有则为空列表")
+    examples: list[str] = Field(description="相关例题编号（只填 E 开头的编号，如 E2）；没有则为空列表")
 
 
 class TypeReviewGroup(BaseModel):

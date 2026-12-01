@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -18,21 +19,38 @@ from ..config import ScoringConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library
-from ..llm import LLMError, TextPart, billed_profile
+from ..llm import LLMError, TextPart, Usage, billed_profile
+from ..parallel import run_ordered
 from ..prompts import load_prompt
-from ..render import ROLE_LABELS
-from ..schemas import KPTypeClassification
+from ..render import ROLE_LABELS, zh_aliases
+from ..schemas import KPTypeClassification, TypeReviewGroup
+from ..textnorm import normalize_zh
 from .extract import instructions_block
 from .integrate import parse_key
-from .memory import Item, Section, assemble, input_budget, snippet
+from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
+from .report_render import type_brief
 from .review import (
     CourseMaterial,
     ReviewContext,
+    chapter_state,
+    clean_review_text,
+    entry_sources,
     example_items,
+    example_views,
+    extract_numbers,
+    format_quote_line,
+    hit_view,
+    kp_line,
     kp_priority_of,
     lecture_items,
     material_items,
+    ordered_quotes,
     quote_items,
+    quote_view,
+    review_book,
+    review_state,
+    source_view,
+    strip_repeated_title,
 )
 from .scoring import score_course
 
@@ -41,15 +59,17 @@ _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term"
               "论述题": "essay", "计算题": "calculation"}
 
 TYPE_FORMAT_GUIDES = {
-    "choice": "按「考点 → 易混选项 → 选答要点」组织：先点出本题型最可能考到的知识点，再列出容易混淆的选项并辨析，最后给出选答提示。",
-    "fill": "按「填空位置 → 应填内容 → 易错写法」组织：指出常被挖空的位置，给出应填的术语、数值或结论，并提醒易错写法。",
-    "judge": "按「命题 → 正误 → 依据」组织：给出常见命题，标明正误，并说明判断依据和易错点。",
-    "term": "按「定义 → 要点 → 示例」组织：先给出一句完整定义，再分点列出关键要点，最后举一个例子。",
-    "short": "按「要点 → 展开」组织：先列出得分要点，再逐条展开说明，答案条理清晰、要点齐全。",
-    "calculation": "按「公式 → 代入 → 结果」组织：写出公式，代入题目数据，逐步算出结果并写清单位。",
-    "essay": "按「观点 → 论证 → 结论」组织：先给出观点，再分点论证，最后总结结论。",
-    "case": "按「判断 → 依据 → 处理」组织：先给出诊断或判断，再写出依据，最后写处理或回答要点。",
-    "other": "按「题干要点 → 答题要点 → 注意事项」组织：概括这类题怎么问、按什么步骤答、要注意什么。",
+    "term": "写成 1–2 句可以直接默写的标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词；"
+            "必要时补一句与易混概念的区别。",
+    "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
+              "写出典型干扰项和易错点。",
+    "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
+    "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法。",
+    "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释。",
+    "essay": "用「总—分—总」提纲：**总述**（概念、地位）→ **分述**（机制、分类对比、应用、影响因素，分点）→ **小结**。",
+    "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路。",
+    "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项。",
+    "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点。",
 }
 
 MIN_TYPE_KPS = 10
@@ -294,6 +314,17 @@ def cached_assignments(
     return result
 
 
+_REFERENCE = re.compile(r"^\s*[A-Za-z]\s*\d+\s*$")
+
+
+def typed_references(values: Sequence[str], prefix: str) -> list[str]:
+    """只保留以指定字母前缀开头的引用编号（忽略大小写和空白），供 extract_numbers 解析。"""
+    wanted = prefix.upper()
+    return [value for value in values
+            if _REFERENCE.match(value or "")
+            and re.sub(r"\s+", "", value or "").upper().startswith(wanted)]
+
+
 def _resolve_classification(output: KPTypeClassification, plan: TypeAssignmentPlan) -> dict[int, list[str]]:
     """只保留未归类知识点的有效题型（每知识点前 3 个去重）；模型漏写的知识点记为没有适合题型。"""
     unclassified = {kp.key for kp in plan.unclassified}
@@ -370,16 +401,6 @@ def _chunks(values: Sequence[KnowledgePoint], size: int) -> list[list[KnowledgeP
     return [list(values[start:start + size]) for start in range(0, len(values), size)]
 
 
-def _kp_line(material: CourseMaterial, kp: KnowledgePoint, priority: int) -> str:
-    star = {3: "★★★", 2: "★★", 1: "★", 0: "不考"}[priority]
-    line = f"- [K{kp.key}] {kp.name}" + (f"（又称：{'、'.join(kp.aliases)}）" if kp.aliases else "") + "｜" + \
-        "、".join(f"第{a.seq}讲{ROLE_LABELS.get(a.role, a.role)}" for a in kp.appearances) + f"｜{star}"
-    hits = material.hits.get(kp.key, [])
-    if hits:
-        line += f"｜资料命中 {len(hits)} 题"
-    return line
-
-
 def _type_group_input(material: CourseMaterial, target: TargetType, primary: Sequence[KnowledgePoint],
                       extra: Sequence[KnowledgePoint] = ()) -> TypeGroupInput:
     """为一个题型的候选知识点组装模型输入；每个子输入独立编号 K / L / Q / E / M。"""
@@ -391,7 +412,7 @@ def _type_group_input(material: CourseMaterial, target: TargetType, primary: Seq
     material_entries: list[Item] = []
     for kp in primary:
         priority = kp_priority_of(material, kp)
-        line = _kp_line(material, kp, priority)
+        line = kp_line(material, kp, priority)
         kp_items.append(Item(line, line))
         lecture_entries += lecture_items(material, kp, data, keep=priority)
         quote_entries += quote_items(material, kp, data)

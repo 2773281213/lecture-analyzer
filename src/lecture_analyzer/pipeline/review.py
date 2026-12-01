@@ -137,6 +137,17 @@ def usable_question_types(types: Sequence[str], plan: ExamPlan | None = None) ->
     return list(dict.fromkeys(filtered))
 
 
+def kp_line(material: CourseMaterial, kp: KnowledgePoint, priority: int) -> str:
+    """知识点行：名称、别名、出现讲次、星级和资料命中；总复习按章节与按题型的输入共用。"""
+    star = {3: "★★★", 2: "★★", 1: "★", 0: "不考"}[priority]
+    line = f"- [K{kp.key}] {kp.name}" + (f"（又称：{'、'.join(kp.aliases)}）" if kp.aliases else "") + "｜" + \
+        "、".join(f"第{a.seq}讲{ROLE_LABELS.get(a.role, a.role)}" for a in kp.appearances) + f"｜{star}"
+    hits = material.hits.get(kp.key, [])
+    if hits:
+        line += f"｜资料命中 {len(hits)} 题"
+    return line
+
+
 # ---------- 材料 ----------
 
 
@@ -245,12 +256,7 @@ def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[Know
     example_entries: list[Item] = []
     for kp in points:
         priority = kp_priority_of(material, kp)
-        star = {3: "★★★", 2: "★★", 1: "★", 0: "不考"}[priority]
-        line = f"- [K{kp.key}] {kp.name}" + (f"（又称：{'、'.join(kp.aliases)}）" if kp.aliases else "") + "｜" + \
-            "、".join(f"第{a.seq}讲{ROLE_LABELS.get(a.role, a.role)}" for a in kp.appearances) + f"｜{star}"
-        hits = material.hits.get(kp.key, [])
-        if hits:
-            line += f"｜资料命中 {len(hits)} 题"
+        line = kp_line(material, kp, priority)
         types = usable_question_types(material.kp_question_types(kp), plan)
         if types:  # 适合题型来自各讲笔记（按方案整理过的笔记才有）；没有时不附加
             line += "｜适合题型：" + "、".join(types)
