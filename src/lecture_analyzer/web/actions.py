@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
@@ -89,10 +91,20 @@ async def reviewed(request: Request, course_id: int) -> Response:
             library.clear_reviewed(course_id, names)
         if "application/json" in request.headers.get("accept", "").lower():
             return JSONResponse({"ok": True, "key": key, "reviewed": state, **course_progress(library, course)})
-    if form.get("back") == "review" and form.get("mode") == "types":
-        return redirect(f"/courses/{course_id}/review?mode=types")
-    page = f"/courses/{course_id}/review" if form.get("back") == "review" else f"/courses/{course_id}"
-    return redirect(f"{page}#k-{key}")
+    if form.get("back") == "review":
+        params: list[tuple[str, str]] = []
+        if form.get("mode") == "types":
+            params.append(("mode", "types"))
+            qtype = form.get("type", "").strip()[:MAX_NAME_CHARS]
+            if qtype:
+                params.append(("type", qtype))
+        if form.get("focus") == "1":
+            params.append(("focus", "1"))
+        query = f"?{urlencode(params)}" if params else ""
+        raw_anchor = form.get("anchor", "").strip()
+        anchor = raw_anchor if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_anchor) else f"k-{key}"
+        return redirect(f"/courses/{course_id}/review{query}#{anchor}")
+    return redirect(f"/courses/{course_id}#k-{key}")
 
 
 # ---------- 考前报告、总复习 ----------

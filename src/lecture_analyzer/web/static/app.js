@@ -1237,7 +1237,7 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "recall-cover";
-    button.textContent = "想一想再看";
+    button.textContent = el.dataset.recallLabel || "想一想再看";
     button.addEventListener("click", function () {
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;

@@ -121,13 +121,14 @@ def _type_entry(key: int, priority: int) -> TypeEntryView:
                          examples=[])
 
 
-def _group(name: str, key: str, entries: list[TypeEntryView], extra: list[TypeEntryView] = ()) -> TypeGroupView:
+def _group(name: str, key: str, entries: list[TypeEntryView], extra: list[TypeEntryView] = (),
+           state: str = "ready") -> TypeGroupView:
     return TypeGroupView(question_type=name, type_key=key, plan_row=None, rules=(), strategy_md="先写定义再写要点",
-                         entries=entries, extra_entries=list(extra), state="ready", generated_at="", model="")
+                         entries=entries, extra_entries=list(extra), state=state, generated_at="", model="")
 
 
-def test_mode_types_page_unique_ids_recall_and_generic_notice(m1_env, monkeypatch):
-    """同一知识点出现在两个题型（以及另一题型的折叠区）时，页面 id 仍唯一；自测遮挡和通用题型提示都在。"""
+def test_mode_types_page_single_tab_recall_label_and_generic_notice(m1_env, monkeypatch):
+    """按题型默认只渲染第一个有效题型页签，通过 ?type= 切换；带题型自测提示语、唯一 id 与通用题型提示。"""
     book = TypeReviewBook(
         groups=[_group("名词解释", "term", [_type_entry(1, 3)]),
                 _group("简答题", "short", [_type_entry(1, 3), _type_entry(2, 2)], extra=[_type_entry(3, 1)])],
@@ -137,10 +138,134 @@ def test_mode_types_page_unique_ids_recall_and_generic_notice(m1_env, monkeypatc
                  type_review_book=lambda library, course: book)
     ids = _ids(page)
     assert len(ids) == len(set(ids))
-    assert 'id="t-1-k-1"' in page and 'id="t-2-k-1"' in page and 'id="t-2-extra-k-3"' in page
-    assert 'id="k-1"' not in page  # 按题型卡片不占用「重点知识点」模式的锚点
-    assert page.count('data-kp-key="1"') == 2  # 勾选一处时脚本按它同步所有卡片
-    assert '<div class="prose" data-recall>' in page and "知识点1的答题要点" in page
+    assert "<h1>药理学 · 总复习 · 名词解释</h1>" in page
+    assert 'id="t-1-k-1"' in page and 'id="t-2-k-1"' not in page and 'id="k-1"' not in page
+    assert 'data-recall-label="想一想定义再看"' in page and "知识点1的答题要点" in page
+    assert f'/courses/{m1_env.course_id}/review?mode=types&type={quote("简答题")}' in page
     assert f'href="/courses/{m1_env.course_id}/review#k-1">原知识点</a>' in page
     assert "按通用题型" in page and "其中 2 个知识点由模型自动归类" in page
-    assert '<input type="hidden" name="mode" value="types">' in page  # 已复习开关与生成表单都回到按题型模式
+    assert '<input type="hidden" name="mode" value="types">' in page
+    assert '<input type="hidden" name="type" value="名词解释">' in page
+
+    # 切换到第二个题型页签：展示简答题主卡、折叠 extra 卡与简答题自测提示语
+    page2 = _page(m1_env, monkeypatch,
+                  f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}",
+                  type_review_book=lambda library, course: book)
+    ids2 = _ids(page2)
+    assert len(ids2) == len(set(ids2))
+    assert "<h1>药理学 · 总复习 · 简答题</h1>" in page2
+    assert 'id="t-1-k-1"' in page2 and 'id="t-1-k-2"' in page2 and 'id="t-1-extra-k-3"' in page2
+    assert 'data-recall-label="想一想分点答案再看"' in page2
+    # 侧栏目录只列出当前选中题型的知识点
+    assert "知识点2" in page2 and "全部 2 种题型的复习讲义已是最新" in page2
+
+
+def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
+    """无效 ?type= 回退到第一个有效题型；?focus=1 时优先回退到有重点条目的题型，且不丢总题型计数。"""
+    book = TypeReviewBook(
+        groups=[_group("填空题", "fill", [_type_entry(1, 1)]),
+                _group("论述题", "essay", [_type_entry(2, 3)])],
+        generic=False, classified=0, unclassified_pending=0, single_type_hint=False,
+    )
+    # 不存在的题型回退到第一个题型（非 focus 时填空题有条目）
+    fallback = _page(m1_env, monkeypatch,
+                     f"/courses/{m1_env.course_id}/review?mode=types&type={quote('不存在')}",
+                     type_review_book=lambda library, course: book)
+    assert "<h1>药理学 · 总复习 · 填空题</h1>" in fallback
+
+    # focus=1 且未指定 type 时跳过 0 重点的填空题，直接落到有重点的论述题
+    focused = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&focus=1",
+                    type_review_book=lambda library, course: book)
+    assert "<h1>药理学 · 总复习 · 论述题</h1>" in focused
+    assert 'data-recall-label="想一想答题提纲再看"' in focused
+    assert "全部 2 种题型的复习讲义已是最新" in focused
+
+    # 全课无重点条目时 focus=1 仍显示总题型数与重新生成按钮，不崩溃
+    only_low = TypeReviewBook(
+        groups=[_group("填空题", "fill", [_type_entry(1, 1)]), _group("选择题", "choice", [_type_entry(2, 1)])],
+        generic=False, classified=0, unclassified_pending=0, single_type_hint=False,
+    )
+    empty_focus = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&focus=1",
+                        type_review_book=lambda library, course: only_low)
+    assert "全部 2 种题型的复习讲义已是最新" in empty_focus
+    assert "重新生成全部题型" in empty_focus and "没有标为重点的知识点" in empty_focus
+
+
+def test_empty_course_hides_generate_buttons_and_all_stale_shows_update(m1_env, monkeypatch):
+    """空课程两种模式都不渲染生成按钮；模式二全部题型 stale 时提示待更新而非未生成。"""
+    empty_m1 = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                     review_book=lambda library, course: [])
+    assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_m1
+    assert "课程记忆还没有建立" in empty_m1
+
+    empty_m2_book = TypeReviewBook(
+        groups=[_group("填空题", "fill", [], state="missing")],
+        generic=False, classified=0, unclassified_pending=0, single_type_hint=True,
+    )
+    empty_m2 = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
+                     type_review_book=lambda library, course: empty_m2_book)
+    assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_m2
+
+    stale_book = TypeReviewBook(
+        groups=[_group("选择题", "choice", [_type_entry(1, 3)], state="stale"),
+                _group("简答题", "short", [_type_entry(2, 2)], state="stale")],
+        generic=True, classified=2, unclassified_pending=2, single_type_hint=False,
+    )
+    stale_page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
+                       type_review_book=lambda library, course: stale_book)
+    assert "按题型复习还没有生成" not in stale_page
+    assert "这些题型的内容有更新，待重新生成" in stale_page
+    assert "还有 2 个知识点待自动归类" in stale_page and "生成剩余 / 更新题型" in stale_page
+
+
+def test_reviewed_toggle_no_js_preserves_type_focus_and_anchor(m1_env):
+    """无脚本勾选已复习时，回跳 URL 保留 mode=types、type、focus 与卡片锚点。"""
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    csrf = re.search(r'name="csrf"\s+value="([^"]+)"', client.get(f"/courses/{m1_env.course_id}").text).group(1)
+    resp = client.post(
+        f"/courses/{m1_env.course_id}/reviewed",
+        data={"csrf": csrf, "name": "阿司匹林", "key": "1", "reviewed": "1",
+              "back": "review", "mode": "types", "type": "名词解释", "focus": "1", "anchor": "t-1-k-1"},
+    )
+    assert resp.status_code == 303
+    assert resp.headers["location"] == (
+        f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}&focus=1#t-1-k-1"
+    )
+
+
+def test_report_page_links_to_mode_types_only_when_grouped(m1_env):
+    """考前报告有题型分组（version 3）时直链对应题型；无题型分组时不显示按题型链接。"""
+    from lecture_analyzer.reports import ReportStore
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ReportStore(library)
+        grouped = store.add(course, "有题型报告", {}, {
+            "version": 3,
+            "scope": {"lectures": [], "materials": []},
+            "models": [{"profile": "fake", "model": "m"}],
+            "warnings": [],
+            "plan_form": "闭卷",
+            "plan_table": [{"name": "名词解释", "count": 5, "points_each": 4, "total_points": 20, "share": 0.2, "note": ""},
+                           {"name": "简答题", "count": 4, "points_each": 5, "total_points": 20, "share": 0.2, "note": ""}],
+            "answer_rules": [],
+            "groups": [{"type": "名词解释", "candidates": 1}, {"type": "简答题", "candidates": 3}],
+            "points": [{"key": 1, "name": "阿司匹林", "priority": 3, "group": "名词解释", "summary_md": "定义"}],
+            "excluded": [],
+        }, ["fake"])
+        plain = store.add(course, "无题型报告", {}, {
+            "version": 2,
+            "scope": {"lectures": [], "materials": []},
+            "models": [{"profile": "fake", "model": "m"}],
+            "warnings": [],
+            "points": [{"key": 1, "name": "阿司匹林", "priority": 3, "summary_md": "要点"}],
+            "excluded": [],
+        }, ["fake"])
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    grouped_html = client.get(f"/reports/{grouped}").text
+    assert f'/courses/{m1_env.course_id}/review?mode=types&type={quote("名词解释")}' in grouped_html
+    assert f'/courses/{m1_env.course_id}/review?mode=types&type={quote("简答题")}' in grouped_html
+
+    plain_html = client.get(f"/reports/{plain}").text
+    assert "mode=types" not in plain_html

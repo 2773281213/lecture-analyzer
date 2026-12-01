@@ -8,7 +8,8 @@
 {% block side %}
 {% call course_side(course, active="review") %}
 {% if mode == "types" %}
-<p class="side-group"><span>题型</span></p>
+{% if type_groups %}
+<p class="side-group"><span>{{ selected_type }}</span></p>
 <ol class="side-toc" data-spy>
   {% for group in type_groups %}
   {% set type_idx = loop.index %}
@@ -17,6 +18,7 @@
   </li>
   {% endfor %}
 </ol>
+{% endif %}
 {% else %}
 <p class="side-group"><span>章节</span></p>
 <ol class="side-toc" data-spy>
@@ -30,8 +32,9 @@
 {% endcall %}
 {% endblock %}
 {% block toolbar %}
+{% set type_q = ("&type=" ~ (selected_type | urlencode)) if mode == "types" and selected_type else "" %}
 <header class="page-toolbar">
-  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 总复习</span><h1>{{ course.name }} · 总复习</h1></div>
+  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 总复习</span><h1>{{ course.name }} · 总复习{% if mode == "types" %} · {{ selected_type or "按题型" }}{% endif %}</h1></div>
   <span class="grow"></span>
   <span class="meta-inline no-print" data-review-summary>已复习 {{ kp_reviewed }}/{{ kp_total }}</span>
   {% include "_recall_toggle.html" %}
@@ -42,8 +45,8 @@
     <a class="{{ 'is-active' if mode == 'types' }}" href="/courses/{{ course.id }}/review?mode=types{% if focus %}&focus=1{% endif %}">按题型</a>
   </nav>
   <nav class="seg no-print" aria-label="显示范围">
-    <a class="{{ 'is-active' if not focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}">全部</a>
-    <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}&focus=1">只看重点</a>
+    <a class="{{ 'is-active' if not focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}">全部</a>
+    <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}&focus=1">只看重点</a>
   </nav>
 </header>
 {% endblock %}
@@ -66,8 +69,8 @@
       <div class="notice"><p>当前考试方案只有「{{ type_book.groups[0].question_type }}」一种题型；如实际考试还有其他题型，可在<a href="/courses/{{ course.id }}#exam-plan">考试方案</a>补充。</p></div>
       {% endif %}
       {% if type_book.classified > 0 %}<p class="meta">其中 {{ type_book.classified }} 个知识点由模型自动归类。</p>{% endif %}
-      {% if not type_book.groups and not type_book.unclassified_pending %}
-      {% elif ready_type_count == 0 %}
+      {% if not active_type_count and not type_book.unclassified_pending %}
+      {% elif ready_type_count == 0 and not stale_types %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">
@@ -81,16 +84,26 @@
         <span>{% if missing_types %}还有 {{ missing_types | length }} 种题型未生成：{{ missing_types[:5] | join("、") }}{% if missing_types | length > 5 %} 等 {{ missing_types | length - 5 }} 种{% endif %}；{% endif %}{% if stale_types %}这些题型的内容有更新，待重新生成：{{ stale_types[:5] | join("、") }}{% if stale_types | length > 5 %} 等 {{ stale_types | length - 5 }} 种{% endif %}；{% endif %}{% if type_book.unclassified_pending %}还有 {{ type_book.unclassified_pending }} 个知识点待自动归类。{% endif %}</span>
         <button class="button">生成剩余 / 更新题型</button>
       </form>
-      {% elif type_groups %}
+      {% elif active_type_count > 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">
-        <span>全部 {{ type_groups | length }} 种题型的复习讲义已是最新。</span>
+        <span>全部 {{ active_type_count }} 种题型的复习讲义已是最新。</span>
         <button class="button button-quiet" name="all" value="1" data-confirm="重新生成全部题型的复习讲义？会重新调用模型。">重新生成全部题型</button>
       </form>
       {% endif %}
+      {% if type_tabs %}
+      <nav class="seg type-tabs no-print" aria-label="选择题型">
+        {% for tab in type_tabs %}
+        {% set tip = tab.name ~ ("（待更新）" if tab.state == "stale" else ("（未生成）" if tab.state == "missing" else "")) %}
+        <a class="{{ 'is-active' if tab.name == selected_type }}"{% if tab.name == selected_type %} aria-current="page"{% endif %}
+           href="/courses/{{ course.id }}/review?mode=types&type={{ tab.name | urlencode }}{% if focus %}&focus=1{% endif %}"
+           title="{{ tip }}">{% if tab.state != "ready" %}<i class="tab-dot state-{{ 'stale' if tab.state == 'stale' else 'pending' }}" aria-hidden="true"></i>{% endif %}{{ tab.name }}<span class="tab-count">{{ tab.count }}</span></a>
+        {% endfor %}
+      </nav>
+      {% endif %}
       {% else %}
-      {% if ready_count == 0 and not stale %}
+      {% if total_chapters > 0 and ready_count == 0 and not stale %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>还没有生成复习讲义，下面先按章节列出各讲笔记原文和老师原话。</span>
@@ -132,7 +145,7 @@
       {% endif %}
     </section>
     {% else %}
-    <p class="notice">{% if focus %}没有标为重点的知识点{% elif type_book.unclassified_pending %}这门课的知识点还没有标注适合的题型：点上面的「自动归类并生成按题型复习」，先按内容归类再整理。{% else %}还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。{% endif %}</p>
+    <p class="notice">{% if focus %}{% if selected_type %}题型「{{ selected_type }}」没有标为重点的知识点{% else %}没有标为重点的知识点{% endif %}{% elif type_book.unclassified_pending %}这门课的知识点还没有标注适合的题型：点上面的「自动归类并生成按题型复习」，先按内容归类再整理。{% else %}还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。{% endif %}</p>
     {% endfor %}
     {% else %}
     {% for chapter in chapters %}
