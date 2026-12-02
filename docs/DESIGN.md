@@ -237,6 +237,10 @@ llm 适配器（anthropic / gemini / openai_compat），由 registry 按配置�
   - **输入与调用**：每个题型组装一份与模式一同构的输入（K / L / Q / E 编号，另加课程资料题目的 M 编号），主力超过 `MAX_TYPE_BATCH`（20）个知识点时分批；每题型调一次模型（分批时逐批），模型只写各知识点的答题内容（`answer_md`）和一段答题思路（`strategy_md`）：题型名、分值和答题要求由代码从方案题型行填入并显示（答题要求同时放进提示词），星级和适合题型也由代码标注。沿用 `[steps] review` 的模型、推理强度和并发约定，落库、记账和进度都在主线程，完成一个题型就存一个。
   - **存储与解耦**：结果按题型名存进 v6 的 `review_by_type`（题型名、归一化题型代码、指纹、JSON），已不存在的题型一并删除。指纹只按各讲笔记原文、资料、方案题型行和该题型的系统提示词计算，不用模式一的讲义，所以两种模式独立生成、互不影响，重新生成一种不会让另一种变成待更新。
   - **导出**：`总复习-按题型.md`（书库导出目录在生成过按题型内容后额外写出），`book.json` 加可选的 `review_by_type`；复习进度和“已复习”勾选两种模式通用，同一知识点在多种题型下勾选一处同步到全部（见上面的复习进度）。
+  - **只读沿用过期归类与例题归属校验**（v0.4.1）：页面、导出与费用预估共用 `display_assignments`（内部以 `allow_stale=True` 读 `review_type_map`），归类指纹变化后仍按旧归类展示已生成题型并标为 `stale`、保留待归类计数，避免新增讲次令整页蒸发或导出空壳；生成路径 `ensure_type_assignments` 仍要求指纹严格一致。模式二批输入通过 `TypeGroupInput.example_owners` 记录每道例题的归属知识点，`resolve_type_group` 写入时和 `_type_entry_view` 展示时两端都做归属过滤，防止跨章节混批把例题串挂到其他知识点。
+  - **单题型页签与试看生成**（v0.4.1）：按题型页改为单题型页签（`?mode=types&type=<题型名>`，默认落到当前筛选下第一个有条目的题型，显著缩小页面体积并支持单题型打印；下载 Markdown 仍含全部题型；考前报告按题型分组直链对应页签）。后台生成支持单章（`chapter`，沿用 `update_review_for` 思路只把该章标为 `needed`、把完整 `planned` 传给 `generate_review` 以免删其他章）、单题型（`only_type`，跳过 `prune_type_reviews`）与仅归类（`classify_only`），方便低成本先试看再全量生成。
+  - **生成前调用与费用预估**（`ReviewEstimate`，v0.4.1）：沿用 `pipeline/renotes.py` 的字数 × `tokens_per_char` 与 `ModelProfile.estimate_cost` 计价方式，提供 `estimate_points_review`、`estimate_classify`、`estimate_type_review`。经验输出比例 `REVIEW_OUTPUT_RATIO = 0.40`（实测 Claude Opus 正常章输出 JSON 约为输入的 0.22–0.48）、`CLASSIFY_OUTPUT_RATIO = 0.25`（轻量归类只输出各知识点 1–3 个题型名）；尚无归类结果时只预估 1 次归类开销并注明归类后再分批生成，未填单价时只显示次数与字数。
+  - **旧版空白「其他」行清理**（v0.4.1）：`exam_plans.is_phantom_other_type` / `strip_phantom_other_types` 严格识别旧版留下的空白「其他」占位行；方案页 `POST /courses/<id>/exam-plan/clean-other` 清理时，对已确认且无未确认修改的方案调用 `ExamPlanStore.sync_confirmed_fingerprint` 同步已确认指纹，并由 `rebase_notes_plan` 仅把按旧已确认指纹整理的笔记改记为新指纹，不会把已有笔记误标为「过时」。
 
 ## 14. 课程资料库（`materials.py`、`archive.py`、`pipeline/ingest.py`）
 

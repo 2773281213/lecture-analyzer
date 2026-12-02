@@ -15,7 +15,7 @@ from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
 from ..exam_plans import lecture_notes_stale
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
-from ..library import CheckedSignal, Course, Lecture, Library, PageRef
+from ..library import CheckedSignal, Course, Lecture, Library, LibraryError, PageRef
 from ..locks import is_free, lecture_lock, material_lock
 from ..materials import ITEM_KINDS, PAGE_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
@@ -23,9 +23,13 @@ from ..pipeline.integrate import match_signal_note
 from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
-    REVIEW_STALE_DAYS, kp_priority, review_book, review_state, signal_priority,
+    REVIEW_STALE_DAYS, CourseMaterial, ReviewEstimate, course_system_prompt, estimate_points_review, kp_priority,
+    plan_review, review_book, review_state, signal_priority,
 )
-from ..pipeline.review_types import type_review_book
+from ..pipeline.review_types import (
+    build_assignment_plan, display_assignments, estimate_classify, estimate_type_review, plan_type_review,
+    type_review_book,
+)
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
 from ..pipeline.report_render import PRIORITY_LEGEND
@@ -165,7 +169,19 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         "cost_usd": sum(row["cost_usd"] or 0.0 for row in costs),
         "has_cost_price": any(row["cost_usd"] is not None for row in costs),
         **progress([row for _, rows in chapters for row in rows]),
+        **review_status(library, course, chapters),
         **plan_context(library, course, cfg),
+    }
+
+
+def review_status(library: Library, course: Course, chapters: list[tuple[str, list[KPRow]]]) -> dict[str, int]:
+    """课程页「总复习」状态条：只读已生成讲义的键（不跑 review_book，不查是否过时），耗时可忽略。"""
+    memory = CourseMemory(library)
+    names = {chapter for chapter, _ in chapters}
+    return {
+        "review_chapters_done": len(names & memory.reviews(course.id).keys()),
+        "review_chapters_total": len(names),
+        "review_types_done": len(memory.type_reviews(course.id)),
     }
 
 
@@ -212,33 +228,71 @@ def _kp_row(
 
 # ---------- 总复习页 ----------
 
+# 按题型自测时的遮罩提示语（按 exam_plans.QUESTION_TYPES 代码映射，统一收口在一处）
+TYPE_RECALL_LABELS: dict[str, str] = {
+    "term": "想一想定义再看",
+    "choice": "想一想易考数值与易混点再看",
+    "fill": "想一想易考数值与易混点再看",
+    "judge": "想一想易错说法与正确结论再看",
+    "short": "想一想分点答案再看",
+    "essay": "想一想答题提纲再看",
+    "calculation": "想一想公式和步骤再看",
+    "case": "想一想诊断与处理要点再看",
+}
 
-def review_view(library: Library, course: Course, focus: bool, mode: str = "points") -> dict[str, Any]:
-    """总复习页数据：mode 为 "types" 时按题型展示，其余按章节；focus 为真时只看重点（★★ 及以上）知识点。"""
+
+def review_view(library: Library, course: Course, focus: bool, mode: str = "points",
+                selected_type: str = "", cfg: AppConfig | None = None) -> dict[str, Any]:
+    """总复习页数据：mode 为 "types" 时按单题型页签展示，其余按章节；focus 为真时只看重点（★★ 及以上）。"""
     mode = "types" if mode == "types" else "points"
     active_jobs = JobStore(library).active_jobs(course)
     if mode == "types":
         book = type_review_book(library, course)
         active_groups = [group for group in book.groups if group.entries]
+        active_type_count = len(active_groups)
         missing_types = [group.question_type for group in active_groups if group.state == "missing"]
         stale_types = [group.question_type for group in active_groups if group.state == "stale"]
         ready_type_count = sum(group.state == "ready" for group in active_groups)
         pending_type_count = len(missing_types) + len(stale_types)
-        type_groups = active_groups
-        if focus:
-            type_groups = [replace(group, entries=[entry for entry in group.entries if entry.priority >= 2],
-                                   extra_entries=[])
-                           for group in active_groups]
-            type_groups = [group for group in type_groups if group.entries]
+
+        filtered_groups = [
+            replace(group, entries=[entry for entry in group.entries if entry.priority >= 2], extra_entries=[])
+            if focus else group
+            for group in active_groups
+        ]
+        type_tabs = [
+            {"name": group.question_type, "type_key": group.type_key, "count": len(shown.entries),
+             "total": len(group.entries), "state": group.state}
+            for group, shown in zip(active_groups, filtered_groups)
+        ]
+        by_name = {group.question_type: group for group in filtered_groups}
+        wanted = selected_type.strip()
+        if wanted and wanted in by_name:
+            current = by_name[wanted]
+        else:
+            # 未指定或题型不存在时，优先回退到当前 focus 下第一个有条目的题型
+            current = next((group for group in filtered_groups if group.entries),
+                           filtered_groups[0] if filtered_groups else None)
+        chosen_name = current.question_type if current is not None else ""
+        type_groups = [current] if (current is not None and current.entries) else []
+        recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
+        all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
+        review_estimate, classify_estimate, selected_type_estimate = _type_estimates(
+            cfg, library, course, chosen_name, active_type_count, book.unclassified_pending, all_ready,
+        )
         return {
             "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
             "active_jobs": active_jobs,
             **course_progress(library, course),
             "chapters": [], "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
-            "type_book": book, "type_groups": type_groups, "missing_types": missing_types,
-            "stale_types": stale_types, "ready_type_count": ready_type_count,
-            "pending_type_count": pending_type_count,
+            "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
+            "selected_type": chosen_name, "active_type_count": active_type_count,
+            "recall_label": recall_label,
+            "missing_types": missing_types, "stale_types": stale_types,
+            "ready_type_count": ready_type_count, "pending_type_count": pending_type_count,
+            "review_estimate": review_estimate, "classify_estimate": classify_estimate,
+            "selected_type_estimate": selected_type_estimate, "chapter_estimates": {},
         }
     chapters = review_book(library, course)
     missing = [chapter.chapter for chapter in chapters if chapter.state == "missing"]
@@ -246,6 +300,8 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
     ready_count = sum(chapter.state == "ready" for chapter in chapters)
     pending_count = len(missing) + len(stale)
     total_chapters = len(chapters)
+    all_ready = total_chapters > 0 and pending_count == 0
+    review_estimate, chapter_estimates = _points_estimates(cfg, library, course, all_ready)
     summary = progress([entry for chapter in chapters for entry in chapter.entries])
     if focus:
         chapters = [replace(chapter, entries=[entry for entry in chapter.entries if entry.priority >= 2])
@@ -258,9 +314,67 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "chapters": chapters, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
-        "type_book": None, "type_groups": [], "missing_types": [], "stale_types": [],
+        "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
+        "active_type_count": 0, "recall_label": "",
+        "missing_types": [], "stale_types": [],
         "ready_type_count": 0, "pending_type_count": 0,
+        "review_estimate": review_estimate, "classify_estimate": None,
+        "selected_type_estimate": "", "chapter_estimates": chapter_estimates,
     }
+
+
+def _points_estimates(
+    cfg: AppConfig | None, library: Library | None, course: Course, all_ready: bool,
+) -> tuple[ReviewEstimate | None, dict[str, str]]:
+    """按章节模式的顶部全量预估与各单章简短预估；模型档案未配置时静默省略，不吞代码异常。"""
+    if cfg is None or library is None:
+        return None, {}
+    try:
+        planned = plan_review(library, course)
+        if not planned:
+            return None, {}
+        system = course_system_prompt(library, course)
+        top = estimate_points_review(cfg, planned, system, include_ready=all_ready)
+        per_chapter = {
+            item.input.chapter: brief
+            for item in planned
+            if item.input.points and (brief := estimate_points_review(cfg, [item], system, include_ready=True).brief())
+        }
+        return (top if top.calls > 0 else None), per_chapter
+    except (ValueError, LibraryError):
+        return None, {}
+
+
+def _type_estimates(
+    cfg: AppConfig | None, library: Library | None, course: Course, chosen_name: str,
+    active_type_count: int, unclassified_pending: int, all_ready: bool,
+) -> tuple[ReviewEstimate | None, ReviewEstimate | None, str]:
+    """按题型模式的顶部全量预估、仅归类预估与当前页签单题型简短预估；模型档案未配置时静默省略，不吞代码异常。"""
+    if cfg is None or library is None:
+        return None, None, ""
+    try:
+        material = CourseMaterial(library, course)
+        if not material.tree:
+            return None, None, ""
+        assign_plan = build_assignment_plan(library, course, material)
+        assignments = display_assignments(CourseMemory(library), course, assign_plan).assignments
+        planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
+        top = estimate_type_review(cfg, course, planned, assign_plan, material, include_ready=all_ready)
+        classify_est = (estimate_classify(cfg, course, assign_plan, material)
+                        if unclassified_pending > 0 and active_type_count == 0 else None)
+        selected_brief = ""
+        if chosen_name:
+            single = estimate_type_review(
+                cfg, course, planned, assign_plan, material, only_type=chosen_name, include_ready=True,
+            )
+            selected_brief = single.brief()
+        return (
+            top if top.calls > 0 else None,
+            classify_est if classify_est and classify_est.calls > 0 else None,
+            selected_brief,
+        )
+    except (ValueError, LibraryError):
+        return None, None, ""
 
 
 # ---------- 讲（章）的阅读页 ----------

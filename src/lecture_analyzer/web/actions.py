@@ -7,20 +7,27 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlencode
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
 from ..books import remove_report
+from ..exam_plans import ExamPlanStore
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
 from ..library import Library, LibraryError
 from ..pipeline.organize import move_lecture
 from ..pipeline.report import build_plan
+from ..pipeline.review_types import resolve_target_types
+from ..render import group_by_chapter
 from ..reports import ReportStore
 from ..textnorm import normalize_zh
-from .forms import MAX_NAME_CHARS, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job
+from .forms import (
+    MAX_NAME_CHARS, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job, text_field,
+)
 from .views import course_progress
 
 router = APIRouter()
@@ -89,10 +96,20 @@ async def reviewed(request: Request, course_id: int) -> Response:
             library.clear_reviewed(course_id, names)
         if "application/json" in request.headers.get("accept", "").lower():
             return JSONResponse({"ok": True, "key": key, "reviewed": state, **course_progress(library, course)})
-    if form.get("back") == "review" and form.get("mode") == "types":
-        return redirect(f"/courses/{course_id}/review?mode=types")
-    page = f"/courses/{course_id}/review" if form.get("back") == "review" else f"/courses/{course_id}"
-    return redirect(f"{page}#k-{key}")
+    if form.get("back") == "review":
+        params: list[tuple[str, str]] = []
+        if form.get("mode") == "types":
+            params.append(("mode", "types"))
+            qtype = form.get("type", "").strip()[:MAX_NAME_CHARS]
+            if qtype:
+                params.append(("type", qtype))
+        if form.get("focus") == "1":
+            params.append(("focus", "1"))
+        query = f"?{urlencode(params)}" if params else ""
+        raw_anchor = form.get("anchor", "").strip()
+        anchor = raw_anchor if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_anchor) else f"k-{key}"
+        return redirect(f"/courses/{course_id}/review{query}#{anchor}")
+    return redirect(f"/courses/{course_id}#k-{key}")
 
 
 # ---------- 考前报告、总复习 ----------
@@ -131,12 +148,32 @@ async def delete_report(request: Request, report_id: int) -> RedirectResponse:
 @router.post("/courses/{course_id}/review/generate")
 async def submit_review(request: Request, course_id: int) -> RedirectResponse:
     form = await read_form(request)
+    chapter = text_field(form, "chapter", "章节名称", limit=200)
+    question_type = text_field(form, "question_type", "题型名称", limit=80)
+    classify_only = form.get("classify_only") == "1"
+    mode = form.get("mode", "points")
     with library_of(request) as library:
         course = library.course_by_id(course_id)
-        mode = form.get("mode", "points")
         params: dict[str, Any] = {"all": form.get("all") == "1"}
         if mode == "types":
             params["mode"] = "types"
+            if classify_only or question_type:
+                if not CourseMemory(library).tree(course):
+                    raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
+            if question_type:
+                targets, _ = resolve_target_types(ExamPlanStore(library).active(course))
+                if question_type not in {target.name for target in targets}:
+                    raise LibraryError(f"这门课没有题型「{question_type}」")
+                params["question_type"] = question_type
+            if classify_only:
+                params["classify_only"] = True
+        elif chapter:
+            chapters = {name for name, _ in group_by_chapter(CourseMemory(library).tree(course))}
+            if not chapters:
+                raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
+            if chapter not in chapters:
+                raise LibraryError(f"这门课没有章节「{chapter}」")
+            params["chapter"] = chapter
         return submit_job(request, library, course, "review", params)
 
 

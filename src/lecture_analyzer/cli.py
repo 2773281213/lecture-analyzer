@@ -515,7 +515,7 @@ def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_a
     from .pipeline.review import review_context
     from .pipeline.review_types import generate_type_review
 
-    ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
+    remapped = ensure_mapped(cfg, library, target, report=progress)  # 试题与知识点的对应过期时先更新（星级要用）
     if not CourseMemory(library).tree(target):
         console.print("这门课还没有课程记忆：先处理至少一讲")
         return "no_memory"
@@ -523,7 +523,7 @@ def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_a
     notes = generate_type_review(review_context(cfg, library, progress, model), target, regenerate_all=regenerate_all)
     if not notes:
         console.print("要全部重写请加 --all")
-    if export:
+    if export and (notes or remapped):
         _export_course(cfg, library, target)
     return "generated" if notes else "latest"
 

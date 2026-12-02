@@ -114,7 +114,7 @@
       window.alert(form.dataset.empty || "请先勾选");
       return;
     }
-    let message = form.dataset.confirm || "";
+    let message = (event.submitter && event.submitter.dataset.confirm) || form.dataset.confirm || "";
     if (count !== null) message = message.replace("{n}", String(count));
     if (message && !window.confirm(message)) {
       event.preventDefault();
@@ -1237,7 +1237,7 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "recall-cover";
-    button.textContent = "想一想再看";
+    button.textContent = el.dataset.recallLabel || "想一想再看";
     button.addEventListener("click", function () {
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;

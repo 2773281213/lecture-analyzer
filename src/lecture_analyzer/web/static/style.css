@@ -1133,4 +1133,9 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 .type-strategy .prose + .prose { margin-top: 8px; }
 .kp-types { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .chip.state-pending { color: var(--muted); }
+.type-tabs { display: flex; flex-wrap: wrap; width: fit-content; max-width: 100%; margin: 10px 0 4px; }
+.type-tabs .tab-count { font-size: 0.78571rem; color: var(--muted); }
+.type-tabs .tab-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; }
+.type-tabs .tab-dot.state-pending { background: var(--muted); }
+.type-tabs .tab-dot.state-stale { background: var(--warn); }
 
