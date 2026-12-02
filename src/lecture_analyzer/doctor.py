@@ -173,8 +173,11 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
             lines.append(f"{name}：缺少接口地址")
             bad += 1
         elif not profile.has_usable_auth:
-            lines.append(f"{name}：缺少密钥 {profile.api_key_env}" if profile.api_key_env else f"{name}：缺少密钥")
+            lines.append(f"{name}：{profile.auth_issue() or '缺少密钥'}")
             bad += 1
+        elif profile.is_harness:
+            lines.append(f"{name}：就绪（{profile.model}，{profile.endpoint_label()}）")
+            ready.append(profile)
         else:
             lines.append(f"{name}：就绪（{profile.model}）")
             ready.append(profile)

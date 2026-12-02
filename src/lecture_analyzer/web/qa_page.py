@@ -22,7 +22,7 @@ from ..qa_attachments import (
     mark_used, resolve_attachments, save_attachment,
 )
 from .forms import (
-    LONG_FORM_BYTES, BodyTooLargeError, enqueue, int_field, library_of, read_body_limited, read_form, redirect,
+    LONG_FORM_BYTES, BodyTooLargeError, enqueue, flash, int_field, library_of, read_body_limited, read_form, redirect,
 )
 from .views import spine_color
 
@@ -209,4 +209,29 @@ async def delete_thread(request: Request, course_id: int, thread: int) -> Redire
         # Windows：日志还被别的进程或句柄占用时删不掉，忽略即可（与 job_runner.clear_failed 一致）
         with suppress(OSError):
             log_path(data_dir, job_id).unlink(missing_ok=True)
+    # 删除对话后一并清掉本机 Harness 映射、登记过的原生会话与池中常驻进程；失败只记日志，不阻断删对话
+    try:
+        from ..llm.harness.broker import reset_scope_harness
+
+        reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
+    except Exception:  # noqa: BLE001
+        pass
     return redirect(f"/courses/{course_id}/qa")
+
+
+@router.post("/courses/{course_id}/qa/{thread}/reset")
+async def reset_thread(request: Request, course_id: int, thread: int) -> RedirectResponse:
+    """重置这段对话的 Harness 上下文：先取消在途的 QA 任务（经 Broker 取消对应会话的在途 turn），
+    再清映射与登记过的原生会话，防止旧调用回写过期的 last_seen_turn_id。"""
+    await read_form(request)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        jobs = [job for job in JobStore(library).of_kind(course, "qa")
+                if _job_thread(job) == thread and not job.finished]
+    for job in jobs:
+        request.app.state.jobs.cancel(job.id)
+    from ..llm.harness.broker import reset_scope_harness
+
+    reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
+    flash(request, "已重置这段对话的上下文")
+    return redirect(f"/courses/{course_id}/qa?thread={thread}")

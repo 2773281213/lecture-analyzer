@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
-AdapterType = Literal["anthropic", "gemini", "openai_compat"]
+AdapterType = Literal["anthropic", "gemini", "openai_compat", "harness"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -207,12 +207,72 @@ class ModelProfile(BaseModel):
         return bool(self.options.get("allow_empty_key", False))
 
     @property
+    def is_harness(self) -> bool:
+        """是否通过本机已登录的 Harness CLI 直连（不经 API 密钥与接口地址）。"""
+        return self.adapter == "harness"
+
+    @property
+    def harness_kind(self) -> str:
+        return str(self.options.get("harness") or "").strip().lower()
+
+    @property
+    def harness_command(self) -> str:
+        return str(self.options.get("command") or "").strip()
+
+    @property
+    def fallback_on_quota(self) -> bool:
+        """遇到订阅额度用尽（QuotaExhaustedError）时是否回落备用档案；仅本机 Harness 默认开启。"""
+        if "fallback_on_quota" in self.options:
+            return bool(self.options["fallback_on_quota"])
+        return self.is_harness
+
+    def harness_resolved(self) -> Any:
+        """离线查找本机 Harness 可执行文件（带进程内缓存）；非 harness 档案返回 None。"""
+        if not self.is_harness or self.harness_command.lower().endswith(".ps1"):
+            return None
+        from .harness.discovery import resolve_harness_command
+
+        return resolve_harness_command(self.harness_kind, self.harness_command)
+
+    def auth_issue(self) -> str | None:
+        """就绪检查未通过时的简短说明；就绪时返回 None。"""
+        if self.is_harness:
+            from .harness.discovery import get_harness_spec
+
+            kind = self.harness_kind
+            if not kind:
+                return "未填写 options.harness"
+            spec = get_harness_spec(kind)
+            if spec is None:
+                return f"未知的 Harness：{kind}"
+            if self.harness_command.lower().endswith(".ps1"):
+                return "options.command 不支持 .ps1，请改填 .exe 或 .cmd"
+            if self.harness_resolved() is None:
+                return f"未找到本机 CLI（{spec.display_name}）"
+            return None
+        if bool(self.api_key()) or self.allows_empty_api_key:
+            return None
+        return f"缺少密钥 {self.api_key_env}" if self.api_key_env else "缺少密钥"
+
+    @property
     def has_usable_auth(self) -> bool:
-        """界面与命令行判断「就绪」时用的统一口径：有真实密钥，或允许空密钥。"""
+        """界面与命令行判断「就绪」时用的统一口径：有真实密钥、允许空密钥，或本机 Harness CLI 可用。"""
+        if self.is_harness:
+            return self.auth_issue() is None
         return bool(self.api_key()) or self.allows_empty_api_key
 
     def endpoint_label(self) -> str:
         """面向界面的接口地址说明（如实反映实际请求去向，避免把 openai_compat 留空误标为「官方」）。"""
+        if self.is_harness:
+            from .harness.discovery import get_harness_spec
+
+            spec = get_harness_spec(self.harness_kind)
+            if spec is None:
+                return f"本机 Harness（未配置：{self.harness_kind or '空'}）"
+            resolved = self.harness_resolved()
+            if resolved is None:
+                return f"本机 Harness：{spec.display_name}（未找到 CLI）"
+            return f"本机 Harness：{spec.display_name}（{resolved.filename}）"
         url = self.resolved_base_url()
         if url:
             return url
@@ -231,6 +291,8 @@ class ModelProfile(BaseModel):
 
     def base_url_hint(self) -> str:
         """设置页接口地址输入框的占位提示，按适配器如实说明留空行为。"""
+        if self.is_harness:
+            return "本机 Harness 复用本地登录，不需要接口地址"
         if self.adapter == "anthropic":
             return "留空直连 Anthropic 官方；走中转站时填站点根地址"
         if self.adapter == "gemini":
@@ -315,6 +377,18 @@ class RefusalError(EmptyResponseError):
     def __init__(self, message: str, usage: Usage | None = None, category: str = "") -> None:
         super().__init__(message, usage)
         self.category = category
+
+
+class QuotaExhaustedError(LLMError):
+    """本机 Harness 订阅额度（如 5 小时/周配额）或账号配额已用尽，短时间内重试无意义。
+
+    档案开启 options.fallback_on_quota（本机 Harness 默认开启）并配了 options.fallback 时，
+    由 FallbackProvider 自动回落到备用档案（如 API/中转档案）继续完成任务。
+    """
+
+    def __init__(self, message: str, usage: Usage | None = None, reset_at: str = "") -> None:
+        super().__init__(message, usage)
+        self.reset_at = reset_at
 
 
 # 各家在请求阶段被内容审核拦下时的说法（中转站多把上游原文透传过来）：命中就当内容拦截，不当成普通的请求错误，

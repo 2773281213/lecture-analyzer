@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from importlib import resources
@@ -103,6 +104,22 @@ def sync_warning(path: Path) -> str:
         f"书库位于 {service} 同步文件夹中。SQLite 的 WAL 文件在实时同步时可能被锁住或异步覆盖，"
         "有损坏数据库的风险；建议把书库换到不做同步的本地文件夹（如 D:\\课程书架），或暂停同步。"
     )
+
+
+def harness_cache_root(data_dir: Path) -> Path:
+    """本机 Harness 的缓存根目录：进程池状态（broker.json）、会话映射（sessions/）、课程工作区（workspaces/）。
+
+    放在书库之外的本机缓存目录（Windows：%LOCALAPPDATA%\\LectureAnalyzer\\harness\\<书库 data 目录短哈希>；
+    POSIX：$XDG_CACHE_HOME 或 ~/.cache/lecture-analyzer/harness/<哈希>），避免在云同步盘里反复写派生文件。
+    哈希用规范化后的 data 目录路径，保证同一个书库在桌面端 / `lec serve` / `lec run` 里共享同一份 Broker 状态。
+    """
+    normalized = _normalized_path(data_dir)
+    digest = hashlib.sha1(normalized.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        return Path(base) / APP_NAME / "harness" / digest
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "lecture-analyzer" / "harness" / digest
 
 
 def settings_file() -> Path:

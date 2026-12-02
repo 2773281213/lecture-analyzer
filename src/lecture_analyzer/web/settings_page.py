@@ -74,6 +74,36 @@ def _download_state(cfg: AppConfig, spec: str) -> dict[str, int]:
 
 
 def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
+    if profile.is_harness:
+        from ..llm.harness.discovery import get_harness_spec
+
+        spec = get_harness_spec(profile.harness_kind)
+        resolved = profile.harness_resolved()
+        auth_issue = profile.auth_issue() or ""
+        return {
+            "name": name, "adapter": profile.adapter, "model": profile.model, "base_url": "",
+            "model_place": f".env 的 {profile.model_env}" if profile.model_env else "config.toml",
+            "url_place": "config.toml",
+            "url_placeholder": profile.base_url_hint(),
+            "endpoint_label": profile.endpoint_label(),
+            "requires_base_url": False,
+            "missing_base_url": False,
+            "key_env": "", "key_source": "本机 Harness（复用本地登录）",
+            "key_set": False, "key_in_credential": False,
+            "key_invalid": False, "key_optional": False,
+            "ready": profile.is_configured and not auth_issue,
+            "vision": profile.vision, "audio": profile.audio, "structured": profile.structured,
+            "gemini": False, "access_mode": "relay", "relay_host": "",
+            "is_harness": True,
+            "harness_name": spec.display_name if spec else (profile.harness_kind or "未配置"),
+            "harness_cli": resolved.filename if resolved else "",
+            "harness_login_hint": spec.login_hint if spec else "",
+            "auth_issue": auth_issue,
+            "session_mode": str(profile.options.get("session_mode", "persistent")),
+            "workspace_access": bool(profile.options.get(
+                "workspace_access", profile.harness_kind == "claude-code"
+            )),
+        }
     source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
     missing_url = profile.missing_base_url
     key_invalid = source == "invalid"
@@ -110,6 +140,7 @@ def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
         "gemini": config_edit.is_gemini_profile(profile),
         "access_mode": "official" if profile.adapter == "gemini" else "relay",
         "relay_host": dataflow.relay_host(profile),
+        "is_harness": False, "harness_name": "", "harness_cli": "", "harness_login_hint": "", "auth_issue": "",
     }
 
 
@@ -162,6 +193,15 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
         raise HTTPException(400, "密钥过长")
     cfg = request.app.state.cfg
     profile = cfg.profile(name)
+    if profile.is_harness:
+        try:
+            updated = config_edit.set_profile(cfg, name, form.get("model", ""), "")
+        except ValueError as exc:
+            flash(request, str(exc), "error")
+            return redirect(f"/settings#model-{name}")
+        request.app.state.cfg = updated
+        flash(request, f"已保存「{name}」的型号")
+        return redirect(f"/settings#model-{name}")
     try:
         # 写盘前先校验密钥变量名，避免型号/地址已写盘而密钥因变量名不合法报错导致半写入
         if raw_key.strip() and profile.api_key_env:

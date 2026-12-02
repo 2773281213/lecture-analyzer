@@ -13,8 +13,13 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     from .config import load_config
     from .job_handlers import run_job
+    from .llm.harness.broker import discover_broker_env, set_job_id
 
     cfg = load_config(Path(args[0]))
+    # 继承宿主进程环境变量里注入的 Broker 地址；没有时再从磁盘 broker.json 兜底发现一次
+    discover_broker_env(cfg.data_dir)
+    # 登记任务编号：后续所有经 Broker 的 harness 调用都带上它，供宿主的取消联动（JobRunner.cancel → interrupt）
+    set_job_id(int(args[1]))
     run_job(cfg, cfg.data_dir / "lecture.db", int(args[1]))
     return 0
 

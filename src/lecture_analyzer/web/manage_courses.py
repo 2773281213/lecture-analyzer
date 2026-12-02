@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from ..asr import ASR_BACKENDS, language_problem
 from ..config import AppConfig
 from ..course import LANGUAGE_NAMES, CourseSettings, SettingsError, build_settings
+from ..jobs import JobStore
 from ..library import Course, Library
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline import organize
@@ -126,6 +127,23 @@ async def remove_course(request: Request, course_id: int) -> RedirectResponse:
         delete_course(library, request.app.state.cfg.data_dir, course)
     flash(request, f"已删除课程「{course.name}」（原始音视频没有删除）")
     return redirect("/")
+
+
+@router.post("/courses/{course_id}/harness/reset")
+async def reset_harness(request: Request, course_id: int) -> RedirectResponse:
+    """重置本课 Harness 上下文：先取消本课在途任务（经 Broker 取消对应会话在途 turn），
+    再清映射、登记过的原生会话与课程工作区。"""
+    await read_form(request)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        active = JobStore(library).active_jobs(course)
+    for job in active:
+        request.app.state.jobs.cancel(job.id)
+    from ..llm.harness.broker import reset_course_harness
+
+    cleaned = reset_course_harness(request.app.state.cfg.data_dir, course.id)
+    flash(request, f"已重置本课 Harness 上下文（清理 {cleaned} 个会话）")
+    return redirect(f"/courses/{course_id}")
 
 
 # ---------- 课件关卡、处理、重建 ----------

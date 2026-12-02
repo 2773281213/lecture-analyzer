@@ -82,7 +82,7 @@ def _profile_status(profile: ModelProfile) -> str:
     if profile.missing_base_url:
         return "缺少接口地址"
     if not profile.has_usable_auth:
-        return f"缺少密钥 {profile.api_key_env}" if profile.api_key_env else "缺少密钥"
+        return profile.auth_issue() or "缺少密钥"
     return "就绪"
 
 
@@ -426,7 +426,9 @@ def run(
         console.print(f"[red]未知的步骤：{', '.join(sorted(unknown))}（可选：{', '.join(STEPS)}、all）[/red]")
         raise typer.Exit(1)
     options = RunOptions(force=frozenset(STEPS if "all" in forced else forced), model=model, asr=asr)
-    with friendly_errors(), open_library(cfg) as library:
+    from .llm.harness.broker import cli_broker
+
+    with cli_broker(cfg.data_dir), friendly_errors(), open_library(cfg) as library:
         target = library.course(course)
         check_slides_choice(target)  # 课件关卡：先选择是否提供课件
         lectures = None if seq is None else [library.lecture(target, seq)]

@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -24,6 +25,7 @@ from ..exam_plans import ExamPlanStore, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider
+from ..llm.harness import HarnessCancelled
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
 from ..schemas import QAAnswer, QARetrieval
@@ -47,14 +49,35 @@ HISTORY_ANSWER_CHARS = 600  # 追问时每轮回答的摘要长度；引导思�
 EXCERPT_CHARS = 800  # 转写片段的长度
 QA_BUDGET = 40_000  # 每次请求的输入上限（token），还受模型上下文约束
 MAX_QUESTION_CHARS = 2000
+# 当前处理的 QA 对话编号（job_handlers._qa 设置；answer_question 签名保持不变，避免破坏既有调用/测试桩）
+_QA_THREAD: contextvars.ContextVar[int | None] = contextvars.ContextVar("lec_qa_thread", default=None)
 # 问答页「引导思考」开启时追加在回答提示词末尾的指令；关闭时提示词完全不变
 TUTOR_INSTRUCTIONS = """这是一次「引导思考」练习：不要一上来就给完整答案。请在 answer_md 里按顺序做到：
 1. 先用一两个问题和一个提示，引导学生自己回忆相关知识点和解题方向；
 2. 再点出解题思路的关键一步；
 3. 最后单独一行写「---完整答案---」，在其后给出完整答案，供学生自己核对（网页会把这一段折叠起来）。
 仍然遵守上面的证据编号和全中文要求；found、supplement_md 的用法不变。"""
+# 启用课程工作区时追加：模型可只读查阅工作区，但引用格式与证据编号约束不变
+WORKSPACE_HINT = """本会话可在课程工作区中按需查阅资料：工作区根目录的 INDEX.md 是导览，lectures/ 下每讲有 笔记.md 与 转写.txt（[S编号][时间]），materials/ 下有页面文字、拆出的题目与页面图片。可以用 Read / Glob / Grep 查阅这些文件。
+重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在工作区检索问题里的关键词或专有名词，把查到的原文写进 answer_md 并按下面格式注明出处；在检索之前不得回答「课程内容里没有提到」。只有确实检索不到时才说明「课程内容里没有提到」。
+从工作区自行查到的内容，请用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」文字注明，不要新造输入里没有的证据编号。
+"""
 _TUTOR_MARKER = re.compile(r"^\s*(?:\*\*)?[-—]{2,}\s*完整答案\s*[-—]{2,}(?:\*\*)?[:：]?\s*$",
                            re.MULTILINE)
+
+
+def workspace_enabled(profile: ModelProfile) -> bool:
+    """该档案是否会给持久会话带只读课程工作区（与 broker.workspace_for 同一口径：Claude 默认开、agy 默认关）。"""
+    return profile.is_harness and bool(
+        profile.options.get("workspace_access", profile.harness_kind == "claude-code")
+    )
+
+
+def qa_system_with_workspace(system: str, profile: ModelProfile, has_thread: bool) -> str:
+    """仅在「问答确实走了持久会话（有 thread）且档案启用了工作区」时追加工作区查阅说明；否则提示词逐字不变。"""
+    if has_thread and workspace_enabled(profile):
+        return system + "\n\n" + WORKSPACE_HINT
+    return system
 # 只匹配本系统使用的证据与知识点编号前缀（Q/M/P/E/N/T/F/K），避免误删 [H1]、[B12] 等学科术语
 _CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENTFKqmpentfk]\s*\d+)*)\s*\]")
 _SEPARATORS = re.compile(r"[,，、]")
@@ -67,8 +90,10 @@ class QAContext:
     course: Course
     question: str
     lecture: Lecture | None  # 限定某一讲；None 表示整门课
-    history: Sequence[QATurn]  # 这段对话之前的几轮
+    history: Sequence[QATurn]  # 这段对话之前的几轮（用于检索与无会话模式的回答上下文）
     attachments: Sequence[AttachmentContent] = ()  # 学生随问题上传的附件（已展开成文字和图片）
+    full_history: Sequence[QATurn] = ()  # 这段对话之前的全部轮次（用于持久会话的漏轮补齐）
+    thread: int | None = None  # 对话编号；None 表示按无状态/无会话处理
 
     @property
     def lectures(self) -> list[Lecture]:
@@ -81,7 +106,8 @@ def answer_question(
     tutor: bool = False,
 ) -> dict[str, Any]:
     """回答一个问题，返回要存进问答记录的结果（回答、补充、用到的知识点和证据、模型）。"""
-    ctx = QAContext(cfg, library, course, _checked_question(question), lecture, history[-HISTORY_TURNS:])
+    ctx = QAContext(cfg, library, course, _checked_question(question), lecture, history[-HISTORY_TURNS:],
+                    full_history=history, thread=_QA_THREAD.get())
     if lecture is not None and lecture.course_id != course.id:
         raise LibraryError(f"第 {lecture.seq} 讲不属于「{course.name}」")
     tree = _scoped_tree(ctx)
@@ -217,6 +243,8 @@ def _retrieve(ctx: QAContext, tree: list[KnowledgePoint], report: Report) -> tup
             _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QARetrieval, system=system,
             effort=ctx.cfg.effort_for_step("qa_retrieve"),
         )
+    except HarnessCancelled:
+        raise  # 被取消/重置：不得按检索失败做词法兜底，直接向上传播
     except LLMError as exc:
         if exc.usage != Usage():
             ctx.library.log_call(None, "qa_retrieve", profile, exc.usage, course_id=ctx.course.id)
@@ -333,6 +361,28 @@ def _history_items(history: Sequence[QATurn], answer_chars: int) -> list[Item]:
     return items
 
 
+def _missed_turns(ctx: QAContext) -> tuple[int | None, list[QATurn]]:
+    """持久会话的漏轮补齐：返回（原生会话已看到的最后轮次，需前置注入的漏轮）。
+
+    无 thread（测试/兼容旧调用）、无 Broker、无会话映射时返回 (None, [])，调用方按老逻辑注入最近几轮。
+    """
+    if ctx.thread is None:
+        return None, []
+    from ..llm.harness.broker import BrokerUnavailable, client_from_env
+
+    client = client_from_env()
+    if client is None:
+        return None, []
+    try:
+        last_seen = client.session_last_seen(ctx.course.id, f"qa:{ctx.thread}")
+    except BrokerUnavailable:
+        return None, []
+    if last_seen is None:
+        return None, []
+    missed = [turn for turn in ctx.full_history if turn.id > last_seen]
+    return last_seen, list(missed[-HISTORY_TURNS:])
+
+
 def _outlines(ctx: QAContext, lectures: Sequence[Lecture]) -> list[str]:
     cache = LectureCache(ctx.library)
     lines = []
@@ -421,13 +471,18 @@ def _answer(
     """返回（回答，模型型号，输入被精简时的说明）。"""
     profile = ctx.cfg.profile_for_step("qa")
     system = _prompt(ctx, "qa_answer")
+    system = qa_system_with_workspace(system, profile, ctx.thread is not None)
     if tutor:  # 只在功能开启时追加；关闭时提示词与原来逐字一致
         system = system + "\n\n" + TUTOR_INSTRUCTIONS
     ask = f"学生的问题：{ctx.question}"
-    sections = [
-        Section("提问范围", [Item(_scope_text(ctx))]),
-        Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2),
-    ]
+    sections = [Section("提问范围", [Item(_scope_text(ctx))])]
+    last_seen, missed = _missed_turns(ctx)
+    if last_seen is not None:
+        # 原生会话已记住 ≤last_seen 的轮次，只需补注入它没见过的轮次（如回落到 API 档案作答的轮次）
+        if missed:
+            sections.append(Section("本会话未覆盖的对话记录", _history_items(missed, HISTORY_ANSWER_CHARS), trim_rank=2))
+    else:
+        sections.append(Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2))
     attachment_items = _attachment_items(ctx.attachments, full=True, vision=profile.vision)
     if attachment_items:
         # 预算紧张时排在所有课程证据之后最后才裁剪，避免长附件直接撑爆上下文
@@ -443,11 +498,17 @@ def _answer(
     assembled = assemble(sections, _attachment_budget(profile, ctx.attachments), profile,
                          fixed_chars=len(system) + len(ask))
     report(f"{profile.model} 正在回答…")
+    from contextlib import nullcontext
+
+    from ..llm.harness.broker import harness_scope
+
+    scope_ctx = harness_scope(ctx.course.id, f"qa:{ctx.thread}") if ctx.thread is not None else nullcontext()
     try:
-        result = create_provider(profile).generate_structured(
-            _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QAAnswer, system=system,
-            effort=ctx.cfg.effort_for_step("qa"),
-        )
+        with scope_ctx:
+            result = create_provider(profile).generate_structured(
+                _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QAAnswer, system=system,
+                effort=ctx.cfg.effort_for_step("qa"),
+            )
     except LLMError as exc:
         if exc.usage != Usage():
             ctx.library.log_call(None, "qa", profile, exc.usage, course_id=ctx.course.id)

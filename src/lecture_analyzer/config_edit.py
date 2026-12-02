@@ -159,6 +159,12 @@ def set_profile(cfg: AppConfig, name: str, model: str, url: str) -> AppConfig:
     """同时保存档案的型号和接口地址：两项都校验通过后才落盘，避免前一项已写、后一项报错造成半写入。"""
     profile = cfg.profile(name)
     model_value = clean_value(model)
+    if profile.is_harness:
+        if profile.model_env:
+            check_name(profile.model_env)
+            set_env(cfg, profile.model_env, model_value)
+            return load_config(config_file(cfg))
+        return update_config(cfg, {("models", name, "model"): model_value})
     url_value = _validate_base_url(url)
     if profile.model_env:
         check_name(profile.model_env)
@@ -205,7 +211,9 @@ GEMINI_ACCESS_MODES = {
 
 
 def is_gemini_profile(profile: ModelProfile) -> bool:
-    """是不是 Gemini 类档案（名称/型号/地址里带 gemini 或 googleapis，或已经在用原生适配器）。"""
+    """是不是 Gemini 类 API 档案（名称/型号/地址里带 gemini 或 googleapis，或已经在用原生适配器）。"""
+    if profile.is_harness:
+        return False
     text = " ".join((profile.name, profile.model, profile.base_url or "")).lower()
     return profile.adapter == "gemini" or "gemini" in text or "googleapis.com" in text
 

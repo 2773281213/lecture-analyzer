@@ -73,7 +73,16 @@ def request_url(profile: ModelProfile) -> str:
 
 
 def endpoint_host(profile: ModelProfile) -> str:
-    """档案实际请求的主机名；没有填地址时按适配器给出官方主机名。"""
+    """档案实际请求的主机名；没有填地址时按适配器给出官方主机名。
+
+    本机 Harness 档案的数据由本机 CLI 直接发给官方服务（不经中转站），这里显示官方主机名并注明本机直连。
+    注意：agy 的会话工作区只是普通目录 + 提示词约束，不是权限沙箱（见 config.example.toml 与设置页说明）。
+    """
+    if profile.is_harness:
+        from .llm.harness.discovery import get_harness_spec
+
+        spec = get_harness_spec(profile.harness_kind)
+        return spec.official_host if spec else f"本机 Harness（{profile.harness_kind or '未配置'}）"
     url = request_url(profile)
     if url:
         try:
