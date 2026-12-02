@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -46,6 +47,76 @@ _PAREN = re.compile(r"[（(][^（）()]*[）)]")
 REVIEW_STALE_DAYS = 7  # 超过这么多天没复习就温和提醒「该回顾了」；不开放配置
 
 MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次拆分
+REVIEW_OUTPUT_RATIO = 0.40  # 实测 Claude Opus 正常章输出 JSON 约为输入的 0.22–0.48
+CLASSIFY_OUTPUT_RATIO = 0.25  # 轻量归类只输出各知识点的 1–3 个题型名，约为输入的四分之一
+
+
+def _format_chars(chars: int) -> str:
+    """面向学生的字数展示：满万用「X.X 万字」，满千用「X.X 千字」，其余用「N 字」。"""
+    if chars >= 10_000:
+        return f"{chars / 10_000:.1f} 万字"
+    if chars >= 1_000:
+        return f"{chars / 1_000:.1f}".removesuffix(".0") + " 千字"
+    return f"{chars} 字"
+
+
+def round_estimate_cost(cost: float | None, calls: int) -> float | None:
+    """与 renotes.py 一致保留两位小数；没填单价时为 None，有调用且大于 0 时至少显示 $0.01。"""
+    if cost is None:
+        return None
+    if calls <= 0 or cost <= 0:
+        return 0.0
+    return max(round(cost, 2), 0.01)
+
+
+def sections_char_count(sections: Sequence[Section]) -> int:
+    """按未拼装的 sections 估算输入字符数（与 memory.assemble 的段头/正文长度一致），不触发裁剪也不读库。"""
+    total = 0
+    for section in sections:
+        header = len(section.heading) + 4  # "## " + heading + "\n"
+        texts = [item.full for item in section.items if item.full]
+        body = sum(len(text) for text in texts) + len(texts) - 1 if texts else len(section.empty_text)
+        total += header + body
+    return total + max(len(sections) - 1, 0) * 2
+
+
+@dataclass(frozen=True)
+class ReviewEstimate:
+    calls: int
+    input_chars: int
+    cost_usd: float | None
+    classify_calls: int = 0
+    uncertain_after_classify: bool = False  # 尚无归类结果时，归类后批次数未知
+
+    def describe(self) -> str:
+        """顶部全量生成横幅的一句话预估说明；没填单价时只显示调用次数和字数。"""
+        size = f"输入约 {_format_chars(self.input_chars)}"
+        if self.uncertain_after_classify:
+            calls = self.classify_calls or max(self.calls, 1)
+            detail = f"{size}，约 ${self.cost_usd:.2f}" if self.cost_usd is not None else size
+            return f"预计先调用 {calls} 次自动归类（{detail}），归类后再按题型分批生成（仅供参考）"
+        head = f"预计调用 {self.calls} 次"
+        if self.classify_calls:
+            head += f"（含 {self.classify_calls} 次自动归类）"
+        if self.cost_usd is not None:
+            return f"{head}、{size}（约 ${self.cost_usd:.2f}，仅供参考）"
+        return f"{head}、{size}（仅供参考）"
+
+    def brief(self) -> str:
+        """单章 / 单题型按钮旁的简短预估文字。"""
+        if self.calls <= 0:
+            return ""
+        text = f"约 {self.calls} 次调用"
+        if self.cost_usd is not None:
+            text += f" · 约 ${self.cost_usd:.2f}"
+        return text
+
+    def classify_brief(self) -> str:
+        """「仅自动归类」次按钮括号里的简短文字。"""
+        calls = self.classify_calls or max(self.calls, 1)
+        if self.cost_usd is not None:
+            return f"{calls} 次调用，约 ${self.cost_usd:.2f}"
+        return f"{calls} 次调用"
 
 
 class RefContainer(Protocol):
@@ -373,6 +444,30 @@ def plan_review(library: Library, course: Course, regenerate_all: bool = False) 
         planned.append(PlannedChapter(chapter, fingerprint,
                                       regenerate_all or record is None or record.fingerprint != fingerprint))
     return planned
+
+
+def estimate_points_review(
+    cfg: AppConfig, planned: Sequence[PlannedChapter], system: str, *,
+    only_chapter: str | None = None, include_ready: bool = False,
+) -> ReviewEstimate:
+    """按已规划的章节直接估算调用次数、输入字数与费用（复用 ModelProfile.estimate_cost，不重读库）。"""
+    profile = cfg.profile_for_step("review")
+    per_call_cap = max(input_budget(profile, cfg.memory.review_budget) - len(system), 0)
+    calls = 0
+    chars = 0
+    for item in planned:
+        if only_chapter is not None and item.input.chapter != only_chapter:
+            continue
+        if not item.input.points or (not include_ready and not item.needed):
+            continue
+        batches = len(item.input.batches) if item.input.batches else math.ceil(len(item.input.points) / MAX_CHAPTER_KPS)
+        sec_chars = sections_char_count(item.input.sections)
+        calls += batches
+        chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
+    in_tokens = math.ceil(chars * profile.tokens_per_char)
+    out_tokens = math.ceil(in_tokens * REVIEW_OUTPUT_RATIO)
+    cost = round_estimate_cost(profile.estimate_cost(Usage(in_tokens, out_tokens)), calls)
+    return ReviewEstimate(calls=calls, input_chars=chars, cost_usd=cost)
 
 
 @dataclass

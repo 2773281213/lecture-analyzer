@@ -4,12 +4,14 @@ import json
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanRule
 from lecture_analyzer.knowledge import (
     CourseMemory, HistorySignal, KPAppearance, KnowledgePoint, ResolvedIntegration, ResolvedKP,
 )
-from lecture_analyzer.library import Library
+from lecture_analyzer.library import Library, LibraryError
 from lecture_analyzer.library_schema import MIGRATIONS, SCHEMA_VERSION
 from lecture_analyzer.pipeline import review_types
 from lecture_analyzer.pipeline.review import (
@@ -17,8 +19,9 @@ from lecture_analyzer.pipeline.review import (
 )
 from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType, TypeGroupInput,
-    build_assignment_plan, cached_assignments, ensure_type_assignments, generate_type_review, map_note_types,
-    plan_type_review, render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
+    build_assignment_plan, cached_assignments, ensure_type_assignments, estimate_classify, estimate_type_review,
+    generate_type_review, map_note_types, plan_type_review, render_type_review_markdown, resolve_target_types,
+    resolve_type_group, type_review_book,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
@@ -601,3 +604,73 @@ def test_cli_review_types_skips_export_when_already_latest(tmp_path, monkeypatch
 
     assert cli._review_types(object(), library, course, False, None) == "latest"
     assert exported == []
+
+
+def test_only_type_and_classify_only_and_type_estimates(tmp_path, m1_env):
+    """only_type 只生成指定题型且不删其他题型；classify_only 只写 review_type_map；预估覆盖归类前后。"""
+    # 1) classify_only=True：只调用归类模型写 review_type_map，不写也不删 review_by_type
+    sub_cls = tmp_path / "cls"
+    sub_cls.mkdir()
+    lib_cls, course_cls = _single_kp_course(sub_cls)
+    mem_cls = CourseMemory(lib_cls)
+    mem_cls.save_type_review(course_cls.id, "历史题型", "other", "fp-keep",
+                             StoredTypeGroup(strategy_md="保留", entries=[]).model_dump_json(), make_profile())
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_profile = m1_env.cfg.models[step_name].model_copy(
+        update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2}
+    )
+    priced_cfg = m1_env.cfg.model_copy(update={"models": {**m1_env.cfg.models, step_name: priced_profile}})
+
+    mat_cls = CourseMaterial(lib_cls, course_cls)
+    assign_cls = build_assignment_plan(lib_cls, course_cls, mat_cls)
+    planned_before = plan_type_review(lib_cls, course_cls, material=mat_cls, include_batches=False)
+    est_before = estimate_type_review(priced_cfg, course_cls, planned_before, assign_cls, mat_cls)
+    assert est_before.uncertain_after_classify and est_before.calls == 1 and est_before.classify_calls == 1
+    cls_est = estimate_classify(priced_cfg, course_cls, assign_cls, mat_cls)
+    assert cls_est.calls == 1 and cls_est.cost_usd is not None and cls_est.cost_usd > 0
+
+    cls_resp = json.dumps({"assignments": [{"kp": "K1", "question_types": ["名词解释", "简答题"]}]}, ensure_ascii=False)
+    cls_provider = RoutingProvider({"KPTypeClassification": [cls_resp]}, make_profile())
+    cls_msgs: list[str] = []
+    assert generate_type_review(
+        ReviewContext(lib_cls, cls_provider, report=cls_msgs.append), course_cls, classify_only=True
+    ) == []
+    assert len(cls_provider.calls) == 1
+    assert mem_cls.type_map(course_cls.id) is not None
+    assert set(mem_cls.type_reviews(course_cls.id)) == {"历史题型"}
+    assert any("仅自动归类" in m for m in cls_msgs)
+
+    # 归类缓存建立后：全量预估不再 uncertain，2 种题型各 1 次调用；单题型仅 1 次调用
+    planned_after = plan_type_review(lib_cls, course_cls, material=mat_cls, include_batches=False)
+    est_after = estimate_type_review(priced_cfg, course_cls, planned_after, assign_cls, mat_cls)
+    assert not est_after.uncertain_after_classify and est_after.calls == 2 and est_after.classify_calls == 0
+    est_single = estimate_type_review(priced_cfg, course_cls, planned_after, assign_cls, mat_cls, only_type="名词解释")
+    assert est_single.calls == 1 and est_single.classify_calls == 0
+
+    # 2) only_type="名词解释"：只调用该题型模型，且不删除其他已存题型（含无候选的历史题型）
+    lib_two, course_two = _two_type_course(tmp_path)
+    mem_two = CourseMemory(lib_two)
+    mem_two.save_type_review(course_two.id, "简答题", "short", "fp-short",
+                             StoredTypeGroup(strategy_md="简答原内容", entries=[]).model_dump_json(), make_profile())
+    mem_two.save_type_review(course_two.id, "已废弃题型", "other", "fp-legacy",
+                             StoredTypeGroup(strategy_md="不该被删", entries=[]).model_dump_json(), make_profile())
+
+    only_provider = RoutingProvider({"TypeReviewGroup": [_type_group_response([1], "名解专属思路")]}, make_profile())
+    only_msgs: list[str] = []
+    notes = generate_type_review(
+        ReviewContext(lib_two, only_provider, report=only_msgs.append), course_two, only_type="名词解释"
+    )
+    assert len(only_provider.calls) == 1 and len(notes) == 1
+    assert any("本次只处理题型「名词解释」" in m for m in only_msgs)
+    stored_two = mem_two.type_reviews(course_two.id)
+    assert set(stored_two) == {"名词解释", "简答题", "已废弃题型"}
+    assert stored_two["简答题"].fingerprint == "fp-short"
+    assert stored_two["已废弃题型"].fingerprint == "fp-legacy"
+
+    # 不存在的题型名抛出友好 LibraryError，且不触发模型调用
+    bad_provider = RoutingProvider({}, make_profile())
+    with pytest.raises(LibraryError, match="没有题型「病例分析题」"):
+        generate_type_review(ReviewContext(lib_two, bad_provider), course_two, only_type="病例分析题")
+    assert bad_provider.calls == []
+

@@ -269,3 +269,75 @@ def test_report_page_links_to_mode_types_only_when_grouped(m1_env):
 
     plain_html = client.get(f"/reports/{plain}").text
     assert "mode=types" not in plain_html
+
+
+def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
+    """真实课程数据渲染总复习双模式预估、单章/单题型试看按钮、仅自动归类按钮与按钮级确认文案。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, course_system_prompt, plan_review
+    from lecture_analyzer.pipeline.review_types import (
+        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
+    )
+    from lecture_analyzer.pipeline.run import LectureRunner
+    from .conftest import make_profile
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_profile = m1_env.cfg.models[step_name].model_copy(
+        update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2}
+    )
+    priced_cfg = m1_env.cfg.model_copy(update={"models": {**m1_env.cfg.models, step_name: priced_profile}})
+
+    with Library(priced_cfg.data_dir / "lecture.db") as library:
+        LectureRunner(priced_cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
+
+    client = TestClient(create_app(priced_cfg), base_url=BASE, follow_redirects=False)
+
+    # 1) 模式一未生成：顶部显示全量预估，单章标题旁显示「生成本章」与单章预估
+    m1_missing = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert "预计调用 1 次、输入约" in m1_missing and "仅供参考" in m1_missing
+    assert "约 1 次调用 · 约 $" in m1_missing
+    assert ">生成本章</button>" in m1_missing
+    assert 'name="chapter" value="药理学总论"' in m1_missing
+
+    # 2) 模式二未归类且无有效题型：顶部显示先归类预估与「仅自动归类」次按钮
+    m2_unclassified = client.get(f"/courses/{m1_env.course_id}/review?mode=types").text
+    assert "预计先调用 1 次自动归类" in m2_unclassified
+    assert 'name="classify_only" value="1"' in m2_unclassified
+    assert "仅自动归类（1 次调用，约 $" in m2_unclassified
+
+    # 3) 写入模式一已就绪记录与模式二归类 + 部分就绪题型：验证「重写本章」「重新生成本题型」「生成本题型」与 data-confirm
+    with Library(priced_cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        [chap] = plan_review(library, course)
+        memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
+                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+
+        material = CourseMaterial(library, course)
+        assign_plan = build_assignment_plan(library, course, material)
+        memory.save_type_map(
+            course.id, assign_plan.classify_fp,
+            StoredTypeAssignments(assignments={1: ["名词解释", "简答题"]}).model_dump_json(), make_profile(),
+        )
+        type_planned = {p.input.target.name: p for p in plan_type_review(library, course, include_batches=False)}
+        memory.save_type_review(
+            course.id, "名词解释", "term", type_planned["名词解释"].fingerprint,
+            StoredTypeGroup(strategy_md="名解策略", entries=[]).model_dump_json(), make_profile(),
+        )
+
+    m1_ready = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert "全部 1 章复习讲义已是最新" in m1_ready and "预计调用 1 次、输入约" in m1_ready
+    assert ">重写本章</button>" in m1_ready
+    assert 'data-confirm="重新生成「药理学总论」这一章的复习讲义？会重新调用模型。"' in m1_ready
+
+    m2_ready_tab = client.get(f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}").text
+    assert "还有 1 种题型未生成：简答题" in m2_ready_tab and "预计调用 1 次、输入约" in m2_ready_tab
+    assert ">重新生成本题型</button>" in m2_ready_tab
+    assert 'data-confirm="重新生成「名词解释」的复习讲义？会重新调用模型。"' in m2_ready_tab
+    assert 'name="question_type" value="名词解释"' in m2_ready_tab
+    assert "约 1 次调用 · 约 $" in m2_ready_tab
+
+    m2_missing_tab = client.get(f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}").text
+    assert ">生成本题型</button>" in m2_missing_tab
+    assert 'name="question_type" value="简答题"' in m2_missing_tab
+

@@ -169,7 +169,7 @@ def _register_pages(app: FastAPI, templates: Jinja2Templates, db_path: Path) -> 
                     question_type: str = Query(default="", alias="type")) -> HTMLResponse:
         with Library(db_path) as library:
             context = review_view(library, _course_or_404(library, course_id), focus=bool(focus),
-                                  mode=mode, selected_type=question_type)
+                                  mode=mode, selected_type=question_type, cfg=app.state.cfg)
         return templates.TemplateResponse(request, "review.html", context)
 
     @app.get("/lectures/{lecture_id}", response_class=HTMLResponse)

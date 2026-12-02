@@ -114,7 +114,7 @@
       window.alert(form.dataset.empty || "请先勾选");
       return;
     }
-    let message = form.dataset.confirm || "";
+    let message = (event.submitter && event.submitter.dataset.confirm) || form.dataset.confirm || "";
     if (count !== null) message = message.replace("{n}", String(count));
     if (message && !window.confirm(message)) {
       event.preventDefault();

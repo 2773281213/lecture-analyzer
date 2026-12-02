@@ -9,17 +9,18 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
 from pydantic import BaseModel
 
-from ..config import ScoringConfig
+from ..config import AppConfig, ScoringConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
-from ..library import Course, Library
-from ..llm import LLMError, TextPart, billed_profile
+from ..library import Course, Library, LibraryError
+from ..llm import LLMError, TextPart, Usage, billed_profile
 from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..render import zh_aliases
@@ -30,9 +31,12 @@ from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
 from .report_render import type_brief
 from .review import (
+    CLASSIFY_OUTPUT_RATIO,
+    REVIEW_OUTPUT_RATIO,
     BatchResult,
     CourseMaterial,
     ReviewContext,
+    ReviewEstimate,
     StoredChapter,
     batch_note,
     call_batches,
@@ -54,6 +58,8 @@ from .review import (
     quote_items,
     quote_view,
     review_state,
+    round_estimate_cost,
+    sections_char_count,
     source_view,
     strip_repeated_title,
 )
@@ -492,6 +498,87 @@ def plan_type_review(
     return planned
 
 
+def estimate_classify(
+    cfg: AppConfig, course: Course, assign_plan: TypeAssignmentPlan, material: CourseMaterial,
+) -> ReviewEstimate:
+    """估算一次未标注知识点自动归类的开销（复用 ModelProfile.estimate_cost，不调模型）。"""
+    profile = cfg.profile_for_step("review")
+    if not assign_plan.unclassified:
+        raw = profile.estimate_cost(Usage(0, 0))
+        return ReviewEstimate(calls=0, input_chars=0, cost_usd=0.0 if raw is not None else None)
+    system = build_classify_system_prompt(course, assign_plan.targets)
+    items = [_classify_item(material, kp) for kp in assign_plan.unclassified]
+    sec_chars = sum(len(item.full) + 1 for item in items) + 16
+    per_call_cap = max(input_budget(profile, cfg.memory.review_budget) - len(system), 0)
+    chars = len(system) + min(sec_chars, per_call_cap)
+    in_tokens = math.ceil(chars * profile.tokens_per_char)
+    out_tokens = math.ceil(in_tokens * CLASSIFY_OUTPUT_RATIO)
+    cost = round_estimate_cost(profile.estimate_cost(Usage(in_tokens, out_tokens)), 1)
+    return ReviewEstimate(calls=1, input_chars=chars, cost_usd=cost, classify_calls=1)
+
+
+def estimate_type_review(
+    cfg: AppConfig, course: Course, planned: Sequence[PlannedTypeGroup],
+    assign_plan: TypeAssignmentPlan, material: CourseMaterial, *,
+    only_type: str | None = None, include_ready: bool = False,
+) -> ReviewEstimate:
+    """按已规划的题型分组与归类状态估算调用次数、输入字数与费用（不重读库、不造批）。"""
+    profile = cfg.profile_for_step("review")
+    stored_map = CourseMemory(material.library).type_map(course.id)
+    cache_valid = (stored_map is not None
+                   and cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) is not None)
+    need_classify = bool(assign_plan.unclassified) and ((include_ready and only_type is None) or not cache_valid)
+
+    classify_calls = 0
+    classify_chars = 0
+    classify_in = classify_out = 0
+    if need_classify:
+        cls_est = estimate_classify(cfg, course, assign_plan, material)
+        classify_calls = cls_est.calls
+        classify_chars = cls_est.input_chars
+        classify_in = math.ceil(classify_chars * profile.tokens_per_char)
+        classify_out = math.ceil(classify_in * CLASSIFY_OUTPUT_RATIO)
+
+    has_any_primary = any(p.input.primary for p in planned)
+    if only_type is None and need_classify and not has_any_primary:
+        cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
+        return ReviewEstimate(
+            calls=classify_calls,
+            input_chars=classify_chars,
+            cost_usd=cost,
+            classify_calls=classify_calls,
+            uncertain_after_classify=True,
+        )
+
+    group_calls = 0
+    group_chars = 0
+    for item in planned:
+        target = item.input.target
+        if only_type is not None and target.name != only_type:
+            continue
+        if not item.input.primary or (not include_ready and not item.needed):
+            continue
+        batches = len(item.input.batches) if item.input.batches else math.ceil(len(item.input.primary) / MAX_TYPE_BATCH)
+        system = build_type_system_prompt(course, target)
+        per_call_cap = max(input_budget(profile, cfg.memory.review_budget) - len(system), 0)
+        sec_chars = sections_char_count(item.input.sections)
+        group_calls += batches
+        group_chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
+
+    total_calls = classify_calls + group_calls
+    total_chars = classify_chars + group_chars
+    group_in = math.ceil(group_chars * profile.tokens_per_char)
+    group_out = math.ceil(group_in * REVIEW_OUTPUT_RATIO)
+    raw_cost = profile.estimate_cost(Usage(classify_in + group_in, classify_out + group_out))
+    cost = round_estimate_cost(raw_cost, total_calls)
+    return ReviewEstimate(
+        calls=total_calls,
+        input_chars=total_chars,
+        cost_usd=cost,
+        classify_calls=classify_calls,
+    )
+
+
 def resolve_type_group(output: TypeReviewGroup, group: TypeGroupInput) -> StoredTypeGroup:
     """只保留本题型 primary 里的知识点；引用换成书库位置，无效或跨知识点的例题丢弃；漏写由代码补上。"""
     names = {kp.key: kp.name for kp in group.primary}
@@ -523,30 +610,62 @@ def _blank_type_entry(key: int) -> StoredTypeEntry:
     return StoredTypeEntry(key=key, answer_md="", signals=[], examples=[], generated=False)
 
 
-def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: bool = False) -> list[str]:
-    """生成需要更新的题型，返回各题型的处理说明；已经不存在的题型一并删除。
+def generate_type_review(
+    ctx: ReviewContext, course: Course, *, regenerate_all: bool = False,
+    only_type: str | None = None, classify_only: bool = False,
+) -> list[str]:
+    """生成需要更新的题型，返回各题型的处理说明；全量生成时已经不存在的题型一并删除。
 
     与模式一同一套并发约定：只有模型调用在线程里，落库、记账和进度都在本线程；题型互不依赖，
     先归并笔记与归类缓存，再按题型并发生成。完成一个题型就存一个，中途失败不丢已生成的。
+    - classify_only=True：只执行自动归类并写入 review_type_map，不写也不清理 review_by_type；
+    - only_type 非空：只生成该题型，且跳过 prune_type_reviews 避免误删其他已存题型。
     """
     memory = CourseMemory(ctx.library)
     material = CourseMaterial(ctx.library, course)
     assign_plan = build_assignment_plan(ctx.library, course, material)
+    if classify_only:
+        if not material.tree:
+            ctx.report("没有可以按题型归类的知识点")
+            return []
+        if assign_plan.unclassified:
+            ctx.report(f"本次仅自动归类：正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
+        _, count = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
+        ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）" if assign_plan.unclassified
+                   else "所有知识点已有题型标注，无需自动归类")
+        return []
+
+    target_type = only_type.strip() if only_type else None
+    if target_type and target_type not in {target.name for target in assign_plan.targets}:
+        raise LibraryError(f"这门课没有题型「{target_type}」")
+
     if assign_plan.unclassified:
         ctx.report(f"正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
-    # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）
-    assignments, _ = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
+    # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）；单题型重写不强制重跑全课归类
+    assignments, _ = ensure_type_assignments(
+        ctx, course, assign_plan, material, regenerate_all=regenerate_all and not target_type,
+    )
     planned = plan_type_review(ctx.library, course, regenerate_all, assignments=assignments, material=material)
     notes: dict[int, str] = {}
-    needed = [(index, item) for index, item in enumerate(planned) if item.needed and item.input.primary]
-    active = sum(bool(item.input.primary) for item in planned)
-    if needed:
-        ctx.report(f"将生成 {len(needed)} 种题型（共 {active} 种）："
-                   + "、".join(item.input.target.name for _, item in needed))
-    elif active == 0:
-        ctx.report("没有可以按题型整理的知识点")
+    if target_type:
+        matched = [(index, item) for index, item in enumerate(planned) if item.input.target.name == target_type]
+        if not matched or not matched[0][1].input.primary:
+            raise LibraryError(f"题型「{target_type}」目前没有可整理的候选知识点")
+        needed = [(index, item) for index, item in matched if item.needed]
+        if needed:
+            ctx.report(f"本次只处理题型「{target_type}」（{len(needed[0][1].input.primary)} 个重点候选知识点）")
+        else:
+            ctx.report(f"题型「{target_type}」已是最新，不需要重新生成")
     else:
-        ctx.report("按题型复习已是最新，不需要重新生成")
+        needed = [(index, item) for index, item in enumerate(planned) if item.needed and item.input.primary]
+        active = sum(bool(item.input.primary) for item in planned)
+        if needed:
+            ctx.report(f"将生成 {len(needed)} 种题型（共 {active} 种）："
+                       + "、".join(item.input.target.name for _, item in needed))
+        elif active == 0:
+            ctx.report("没有可以按题型整理的知识点")
+        else:
+            ctx.report("按题型复习已是最新，不需要重新生成")
     systems = {index: build_type_system_prompt(course, item.input.target) for index, item in needed}
 
     def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[BatchResult]]:
@@ -570,7 +689,8 @@ def generate_type_review(ctx: ReviewContext, course: Course, *, regenerate_all: 
         run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
                     stop=ctx.stop)
     finally:
-        memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
+        if not target_type:
+            memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
     return [notes[index] for index in sorted(notes)]
 
 
@@ -615,26 +735,40 @@ def _stored_mode1_summaries(memory: CourseMemory, course_id: int) -> dict[int, s
     return summaries
 
 
+@dataclass
+class DisplayAssignments:
+    """只读展示用的题型归属：笔记映射 + 归类缓存（允许沿用指纹已过期的旧归类）。"""
+
+    assignments: dict[int, list[str]]
+    classified: int  # 采用模型归类结果（非空）的知识点数
+    unclassified_pending: int  # 归类缓存缺失或过期时，待重新归类的知识点数
+
+
+def display_assignments(memory: CourseMemory, course: Course, assign_plan: TypeAssignmentPlan) -> DisplayAssignments:
+    """页面、导出与费用预估共用：只读展示允许沿用旧归类缓存，避免新增讲次令指纹变化后整页蒸发或导出空壳。"""
+    assignments = dict(assign_plan.note_map)
+    if not assign_plan.unclassified:
+        return DisplayAssignments(assignments, 0, 0)
+    stored_map = memory.type_map(course.id)
+    pending = len(assign_plan.unclassified) \
+        if (stored_map is None or stored_map.fingerprint != assign_plan.classify_fp) else 0
+    cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets, allow_stale=True) \
+        if stored_map is not None else None
+    if cached is None:
+        return DisplayAssignments(assignments, 0, pending)
+    unclassified_keys = {kp.key for kp in assign_plan.unclassified}
+    cached = {key: types for key, types in cached.items() if key in unclassified_keys}
+    assignments.update(cached)
+    return DisplayAssignments(assignments, sum(bool(types) for types in cached.values()), pending)
+
+
 def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
     memory = CourseMemory(library)
     material = CourseMaterial(library, course)
     assign_plan = build_assignment_plan(library, course, material)
-    stored_map = memory.type_map(course.id)
-    assignments = dict(assign_plan.note_map)
-    classified = 0
-    unclassified_pending = 0
-    if assign_plan.unclassified:
-        # 只读展示允许沿用旧归类缓存，避免新增讲次令指纹变化后整页蒸发或导出空壳
-        cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets, allow_stale=True) \
-            if stored_map is not None else None
-        unclassified_pending = len(assign_plan.unclassified) \
-            if (stored_map is None or stored_map.fingerprint != assign_plan.classify_fp) else 0
-        if cached is not None:
-            unclassified_keys = {kp.key for kp in assign_plan.unclassified}
-            cached = {key: types for key, types in cached.items() if key in unclassified_keys}
-            assignments.update(cached)
-            classified = sum(bool(types) for types in cached.values())
+    shown = display_assignments(memory, course, assign_plan)
+    assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
 
     planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
     points_by_key = _stored_mode1_summaries(memory, course.id)
