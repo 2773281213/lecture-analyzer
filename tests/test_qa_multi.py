@@ -1498,3 +1498,116 @@ def test_placeholder_section_spanning_pages_maps_page():
     images = _placeholder_images(
         ctx, [0], [Question(1, IMAGE_PLACEHOLDER, False, "二、3", "")])
     assert images[1].images == [(2, b"two")]
+
+
+def test_run_ocr_batches_raises_parallel_stopped_on_cancel(m1_env, monkeypatch):
+    from types import SimpleNamespace
+
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.parallel import ParallelStopped
+    from lecture_analyzer.schemas import PageDigestBatch
+
+    class OneBatchProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            return LLMResult(
+                output=PageDigestBatch(pages=[PageDigest(page_no=1, title="t", content_md="第一页", terms=[])]),
+                usage=Usage(input_tokens=5, output_tokens=3),
+                model="fake",
+            )
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: OneBatchProvider())
+    monkeypatch.setattr(qa_module, "OCR_BATCH_PAGES", 1)
+    checks = 0
+
+    def should_stop() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        ctx = SimpleNamespace(cfg=m1_env.cfg, library=library, course=course)
+        with pytest.raises(ParallelStopped):
+            qa_module._run_ocr_batches(
+                ctx, m1_env.cfg.profile_for_step("page_digest"),
+                [(0, 1, b"png1"), (0, 2, b"png2")],
+                report=lambda _: None, stop=should_stop,
+            )
+
+
+def test_missed_history_items_compacts_long_multi_question_turn():
+    questions = [
+        {
+            "index": i,
+            "label": str(i),
+            "question": f"第{i}题的长题干文本内容用于测试摘要裁剪长度表现" * 2,
+            "basis": "course" if i % 3 == 1 else ("inference" if i % 3 == 2 else "none"),
+            "choice": "A" if i % 3 == 1 else "",
+            "inferred_choice": "B" if i % 3 == 2 else "",
+            "answer_md": ("详细解释说明文本内容" * 40),
+            "inferred_md": ("推断解释文本内容" * 30),
+        }
+        for i in range(1, 13)
+    ]
+    turn = QATurn(
+        10, 1, None, 1, "请回答附件里的 12 道练习题" * 3,
+        {"multi": True, "answer_md": "汇总正文" * 800, "questions": questions},
+        ["opus"], "2026-12-01T00:00:00",
+    )
+    items = qa_module._missed_history_items([turn])
+    assert len(items) == 1
+    assert len(items[0].full) <= qa_module.MULTI_MISSED_CHARS + 50
+    assert "逐题结果摘要：" in items[0].full
+    assert "1." in items[0].full and "汇总正文" not in items[0].full
+
+
+def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_env, monkeypatch):
+    from lecture_analyzer.llm.base import LLMResult, ModelProfile
+
+    calls: list[dict] = []
+
+    class CapturingProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            calls.append({"schema": schema.__name__, "text": text})
+            if schema.__name__ == "QARetrieval":
+                return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="opus")
+            return LLMResult(output=schema(found=True, answer_md="回答", supplement_md=""), usage=Usage(), model="opus")
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: CapturingProvider())
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+        lec1 = next(x for x in library.lectures(course) if x.seq == 1)
+        lec2 = next(x for x in library.lectures(course) if x.seq == 2)
+        library.replace_segments(lec1.id, [Segment(0, 1000, "老师口头补充了罕见指标XYZ的具体阈值。")])
+
+    harness_qa = ModelProfile(
+        name="claude_local",
+        adapter="harness",
+        model="opus",
+        vision=True,
+        structured="json_schema",
+        supports_effort=True,
+        options={"harness": "claude-code", "session_mode": "persistent", "workspace_access": True},
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "claude_local"},
+    })
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(cfg.data_dir / "lecture.db") as library:
+            course = library.course_by_id(course.id)
+            answer_question(cfg, library, course, "什么是罕见指标XYZ和水杨酸盐类？", report=lambda _: None)
+            all_scope_ask = next(c["text"] for c in calls if c["schema"] == "QAAnswer")
+            assert "工作区可能包含相关内容的资料文件" in all_scope_ask
+            assert "`lectures/01_" in all_scope_ask and "/转写.txt`" in all_scope_ask
+            assert "`materials/" in all_scope_ask and "/pages.md`" in all_scope_ask
+
+            calls.clear()
+            answer_question(cfg, library, course, "什么是罕见指标XYZ和水杨酸盐类？", report=lambda _: None, lecture=lec2)
+            lec2_ask = next(c["text"] for c in calls if c["schema"] == "QAAnswer")
+            assert "`lectures/01_" not in lec2_ask
+            assert "`materials/" not in lec2_ask
+    finally:
+        qa_module._QA_THREAD.reset(tok)

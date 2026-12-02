@@ -85,6 +85,16 @@ def _rewrite_codex_shim(candidate: Path) -> ResolvedCommand | None:
     return None
 
 
+# Node 全局命令行常见的 Windows 安装位置（桌面端用 pythonw 启动、不跑 shell profile 时靠这里兜底发现）
+_NODE_WINDOWS_ROOTS: tuple[str, ...] = (
+    "${APPDATA}/npm",
+    "<fnm>",
+    "${VOLTA_HOME}/bin",
+    "${LOCALAPPDATA}/Volta/bin",
+    "${NVM_SYMLINK}",
+    "${LOCALAPPDATA}/pnpm",
+)
+
 HARNESS_SPECS: dict[str, HarnessSpec] = {
     "claude-code": HarnessSpec(
         kind="claude-code",
@@ -92,7 +102,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         command_name="claude",
         login_hint="claude auth login",
         official_host="anthropic.com（本机 Claude Code 直连）",
-        windows_roots=("~/.local/bin", "${APPDATA}/npm"),
+        windows_roots=("~/.local/bin", *_NODE_WINDOWS_ROOTS),
         shim_rewriter=_rewrite_claude_shim,
     ),
     "antigravity": HarnessSpec(
@@ -101,7 +111,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         command_name="agy",
         login_hint="agy",
         official_host="googleapis.com（本机 Antigravity 直连）",
-        windows_roots=("${LOCALAPPDATA}/agy/bin", "~/.local/bin"),
+        windows_roots=("${LOCALAPPDATA}/agy/bin", "~/.local/bin", *_NODE_WINDOWS_ROOTS),
     ),
     "codex": HarnessSpec(
         kind="codex",
@@ -109,7 +119,7 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         command_name="codex",
         login_hint="codex login",
         official_host="openai.com（本机 Codex 直连）",
-        windows_roots=("<windowsapps:OpenAI.Codex_>", "${APPDATA}/npm", "<fnm>", "~/.local/bin"),
+        windows_roots=("<windowsapps:OpenAI.Codex_>", *_NODE_WINDOWS_ROOTS, "~/.local/bin"),
         shim_rewriter=_rewrite_codex_shim,
     ),
 }
@@ -203,7 +213,7 @@ def _expand_root(template: str, env: dict[str, str]) -> Path | None:
     text = template
     if text.startswith("~/") or text == "~":
         text = home + text[1:]
-    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE"):
+    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "VOLTA_HOME", "NVM_SYMLINK"):
         token = f"${{{var}}}"
         if token in text:
             val = env.get(var, "").strip()

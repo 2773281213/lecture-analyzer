@@ -39,6 +39,7 @@ ICON = Path(__file__).parent / "web" / "static" / "app.ico"
 AUDIO_SUFFIXES = {".m4a", ".mp3", ".wav", ".aac", ".flac", ".ogg", ".opus", ".wma"}
 ARCHIVE_SUFFIXES = {".zip", ".rar", ".7z"}
 SERVER_START_SECONDS = 30
+SERVER_STOP_SECONDS = 35  # 覆盖 jobs.shutdown()（队列收尾 + 杀进程）与 harness_broker.stop() 清理 broker.json 的时间
 T = TypeVar("T")
 
 
@@ -239,7 +240,7 @@ class ServerThread:
     def stop(self) -> None:
         """停止服务：先执行应用的关闭流程（结束后台任务进程），再退出线程。"""
         self.server.should_exit = True
-        self.thread.join(timeout=20)
+        self.thread.join(timeout=SERVER_STOP_SECONDS)
 
     def active_jobs(self) -> int:
         from .jobs import JobStore

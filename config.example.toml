@@ -226,7 +226,7 @@ max_output = 8000
 # [models.claude_local.options]
 # harness = "claude-code"
 # # command = ""                 # 留空自动查找；找不到时可填 claude.exe 完整路径
-# max_concurrency = 2            # 限制同一进程内同时运行的 CLI 数量
+# max_concurrency = 2            # 限制同一进程内同时运行的 CLI 数量；逐题作答批次数较多时可适当调高或把 qa_retrieve 留给 API 档案
 # fallback = "claude"            # 拒答或订阅额度用尽时自动回落到 API 档案（按需填写）
 # fallback_on_quota = true
 # session_mode = "persistent"    # qa/extract 走常驻持久会话（多轮记忆）；改为 "stateless" 关闭
@@ -248,7 +248,7 @@ max_output = 8000
 #
 # [models.agy_gemini.options]
 # harness = "antigravity"
-# max_concurrency = 2
+# max_concurrency = 2            # 逐题作答批次数较多时可适当调高，或把 qa_retrieve 留给快速 API 档案
 # cleanup_conversation = true    # 每次调用后自动清理 agy 生成的临时会话记录
 # fallback = "gemini"
 # fallback_on_quota = true

@@ -1293,3 +1293,144 @@ def test_pool_drops_unready_session_on_rebuild(tmp_path: Path, monkeypatch):
         )
     assert store.get(1, "qa:1") is None
     assert not any(k[0] == 1 for k in pool._sessions)
+
+
+def test_claude_persistent_injects_system_update_on_live_turn(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude_cfg"))
+    log_path = tmp_path / "stdin_log.jsonl"
+    stub_body = """
+import json, os, sys
+sys.stdin.reconfigure(encoding="utf-8")
+args = sys.argv[1:]
+sid = args[args.index("--session-id") + 1] if "--session-id" in args else args[args.index("--resume") + 1]
+log_path = os.environ["STUB_STDIN_LOG"]
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(msg, ensure_ascii=False) + "\\n")
+    if msg.get("type") == "control_request":
+        continue
+    emit({"type": "system", "subtype": "init", "tools": [], "session_id": sid})
+    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+          "result": "OK", "usage": {"input_tokens": 5, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1, "output_tokens": 2}})
+"""
+    _, resolved = _write_py_stub(tmp_path, "claude_sys_stub.py", stub_body)
+    profile = _claude_profile("text", {"STUB_STDIN_LOG": str(log_path)})
+    session = ClaudePersistentSession(
+        resolved, profile, env={"STUB_STDIN_LOG": str(log_path)},
+        schema=None, schema_json="", session_id=str(uuid.uuid4()), workspace_dir=None,
+    )
+    try:
+        session.set_turn_params("系统V1", None, 100)
+        session.turn(HarnessRequest(profile=profile, parts=[TextPart("第一问")], system="系统V1", schema=None, effort=None, max_tokens=100))
+        pid1 = session._proc.pid
+        session.set_turn_params("系统V2", None, 100)
+        session.turn(HarnessRequest(profile=profile, parts=[TextPart("第二问")], system="系统V2", schema=None, effort=None, max_tokens=100))
+        pid2 = session._proc.pid
+        assert pid1 == pid2
+    finally:
+        session.close()
+
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(rows) == 2
+    first_texts = "".join(b.get("text", "") for b in rows[0]["message"]["content"] if b.get("type") == "text")
+    second_texts = "".join(b.get("text", "") for b in rows[1]["message"]["content"] if b.get("type") == "text")
+    assert "<system_instructions_update>" not in first_texts
+    assert "<system_instructions_update>" in second_texts and "系统V2" in second_texts
+
+
+def test_qa_persistent_harness_switches_mutable_rules_per_turn(m1_env, monkeypatch):
+    from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.pipeline import qa as qa_module
+    from lecture_analyzer.schemas import KnowledgePointNote, LectureNotes
+
+    calls: list[dict[str, Any]] = []
+
+    class RecordingProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            calls.append({"text": text, "schema": schema, "system": system or ""})
+            if schema.__name__ == "QARetrieval":
+                out = schema(knowledge_points=[], lectures=[])
+            else:
+                out = schema(found=True, answer_md="回答内容", supplement_md="")
+            return LLMResult(output=out, usage=Usage(input_tokens=10, output_tokens=5), model="opus")
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: RecordingProvider())
+    harness_qa = ModelProfile(
+        name="claude_local",
+        adapter="harness",
+        model="opus",
+        vision=True,
+        structured="json_schema",
+        supports_effort=True,
+        options={"harness": "claude-code", "session_mode": "persistent", "workspace_access": False},
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "claude_local"},
+    })
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        library.replace_segments(m1_env.lecture_id, [Segment(0, 1000, "阿司匹林药理作用。")])
+        library.save_notes(
+            m1_env.lecture_id,
+            LectureNotes(
+                title="量效关系",
+                outline=["阿司匹林"],
+                knowledge_points=[KnowledgePointNote(name="阿司匹林", summary_md="要点", slide_pages=[], segment_ids=[1], minutes=1.0)],
+                examples=[], homework=[], signals=[],
+            ),
+            "fake", "fake",
+        )
+        CourseMemory(library).apply(course, m1_env.lecture_id, ResolvedIntegration(
+            kps=[ResolvedKP(note_index=1, key=1, is_new=True, name="阿司匹林", chapter="总论", aliases=[], role="first", minutes=1.0)],
+            signal_keys=[], references=[],
+        ))
+
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(cfg.data_dir / "lecture.db") as library:
+            course = library.course_by_id(m1_env.course_id)
+            # 第 1 轮：默认风格、关闭引导、允许补充
+            qa_module.answer_question(cfg, library, course, "第1问", report=lambda _: None)
+            # 第 2 轮：同会话切换为精简 + 仅用课程内容 + 引导思考
+            qa_module.answer_question(
+                cfg, library, course, "第2问", report=lambda _: None,
+                tutor=True, course_only=True, answer_style="concise",
+            )
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+
+    ans_calls = [c for c in calls if c["schema"].__name__ == "QAAnswer"]
+    assert len(ans_calls) == 2
+    sys1, ask1 = ans_calls[0]["system"], ans_calls[0]["text"]
+    sys2, ask2 = ans_calls[1]["system"], ans_calls[1]["text"]
+    # 可变规则不锁进持久会话 system，而是随每轮 user 消息下发最新覆盖
+    assert qa_module.STYLE_INSTRUCTIONS["concise"] not in sys2
+    assert qa_module.COURSE_ONLY_INSTRUCTIONS not in sys2
+    assert qa_module.TUTOR_INSTRUCTIONS not in sys2
+    assert "引导思考：关闭" in ask1 and "【回答风格：默认】" in ask1
+    assert qa_module.STYLE_INSTRUCTIONS["concise"] in ask2
+    assert qa_module.COURSE_ONLY_INSTRUCTIONS in ask2
+    assert qa_module.TUTOR_INSTRUCTIONS in ask2
+
+    # 原有 API 档案行为不变：样式与规则仍在 system 中
+    calls.clear()
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        qa_module.answer_question(
+            m1_env.cfg, library, course, "API提问", report=lambda _: None,
+            course_only=True, answer_style="concise",
+        )
+    api_ans = next(c for c in calls if c["schema"].__name__ == "QAAnswer")
+    assert qa_module.STYLE_INSTRUCTIONS["concise"] in api_ans["system"]
+    assert qa_module.COURSE_ONLY_INSTRUCTIONS in api_ans["system"]

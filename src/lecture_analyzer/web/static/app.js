@@ -1426,6 +1426,23 @@
     });
   }
 
+  // 设置页：添加本机 Harness 档案时随工具切换自动更新默认型号（用户手动改过则保留）
+  document.addEventListener("change", function (event) {
+    const sel = event.target.closest("[data-harness-select]");
+    if (!sel || !sel.form) return;
+    const modelInput = sel.form.querySelector("[data-harness-model]");
+    const opt = sel.options[sel.selectedIndex];
+    if (!modelInput || !opt) return;
+    if (!modelInput.dataset.userEdited || modelInput.value === modelInput.dataset.lastDefault) {
+      modelInput.value = opt.dataset.defaultModel || "";
+      modelInput.dataset.lastDefault = modelInput.value;
+    }
+  });
+  document.addEventListener("input", function (event) {
+    const inp = event.target.closest("[data-harness-model]");
+    if (inp) inp.dataset.userEdited = "1";
+  });
+
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupRecall);
   else setupRecall();
 })();

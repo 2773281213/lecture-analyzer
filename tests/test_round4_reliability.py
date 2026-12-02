@@ -192,11 +192,12 @@ def test_cli_restore_works_when_current_db_is_corrupt(example_config: Path) -> N
 def test_doctor_report_covers_all_required_items(example_config: Path) -> None:
     report = doctor.run_doctor(example_config)
     keys = {check.key for check in report.checks}
-    assert keys == {"python", "ffmpeg", "seven_zip", "config", "profiles", "storage", "sync", "local_asr", "database"}
+    assert keys == {"python", "ffmpeg", "seven_zip", "config", "profiles", "storage", "harness", "sync", "local_asr",
+                    "database"}
     assert all(check.status in doctor.STATUS_LABELS for check in report.checks)
     text = doctor.format_report(report)
     assert "环境体检" in text and "Python" in text and "ffmpeg" in text and "7-Zip" in text
-    assert "配置文件" in text and "模型档案" in text and "书库与磁盘空间" in text
+    assert "配置文件" in text and "模型档案" in text and "书库与磁盘空间" in text and "本机 Harness 进程池" in text
     assert "云同步文件夹" in text and "本地语音识别" in text and "数据库与备份" in text
     assert "不会自动发送" in text
 

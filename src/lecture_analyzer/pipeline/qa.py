@@ -27,7 +27,7 @@ from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider
 from ..llm.harness import HarnessCancelled
-from ..parallel import run_ordered
+from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
 from ..schemas import PageDigestBatch, QAAnswer, QAAnswerBatch, QARetrieval, QARetrievalBatch
@@ -49,6 +49,7 @@ MAX_LECTURES = 3
 MAX_APPEARANCES = 3  # 每个知识点最多取几讲的笔记和转写
 HISTORY_TURNS = 3  # 追问时带上最近几轮对话
 HISTORY_ANSWER_CHARS = 600  # 追问时每轮回答的摘要长度；引导思考优先取完整答案
+MULTI_MISSED_CHARS = 2400  # 漏轮为逐题多题结果时，紧凑摘要的字符上限
 EXCERPT_CHARS = 800  # 转写片段的长度
 QA_BUDGET = 40_000  # 每次请求的输入上限（token），还受模型上下文约束
 MAX_QUESTION_CHARS = 2000
@@ -117,6 +118,33 @@ def qa_system_with_workspace(system: str, profile: ModelProfile, has_thread: boo
     if has_thread and workspace_enabled(profile):
         return system + "\n\n" + WORKSPACE_HINT
     return system
+
+
+def _uses_persistent_qa_harness(profile: ModelProfile, has_thread: bool) -> bool:
+    return (
+        has_thread
+        and profile.is_harness
+        and profile.harness_kind in ("claude-code", "antigravity")
+        and str(profile.options.get("session_mode", "persistent")) == "persistent"
+    )
+
+
+def _qa_turn_rules(tutor: bool, course_only: bool, answer_style: str) -> str:
+    """持久会话每轮可变规则：放进本轮 user 消息，覆盖同一会话前面轮次的风格/开关快照。"""
+    lines = ["【本轮作答要求（以本轮为准，覆盖此前同对话轮次的风格与开关）】"]
+    lines.append(
+        TUTOR_INSTRUCTIONS if tutor
+        else "引导思考：关闭，直接给出完整答案（不要输出「---完整答案---」分段）。"
+    )
+    lines.append(
+        COURSE_ONLY_INSTRUCTIONS if course_only
+        else "课外补充：允许在需要时把课程内容之外的补充说明写进 supplement_md。"
+    )
+    lines.append(
+        STYLE_INSTRUCTIONS[answer_style] if answer_style in STYLE_INSTRUCTIONS
+        else "【回答风格：默认】正常结合课程证据与机制解释，不做特殊精简或额外展开要求。"
+    )
+    return "\n".join(lines)
 # 只匹配本系统使用的证据与知识点编号前缀（Q/M/P/E/N/T/F/K），避免误删 [H1]、[B12] 等学科术语
 _CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENTFKqmpentfk]\s*\d+)*)\s*\]")
 _SEPARATORS = re.compile(r"[,，、]")
@@ -218,7 +246,7 @@ def _run_ocr_batches(
     total_batches = math.ceil(len(pages) / OCR_BATCH_PAGES)
     for batch_idx, start in enumerate(range(0, len(pages), OCR_BATCH_PAGES), start=1):
         if stop is not None and stop():
-            break
+            raise ParallelStopped(STOP_MESSAGE)
         batch = pages[start:start + OCR_BATCH_PAGES]
         report(f"正在识别扫描件/图片题目（{batch_idx}/{total_batches} 批）…")
         parts: list[Part] = []
@@ -1056,6 +1084,52 @@ def _history_items(history: Sequence[QATurn], answer_chars: int) -> list[Item]:
         answer = turn.result.get("final_answer_md") or turn.result.get("answer_md", "")
         text = f"问：{turn.question}\n答：{snippet(answer, answer_chars)}"
         items.append(Item(text + (f"\n涉及知识点：{kps}" if kps else ""), f"问：{turn.question}"))
+    return items
+
+
+def _summarize_multi_turn(turn: QATurn, limit: int = MULTI_MISSED_CHARS) -> str:
+    """把漏掉的逐题多题轮压成「每题一行」紧凑摘要，供后续持久会话追问使用。"""
+    questions = turn.result.get("questions") or []
+    header = f"问：{snippet(turn.question, 100)}\n逐题结果摘要："
+    lines: list[str] = []
+    used_chars = len(header)
+    for item in questions:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("index") or "")
+        q_head = snippet(str(item.get("question") or "").replace("\n", " "), 28)
+        basis = str(item.get("basis") or "")
+        if basis == "course":
+            choice = str(item.get("choice") or "")
+            ans = snippet(str(item.get("answer_md") or "").replace("\n", " "), 45)
+            verdict = f"选{choice}（{ans}）" if choice else ans
+        elif basis == "inference":
+            choice = str(item.get("inferred_choice") or "")
+            inf = snippet(str(item.get("inferred_md") or item.get("answer_md") or "").replace("\n", " "), 40)
+            verdict = f"[推断]选{choice}（{inf}）" if choice else f"[推断]{inf}"
+        elif basis == "error":
+            verdict = "回答失败"
+        else:
+            verdict = "未找到依据"
+        line = f"{label}. {q_head} → {verdict}"
+        if used_chars + len(line) + 1 > limit:
+            remaining = len(questions) - len(lines)
+            if remaining > 0:
+                lines.append(f"……（其余 {remaining} 题省略）")
+            break
+        lines.append(line)
+        used_chars += len(line) + 1
+    return "\n".join([header, *lines])
+
+
+def _missed_history_items(missed: Sequence[QATurn]) -> list[Item]:
+    items: list[Item] = []
+    for turn in missed:
+        questions = turn.result.get("questions")
+        if isinstance(questions, list) and questions:
+            items.append(Item(_summarize_multi_turn(turn), f"问：{turn.question}"))
+        else:
+            items.extend(_history_items([turn], HISTORY_ANSWER_CHARS))
     return items
 
 
@@ -1897,6 +1971,71 @@ def _merge_multi(
     return result
 
 
+_QUERY_FILLERS = re.compile(
+    r"什么时候|在哪里|为什么|怎么样|如何|什么|哪些|多少|哪里|是否|能否|可以|请问|解释|说明|介绍|比较|区别|关系|"
+    r"课程|老师|讲到|提到|有关|关于|以及|还是|或者|但是|因为|所以|哪里|"
+    r"[的了吗呢在是有和与及从把对用中里这那第几讲]"
+)
+_CJK_SPAN = re.compile(r"[\u4e00-\u9fff]{2,}")
+_LATIN_TERM = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,}")
+
+
+def _workspace_keywords(question: str) -> list[tuple[str, int]]:
+    """从问题里提取代码侧检索关键词与权重（不调模型）；英文词按小写、中文段拆去停用词并补 2 字切片。"""
+    tokens: dict[str, int] = {}
+    for term in _LATIN_TERM.findall(question):
+        key = term.casefold()
+        if not key.isdigit():
+            tokens[key] = max(tokens.get(key, 0), len(key) + 2)
+    cleaned = _QUERY_FILLERS.sub(" ", question)
+    for span in _CJK_SPAN.findall(cleaned):
+        tokens[span] = max(tokens.get(span, 0), len(span) * 2)
+        if len(span) >= 4:
+            for idx in range(len(span) - 1):
+                sub = span[idx:idx + 2]
+                tokens.setdefault(sub, 2)
+    ordered = sorted(tokens.items(), key=lambda item: (-item[1], -len(item[0]), item[0]))
+    return ordered[:16]
+
+
+def _workspace_candidates(ctx: QAContext, *, limit: int = 3) -> list[str]:
+    """扫描课程工作区里的 lectures/*/转写.txt 与 materials/*/pages.md，返回命中关键词的前几个相对路径。"""
+    from pathlib import Path
+    from ..llm.harness.workspace import sync_course_workspace, workspace_dir
+
+    tokens = _workspace_keywords(ctx.question)
+    if not tokens:
+        return []
+    root = sync_course_workspace(ctx.cfg.data_dir, ctx.course.id) or workspace_dir(ctx.cfg.data_dir, ctx.course.id)
+    if not root.is_dir():
+        return []
+    files: list[Path] = []
+    if ctx.lecture is not None:
+        prefix = f"{ctx.lecture.seq:02d}_"
+        files.extend(sorted(root.glob(f"lectures/{prefix}*/转写.txt")))
+    else:
+        files.extend(sorted(root.glob("lectures/*/转写.txt")))
+        files.extend(sorted(root.glob("materials/*/pages.md")))
+    scored_files: list[tuple[int, int, str]] = []
+    for path in files:
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace").casefold()
+        except OSError:
+            continue
+        hit_count = 0
+        weight_sum = 0
+        for token, weight in tokens:
+            if token in text:
+                hit_count += 1
+                weight_sum += weight
+        if hit_count > 0:
+            scored_files.append((weight_sum, hit_count, path.relative_to(root).as_posix()))
+    scored_files.sort(key=lambda item: (-item[0], -item[1], item[2]))
+    return [rel for _, _, rel in scored_files[:limit]]
+
+
 def _answer(
     ctx: QAContext, evidence: Evidence, kps: Sequence[KnowledgePoint], seqs: Sequence[int], report: Report,
     tutor: bool = False, course_only: bool = False,
@@ -1905,19 +2044,32 @@ def _answer(
     profile = ctx.cfg.profile_for_step("qa")
     system = _prompt(ctx, "qa_answer")
     system = qa_system_with_workspace(system, profile, ctx.thread is not None)
-    if tutor:  # 只在功能开启时追加；关闭时提示词与原来逐字一致
-        system = system + "\n\n" + TUTOR_INSTRUCTIONS
-    if course_only:  # 只在开启时追加；关闭时提示词逐字不变
-        system = system + "\n\n" + COURSE_ONLY_INSTRUCTIONS
-    if ctx.answer_style in STYLE_INSTRUCTIONS:  # 默认风格时不追加，单题提示词逐字不变
-        system = system + "\n\n" + STYLE_INSTRUCTIONS[ctx.answer_style]
+    has_thread = ctx.thread is not None
+    persistent_qa = _uses_persistent_qa_harness(profile, has_thread)
+    if not persistent_qa:
+        if tutor:  # 只在功能开启时追加；关闭时提示词与原来逐字一致
+            system = system + "\n\n" + TUTOR_INSTRUCTIONS
+        if course_only:  # 只在开启时追加；关闭时提示词逐字不变
+            system = system + "\n\n" + COURSE_ONLY_INSTRUCTIONS
+        if ctx.answer_style in STYLE_INSTRUCTIONS:  # 默认风格时不追加，单题提示词逐字不变
+            system = system + "\n\n" + STYLE_INSTRUCTIONS[ctx.answer_style]
     ask = f"学生的问题：{ctx.question}"
+    if persistent_qa:
+        ask = ask + "\n\n" + _qa_turn_rules(tutor, course_only, ctx.answer_style)
+    if has_thread and workspace_enabled(profile):
+        candidates = _workspace_candidates(ctx)
+        if candidates:
+            ask = (
+                ask
+                + "\n\n工作区可能包含相关内容的资料文件（建议优先用 Read / Grep 查阅）："
+                + "、".join(f"`{rel}`" for rel in candidates)
+            )
     sections = [Section("提问范围", [Item(_scope_text(ctx))])]
     last_seen, missed = _missed_turns(ctx)
     if last_seen is not None:
         # 原生会话已记住 ≤last_seen 的轮次，只需补注入它没见过的轮次（如回落到 API 档案作答的轮次）
         if missed:
-            sections.append(Section("本会话未覆盖的对话记录", _history_items(missed, HISTORY_ANSWER_CHARS), trim_rank=2))
+            sections.append(Section("本会话未覆盖的对话记录", _missed_history_items(missed), trim_rank=2))
     else:
         sections.append(Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2))
     attachment_items = _attachment_items(ctx.attachments, full=True, vision=profile.vision)

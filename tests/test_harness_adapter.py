@@ -1094,3 +1094,187 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     )
     assert saved.status_code == 303
     assert load_config(cfg_path).profile("claude_local").model == "sonnet"
+
+
+def test_discovery_finds_fnm_volta_and_nvm_for_claude_and_antigravity(tmp_path: Path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("仅验证 Windows Node 版本管理器路径发现")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "FNM_DIR", "VOLTA_HOME", "NVM_SYMLINK"):
+        monkeypatch.setenv(var, str(tmp_path / f"empty_{var.lower()}"))
+
+    # 1) <fnm>：倒序选最高版本，且 claude.cmd 自动改写为原生 claude.exe
+    fnm_root = tmp_path / "fnm"
+    old_install = fnm_root / "node-versions" / "v20.11.0" / "installation"
+    new_install = fnm_root / "node-versions" / "v22.14.0" / "installation"
+    for folder in (old_install, new_install):
+        folder.mkdir(parents=True)
+        (folder / "claude.cmd").write_text("@echo off\r\n", encoding="ascii")
+        (folder / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+        native = folder / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"")
+    monkeypatch.setenv("FNM_DIR", str(fnm_root))
+
+    resolved_claude = resolve_harness_command("claude-code", use_cache=False)
+    resolved_agy = resolve_harness_command("antigravity", use_cache=False)
+    expected_claude_exe = new_install / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    assert resolved_claude == ResolvedCommand(expected_claude_exe, (str(expected_claude_exe),), is_batch=False)
+    assert resolved_agy == ResolvedCommand(new_install / "agy.cmd", (str(new_install / "agy.cmd"),), is_batch=True)
+
+    # 2) ${VOLTA_HOME}/bin
+    monkeypatch.delenv("FNM_DIR")
+    volta = tmp_path / "volta"
+    (volta / "bin").mkdir(parents=True)
+    (volta / "bin" / "claude.exe").write_bytes(b"")
+    (volta / "bin" / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+    monkeypatch.setenv("VOLTA_HOME", str(volta))
+    assert resolve_harness_command("claude-code", use_cache=False).executable == volta / "bin" / "claude.exe"
+    assert resolve_harness_command("antigravity", use_cache=False).executable == volta / "bin" / "agy.cmd"
+
+    # 3) ${NVM_SYMLINK}
+    monkeypatch.delenv("VOLTA_HOME")
+    nvm = tmp_path / "nvm_symlink"
+    nvm.mkdir()
+    (nvm / "claude.exe").write_bytes(b"")
+    (nvm / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+    monkeypatch.setenv("NVM_SYMLINK", str(nvm))
+    assert resolve_harness_command("claude-code", use_cache=False).executable == nvm / "claude.exe"
+    assert resolve_harness_command("antigravity", use_cache=False).executable == nvm / "agy.cmd"
+
+
+def test_doctor_harness_check_and_broker_token_redaction(tmp_path: Path):
+    import io
+    import uuid
+    import zipfile
+
+    from lecture_analyzer.apphome import harness_cache_root
+    from lecture_analyzer.llm.harness.broker import BROKER_JSON, HarnessBrokerServer
+    from lecture_analyzer.llm.harness.sessions import SessionStore
+
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(fake_exe))}
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    cache_root = harness_cache_root(cfg.data_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    # 1) 残留 broker.json + 含异常 UUID 的持久会话记录：检查需提示注意，且令牌绝不泄露进报告/诊断包
+    secret_tok = "broker-secret-dead-token-987654"
+    (cache_root / BROKER_JSON).write_text(
+        json.dumps({"url": "http://127.0.0.1:1", "token": secret_tok, "pid": 99999999}),
+        encoding="utf-8",
+    )
+    store = SessionStore(cache_root)
+    store.put(1, "qa:1", {"native_session_id": str(uuid.uuid4()), "harness": "claude-code", "last_seen_turn_id": 0})
+    store.put(2, "qa:bad", {"native_session_id": "../bad-id", "harness": "claude-code", "last_seen_turn_id": 0})
+
+    report_stale = doctor.run_doctor(cfg_path)
+    check_stale = next(c for c in report_stale.checks if c.key == "harness")
+    assert check_stale.status == doctor.STATUS_NOTE
+    assert "残留 broker.json" in check_stale.detail
+    assert "持久会话记录 2 个（其中 1 条 ID 异常" in check_stale.detail
+    text_stale = doctor.format_report(report_stale)
+    assert secret_tok not in text_stale
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report_stale)), "r") as zf:
+        for name in zf.namelist():
+            assert secret_tok not in zf.read(name).decode("utf-8", errors="replace")
+
+    # 2) 运行中的全局 Broker：状态为运行中（带 PID），同样绝不泄露令牌
+    (cache_root / BROKER_JSON).unlink(missing_ok=True)
+    server = HarnessBrokerServer(cfg.data_dir, write_global=True)
+    server.start()
+    try:
+        report_live = doctor.run_doctor(cfg_path)
+        check_live = next(c for c in report_live.checks if c.key == "harness")
+        assert "共享 Broker 运行中" in check_live.detail and str(os.getpid()) in check_live.detail
+        assert server.token not in doctor.format_report(report_live)
+        with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report_live)), "r") as zf:
+            for name in zf.namelist():
+                assert server.token not in zf.read(name).decode("utf-8", errors="replace")
+    finally:
+        server.stop()
+
+
+def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_config: Path, monkeypatch):
+    from lecture_analyzer import desktop
+
+    assert desktop.SERVER_STOP_SECONDS >= 35
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.discovery.resolve_harness_command",
+        lambda kind, explicit="": (
+            ResolvedCommand(Path("C:/mock/claude.exe"), ("C:/mock/claude.exe",))
+            if kind == "claude-code"
+            else ResolvedCommand(Path("C:/mock/agy.cmd"), ("C:/mock/agy.cmd",), is_batch=True)
+            if kind == "antigravity"
+            else None
+        ),
+    )
+    cfg = load_config(example_config)
+    client = TestClient(create_app(cfg), base_url=BASE)
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert 'id="add-harness-form"' in page.text
+    assert "添加本机 Harness 档案" in page.text
+    assert "claude.exe" in page.text and "agy.cmd" in page.text
+
+    # 缺少 CSRF 返回 403
+    no_csrf = client.post("/settings/models/add-harness", data={"harness": "claude-code"}, follow_redirects=False)
+    assert no_csrf.status_code == 403
+
+    csrf = client.app.state.csrf_token
+    # 添加 Claude Code 并勾选应用到 extract / qa，同时验证注释保留
+    res1 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "claude-code", "model": "sonnet", "fallback": "claude", "apply_steps": "1"},
+        follow_redirects=False,
+    )
+    assert res1.status_code == 303
+    updated = load_config(example_config)
+    p1 = updated.profile("claude_local")
+    assert p1.adapter == "harness" and p1.harness_kind == "claude-code" and p1.model == "sonnet"
+    assert p1.options["workspace_access"] is True and p1.options["fallback"] == "claude"
+    assert updated.steps["extract"] == "claude_local" and updated.steps["qa"] == "claude_local"
+    assert "# " in example_config.read_text(encoding="utf-8")
+
+    # 同类型再添加时自动加序号 _2
+    res2 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "claude-code", "model": "opus"},
+        follow_redirects=False,
+    )
+    assert res2.status_code == 303
+    updated2 = load_config(example_config)
+    assert updated2.profile("claude_local_2").model == "opus"
+
+    # 添加 Antigravity：强制关闭 workspace_access，开启 cleanup_conversation，未勾应用则不动 steps
+    res3 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "antigravity", "model": "gemini-4-neon"},
+        follow_redirects=False,
+    )
+    assert res3.status_code == 303
+    updated3 = load_config(example_config)
+    p_agy = updated3.profile("agy_gemini")
+    assert p_agy.harness_kind == "antigravity"
+    assert p_agy.options["workspace_access"] is False
+    assert p_agy.options["cleanup_conversation"] is True
+    assert updated3.steps["qa"] == "claude_local"

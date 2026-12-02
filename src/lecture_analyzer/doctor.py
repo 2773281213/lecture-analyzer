@@ -298,6 +298,72 @@ def _database_check(cfg: AppConfig | None, now: datetime | None) -> Check:
     return Check("database", "数据库与备份", status, "；".join(parts))
 
 
+def _harness_check(cfg: AppConfig | None) -> Check:
+    """只读检查本机 Harness 缓存目录可写性、broker.json 存活状态与持久会话数量（绝不输出令牌）。"""
+    if cfg is None:
+        return Check("harness", "本机 Harness 进程池", STATUS_NOTE, "配置文件读不到，跳过本机 Harness 检查")
+    import json
+
+    from .llm.harness import is_session_uuid, job
+    from .llm.harness.broker import BROKER_JSON, HarnessBrokerClient
+    from .llm.harness.sessions import SessionStore
+
+    root = apphome.harness_cache_root(cfg.data_dir)
+    has_harness = any(profile.is_harness for profile in cfg.models.values())
+    if has_harness or root.exists():
+        unwritable = _writable(root)
+    else:
+        ancestor = root
+        while not ancestor.exists() and ancestor.parent != ancestor:
+            ancestor = ancestor.parent
+        unwritable = _writable(ancestor)
+    if unwritable:
+        return Check("harness", "本机 Harness 进程池", STATUS_PROBLEM, f"缓存目录不可写（{unwritable}）")
+
+    status = STATUS_OK
+    parts: list[str] = ["缓存目录可写" if (has_harness or root.exists()) else "未使用（缓存父目录可写）"]
+
+    broker_path = root / BROKER_JSON
+    if broker_path.is_file():
+        alive = False
+        pid_text = ""
+        try:
+            data = json.loads(broker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            url = str(data.get("url") or "")
+            token = str(data.get("token") or "")
+            pid = data.get("pid")
+            try:
+                pid_ok = pid is None or job.pid_alive(int(pid))
+            except (TypeError, ValueError):
+                pid_ok = False
+            if url and token and pid_ok and HarnessBrokerClient(url, token).health(timeout_s=0.5):
+                alive = True
+                if pid is not None:
+                    pid_text = f"（PID {pid}）"
+        if alive:
+            parts.append(f"共享 Broker 运行中{pid_text}")
+        else:
+            parts.append("发现残留 broker.json（进程已退出，下次启动会自动清理）")
+            status = STATUS_NOTE
+    else:
+        parts.append("共享 Broker 未运行")
+
+    records = SessionStore(root).all()
+    invalid = sum(
+        1 for record in records
+        if record.get("native_session_id") and not is_session_uuid(str(record["native_session_id"]))
+    )
+    session_note = f"持久会话记录 {len(records)} 个"
+    if invalid:
+        session_note += f"（其中 {invalid} 条 ID 异常，下次将自动重建）"
+        status = STATUS_NOTE
+    parts.append(session_note)
+    return Check("harness", "本机 Harness 进程池", status, "；".join(parts))
+
+
 def run_doctor(config_path: Path | None = None, *, online: bool = False, now: datetime | None = None) -> DoctorReport:
     """依次执行全部只读检查；配置文件读不到时仍返回其余检查的结果。"""
     # 先快照进程环境中已有的密钥值，避免 load_config 读取 .env 覆盖同名变量后漏掉旧值
@@ -318,6 +384,7 @@ def run_doctor(config_path: Path | None = None, *, online: bool = False, now: da
         _config_check(cfg, error),
         _profile_check(cfg, online=online),
         _storage_check(cfg),
+        _harness_check(cfg),
         _sync_check(cfg),
         _local_asr_check(cfg),
         _database_check(cfg, now),
@@ -573,6 +640,17 @@ def _known_secrets(cfg: AppConfig | None, config_path: Path | None = None) -> se
                     values.add(str(value))
         except (OSError, UnicodeDecodeError):
             pass
+    if cfg is not None:
+        import json
+
+        broker_path = apphome.harness_cache_root(cfg.data_dir) / "broker.json"
+        if broker_path.is_file():
+            try:
+                token = str((json.loads(broker_path.read_text(encoding="utf-8")) or {}).get("token") or "").strip()
+                if len(token) >= 4:
+                    values.add(token)
+            except (OSError, ValueError, AttributeError):
+                pass
     return values
 
 

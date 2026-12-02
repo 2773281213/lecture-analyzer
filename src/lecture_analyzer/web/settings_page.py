@@ -36,6 +36,29 @@ def _wants_json(request: Request) -> bool:
     return "application/json" in request.headers.get("accept", "").lower()
 
 
+def _detected_harnesses() -> list[dict[str, str]]:
+    """离线探测本机可用的 Claude Code / Antigravity CLI，只返回文件名与默认参数。"""
+    from ..llm.harness.discovery import get_harness_spec, resolve_harness_command
+
+    items: list[dict[str, str]] = []
+    for kind in ("claude-code", "antigravity"):
+        spec = get_harness_spec(kind)
+        if spec is None:
+            continue
+        resolved = resolve_harness_command(kind)
+        if resolved is None:
+            continue
+        preset = config_edit.harness_preset(kind)
+        items.append({
+            "kind": kind,
+            "display_name": spec.display_name,
+            "cli": resolved.filename,
+            "default_model": str(preset["default_model"]),
+            "login_hint": spec.login_hint,
+        })
+    return items
+
+
 def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     steps = [(step, label, cfg.steps.get(step, ""), _usable(cfg, step)) for step, label in config_edit.STEP_LABELS.items()]
     compatible_counts = {name: sum(1 for _, _, _, usable in steps if name in usable) for name in cfg.models}
@@ -45,6 +68,8 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     latest_backup = backup_store.last_backup(cfg.data_dir)
     return {
         "profiles": profiles, "ready_profiles": [p for p in profiles if p["ready"]],
+        "detected_harnesses": _detected_harnesses(),
+        "api_profiles": [name for name, p in cfg.models.items() if not p.is_harness],
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
         "LOCAL_ASR": LOCAL_ASR, "audio_profiles": [name for name, p in cfg.models.items() if p.audio],
         "funasr_presets": _funasr_presets(), "qwen3_sizes": list(QWEN3_REPOS),
@@ -182,6 +207,29 @@ def _profile_name(request: Request, name: str) -> str:
     if name not in request.app.state.cfg.models:
         raise HTTPException(404, "没有这个模型档案")
     return name
+
+
+@router.post("/settings/models/add-harness")
+async def add_harness(request: Request) -> RedirectResponse:
+    """设置页一键添加本机 Harness 档案（原子写入 config.toml，重名自动加序号）。"""
+    form = await read_form(request, SETTINGS_FORM_BYTES)
+    kind = form.get("harness", "").strip()
+    model = form.get("model", "")
+    fallback = form.get("fallback", "").strip()
+    apply_steps = form.get("apply_steps") == "1"
+    try:
+        updated, name = config_edit.add_harness_profile(
+            request.app.state.cfg, kind, model, fallback, apply_steps=apply_steps
+        )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return redirect("/settings#models")
+    request.app.state.cfg = updated
+    msg = f"已添加本机 Harness 档案「{name}」"
+    if apply_steps:
+        msg += "，并将整理笔记与问答回答切换到该档案"
+    flash(request, msg)
+    return redirect(f"/settings#model-{name}")
 
 
 @router.post("/settings/models/{name}")

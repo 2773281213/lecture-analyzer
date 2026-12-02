@@ -111,6 +111,33 @@
 
   <section class="block" id="models">
     <h2>模型和密钥</h2>
+    {% if detected_harnesses %}
+    <form method="post" action="/settings/models/add-harness" class="form-card" id="add-harness-form">
+      {{ csrf_field() }}
+      <p class="field-label">添加本机 Harness 档案 <span class="muted small">已检测到本机 CLI，复用本地登录（不经中转站）</span></p>
+      <div class="field-row">
+        <label class="field"><span class="field-label">工具</span>
+          <select name="harness" data-harness-select>
+            {% for h in detected_harnesses %}
+            <option value="{{ h.kind }}" data-default-model="{{ h.default_model }}">{{ h.display_name }}（{{ h.cli }}）</option>
+            {% endfor %}
+          </select></label>
+        <label class="field"><span class="field-label">型号</span>
+          <input name="model" value="{{ detected_harnesses[0].default_model }}" maxlength="200" data-harness-model></label>
+        <label class="field"><span class="field-label">备用档案（可选，额度用尽/拒答回落）</span>
+          <select name="fallback">
+            <option value="">不设置</option>
+            {% for name in api_profiles %}
+            <option value="{{ name }}">{{ name }}</option>
+            {% endfor %}
+          </select></label>
+      </div>
+      <div class="form-actions">
+        <label class="check-label small"><input type="checkbox" name="apply_steps" value="1"> 同时将「整理笔记」与「问答回答」切换到该档案</label>
+        <button class="button">添加本机 Harness 档案</button>
+      </div>
+    </form>
+    {% endif %}
     {% if env_keys %}
     <form method="post" action="/settings/keys/move" class="notice form-actions" data-confirm="把 .env 里的这些密钥移到 Windows 凭据管理器，并清空 .env 里的值？">
       {{ csrf_field() }}
@@ -147,6 +174,7 @@
         {% if p.is_harness %}
         <p class="small muted">本机 Harness（复用本地登录）{% if p.harness_cli %} · 已检测到 CLI：<code>{{ p.harness_cli }}</code>{% endif %}{% if p.harness_login_hint %} · 如未登录，请先在终端运行 <code>{{ p.harness_login_hint }}</code>{% endif %}。</p>
         <p class="small muted">会话模式：{{ "常驻持久会话（qa/extract 多轮记忆）" if p.session_mode == "persistent" else "无状态一次性调用" }}；工作区只读访问：{{ "开启" if p.workspace_access else "关闭" }}{% if p.harness_name == "Antigravity" and p.workspace_access %}（注意：agy 的文件读写不经权限回调且不受工作区目录限制，仅靠提示词约束）{% endif %}。</p>
+        <p class="small muted">提示：逐题作答较多时，可将「问答：查找相关知识点」保留为 API 档案，或在 <code>config.toml</code> 中适当调大 <code>options.max_concurrency</code>。</p>
         {% endif %}
         {% if p.missing_base_url %}
         <p class="small muted">此档案采用 OpenAI 兼容格式，留空不会自动连该厂商官方接口，请填写中转站或服务商的 <code>/v1</code> 地址。</p>

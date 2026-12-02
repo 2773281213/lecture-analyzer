@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
-from ..base import LLMError, Usage, schema_instruction
+from ..base import LLMError, TextPart, Usage, schema_instruction
 from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost
 from .claude_code import _DEFAULT_SYSTEM, _build_stdin_message, _parse_stream_output
 from .discovery import ResolvedCommand
@@ -103,6 +103,7 @@ class ClaudePersistentSession:
         self._cancel_seq = 0
         self._consumed_seq = 0
         self._needs_rebuild = False  # 首轮未成功即被强杀/超时关闭：池侧应作废重建（换新 UUID）
+        self._active_system: str | None = None  # 当前运行进程启动时写入 system.txt 的系统提示词快照
 
     # ---- 进程生命周期 ----
 
@@ -111,7 +112,9 @@ class ClaudePersistentSession:
         self._started_resume = resume
         self._tmp_dir = tempfile.TemporaryDirectory(prefix="lec-cc-sess-")
         sys_file = Path(self._tmp_dir.name) / "system.txt"
-        sys_file.write_text(self._current_system(), encoding="utf-8")
+        sys_text = self._current_system()
+        sys_file.write_text(sys_text, encoding="utf-8")
+        self._active_system = sys_text
 
         args: list[str] = [
             "-p",
@@ -278,7 +281,8 @@ class ClaudePersistentSession:
                     raise HarnessCancelled("Claude Code 本轮已被取消")
                 self._cancel_since = None
             try:
-                if self._proc is None or self._proc.poll() is not None:
+                started_now = self._proc is None or self._proc.poll() is not None
+                if started_now:
                     if self._proc is not None and self._proc.poll() is not None:
                         self._close_proc()
                     # _start 前检查：取消已到达则不起进程
@@ -290,8 +294,22 @@ class ClaudePersistentSession:
                     self._cancel_since = time.monotonic()
                     self._write_interrupt()
                 assert self._proc is not None and self._proc.stdin is not None
+                parts = list(request.parts)
+                target_system = self._current_system()
+                if not started_now and self._active_system is not None and target_system != self._active_system:
+                    # 复用已存活进程时 --system-prompt-file 已快照；注入增量覆盖块保证本轮生效
+                    parts.insert(
+                        0,
+                        TextPart(
+                            "<system_instructions_update>\n"
+                            "以下系统指令在本轮已更新，请以新指令为准覆盖此前同会话的旧要求：\n"
+                            f"{target_system}\n"
+                            "</system_instructions_update>"
+                        ),
+                    )
+                    self._active_system = target_system
                 try:
-                    data = (_build_stdin_message(request.parts) + "\n").encode("utf-8")
+                    data = _build_stdin_message(parts).encode("utf-8")
                     with self._stdin_lock:
                         self._proc.stdin.write(data)
                         self._proc.stdin.flush()
