@@ -1,0 +1,1280 @@
+"""本机 Harness 直连适配器单元测试（完全离线，使用假可执行文件与录制输出，不依赖真实登录）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import textwrap
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import BaseModel
+from rich.console import Console
+from typer.testing import CliRunner
+
+from lecture_analyzer import cli, cli_common, config_edit, dataflow, doctor
+from lecture_analyzer.cli import app as cli_app
+from lecture_analyzer.config import load_config
+from lecture_analyzer.llm import (
+    AudioPart,
+    ContentBlockedError,
+    EmptyResponseError,
+    FallbackProvider,
+    ImagePart,
+    LLMError,
+    ModelProfile,
+    QuotaExhaustedError,
+    RefusalError,
+    TextPart,
+    Usage,
+    create_provider,
+)
+from lecture_analyzer.llm.harness import broker, discovery, process
+from lecture_analyzer.llm.harness.antigravity import AntigravityDriver, parse_agy_models
+from lecture_analyzer.llm.harness.claude_code import ClaudeCodeDriver
+from lecture_analyzer.llm.harness.codex import CodexDriver
+from lecture_analyzer.llm.harness.discovery import ResolvedCommand, clear_discovery_cache, resolve_harness_command
+from lecture_analyzer.llm.harness.process import build_clean_env, clear_configured_env_vars, run_cli_process
+from lecture_analyzer.llm.harness_adapter import HarnessProvider
+from lecture_analyzer.llm.probe import _tiny_png
+from lecture_analyzer.web import create_app
+
+from .conftest import REPO_ROOT, FakeProvider, make_profile
+from .test_web import BASE
+
+
+class _SampleSchema(BaseModel):
+    ok: bool
+    answer: str
+
+
+@pytest.fixture(autouse=True)
+def _reset_harness_state(monkeypatch):
+    clear_discovery_cache()
+    clear_configured_env_vars()
+    yield
+    clear_discovery_cache()
+    clear_configured_env_vars()
+
+
+def _write_py_stub(folder: Path, name: str, body: str) -> tuple[Path, ResolvedCommand]:
+    """创建 Python 假 CLI 脚本并返回可直接执行（不经 cmd.exe）的 ResolvedCommand。"""
+    script = folder / name
+    script.write_text(textwrap.dedent(body), encoding="utf-8")
+    return script, ResolvedCommand(script, (sys.executable, str(script)), is_batch=False)
+
+
+def _write_cmd_wrapper(folder: Path, name: str, py_script: Path) -> Path:
+    """创建 Windows .cmd（或 POSIX shell）包装脚本，验证真实命令行启动与中文/空格路径。
+
+    Windows 下与 npm 生成的 shim 一样用 `%~dp0` 引用同目录脚本：cmd.exe 按控制台 OEM 代码页（中文系统为 GBK）
+    读取批处理文件内容，脚本正文里若硬编码 UTF-8 中文路径会被读成乱码，这是批处理文件本身的编码限制，
+    与启动方式无关；`%~dp0` 在运行期展开，正文保持纯 ASCII。
+    """
+    if os.name == "nt":
+        wrapper = folder / f"{name}.cmd"
+        wrapper.write_text(f'@echo off\r\n"{sys.executable}" "%~dp0{py_script.name}" %*\r\n', encoding="ascii")
+    else:
+        wrapper = folder / name
+        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{py_script}" "$@"\n', encoding="utf-8")
+        wrapper.chmod(0o755)
+    return wrapper
+
+
+# ---------- 1. 可执行文件发现与 Windows shim 解析 ----------
+
+
+def test_discovery_explicit_command_does_not_fallback(tmp_path: Path, monkeypatch):
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    monkeypatch.setattr("shutil.which", lambda name: str(fake_exe) if name == "claude" else None)
+
+    missing = str(tmp_path / "does-not-exist.exe")
+    assert resolve_harness_command("claude-code", missing, use_cache=False) is None
+    found = resolve_harness_command("claude-code", str(fake_exe), use_cache=False)
+    assert found is not None and found.executable == fake_exe
+    assert resolve_harness_command("unknown-harness", use_cache=False) is None
+
+
+def test_discovery_rejects_ps1_and_rewrites_npm_cmd_shims(tmp_path: Path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("仅测试 Windows npm .cmd shim 改写")
+
+    ps1 = tmp_path / "claude.ps1"
+    ps1.write_text("", encoding="utf-8")
+    assert resolve_harness_command("claude-code", str(ps1), use_cache=False) is None
+
+    # claude.cmd → 包内原生 claude.exe
+    claude_cmd = tmp_path / "claude.cmd"
+    claude_cmd.write_text("", encoding="utf-8")
+    claude_native = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    claude_native.parent.mkdir(parents=True)
+    claude_native.write_bytes(b"")
+    resolved_claude = resolve_harness_command("claude-code", str(claude_cmd), use_cache=False)
+    assert resolved_claude is not None
+    assert resolved_claude.executable == claude_native and not resolved_claude.is_batch
+
+    # codex.cmd → 平台包内原生 codex.exe
+    codex_cmd = tmp_path / "codex.cmd"
+    codex_cmd.write_text("", encoding="utf-8")
+    codex_native = (
+        tmp_path / "node_modules" / "@openai" / "codex" / "node_modules" / "@openai"
+        / "codex-win32-x64" / "vendor" / "x86_64-pc-windows-msvc" / "codex" / "codex.exe"
+    )
+    codex_native.parent.mkdir(parents=True)
+    codex_native.write_bytes(b"")
+    resolved_codex = resolve_harness_command("codex", str(codex_cmd), use_cache=False)
+    assert resolved_codex is not None
+    assert resolved_codex.executable == codex_native and not resolved_codex.is_batch
+
+
+def test_discovery_uses_in_process_cache(tmp_path: Path, monkeypatch):
+    calls = 0
+    fake_exe = tmp_path / "agy.exe"
+    fake_exe.write_bytes(b"")
+
+    def fake_uncached(spec, cmd):
+        nonlocal calls
+        calls += 1
+        return ResolvedCommand(fake_exe, (str(fake_exe),))
+
+    monkeypatch.setattr(discovery, "_discover_uncached", fake_uncached)
+    assert resolve_harness_command("antigravity") is not None
+    assert resolve_harness_command("antigravity") is not None
+    assert calls == 1
+    clear_discovery_cache()
+    assert resolve_harness_command("antigravity") is not None
+    assert calls == 2
+
+
+# ---------- 2. 环境隔离与中文/空格路径 ----------
+
+
+def test_clean_env_strips_relay_and_host_vars_but_keeps_login_and_proxy(tmp_path: Path):
+    base = {
+        "PATH": str(tmp_path),
+        "ANTHROPIC_BASE_URL": "https://relay.invalid",
+        "ANTHROPIC_API_KEY": "sk-relay",
+        "OPENAI_BASE_URL": "https://relay.invalid/v1",
+        "OPENAI_API_KEY": "sk-openai-relay",
+        "GEMINI_API_KEY": "gm-relay",
+        "GOOGLE_GEMINI_BASE_URL": "https://relay.invalid",
+        "CLAUDE_MODEL": "relay-model",
+        "GPT_MODEL": "relay-gpt",
+        "CODEXHOST_THREAD_ID": "t-123",
+        "CLAUDECODE": "1",
+        "CUSTOM_RELAY_KEY": "secret-val",
+        "CODEX_HOME": r"C:\Users\demo\.codex",
+        "CLAUDE_CONFIG_DIR": r"C:\Users\demo\.claude",
+        "HTTPS_PROXY": "http://127.0.0.1:7890",
+        "HTTP_PROXY": "http://127.0.0.1:7890",
+        "NO_PROXY": "localhost,127.0.0.1",
+        "SSL_CERT_FILE": r"C:\certs\ca.pem",
+        "NODE_EXTRA_CA_CERTS": r"C:\certs\extra.pem",
+    }
+    env = build_clean_env(
+        base_env=base,
+        extra_strip_vars=("CUSTOM_RELAY_KEY",),
+        extra_env={"HTTPS_PROXY": "http://127.0.0.1:9999", "MY_CUSTOM": "ok"},
+    )
+    for forbidden in (
+        "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "OPENAI_BASE_URL", "OPENAI_API_KEY",
+        "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL", "CLAUDE_MODEL", "GPT_MODEL",
+        "CODEXHOST_THREAD_ID", "CLAUDECODE", "CUSTOM_RELAY_KEY",
+    ):
+        assert forbidden not in env
+    assert env["CODEX_HOME"] == r"C:\Users\demo\.codex"
+    assert env["CLAUDE_CONFIG_DIR"] == r"C:\Users\demo\.claude"
+    assert env["HTTP_PROXY"] == "http://127.0.0.1:7890"
+    assert env["HTTPS_PROXY"] == "http://127.0.0.1:9999"  # options.env 最后叠加
+    assert env["SSL_CERT_FILE"] == r"C:\certs\ca.pem"
+    assert env["NODE_EXTRA_CA_CERTS"] == r"C:\certs\extra.pem"
+    assert env["MY_CUSTOM"] == "ok"
+    assert env["PYTHONIOENCODING"] == "utf-8"
+    assert env["NO_COLOR"] == "1"
+
+
+def test_clean_env_strips_broker_vars_but_worker_inherits_them():
+    broker.set_broker_env("http://127.0.0.1:1", "secret-token")
+    try:
+        clean = build_clean_env()
+        # Harness CLI 子进程不得继承 Broker 令牌
+        assert "LEC_HARNESS_BROKER_URL" not in clean
+        assert "LEC_HARNESS_BROKER_TOKEN" not in clean
+        # worker 子进程由 job_runner 以 env={**os.environ, ...} 启动，仍保留 Broker 变量供其回连
+        assert os.environ.get("LEC_HARNESS_BROKER_URL") == "http://127.0.0.1:1"
+        assert os.environ.get("LEC_HARNESS_BROKER_TOKEN") == "secret-token"
+    finally:
+        broker.clear_broker_env()
+
+
+def test_complete_entry_clears_stale_ack(tmp_path: Path, monkeypatch):
+    """generate_structured 首轮校验失败、第二轮走本地回落时，不能残留首轮 ack 推进 last_seen_turn_id。"""
+    broker._LAST_ACK.value = {"course_id": 7, "purpose": "qa:1", "request_id": "stale"}
+    provider = _claude_provider(tmp_path, monkeypatch, stub_mode="text")
+    provider._complete([TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100)
+    assert broker.pop_last_ack() is None
+
+
+def test_qa_workspace_hint_only_when_workspace_enabled():
+    from lecture_analyzer.pipeline.qa import WORKSPACE_HINT, qa_system_with_workspace
+
+    claude = ModelProfile(name="c", adapter="harness", model="opus", options={"harness": "claude-code"})
+    agy = ModelProfile(name="a", adapter="harness", model="gemini-4-neon", options={"harness": "antigravity"})
+    api = make_profile(name="api", adapter="anthropic", model="x")
+    base = "SYS"
+    expected = base + "\n\n" + WORKSPACE_HINT
+    assert qa_system_with_workspace(base, claude, True) == expected  # Claude 默认开启工作区
+    assert qa_system_with_workspace(base, claude, False) == base  # 无 thread（无持久会话）不追加
+    assert qa_system_with_workspace(base, agy, True) == base  # agy 默认关闭
+    assert qa_system_with_workspace(base, api, True) == base  # 非 harness 档案
+    agy_on = agy.model_copy(update={"options": {**agy.options, "workspace_access": True}})
+    assert qa_system_with_workspace(base, agy_on, True) == expected  # 用户显式开启 agy 工作区
+
+
+def test_doctor_bundle_never_leaks_broker_token(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("[paths]\ndata_dir = \"data\"\n", encoding="utf-8")
+    token = "BROKER-TOKEN-9f8e7d6c5b4a3f2e"
+    broker.set_broker_env("http://127.0.0.1:1", token)
+    try:
+        report = doctor.run_doctor(cfg_path)
+        zip_data = doctor.bundle_bytes(report)
+        assert token.encode("utf-8") not in zip_data
+    finally:
+        broker.clear_broker_env()
+
+
+def test_cmd_shim_handles_chinese_and_spaces_in_paths(tmp_path: Path):
+    folder = tmp_path / "中文 目录"
+    folder.mkdir()
+    py_script = folder / "echo_arg.py"
+    py_script.write_text(
+        "import sys, json; print(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}, ensure_ascii=False))\n",
+        encoding="utf-8",
+    )
+    wrapper = _write_cmd_wrapper(folder, "测试 包装", py_script)
+    resolved = ResolvedCommand(wrapper, (str(wrapper),), is_batch=(os.name == "nt"))
+    # 覆盖 cmd.exe 元字符：% 变量展开、引号、管道/重定向、延迟展开、空参数与结尾反斜杠都必须原样到达
+    args = ["--flag", "中文 参数 值", "50%", "%PATH%", 'a"b', "x&y", "p|q", "c^d", "!x!", "(1) <2>",
+            'model_instructions_file="C:/a b/指令.md"', "", "tail\\"]
+    res = run_cli_process(
+        resolved,
+        args,
+        cwd=folder,
+        env=build_clean_env(),
+        stdin_text="你好，课程录音分析",
+        timeout_s=15,
+    )
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    assert data["argv"] == args
+    assert data["stdin"] == "你好，课程录音分析"
+
+
+# ---------- 3. Claude Code 驱动测试 ----------
+
+
+_CLAUDE_STUB = """
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+mode = os.environ.get("STUB_MODE", "text")
+raw_stdin = sys.stdin.read()
+
+# 记录入参与环境供断言
+dump = os.environ.get("STUB_DUMP")
+if dump:
+    sys_file = args[args.index("--system-prompt-file") + 1] if "--system-prompt-file" in args else ""
+    pathlib.Path(dump).write_text(json.dumps({
+        "args": args,
+        "system_text": pathlib.Path(sys_file).read_text("utf-8") if sys_file and pathlib.Path(sys_file).is_file() else "",
+        "stdin": json.loads(raw_stdin) if raw_stdin.strip() else None,
+        "env_anthropic_base": os.environ.get("ANTHROPIC_BASE_URL"),
+        "env_max_out": os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"),
+        "env_proxy": os.environ.get("HTTPS_PROXY"),
+    }, ensure_ascii=False), encoding="utf-8")
+
+if mode == "text":
+    print(json.dumps({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}))
+    print(json.dumps({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [{"type": "text", "text": "MARKER_OK"}], "stop_reason": "end_turn"},
+    }))
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+        "result": "MARKER_OK",
+        "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30, "output_tokens": 7},
+    }))
+elif mode == "structured":
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False, "stop_reason": "tool_use",
+        "structured_output": {"ok": True, "answer": "红色"},
+        "usage": {"input_tokens": 50, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 10, "output_tokens": 12},
+    }))
+elif mode == "refusal":
+    print(json.dumps({
+        "type": "assistant",
+        "message": {"role": "assistant", "content": [], "stop_reason": "refusal", "stop_details": {"category": "bio"}},
+    }))
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False, "stop_reason": "refusal",
+        "usage": {"input_tokens": 15, "output_tokens": 0},
+    }))
+elif mode == "max_tokens":
+    print(json.dumps({
+        "type": "result", "subtype": "error_max_tokens", "is_error": False, "stop_reason": "max_tokens",
+        "result": '{"ok": true, "ans',
+        "usage": {"input_tokens": 100, "output_tokens": 2048},
+    }))
+elif mode == "quota":
+    print(json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "resetsAt": 1796150400, "rateLimitType": "five_hour"},
+    }))
+    print(json.dumps({
+        "type": "result", "subtype": "error", "is_error": True,
+        "result": "You've hit your limit",
+        "usage": {"input_tokens": 3, "output_tokens": 0},
+    }))
+    sys.exit(1)
+elif mode == "auth":
+    sys.stderr.write("Not logged in · Please run claude auth login\\n")
+    sys.exit(1)
+elif mode == "transient_once":
+    marker = pathlib.Path(os.environ["STUB_RETRY_FILE"])
+    if not marker.exists():
+        marker.write_text("1", encoding="utf-8")
+        sys.stderr.write("HTTP 503 Service Unavailable\\n")
+        sys.exit(1)
+    print(json.dumps({
+        "type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+        "result": "RECOVERED",
+        "usage": {"input_tokens": 5, "output_tokens": 2},
+    }))
+"""
+
+
+def _claude_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "text", extra_env: dict[str, str] | None = None, **overrides) -> HarnessProvider:
+    _, resolved = _write_py_stub(tmp_path, "fake_claude.py", _CLAUDE_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    opts = {"harness": "claude-code", "env": {"STUB_MODE": stub_mode, **(extra_env or {})}}
+    if "options" in overrides:
+        opts.update(overrides.pop("options"))
+    profile = ModelProfile(
+        name="claude_local",
+        adapter="harness",
+        model="opus",
+        vision=True,
+        audio=False,
+        structured="json_schema",
+        supports_effort=True,
+        max_output=4096,
+        options=opts,
+        **overrides,
+    )
+    return HarnessProvider(profile)
+
+
+def test_claude_driver_locks_argv_env_isolation_long_prompt_and_image(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+    dump_file = tmp_path / "dump.json"
+
+    provider = _claude_provider(tmp_path, monkeypatch, stub_mode="structured", extra_env={"STUB_DUMP": str(dump_file)})
+    long_text = "课程转写内容" * 20_000  # 12 万字，远超 Windows 32KB 命令行上限
+    result = provider.generate_structured(
+        [TextPart(long_text), ImagePart(_tiny_png(), "image/png")],
+        _SampleSchema,
+        system="请携带自定义系统指令",
+        effort="high",
+        max_tokens=3000,
+    )
+    assert result.output == _SampleSchema(ok=True, answer="红色")
+    assert result.usage == Usage(input_tokens=60, output_tokens=12, cache_read_tokens=10)
+
+    captured = json.loads(dump_file.read_text("utf-8"))
+    argv = captured["args"]
+    # 锁定核心隔离与协议参数，严禁传入 --bare
+    assert "--bare" not in argv
+    for flag in ("-p", "--safe-mode", "--strict-mcp-config", "--disable-slash-commands",
+                 "--no-session-persistence", "--system-prompt-file", "--json-schema"):
+        assert flag in argv
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--permission-prompts") + 1] == "none"
+    assert argv[argv.index("--effort") + 1] == "high"
+    assert captured["system_text"] == "请携带自定义系统指令"
+    assert captured["env_anthropic_base"] is None
+    assert captured["env_proxy"] == "http://127.0.0.1:7890"
+    assert captured["env_max_out"] == "3000"
+    content = captured["stdin"]["message"]["content"]
+    assert content[0]["type"] == "text" and len(content[0]["text"]) == len(long_text)
+    assert content[1]["type"] == "image" and content[1]["source"]["media_type"] == "image/png"
+
+
+def test_claude_driver_text_usage_and_errors(tmp_path: Path, monkeypatch):
+    # 纯文本 + cache_creation/cache_read 合并记账
+    p_text = _claude_provider(tmp_path, monkeypatch, stub_mode="text")
+    res = p_text.generate_text([TextPart("hi")], system="sys", effort="low")
+    assert res.output == "MARKER_OK"
+    assert res.usage == Usage(input_tokens=60, output_tokens=7, cache_read_tokens=30)
+
+    # 音频直接被基类拒绝
+    with pytest.raises(LLMError, match="audio = false"):
+        p_text.generate_text([AudioPart(b"abc", "audio/mp3")])
+
+    # list_remote_models 明确不支持
+    with pytest.raises(NotImplementedError):
+        p_text.list_remote_models()
+
+    # 拒答
+    p_refusal = _claude_provider(tmp_path, monkeypatch, stub_mode="refusal")
+    with pytest.raises(RefusalError) as exc_info:
+        p_refusal.generate_text([TextPart("hi")])
+    assert exc_info.value.category == "bio" and exc_info.value.usage.input_tokens == 15
+
+    # max_tokens 截断
+    p_trunc = _claude_provider(tmp_path, monkeypatch, stub_mode="max_tokens")
+    with pytest.raises(LLMError, match="被截断"):
+        p_trunc.generate_structured([TextPart("hi")], _SampleSchema)
+
+    # 订阅额度耗尽（未配备用档案时提示配置 fallback）
+    p_quota = _claude_provider(tmp_path, monkeypatch, stub_mode="quota")
+    with pytest.raises(QuotaExhaustedError, match="options.fallback") as qinfo:
+        p_quota.generate_text([TextPart("hi")])
+    assert qinfo.value.reset_at != ""
+
+    # 未登录
+    p_auth = _claude_provider(tmp_path, monkeypatch, stub_mode="auth")
+    with pytest.raises(LLMError, match="claude auth login"):
+        p_auth.generate_text([TextPart("hi")])
+
+
+def test_claude_driver_retries_transient_error(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("lecture_analyzer.llm.base.RETRY_DELAYS", (0.01,))
+    retry_file = tmp_path / "retry.flag"
+    provider = _claude_provider(
+        tmp_path, monkeypatch, stub_mode="transient_once", extra_env={"STUB_RETRY_FILE": str(retry_file)}
+    )
+    res = provider.generate_text([TextPart("hi")])
+    assert res.output == "RECOVERED"
+
+
+# ---------- 4. Antigravity ACP 驱动测试 ----------
+
+
+_AGY_STUB = """
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+mode = os.environ.get("STUB_MODE", "ok")
+log_path = os.environ.get("STUB_LOG")
+
+def log(entry):
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\\n")
+
+if args and args[0] == "models":
+    print("Fetching available models...")
+    print("gemini-4-neon-high\\tGemini 4 Neon (High)")
+    print("gemini-4-neon-low\\tGemini 4 Neon (Low)")
+    print("claude-opus-5-5-high\\tClaude Opus 5.5 (High)")
+    print("claude-opus-5-5-low\\tClaude Opus 5.5 (Low)")
+    print("solo-model-medium\\tSolo Model (Medium)")
+    sys.exit(0)
+
+if args and args[0] == "conversations":
+    log({"cleanup_args": args})
+    sys.exit(0)
+
+log({"acp_args": args})
+current_model = "gemini-4-neon"
+current_mode = "auto"
+SID = "550e8400-e29b-41d4-a716-446655440000"
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {"promptCapabilities": {"image": True, "audio": False}}}})
+    elif method == "session/new":
+        log({"session_new": params})
+        if mode == "session_new_error":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "init session failed"}})
+            continue
+        send({"jsonrpc": "2.0", "id": rid, "result": {
+            "sessionId": SID,
+            "configOptions": [
+                {"id": "mode", "currentValue": current_mode, "options": [{"value": "default"}, {"value": "auto"}]},
+                {"id": "model", "currentValue": current_model, "options": [{"value": "gemini-4-neon"}, {"value": "claude-opus-5-5"}]},
+                {"id": "thought_level", "currentValue": "high", "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]},
+            ],
+        }})
+    elif method == "session/set_mode":
+        current_mode = params.get("modeId")
+        log({"set_mode": current_mode})
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+    elif method == "session/set_model":
+        if mode == "set_model_error":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "method not found"}})
+            continue
+        current_model = params.get("modelId")
+        log({"set_model": current_model})
+        thoughts = [{"value": "low"}, {"value": "medium"}, {"value": "high"}] if current_model == "claude-opus-5-5" else [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": [
+            {"id": "model", "currentValue": current_model, "options": [{"value": "gemini-4-neon"}, {"value": "claude-opus-5-5"}]},
+            {"id": "thought_level", "currentValue": "medium", "options": thoughts},
+        ]}})
+    elif method == "session/set_config_option":
+        cid, val = params.get("configId"), params.get("value")
+        log({"set_config": [cid, val]})
+        if cid == "model":
+            current_model = val
+        thoughts = [{"value": "low"}, {"value": "medium"}, {"value": "high"}] if current_model == "claude-opus-5-5" else [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]
+        send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": [
+            {"id": "model", "currentValue": current_model, "options": [{"value": "gemini-4-neon"}, {"value": "claude-opus-5-5"}]},
+            {"id": "thought_level", "currentValue": val if cid == "thought_level" else "medium", "options": thoughts},
+        ]}})
+    elif method == "session/prompt":
+        log({"prompt_parts": [{"type": p.get("type"), "len": len(p.get("text", p.get("data", "")))} for p in params.get("prompt", [])]})
+        if mode in ("permission_and_ok", "set_model_error"):
+            # 模拟服务端发权限申请和提问请求，验证客户端自动拒绝
+            send({"jsonrpc": "2.0", "id": 500, "method": "session/request_permission", "params": {"tool": "run_command"}})
+            perm_resp = json.loads(sys.stdin.readline())
+            log({"perm_resp": perm_resp})
+            send({"jsonrpc": "2.0", "id": 501, "method": "elicitation/create", "params": {"question": "confirm?"}})
+            elic_resp = json.loads(sys.stdin.readline())
+            log({"elic_resp": elic_resp})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '{"ok": true, '}}}})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '"answer": "蓝"}'}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "cachedReadTokens": 20, "cachedWriteTokens": 5, "outputTokens": 18}}})
+        elif mode == "max_tokens":
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "partial"}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "max_tokens", "usage": {"inputTokens": 10, "outputTokens": 50}}})
+        elif mode == "refusal":
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "refusal", "usage": {"inputTokens": 10, "outputTokens": 0}}})
+        elif mode == "quota_rpc_error":
+            send({"jsonrpc": "2.0", "id": rid, "error": {"code": -32000, "message": "Quota exceeded. Resets in 3 hours"}})
+        elif mode == "warning_chunk":
+            partial = os.environ.get("STUB_PARTIAL_TEXT", "")
+            if partial:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": partial}}}})
+            warn_text = os.environ.get("STUB_WARNING", "")
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": warn_text}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100995, "outputTokens": 0, "cachedReadTokens": 0, "cachedWriteTokens": 0}}})
+        elif mode == "prompt_timeout":
+            import time
+            time.sleep(5)
+    elif method == "session/close":
+        send({"jsonrpc": "2.0", "id": rid, "result": {}})
+        break
+"""
+
+
+def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_and_ok", model: str = "claude-opus-5-5", log_path: Path | None = None, cleanup: bool = True, extra_env: dict[str, str] | None = None, timeout_s: float = 600.0) -> HarnessProvider:
+    _, resolved = _write_py_stub(tmp_path, "fake_agy.py", _AGY_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    env_map = {"STUB_MODE": stub_mode, **(extra_env or {})}
+    if log_path is not None:
+        env_map["STUB_LOG"] = str(log_path)
+    profile = ModelProfile(
+        name="agy_claude",
+        adapter="harness",
+        model=model,
+        vision=True,
+        structured="prompt",
+        supports_effort=True,
+        timeout_s=timeout_s,
+        options={"harness": "antigravity", "cleanup_conversation": cleanup, "env": env_map},
+    )
+    return HarnessProvider(profile)
+
+
+def test_agy_acp_full_handshake_permission_reject_effort_clamp_and_cleanup(tmp_path: Path, monkeypatch):
+    log_path = tmp_path / "agy.jsonl"
+    provider = _agy_provider(tmp_path, monkeypatch, model="claude-opus-5-5", log_path=log_path, cleanup=True)
+    result = provider.generate_structured(
+        [TextPart("看图答题"), ImagePart(_tiny_png(), "image/png")],
+        _SampleSchema,
+        system="只返回 JSON",
+        effort="max",  # claude-opus-5-5 仅支持 low/medium/high，应自动夹紧为 high
+    )
+    assert result.output == _SampleSchema(ok=True, answer="蓝")
+    assert result.usage == Usage(input_tokens=125, output_tokens=18, cache_read_tokens=20)
+
+    records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    assert any("--sandbox" in r.get("acp_args", []) and "--include-default-customizations=false" in r.get("acp_args", []) for r in records)
+    assert any(r.get("set_mode") == "default" for r in records)
+    assert any(r.get("set_model") == "claude-opus-5-5" for r in records)  # 优先 session/set_model
+    assert any(r.get("set_config") == ["thought_level", "high"] for r in records)
+    # 权限和提问请求均被客户端拒绝
+    assert any(r.get("perm_resp", {}).get("result") == {"outcome": {"outcome": "cancelled"}} for r in records)
+    assert any(r.get("elic_resp", {}).get("result") == {"action": "cancel"} for r in records)
+    # 临时会话清理被调用
+    assert any(r.get("cleanup_args") == ["conversations", "clean", "--yes", "550e8400-e29b-41d4-a716-446655440000"] for r in records)
+
+
+def test_agy_set_model_falls_back_to_set_config_option(tmp_path: Path, monkeypatch):
+    log_path = tmp_path / "agy.jsonl"
+    provider = _agy_provider(tmp_path, monkeypatch, stub_mode="set_model_error", model="claude-opus-5-5",
+                             log_path=log_path, cleanup=False)
+    result = provider.generate_structured(
+        [TextPart("看图答题"), ImagePart(_tiny_png(), "image/png")], _SampleSchema, system="只返回 JSON"
+    )
+    assert result.output == _SampleSchema(ok=True, answer="蓝")
+    records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    assert not any("set_model" in r for r in records)  # set_model 未成功
+    assert any(r.get("set_config") == ["model", "claude-opus-5-5"] for r in records)  # 回退 set_config_option
+
+
+def test_agy_models_parsing_and_error_mapping(tmp_path: Path, monkeypatch):
+    provider = _agy_provider(tmp_path, monkeypatch, cleanup=False)
+    assert provider.list_remote_models() == ["claude-opus-5-5", "gemini-4-neon", "solo-model-medium"]
+
+    with pytest.raises(LLMError, match="被截断"):
+        _agy_provider(tmp_path, monkeypatch, stub_mode="max_tokens", cleanup=False).generate_text([TextPart("hi")])
+    with pytest.raises(RefusalError):
+        _agy_provider(tmp_path, monkeypatch, stub_mode="refusal", cleanup=False).generate_text([TextPart("hi")])
+    with pytest.raises(QuotaExhaustedError, match="重置时间"):
+        _agy_provider(tmp_path, monkeypatch, stub_mode="quota_rpc_error", cleanup=False).generate_text([TextPart("hi")])
+
+
+@pytest.mark.parametrize(
+    ("warning_text", "expected_exc", "expected_reset"),
+    [
+        (
+            "\n⚠ agent executor error: generating and executing: A response attempt was blocked by content safety filters\nOutput retries exhausted after 4 attempts\n",
+            ContentBlockedError,
+            "",
+        ),
+        (
+            "⚠ RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h11m54s.",
+            QuotaExhaustedError,
+            "Resets in 4h11m54s",
+        ),
+        (
+            "⚠ RESOURCE_EXHAUSTED (code 429): Third-party quota reached. Please switch to Gemini models or upgrade your subscription to increase your limits. Resets in 47h40m26s.",
+            QuotaExhaustedError,
+            "Resets in 47h40m26s",
+        ),
+    ],
+)
+@pytest.mark.parametrize("partial_text", ["", "部分正文片段"])
+def test_agy_executor_error_warning_chunks_are_classified_and_not_returned_as_answer(
+    tmp_path: Path, monkeypatch, warning_text: str, expected_exc: type[LLMError], expected_reset: str, partial_text: str
+):
+    provider = _agy_provider(
+        tmp_path,
+        monkeypatch,
+        stub_mode="warning_chunk",
+        cleanup=False,
+        extra_env={"STUB_WARNING": warning_text, "STUB_PARTIAL_TEXT": partial_text},
+    )
+    with pytest.raises(expected_exc) as exc_info:
+        provider.generate_text([TextPart("hi")])
+    assert exc_info.value.usage == Usage(input_tokens=100995, output_tokens=0, cache_read_tokens=0)
+    if expected_reset:
+        assert isinstance(exc_info.value, QuotaExhaustedError)
+        assert exc_info.value.reset_at == expected_reset
+
+
+def test_agy_informational_warning_chunk_is_ignored_and_logged(tmp_path: Path, monkeypatch, caplog):
+    provider = _agy_provider(
+        tmp_path,
+        monkeypatch,
+        stub_mode="warning_chunk",
+        cleanup=False,
+        extra_env={
+            "STUB_WARNING": "  ⚠ 提示：当前已启用精简上下文模式\n",
+            "STUB_PARTIAL_TEXT": "正常回答",
+        },
+    )
+    with caplog.at_level("DEBUG", logger="lecture_analyzer.llm.harness.antigravity"):
+        res = provider.generate_text([TextPart("hi")])
+    assert res.output == "正常回答"
+    assert "⚠" not in res.output
+    assert "Antigravity ACP 执行器提示" in caplog.text
+
+
+def test_agy_cleans_up_conversation_on_failure_after_session_created(tmp_path: Path, monkeypatch):
+    # 1. 拒答 / 执行器错误 / RPC 错误 / 超时均在拿到 sessionId 后触发清理
+    for idx, (mode, exc_cls, timeout_s) in enumerate([
+        ("refusal", RefusalError, 600.0),
+        ("quota_rpc_error", QuotaExhaustedError, 600.0),
+        ("warning_chunk", ContentBlockedError, 600.0),
+        ("prompt_timeout", LLMError, 0.5),
+    ]):
+        log_path = tmp_path / f"fail_{idx}.jsonl"
+        extra = {"STUB_WARNING": "⚠ agent executor error: blocked by content safety filters"} if mode == "warning_chunk" else {}
+        provider = _agy_provider(
+            tmp_path,
+            monkeypatch,
+            stub_mode=mode,
+            log_path=log_path,
+            cleanup=True,
+            extra_env=extra,
+            timeout_s=timeout_s,
+        )
+        with pytest.raises(exc_cls):
+            provider.generate_text([TextPart("hi")])
+        records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+        assert any(r.get("cleanup_args") == ["conversations", "clean", "--yes", "550e8400-e29b-41d4-a716-446655440000"] for r in records), mode
+
+    # 2. cleanup_conversation=False 时失败不清理
+    no_clean_log = tmp_path / "no_clean.jsonl"
+    with pytest.raises(RefusalError):
+        _agy_provider(tmp_path, monkeypatch, stub_mode="refusal", log_path=no_clean_log, cleanup=False).generate_text([TextPart("hi")])
+    records = [json.loads(line) for line in no_clean_log.read_text("utf-8").splitlines()]
+    assert not any("cleanup_args" in r for r in records)
+
+    # 3. 尚未拿到 sessionId 就失败（session/new 报错）不触发清理
+    pre_session_log = tmp_path / "pre_session.jsonl"
+    with pytest.raises(LLMError):
+        _agy_provider(tmp_path, monkeypatch, stub_mode="session_new_error", log_path=pre_session_log, cleanup=True).generate_text([TextPart("hi")])
+    records = [json.loads(line) for line in pre_session_log.read_text("utf-8").splitlines()]
+    assert not any("cleanup_args" in r for r in records)
+
+
+# ---------- 5. Codex 驱动测试 ----------
+
+
+_CODEX_STUB = """
+import json, os, pathlib, sys
+
+args = sys.argv[1:]
+mode = os.environ.get("STUB_MODE", "ok")
+
+if args[:2] == ["debug", "models"]:
+    print(json.dumps({"models": [
+        {"slug": "gpt-6.2-sol", "visibility": "list"},
+        {"slug": "gpt-6-astra", "visibility": "list"},
+        {"slug": "internal-hidden", "visibility": "hide"},
+    ]}))
+    sys.exit(0)
+
+raw_stdin = sys.stdin.read()
+dump = os.environ.get("STUB_DUMP")
+if dump:
+    img_paths = [args[i + 1] for i, a in enumerate(args) if a == "-i"]
+    schema_path = args[args.index("--output-schema") + 1] if "--output-schema" in args else ""
+    instr_path = ""
+    for i, a in enumerate(args):
+        if a == "-c" and args[i + 1].startswith("model_instructions_file="):
+            instr_path = args[i + 1].split("=", 1)[1].strip('"')
+    pathlib.Path(dump).write_text(json.dumps({
+        "args": args,
+        "stdin": raw_stdin,
+        "images_exist": [pathlib.Path(p).is_file() for p in img_paths],
+        "image_paths": img_paths,
+        "schema_text": pathlib.Path(schema_path).read_text("utf-8") if schema_path else "",
+        "instr_text": pathlib.Path(instr_path).read_text("utf-8") if instr_path else "",
+    }, ensure_ascii=False), encoding="utf-8")
+
+if mode == "ok":
+    print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
+    print(json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": '{"ok": true, "answer": "codex"}'}}))
+    print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 80, "cached_input_tokens": 20, "output_tokens": 11}}))
+elif mode == "incomplete":
+    print(json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": '{"ok":'}}))
+    print(json.dumps({"type": "turn.completed", "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "usage": {"input_tokens": 80, "output_tokens": 500}}))
+elif mode == "quota":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "usage_limit_reached: resets at 2026-12-02 04:00"}}))
+    sys.exit(1)
+elif mode == "auth":
+    print(json.dumps({"type": "turn.failed", "error": {"message": "unexpected status 401 Unauthorized: invalid_api_key"}}))
+    sys.exit(1)
+"""
+
+
+def _codex_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "ok", extra_opts: dict[str, Any] | None = None, extra_env: dict[str, str] | None = None) -> HarnessProvider:
+    _, resolved = _write_py_stub(tmp_path, "fake_codex.py", _CODEX_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "codex" else None,
+    )
+    opts = {"harness": "codex", "env": {"STUB_MODE": stub_mode, **(extra_env or {})}, **(extra_opts or {})}
+    profile = ModelProfile(
+        name="codex_local",
+        adapter="harness",
+        model="gpt-6.2-sol",
+        vision=True,
+        structured="json_schema",
+        supports_effort=True,
+        options=opts,
+    )
+    return HarnessProvider(profile)
+
+
+def test_codex_driver_stdin_schema_image_cleanup_and_models(tmp_path: Path, monkeypatch):
+    dump_file = tmp_path / "codex_dump.json"
+    provider = _codex_provider(tmp_path, monkeypatch, extra_env={"STUB_DUMP": str(dump_file)})
+
+    res = provider.generate_structured(
+        [TextPart("分析题目"), ImagePart(_tiny_png(), "image/png")],
+        _SampleSchema,
+        system="严格输出 JSON",
+        effort="xhigh",
+    )
+    assert res.output == _SampleSchema(ok=True, answer="codex")
+    assert res.usage == Usage(input_tokens=80, output_tokens=11, cache_read_tokens=20)
+
+    captured = json.loads(dump_file.read_text("utf-8"))
+    assert captured["images_exist"] == [True]
+    # 临时目录应在调用后自动销毁，不残留临时图片文件
+    assert all(not Path(p).exists() for p in captured["image_paths"])
+    assert "--ignore-user-config" not in captured["args"]
+    assert "--ephemeral" in captured["args"]
+    assert 'model_reasoning_effort="xhigh"' in captured["args"]
+    assert "严格输出 JSON" in captured["instr_text"]
+    assert "[附图 1]" in captured["stdin"]
+    schema = json.loads(captured["schema_text"])
+    assert schema.get("additionalProperties") is False
+
+    # list_remote_models 仅返回 visibility == "list"
+    assert provider.list_remote_models() == ["gpt-6-astra", "gpt-6.2-sol"]
+
+    # 错误与截断映射
+    with pytest.raises(LLMError, match="被截断"):
+        _codex_provider(tmp_path, monkeypatch, stub_mode="incomplete").generate_text([TextPart("hi")])
+    with pytest.raises(QuotaExhaustedError, match="重置时间"):
+        _codex_provider(tmp_path, monkeypatch, stub_mode="quota").generate_text([TextPart("hi")])
+    with pytest.raises(LLMError, match="codex login"):
+        _codex_provider(tmp_path, monkeypatch, stub_mode="auth").generate_text([TextPart("hi")])
+
+
+# ---------- 6. 超时强杀进程树 & 进程内并发信号量 ----------
+
+
+def test_timeout_kills_entire_process_tree(tmp_path: Path, monkeypatch):
+    pid_file = tmp_path / "grandchild.pid"
+    stub_code = f"""
+import pathlib, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+pathlib.Path({str(pid_file)!r}).write_text(str(child.pid), encoding="utf-8")
+time.sleep(60)
+"""
+    _, resolved = _write_py_stub(tmp_path, "hang_tree.py", stub_code)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved,
+    )
+    profile = ModelProfile(
+        name="hang",
+        adapter="harness",
+        model="opus",
+        timeout_s=1.0,
+        options={"harness": "claude-code", "max_retries": 0},
+    )
+    with pytest.raises(LLMError, match="超时"):
+        HarnessProvider(profile).generate_text([TextPart("hi")])
+
+    assert pid_file.is_file()
+    grandchild_pid = int(pid_file.read_text("utf-8").strip())
+    # 给 Windows 进程对象回收留一点时间，确认孙进程已终止
+    time.sleep(0.3)
+    if os.name == "nt":
+        import subprocess
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {grandchild_pid}"], capture_output=True, text=True).stdout
+        assert str(grandchild_pid) not in out
+
+
+def test_max_concurrency_limits_parallel_cli_calls(tmp_path: Path, monkeypatch):
+    # 每个子进程写自己的时间戳文件：Windows 上多进程以 "a" 模式追加同一文件不是原子的，行会互相覆盖
+    state_dir = tmp_path / "conc"
+    state_dir.mkdir()
+    stub_code = f"""
+import json, os, pathlib, time
+start = time.perf_counter()
+time.sleep(0.25)
+end = time.perf_counter()
+pathlib.Path({str(state_dir)!r}, f"{{os.getpid()}}.log").write_text(f"{{start:.6f}} {{end:.6f}}", encoding="utf-8")
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "result": "OK", "usage": {{"input_tokens": 1, "output_tokens": 1}}}}))
+"""
+    _, resolved = _write_py_stub(tmp_path, "conc_claude.py", stub_code)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved,
+    )
+    profile = ModelProfile(
+        name="conc_test",
+        adapter="harness",
+        model="opus",
+        options={"harness": "claude-code", "max_concurrency": 2},
+    )
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda i: HarnessProvider(profile).generate_text([TextPart(f"q{i}")]), range(4)))
+    assert all(r.output == "OK" for r in results)
+
+    events = []
+    for log in state_dir.glob("*.log"):
+        start, end = map(float, log.read_text("utf-8").split())
+        events += [(start, 1), (end, -1)]
+    assert len(events) == 8
+    events.sort(key=lambda item: (item[0], item[1]))
+    running = peak = 0
+    for _, delta in events:
+        running += delta
+        peak = max(peak, running)
+    assert peak <= 2
+
+
+# ---------- 7. 配额回落（FallbackProvider）与非 Harness 零回归 ----------
+
+
+def test_fallback_on_quota_for_harness_vs_non_harness():
+    # FakeProvider 每次成功调用固定记 Usage(10, 5)
+    backup = FakeProvider(["备用正文"], profile=make_profile(name="api_backup", adapter="anthropic", model="claude-backup"))
+
+    # Harness 档案默认开启 fallback_on_quota：遇到 QuotaExhaustedError 自动切到备用档案并合并用量
+    harness_profile = ModelProfile(
+        name="claude_local", adapter="harness", model="opus", options={"harness": "claude-code"}
+    )
+    assert harness_profile.fallback_on_quota is True
+    primary_harness = FakeProvider([QuotaExhaustedError("额度用尽", Usage(5, 0), "2026-12-02 05:00")], profile=harness_profile)
+    result = FallbackProvider(primary_harness, backup).generate_text([TextPart("hi")])
+    assert result.output == "备用正文" and result.fallback_used is True
+    assert result.used_profile is backup.profile
+    assert result.usage == Usage(15, 5)
+
+    # Harness 档案显式关闭 fallback_on_quota：额度用尽直接报给用户
+    off_profile = harness_profile.model_copy(update={"options": {"harness": "claude-code", "fallback_on_quota": False}})
+    primary_off = FakeProvider([QuotaExhaustedError("额度用尽")], profile=off_profile)
+    with pytest.raises(QuotaExhaustedError):
+        FallbackProvider(primary_off, backup).generate_text([TextPart("hi")])
+
+    # 非 Harness 档案默认 fallback_on_quota = False：遇到 QuotaExhaustedError 不切换，保持原有行为
+    api_profile = make_profile(name="api_primary", adapter="anthropic", model="claude-main")
+    assert api_profile.fallback_on_quota is False
+    primary_api = FakeProvider([QuotaExhaustedError("额度用尽", Usage(5, 0))], profile=api_profile)
+    with pytest.raises(QuotaExhaustedError):
+        FallbackProvider(primary_api, backup).generate_text([TextPart("hi")])
+
+    # 非 Harness 档案拒答回落与原来完全一致（结构化路径也覆盖）
+    backup2 = FakeProvider(['{"ok": true, "answer": "x"}'], profile=backup.profile)
+    primary_refuse = FakeProvider([RefusalError("拒答", Usage(3, 0))], profile=api_profile)
+    structured = FallbackProvider(primary_refuse, backup2).generate_structured([TextPart("hi")], _SampleSchema)
+    assert structured.output == _SampleSchema(ok=True, answer="x") and structured.usage == Usage(13, 5)
+
+
+# ---------- 8. 全站集成：配置模板、CLI、Doctor 脱敏、Dataflow、设置页 ----------
+
+
+def test_config_example_uncommented_harness_profiles_load_cleanly(tmp_path: Path):
+    example = (REPO_ROOT / "config.example.toml").read_text(encoding="utf-8")
+    assert "[models.claude_local]" in example and "[models.agy_gemini]" in example and "[models.codex_local]" in example
+    # 去掉 Harness 段落的注释并试读，确认范例语法和字段校验完全有效
+    marker = "# [models.claude_local]"
+    head, tail = example.split(marker, 1)
+    uncommented = "\n".join(line[2:] if line.startswith("# ") else ("" if line == "#" else line)
+                            for line in (marker + tail).splitlines())
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(head + uncommented + "\n", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    assert cfg.profile("claude_local").is_harness and cfg.profile("claude_local").harness_kind == "claude-code"
+    assert cfg.profile("agy_gemini").harness_kind == "antigravity"
+    assert cfg.profile("codex_local").harness_kind == "codex"
+    # 范例本身的 API 档案没填型号（原有提示），新增档案只允许多出「备用模型还没填型号」这类提示，不能有 harness 字段错误
+    base_path = tmp_path / "base.toml"
+    base_path.write_text(example, encoding="utf-8")
+    base_problems = set(load_config(base_path).check())
+    extra = [p for p in cfg.check() if p not in base_problems]
+    assert extra and all("的备用模型" in p for p in extra), extra
+
+
+def test_cli_doctor_bundle_redaction_dataflow_and_settings_page(tmp_path: Path, monkeypatch):
+    # 把假可执行文件放进用户主目录路径特征下，验证诊断包绝不泄露用户名或主目录
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[steps]
+page_digest = "agy_gemini"
+extract = "claude_local"
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+vision = true
+structured = "json_schema"
+supports_effort = true
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(fake_exe))}
+
+[models.agy_gemini]
+adapter = "harness"
+model = "gemini-4-neon"
+vision = true
+structured = "prompt"
+supports_effort = true
+
+[models.agy_gemini.options]
+harness = "antigravity"
+command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
+""",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(cfg_path)
+    p_claude = cfg.profile("claude_local")
+    p_agy = cfg.profile("agy_gemini")
+
+    # 1. ModelProfile 与 endpoint_label 不含路径或用户名
+    assert p_claude.has_usable_auth is True
+    assert p_claude.endpoint_label() == "本机 Harness：Claude Code（claude.exe）"
+    assert str(tmp_path) not in p_claude.endpoint_label()
+    assert p_agy.has_usable_auth is False
+    assert p_agy.auth_issue() == "未找到本机 CLI（Antigravity）"
+
+    # 2. Dataflow 透明展示直连官方且非 local、非 relay
+    assert dataflow.endpoint_host(p_claude) == "anthropic.com（本机 Claude Code 直连）"
+    assert dataflow.endpoint_host(p_agy) == "googleapis.com（本机 Antigravity 直连）"
+    assert not dataflow.is_relay(p_claude) and not dataflow.is_local(p_claude)
+
+    # 3. lec models 输出准确区分「就绪」与「未找到本机 CLI」（而非「缺少密钥」）
+    monkeypatch.setattr(cli, "console", Console(width=240))
+    monkeypatch.setattr(cli_common, "console", Console(width=240))
+    out = CliRunner().invoke(cli_app, ["models", "--config", str(cfg_path)])
+    assert out.exit_code == 0, out.output
+    assert "本机 Harness：Claude Code（claude.exe）" in out.output
+    assert "未找到本机 CLI（Antigravity）" in out.output
+    assert "缺少密钥" not in out.output
+
+    # 4. lec doctor + 诊断包脱敏不触发 BundleError
+    report = doctor.run_doctor(cfg_path)
+    zip_data = doctor.bundle_bytes(report)
+    assert len(zip_data) > 200
+
+    # 5. 设置页：隐藏地址与密钥输入框、不显示 Gemini API 切换器、支持直接保存型号
+    client = TestClient(create_app(cfg), base_url=BASE)
+    page = client.get("/settings")
+    assert page.status_code == 200
+    html = page.text
+    assert "本机 Harness（复用本地登录）" in html
+    assert "claude.exe" in html
+    assert "claude auth login" in html
+    assert "未找到本机 CLI（Antigravity）" in html
+    assert 'name="base_url"' not in html
+    assert 'name="key"' not in html
+    assert "/settings/models/agy_gemini/access" not in html  # harness 档案不显示中转/官方切换
+
+    csrf = client.app.state.csrf_token
+    saved = client.post(
+        "/settings/models/claude_local",
+        data={"csrf": csrf, "model": "sonnet"},
+        follow_redirects=False,
+    )
+    assert saved.status_code == 303
+    assert load_config(cfg_path).profile("claude_local").model == "sonnet"
+
+
+def test_discovery_finds_fnm_volta_and_nvm_for_claude_and_antigravity(tmp_path: Path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("仅验证 Windows Node 版本管理器路径发现")
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "FNM_DIR", "VOLTA_HOME", "NVM_SYMLINK"):
+        monkeypatch.setenv(var, str(tmp_path / f"empty_{var.lower()}"))
+
+    # 1) <fnm>：倒序选最高版本，且 claude.cmd 自动改写为原生 claude.exe
+    fnm_root = tmp_path / "fnm"
+    old_install = fnm_root / "node-versions" / "v20.11.0" / "installation"
+    new_install = fnm_root / "node-versions" / "v22.14.0" / "installation"
+    for folder in (old_install, new_install):
+        folder.mkdir(parents=True)
+        (folder / "claude.cmd").write_text("@echo off\r\n", encoding="ascii")
+        (folder / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+        native = folder / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+        native.parent.mkdir(parents=True)
+        native.write_bytes(b"")
+    monkeypatch.setenv("FNM_DIR", str(fnm_root))
+
+    resolved_claude = resolve_harness_command("claude-code", use_cache=False)
+    resolved_agy = resolve_harness_command("antigravity", use_cache=False)
+    expected_claude_exe = new_install / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    assert resolved_claude == ResolvedCommand(expected_claude_exe, (str(expected_claude_exe),), is_batch=False)
+    assert resolved_agy == ResolvedCommand(new_install / "agy.cmd", (str(new_install / "agy.cmd"),), is_batch=True)
+
+    # 2) ${VOLTA_HOME}/bin
+    monkeypatch.delenv("FNM_DIR")
+    volta = tmp_path / "volta"
+    (volta / "bin").mkdir(parents=True)
+    (volta / "bin" / "claude.exe").write_bytes(b"")
+    (volta / "bin" / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+    monkeypatch.setenv("VOLTA_HOME", str(volta))
+    assert resolve_harness_command("claude-code", use_cache=False).executable == volta / "bin" / "claude.exe"
+    assert resolve_harness_command("antigravity", use_cache=False).executable == volta / "bin" / "agy.cmd"
+
+    # 3) ${NVM_SYMLINK}
+    monkeypatch.delenv("VOLTA_HOME")
+    nvm = tmp_path / "nvm_symlink"
+    nvm.mkdir()
+    (nvm / "claude.exe").write_bytes(b"")
+    (nvm / "agy.cmd").write_text("@echo off\r\n", encoding="ascii")
+    monkeypatch.setenv("NVM_SYMLINK", str(nvm))
+    assert resolve_harness_command("claude-code", use_cache=False).executable == nvm / "claude.exe"
+    assert resolve_harness_command("antigravity", use_cache=False).executable == nvm / "agy.cmd"
+
+
+def test_doctor_harness_check_and_broker_token_redaction(tmp_path: Path):
+    import io
+    import uuid
+    import zipfile
+
+    from lecture_analyzer.apphome import harness_cache_root
+    from lecture_analyzer.llm.harness.broker import BROKER_JSON, HarnessBrokerServer
+    from lecture_analyzer.llm.harness.sessions import SessionStore
+
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(fake_exe))}
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    cache_root = harness_cache_root(cfg.data_dir)
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    # 1) 残留 broker.json + 含异常 UUID 的持久会话记录：检查需提示注意，且令牌绝不泄露进报告/诊断包
+    secret_tok = "broker-secret-dead-token-987654"
+    (cache_root / BROKER_JSON).write_text(
+        json.dumps({"url": "http://127.0.0.1:1", "token": secret_tok, "pid": 99999999}),
+        encoding="utf-8",
+    )
+    store = SessionStore(cache_root)
+    store.put(1, "qa:1", {"native_session_id": str(uuid.uuid4()), "harness": "claude-code", "last_seen_turn_id": 0})
+    store.put(2, "qa:bad", {"native_session_id": "../bad-id", "harness": "claude-code", "last_seen_turn_id": 0})
+
+    report_stale = doctor.run_doctor(cfg_path)
+    check_stale = next(c for c in report_stale.checks if c.key == "harness")
+    assert check_stale.status == doctor.STATUS_NOTE
+    assert "残留 broker.json" in check_stale.detail
+    assert "持久会话记录 2 个（其中 1 条 ID 异常" in check_stale.detail
+    text_stale = doctor.format_report(report_stale)
+    assert secret_tok not in text_stale
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report_stale)), "r") as zf:
+        for name in zf.namelist():
+            assert secret_tok not in zf.read(name).decode("utf-8", errors="replace")
+
+    # 2) 运行中的全局 Broker：状态为运行中（带 PID），同样绝不泄露令牌
+    (cache_root / BROKER_JSON).unlink(missing_ok=True)
+    server = HarnessBrokerServer(cfg.data_dir, write_global=True)
+    server.start()
+    try:
+        report_live = doctor.run_doctor(cfg_path)
+        check_live = next(c for c in report_live.checks if c.key == "harness")
+        assert "共享 Broker 运行中" in check_live.detail and str(os.getpid()) in check_live.detail
+        assert server.token not in doctor.format_report(report_live)
+        with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report_live)), "r") as zf:
+            for name in zf.namelist():
+                assert server.token not in zf.read(name).decode("utf-8", errors="replace")
+    finally:
+        server.stop()
+
+
+def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_config: Path, monkeypatch):
+    from lecture_analyzer import desktop
+
+    assert desktop.SERVER_STOP_SECONDS >= 35
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.discovery.resolve_harness_command",
+        lambda kind, explicit="": (
+            ResolvedCommand(Path("C:/mock/claude.exe"), ("C:/mock/claude.exe",))
+            if kind == "claude-code"
+            else ResolvedCommand(Path("C:/mock/agy.cmd"), ("C:/mock/agy.cmd",), is_batch=True)
+            if kind == "antigravity"
+            else None
+        ),
+    )
+    cfg = load_config(example_config)
+    client = TestClient(create_app(cfg), base_url=BASE)
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert 'id="add-harness-form"' in page.text
+    assert "添加本机 Harness 档案" in page.text
+    assert "claude.exe" in page.text and "agy.cmd" in page.text
+
+    # 缺少 CSRF 返回 403
+    no_csrf = client.post("/settings/models/add-harness", data={"harness": "claude-code"}, follow_redirects=False)
+    assert no_csrf.status_code == 403
+
+    csrf = client.app.state.csrf_token
+    # 添加 Claude Code 并勾选应用到 extract / qa，同时验证注释保留
+    res1 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "claude-code", "model": "sonnet", "fallback": "claude", "apply_steps": "1"},
+        follow_redirects=False,
+    )
+    assert res1.status_code == 303
+    updated = load_config(example_config)
+    p1 = updated.profile("claude_local")
+    assert p1.adapter == "harness" and p1.harness_kind == "claude-code" and p1.model == "sonnet"
+    assert p1.options["workspace_access"] is True and p1.options["fallback"] == "claude"
+    assert updated.steps["extract"] == "claude_local" and updated.steps["qa"] == "claude_local"
+    assert "# " in example_config.read_text(encoding="utf-8")
+
+    # 同类型再添加时自动加序号 _2
+    res2 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "claude-code", "model": "opus"},
+        follow_redirects=False,
+    )
+    assert res2.status_code == 303
+    updated2 = load_config(example_config)
+    assert updated2.profile("claude_local_2").model == "opus"
+
+    # 添加 Antigravity：强制关闭 workspace_access，开启 cleanup_conversation，未勾应用则不动 steps
+    res3 = client.post(
+        "/settings/models/add-harness",
+        data={"csrf": csrf, "harness": "antigravity", "model": "gemini-4-neon"},
+        follow_redirects=False,
+    )
+    assert res3.status_code == 303
+    updated3 = load_config(example_config)
+    p_agy = updated3.profile("agy_gemini")
+    assert p_agy.harness_kind == "antigravity"
+    assert p_agy.options["workspace_access"] is False
+    assert p_agy.options["cleanup_conversation"] is True
+    assert updated3.steps["qa"] == "claude_local"

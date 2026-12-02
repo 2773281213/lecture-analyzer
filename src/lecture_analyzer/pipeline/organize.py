@@ -217,3 +217,10 @@ def delete_course(library: Library, data_dir: Path, course: Course) -> None:
         discard(material_lock(data_dir, material.id))
     discard(memory_lock(data_dir, course.id))
     discard(materials_lock(data_dir, course.id))
+    # 一并清理本课登记过的 Harness 会话映射、原生会话与课程工作区（失败只记日志，不影响删课）
+    try:
+        from ..llm.harness.broker import reset_course_harness
+
+        reset_course_harness(data_dir, course.id)
+    except Exception:  # noqa: BLE001
+        pass

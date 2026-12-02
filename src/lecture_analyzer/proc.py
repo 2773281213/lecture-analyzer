@@ -7,6 +7,27 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
+from typing import Any
 
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def kill_tree(process: subprocess.Popen[Any]) -> None:
+    """结束子进程及它启动的整棵子进程树（ffmpeg、解压程序、本机 Harness CLI 等）。"""
+    if process.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+            capture_output=True,
+            check=False,
+            creationflags=NO_WINDOW,
+        )
+    else:
+        process.kill()
+    try:
+        process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        process.kill()

@@ -68,6 +68,14 @@
   </form>
 
   {% if course %}
+  <section class="block">
+    <h2>本机 Harness 上下文</h2>
+    <p>清除本课在本机 Harness 里的持久会话映射、已登记的原生会话与课程工作区（会取消正在进行的提问/整理调用；不影响已生成的笔记和问答记录）。</p>
+    <form method="post" action="/courses/{{ course.id }}/harness/reset" class="inline-form" data-confirm="重置本课 Harness 上下文？">
+      {{ csrf_field() }}
+      <button class="button button-quiet">重置本课 Harness 上下文</button>
+    </form>
+  </section>
   <section class="block danger-zone">
     <h2>删除课程</h2>
     <p>删除书库里这门课的讲、转写、笔记、课程记忆、资料副本、考前报告和问答。原始音视频不会删除。</p>

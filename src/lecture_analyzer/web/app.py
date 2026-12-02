@@ -72,11 +72,28 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        from ..llm.harness import broker
+
         # 启动时按间隔做一次在线热备；失败只记日志，不影响书架启动
         backup.startup_backup_quietly(db_path, cfg.data_dir)
-        app.state.jobs.start()  # 成为执行器时，先把上次没执行完的任务标为已暂停
-        yield
-        app.state.jobs.shutdown()
+        # 先拿执行器锁判定 owner，先启动共享 Broker，再启动任务队列：worker 子进程起来时 Broker 已经可用
+        owner = app.state.jobs.prepare_owner()
+        harness_broker = None
+        if owner:
+            harness_broker = broker.HarnessBrokerServer(cfg.data_dir, write_global=True)
+            harness_broker.start()
+        else:
+            broker.discover_broker_env(cfg.data_dir)
+        app.state.harness_broker = harness_broker
+        app.state.jobs.start()
+        try:
+            yield
+        finally:
+            app.state.jobs.shutdown()
+            if harness_broker is not None:
+                harness_broker.stop()
+            else:
+                broker.clear_broker_env()
 
     app = FastAPI(title="课程书架", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))

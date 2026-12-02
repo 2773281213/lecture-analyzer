@@ -155,10 +155,105 @@ def _validate_base_url(url: str) -> str:
     return value
 
 
+_HARNESS_PRESETS: dict[str, dict[str, Any]] = {
+    "claude-code": {
+        "base_name": "claude_local",
+        "default_model": "opus",
+        "vision": True,
+        "audio": False,
+        "structured": "json_schema",
+        "supports_effort": True,
+        "max_context": 1_000_000,
+        "max_output": 64_000,
+        "tokens_per_char": 1.2,
+        "workspace_access": True,
+    },
+    "antigravity": {
+        "base_name": "agy_gemini",
+        "default_model": "gemini-4-neon",
+        "vision": True,
+        "audio": False,
+        "structured": "prompt",
+        "supports_effort": True,
+        "max_context": 1_000_000,
+        "max_output": 32_768,
+        "tokens_per_char": 0.85,
+        # agy 文件读写不经权限回调且不受工作区限制，默认绝不开启工作区访问
+        "workspace_access": False,
+    },
+}
+
+
+def harness_preset(kind: str) -> dict[str, Any]:
+    """返回内置支持的本机 Harness 默认档案参数。"""
+    if kind not in _HARNESS_PRESETS:
+        raise ConfigError(f"不支持的本机 Harness：{kind or '空'}")
+    return _HARNESS_PRESETS[kind]
+
+
+def _next_profile_name(cfg: AppConfig, base: str) -> str:
+    if base not in cfg.models:
+        return base
+    index = 2
+    while f"{base}_{index}" in cfg.models:
+        index += 1
+    return f"{base}_{index}"
+
+
+def add_harness_profile(
+    cfg: AppConfig,
+    kind: str,
+    model: str = "",
+    fallback: str = "",
+    *,
+    apply_steps: bool = False,
+) -> tuple[AppConfig, str]:
+    """往 config.toml 原子添加一个本机 Harness 档案（保留注释，重名自动加序号）；返回（新配置，档案名）。"""
+    preset = harness_preset(kind)
+    chosen_model = clean_value(model) or str(preset["default_model"])
+    chosen_fallback = clean_value(fallback)
+    if chosen_fallback:
+        if chosen_fallback not in cfg.models:
+            raise ConfigError(f"备用档案「{chosen_fallback}」不存在")
+        if cfg.profile(chosen_fallback).is_harness:
+            raise ConfigError("备用档案请填写原有的 API / 中转档案")
+    name = _next_profile_name(cfg, str(preset["base_name"]))
+    changes: dict[tuple[str, ...], Any] = {
+        ("models", name, "adapter"): "harness",
+        ("models", name, "model"): chosen_model,
+        ("models", name, "vision"): preset["vision"],
+        ("models", name, "audio"): preset["audio"],
+        ("models", name, "structured"): preset["structured"],
+        ("models", name, "supports_effort"): preset["supports_effort"],
+        ("models", name, "max_context"): preset["max_context"],
+        ("models", name, "max_output"): preset["max_output"],
+        ("models", name, "tokens_per_char"): preset["tokens_per_char"],
+        ("models", name, "options", "harness"): kind,
+        ("models", name, "options", "max_concurrency"): 2,
+        ("models", name, "options", "session_mode"): "persistent",
+        ("models", name, "options", "workspace_access"): preset["workspace_access"],
+        ("models", name, "options", "fallback_on_quota"): True,
+    }
+    if kind == "antigravity":
+        changes[("models", name, "options", "cleanup_conversation")] = True
+    if chosen_fallback:
+        changes[("models", name, "options", "fallback")] = chosen_fallback
+    if apply_steps:
+        changes[("steps", "extract")] = name
+        changes[("steps", "qa")] = name
+    return update_config(cfg, changes), name
+
+
 def set_profile(cfg: AppConfig, name: str, model: str, url: str) -> AppConfig:
     """同时保存档案的型号和接口地址：两项都校验通过后才落盘，避免前一项已写、后一项报错造成半写入。"""
     profile = cfg.profile(name)
     model_value = clean_value(model)
+    if profile.is_harness:
+        if profile.model_env:
+            check_name(profile.model_env)
+            set_env(cfg, profile.model_env, model_value)
+            return load_config(config_file(cfg))
+        return update_config(cfg, {("models", name, "model"): model_value})
     url_value = _validate_base_url(url)
     if profile.model_env:
         check_name(profile.model_env)
@@ -205,7 +300,9 @@ GEMINI_ACCESS_MODES = {
 
 
 def is_gemini_profile(profile: ModelProfile) -> bool:
-    """是不是 Gemini 类档案（名称/型号/地址里带 gemini 或 googleapis，或已经在用原生适配器）。"""
+    """是不是 Gemini 类 API 档案（名称/型号/地址里带 gemini 或 googleapis，或已经在用原生适配器）。"""
+    if profile.is_harness:
+        return False
     text = " ".join((profile.name, profile.model, profile.base_url or "")).lower()
     return profile.adapter == "gemini" or "gemini" in text or "googleapis.com" in text
 

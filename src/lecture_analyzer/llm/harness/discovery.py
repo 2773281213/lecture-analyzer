@@ -1,0 +1,308 @@
+"""本机 Harness 可执行文件发现与 Windows npm shim 解析。
+
+发现顺序（严格执行，避免静默误命中其他安装）：
+1. 档案显式配置的 options.command（配置了但找不到时直接返回 None，不静默回退）；
+2. 当前进程 PATH（shutil.which）；命中 npm .cmd shim 时自动改写为包内原生 .exe；
+3. 少量已实测验证的本机安装位置（~/.local/bin、%LOCALAPPDATA%\\agy\\bin、WindowsApps Codex、
+   %APPDATA%\\npm 与 fnm node-versions）。
+
+发现结果按 (harness, command) 在进程内缓存，确保 ModelProfile.has_usable_auth 毫秒级离线返回。
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+_VERSION_TOKEN = re.compile(r"\d+|\D+")
+
+
+@dataclass(frozen=True)
+class ResolvedCommand:
+    """解析后的本机 CLI 启动信息。"""
+
+    executable: Path
+    runner: tuple[str, ...]  # 直接启动时的命令前缀，通常为 (str(executable),)
+    is_batch: bool = False  # True 表示 .cmd / .bat，在 Windows 上需经 cmd.exe 包装
+
+    @property
+    def filename(self) -> str:
+        """只返回可执行文件名，供界面和诊断报告展示（不含用户主目录与用户名）。"""
+        return self.executable.name
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    """单种本机 Harness 的元数据与安装目录表。"""
+
+    kind: str
+    display_name: str
+    command_name: str
+    login_hint: str
+    official_host: str
+    windows_roots: tuple[str, ...]
+    posix_roots: tuple[str, ...] = ("~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin")
+    shim_rewriter: Callable[[Path], ResolvedCommand | None] | None = None
+
+
+def _is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _rewrite_claude_shim(candidate: Path) -> ResolvedCommand | None:
+    """Windows npm 安装的 claude.cmd 旁边自带原生 claude.exe，直接执行可绕开 cmd.exe。"""
+    if candidate.suffix.lower() not in (".cmd", ".bat"):
+        return None
+    native = candidate.parent / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+    if _is_file(native):
+        return ResolvedCommand(native, (str(native),))
+    return None
+
+
+def _rewrite_codex_shim(candidate: Path) -> ResolvedCommand | None:
+    """Windows npm/fnm 安装的 codex.cmd 指向 @openai/codex 平台包里的原生 codex.exe。"""
+    if candidate.suffix.lower() not in (".cmd", ".bat"):
+        return None
+    base = candidate.parent / "node_modules"
+    packages = (
+        ("@openai", "codex-win32-x64", "x86_64-pc-windows-msvc"),
+        ("@openai", "codex-win32-arm64", "aarch64-pc-windows-msvc"),
+    )
+    for scope, pkg, triple in packages:
+        for root in (base / "@openai" / "codex" / "node_modules", base):
+            for subdir in ("codex", "bin"):
+                native = root / scope / pkg / "vendor" / triple / subdir / "codex.exe"
+                if _is_file(native):
+                    return ResolvedCommand(native, (str(native),))
+    return None
+
+
+# Node 全局命令行常见的 Windows 安装位置（桌面端用 pythonw 启动、不跑 shell profile 时靠这里兜底发现）
+_NODE_WINDOWS_ROOTS: tuple[str, ...] = (
+    "${APPDATA}/npm",
+    "<fnm>",
+    "${VOLTA_HOME}/bin",
+    "${LOCALAPPDATA}/Volta/bin",
+    "${NVM_SYMLINK}",
+    "${LOCALAPPDATA}/pnpm",
+)
+
+HARNESS_SPECS: dict[str, HarnessSpec] = {
+    "claude-code": HarnessSpec(
+        kind="claude-code",
+        display_name="Claude Code",
+        command_name="claude",
+        login_hint="claude auth login",
+        official_host="anthropic.com（本机 Claude Code 直连）",
+        windows_roots=("~/.local/bin", *_NODE_WINDOWS_ROOTS),
+        shim_rewriter=_rewrite_claude_shim,
+    ),
+    "antigravity": HarnessSpec(
+        kind="antigravity",
+        display_name="Antigravity",
+        command_name="agy",
+        login_hint="agy",
+        official_host="googleapis.com（本机 Antigravity 直连）",
+        windows_roots=("${LOCALAPPDATA}/agy/bin", "~/.local/bin", *_NODE_WINDOWS_ROOTS),
+    ),
+    "codex": HarnessSpec(
+        kind="codex",
+        display_name="Codex",
+        command_name="codex",
+        login_hint="codex login",
+        official_host="openai.com（本机 Codex 直连）",
+        windows_roots=("<windowsapps:OpenAI.Codex_>", *_NODE_WINDOWS_ROOTS, "~/.local/bin"),
+        shim_rewriter=_rewrite_codex_shim,
+    ),
+}
+
+_CACHE_LOCK = threading.Lock()
+_CACHE: dict[tuple[str, str], ResolvedCommand | None] = {}
+
+
+def clear_discovery_cache() -> None:
+    """清空可执行文件发现缓存（供单元测试使用）。"""
+    with _CACHE_LOCK:
+        _CACHE.clear()
+
+
+def get_harness_spec(kind: str) -> HarnessSpec | None:
+    return HARNESS_SPECS.get((kind or "").strip().lower())
+
+
+def supported_harnesses() -> tuple[str, ...]:
+    return tuple(HARNESS_SPECS)
+
+
+def _version_sort_key(name: str) -> tuple[tuple[int, int | str], ...]:
+    """按版本号数字感知倒序排列 fnm 版本目录。"""
+    parts: list[tuple[int, int | str]] = []
+    for token in _VERSION_TOKEN.findall(name):
+        parts.append((0, int(token)) if token.isdigit() else (1, token.lower()))
+    return tuple(parts)
+
+
+def _find_windowsapps_codex(prefix: str) -> list[Path]:
+    """从当前用户 AppModel 注册表读取微软商店版 Codex 的原生 codex.exe（毫秒级，不启子进程）。"""
+    if os.name != "nt":
+        return []
+    import winreg
+
+    reg_path = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages"
+    matches: list[tuple[str, Path]] = []
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, reg_path) as root:
+            index = 0
+            while True:
+                try:
+                    subkey_name = winreg.EnumKey(root, index)
+                except OSError:
+                    break
+                index += 1
+                if not subkey_name.startswith(prefix):
+                    continue
+                try:
+                    with winreg.OpenKey(root, subkey_name) as sub:
+                        folder, _ = winreg.QueryValueEx(sub, "PackageRootFolder")
+                except OSError:
+                    continue
+                candidate = Path(str(folder)) / "app" / "resources" / "codex.exe"
+                if _is_file(candidate):
+                    matches.append((subkey_name, candidate))
+    except OSError:
+        return []
+    matches.sort(key=lambda item: _version_sort_key(item[0]), reverse=True)
+    return [path for _, path in matches]
+
+
+def _fnm_directories(env: dict[str, str]) -> list[Path]:
+    """返回 fnm 已安装的 Node 版本根目录（最新版本优先），桌面端脱离 shell profile 时也能找到全局 CLI。"""
+    fnm_dir = env.get("FNM_DIR", "").strip()
+    roots = [Path(fnm_dir) / "node-versions"] if fnm_dir else []
+    appdata = env.get("APPDATA", "").strip()
+    if appdata:
+        roots.append(Path(appdata) / "fnm" / "node-versions")
+    seen: set[Path] = set()
+    dirs: list[Path] = []
+    for root in roots:
+        if root in seen or not root.is_dir():
+            continue
+        seen.add(root)
+        try:
+            versions = sorted((p for p in root.iterdir() if p.is_dir()),
+                              key=lambda p: _version_sort_key(p.name), reverse=True)
+        except OSError:
+            continue
+        for version_dir in versions:
+            install = version_dir / "installation"
+            if install.is_dir():
+                dirs.append(install)
+    return dirs
+
+
+def _expand_root(template: str, env: dict[str, str]) -> Path | None:
+    home = str(Path.home())
+    text = template
+    if text.startswith("~/") or text == "~":
+        text = home + text[1:]
+    for var in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "VOLTA_HOME", "NVM_SYMLINK"):
+        token = f"${{{var}}}"
+        if token in text:
+            val = env.get(var, "").strip()
+            if not val:
+                return None
+            text = text.replace(token, val)
+    return Path(text)
+
+
+def _to_resolved(path: Path, spec: HarnessSpec) -> ResolvedCommand | None:
+    """将命中的路径转为可运行命令：拒绝裸 .ps1，优先将 npm .cmd 改写为原生 .exe。"""
+    if not _is_file(path):
+        return None
+    suffix = path.suffix.lower()
+    if suffix == ".ps1":
+        return None
+    if os.name == "nt" and spec.shim_rewriter is not None and suffix in (".cmd", ".bat"):
+        rewritten = spec.shim_rewriter(path)
+        if rewritten is not None:
+            return rewritten
+    is_batch = os.name == "nt" and suffix in (".cmd", ".bat")
+    return ResolvedCommand(path, (str(path),), is_batch=is_batch)
+
+
+def _probe_in_dir(directory: Path, command_name: str, spec: HarnessSpec) -> ResolvedCommand | None:
+    exts = (".exe", ".cmd", ".bat") if os.name == "nt" else ("",)
+    for ext in exts:
+        resolved = _to_resolved(directory / f"{command_name}{ext}", spec)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+def _resolve_explicit(command: str, spec: HarnessSpec) -> ResolvedCommand | None:
+    """解析用户显式指定的 options.command；找不到时绝不静默回退到其他安装。"""
+    path = Path(command).expanduser()
+    if path.is_absolute() or "/" in command or "\\" in command:
+        return _to_resolved(path, spec)
+    found = shutil.which(command)
+    return _to_resolved(Path(found), spec) if found else None
+
+
+def resolve_harness_command(kind: str, explicit_command: str = "", *, use_cache: bool = True) -> ResolvedCommand | None:
+    """按表驱动规则查找指定 Harness 的本机可执行文件。"""
+    spec = get_harness_spec(kind)
+    if spec is None:
+        return None
+    cmd = (explicit_command or "").strip()
+    cache_key = (spec.kind, cmd)
+    if use_cache:
+        with _CACHE_LOCK:
+            if cache_key in _CACHE:
+                return _CACHE[cache_key]
+
+    result = _discover_uncached(spec, cmd)
+    if use_cache:
+        with _CACHE_LOCK:
+            _CACHE[cache_key] = result
+    return result
+
+
+def _discover_uncached(spec: HarnessSpec, explicit_command: str) -> ResolvedCommand | None:
+    if explicit_command:
+        return _resolve_explicit(explicit_command, spec)
+
+    found = shutil.which(spec.command_name)
+    if found:
+        resolved = _to_resolved(Path(found), spec)
+        if resolved is not None:
+            return resolved
+
+    env = {k.upper(): v for k, v in os.environ.items()}
+    roots = spec.windows_roots if os.name == "nt" else spec.posix_roots
+    for entry in roots:
+        if entry.startswith("<windowsapps:") and entry.endswith(">"):
+            prefix = entry[len("<windowsapps:") : -1]
+            for exe in _find_windowsapps_codex(prefix):
+                return ResolvedCommand(exe, (str(exe),))
+            continue
+        if entry == "<fnm>":
+            for directory in _fnm_directories(env):
+                resolved = _probe_in_dir(directory, spec.command_name, spec)
+                if resolved is not None:
+                    return resolved
+            continue
+        directory = _expand_root(entry, env)
+        if directory is None:
+            continue
+        resolved = _probe_in_dir(directory, spec.command_name, spec)
+        if resolved is not None:
+            return resolved
+    return None

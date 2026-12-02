@@ -33,7 +33,7 @@ from .config import AppConfig
 from .jobs import LANES, JobStore
 from .library import Library, LibraryError
 from .locks import lock_file, unlock_file
-from .proc import NO_WINDOW
+from .proc import NO_WINDOW, kill_tree
 
 POLL_SECONDS = 2.0  # 队列线程没被唤醒时，隔这么久查一次任务表
 CANCEL_POLL_SECONDS = 2.0  # 任务运行期间隔这么久看一次是否在别处被取消
@@ -81,21 +81,6 @@ class RunnerLock:
         self.file = None
 
 
-def kill_tree(process: subprocess.Popen[bytes]) -> None:
-    """结束子进程及它启动的进程（ffmpeg、解压程序等）。"""
-    if process.poll() is not None:
-        return
-    if os.name == "nt":
-        subprocess.run(["taskkill", "/F", "/T", "/PID", str(process.pid)], capture_output=True, check=False,
-                       creationflags=NO_WINDOW)
-    else:
-        process.kill()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-
-
 def _tail(path: Path) -> str:
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").strip().splitlines()
@@ -120,8 +105,18 @@ class JobRunner:
     def start(self) -> None:
         """成为这个书库的执行器：先把上次没执行完的任务标为已暂停，再启动两条队列。
         别的书架程序已经在执行这个书库的任务时，本进程只提交任务。"""
-        if self.owner or not self._owner_lock.acquire():
+        if not self.owner and not self.prepare_owner():
             return
+        if not self._threads:
+            self._threads = [threading.Thread(target=self._loop, args=(lane,), name=f"lec-jobs-{lane}", daemon=True)
+                             for lane in LANES]
+            for thread in self._threads:
+                thread.start()
+
+    def prepare_owner(self) -> bool:
+        """只拿执行器锁并标记 owner，不启动队列线程（供宿主先启动共享 Broker 再启动任务队列）。"""
+        if self.owner or not self._owner_lock.acquire():
+            return False
         try:
             with Library(self.db_path) as library:
                 JobStore(library).pause_interrupted()
@@ -129,10 +124,7 @@ class JobRunner:
             self._owner_lock.release()
             raise
         self.owner = True
-        self._threads = [threading.Thread(target=self._loop, args=(lane,), name=f"lec-jobs-{lane}", daemon=True)
-                         for lane in LANES]
-        for thread in self._threads:
-            thread.start()
+        return True
 
     def submit(self, job_id: int) -> None:
         """任务已经写进任务表（排队中）：唤醒队列。"""
@@ -148,6 +140,7 @@ class JobRunner:
             process = self._processes.get(job_id)
         if process is not None:
             kill_tree(process)
+            self._cancel_harness_turn(job_id)
         return True
 
     def pause(self, job_id: int) -> bool:
@@ -159,6 +152,7 @@ class JobRunner:
             process = self._processes.get(job_id)
         if process is not None:
             kill_tree(process)
+            self._cancel_harness_turn(job_id)
         return True
 
     def resume(self, job_id: int) -> bool:
@@ -199,6 +193,15 @@ class JobRunner:
         with self._lock:
             return list(self._processes)
 
+    def _cancel_harness_turn(self, job_id: int) -> None:
+        """取消该任务在 Broker 里的在途 turn（Claude interrupt / agy session/cancel）；只在宿主内操作，失败不抛。"""
+        try:
+            from .llm.harness.broker import cancel_job as broker_cancel_job
+
+            broker_cancel_job(job_id)
+        except Exception:  # noqa: BLE001 —— 取消联动失败还有杀 worker 兜底，不能影响取消主流程
+            pass
+
     def shutdown(self) -> None:
         """关闭书架：不再取新任务，没做完的任务标为已暂停，结束正在运行的子进程。
         只提交任务、不执行的书架程序关闭时不动任务表（任务由别的书架程序执行）。"""
@@ -210,8 +213,9 @@ class JobRunner:
             if self.owner:  # 先改状态再结束进程：收尾时看到已暂停，不会标为失败
                 with Library(self.db_path) as library:
                     JobStore(library).pause_interrupted()
-        for process in processes.values():
+        for job_id, process in processes.items():
             kill_tree(process)
+            self._cancel_harness_turn(job_id)
         current = threading.current_thread()
         for thread in self._threads:
             if thread is not current:
@@ -293,6 +297,7 @@ class JobRunner:
                         stopped = True
                 if stopped:
                     kill_tree(process)
+                    self._cancel_harness_turn(job_id)
 
     def _settle(self, job_id: int, code: int, log: Path) -> None:
         """子进程退出后：没写结果的（崩溃、被结束）标为失败；只保留失败任务的日志。"""
