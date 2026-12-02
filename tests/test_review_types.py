@@ -21,7 +21,7 @@ from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType, TypeGroupInput,
     build_assignment_plan, cached_assignments, ensure_type_assignments, estimate_classify, estimate_type_review,
     generate_type_review, map_note_types, plan_type_review, render_type_review_markdown, resolve_target_types,
-    resolve_type_group, type_review_book,
+    resolve_type_group, type_review_book, type_review_book_with_plan,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
@@ -768,5 +768,30 @@ def test_mode2_multi_batch_failure_logs_prior_usage_and_concurrent_stop(tmp_path
     assert CourseMemory(lib2).type_reviews(course2.id) == {}
     summary2 = lib2.cost_summary(course2)
     assert len(summary2) == 1 and summary2[0]["input_tokens"] == 900 and summary2[0]["output_tokens"] == 350
+
+
+def test_type_review_book_with_plan_reuses_plan_and_matches_estimates(tmp_path, m1_env):
+    """type_review_book_with_plan 返回的展示书、材料、规划与预估和独立调用保持一致，且大题型不造子批。"""
+    library, course = _many_kp_course(tmp_path, 25)
+    book, material, assign_plan, planned = type_review_book_with_plan(library, course)
+    assert book == type_review_book(library, course)
+    assert len(material.tree) == 25 and not assign_plan.unclassified
+
+    short_fast = next(p for p in planned if p.input.target.name == "简答题")
+    full_planned = plan_type_review(library, course)
+    short_full = next(p for p in full_planned if p.input.target.name == "简答题")
+    assert short_fast.input.batches == [] and len(short_full.input.batches) == 2
+    assert short_fast.fingerprint == short_full.fingerprint and short_fast.needed == short_full.needed
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    est_fast = estimate_type_review(priced_cfg, course, planned, assign_plan, material)
+    est_full = estimate_type_review(priced_cfg, course, full_planned, assign_plan, material)
+    assert est_fast == est_full and est_fast.calls == 2
+
 
 

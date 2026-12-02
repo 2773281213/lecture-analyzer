@@ -766,8 +766,10 @@ def display_assignments(memory: CourseMemory, course: Course, assign_plan: TypeA
     return DisplayAssignments(assignments, sum(bool(types) for types in cached.values()), pending)
 
 
-def type_review_book(library: Library, course: Course) -> TypeReviewBook:
-    """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
+def type_review_book_with_plan(
+    library: Library, course: Course,
+) -> tuple[TypeReviewBook, CourseMaterial, TypeAssignmentPlan, list[PlannedTypeGroup]]:
+    """一次构造按题型讲义与规划材料，供总复习页同时渲染与算预估（避免重复读库与二次打分）。"""
     memory = CourseMemory(library)
     material = CourseMaterial(library, course)
     assign_plan = build_assignment_plan(library, course, material)
@@ -803,11 +805,18 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
             strategy_md=data.strategy_md if data else "", entries=entries, extra_entries=extra_entries,
             state=state, generated_at=record.created_at if record else "", model=record.model if record else "",
         ))
-    return TypeReviewBook(
+    book = TypeReviewBook(
         groups=groups, generic=assign_plan.generic, classified=classified,
         unclassified_pending=unclassified_pending,
         single_type_hint=(not assign_plan.generic) and len(assign_plan.targets) == 1,
     )
+    return book, material, assign_plan, planned
+
+
+def type_review_book(library: Library, course: Course) -> TypeReviewBook:
+    """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
+    book, _, _, _ = type_review_book_with_plan(library, course)
+    return book
 
 
 def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:

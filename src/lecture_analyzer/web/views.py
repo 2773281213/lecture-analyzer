@@ -23,12 +23,11 @@ from ..pipeline.integrate import match_signal_note
 from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
-    REVIEW_STALE_DAYS, CourseMaterial, ReviewEstimate, course_system_prompt, estimate_points_review, kp_priority,
-    plan_review, review_book, review_state, signal_priority,
+    REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, kp_priority,
+    review_book_with_plan, review_state, signal_priority,
 )
 from ..pipeline.review_types import (
-    build_assignment_plan, display_assignments, estimate_classify, estimate_type_review, plan_type_review,
-    type_review_book,
+    PlannedTypeGroup, TypeAssignmentPlan, estimate_classify, estimate_type_review, type_review_book_with_plan,
 )
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
@@ -247,7 +246,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
     mode = "types" if mode == "types" else "points"
     active_jobs = JobStore(library).active_jobs(course)
     if mode == "types":
-        book = type_review_book(library, course)
+        book, material, assign_plan, planned = type_review_book_with_plan(library, course)
         active_groups = [group for group in book.groups if group.entries]
         active_type_count = len(active_groups)
         missing_types = [group.question_type for group in active_groups if group.state == "missing"]
@@ -278,13 +277,14 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
         all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
         review_estimate, classify_estimate, selected_type_estimate = _type_estimates(
-            cfg, library, course, chosen_name, active_type_count, book.unclassified_pending, all_ready,
+            cfg, course, material, assign_plan, planned, chosen_name, active_type_count,
+            book.unclassified_pending, all_ready,
         )
         return {
             "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
             "active_jobs": active_jobs,
             **course_progress(library, course),
-            "chapters": [], "generated": ready_type_count > 0, "stale": stale_types,
+            "chapters": [], "chapter_numbers": {}, "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
             "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
             "selected_type": chosen_name, "active_type_count": active_type_count,
@@ -294,14 +294,15 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             "review_estimate": review_estimate, "classify_estimate": classify_estimate,
             "selected_type_estimate": selected_type_estimate, "chapter_estimates": {},
         }
-    chapters = review_book(library, course)
+    chapters, planned, system = review_book_with_plan(library, course)
+    chapter_numbers = {chapter.chapter: index for index, chapter in enumerate(chapters, start=1)}
     missing = [chapter.chapter for chapter in chapters if chapter.state == "missing"]
     stale = [chapter.chapter for chapter in chapters if chapter.state == "stale"]
     ready_count = sum(chapter.state == "ready" for chapter in chapters)
     pending_count = len(missing) + len(stale)
     total_chapters = len(chapters)
     all_ready = total_chapters > 0 and pending_count == 0
-    review_estimate, chapter_estimates = _points_estimates(cfg, library, course, all_ready)
+    review_estimate, chapter_estimates = _points_estimates(cfg, planned, system, all_ready)
     summary = progress([entry for chapter in chapters for entry in chapter.entries])
     if focus:
         chapters = [replace(chapter, entries=[entry for entry in chapter.entries if entry.priority >= 2])
@@ -311,7 +312,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
         "active_jobs": active_jobs,
         **summary,
-        "chapters": chapters, "generated": ready_count > 0, "stale": stale,
+        "chapters": chapters, "chapter_numbers": chapter_numbers, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
         "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
@@ -324,16 +325,12 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
 
 
 def _points_estimates(
-    cfg: AppConfig | None, library: Library | None, course: Course, all_ready: bool,
+    cfg: AppConfig | None, planned: Sequence[PlannedChapter], system: str, all_ready: bool,
 ) -> tuple[ReviewEstimate | None, dict[str, str]]:
-    """按章节模式的顶部全量预估与各单章简短预估；模型档案未配置时静默省略，不吞代码异常。"""
-    if cfg is None or library is None:
+    """按章节模式的顶部全量预估与各单章简短预估（直接复用 review_book_with_plan 的规划，不重复读库）。"""
+    if cfg is None or not planned:
         return None, {}
     try:
-        planned = plan_review(library, course)
-        if not planned:
-            return None, {}
-        system = course_system_prompt(library, course)
         top = estimate_points_review(cfg, planned, system, include_ready=all_ready)
         per_chapter = {
             item.input.chapter: brief
@@ -346,19 +343,14 @@ def _points_estimates(
 
 
 def _type_estimates(
-    cfg: AppConfig | None, library: Library | None, course: Course, chosen_name: str,
-    active_type_count: int, unclassified_pending: int, all_ready: bool,
+    cfg: AppConfig | None, course: Course, material: CourseMaterial | None,
+    assign_plan: TypeAssignmentPlan | None, planned: Sequence[PlannedTypeGroup],
+    chosen_name: str, active_type_count: int, unclassified_pending: int, all_ready: bool,
 ) -> tuple[ReviewEstimate | None, ReviewEstimate | None, str]:
-    """按题型模式的顶部全量预估、仅归类预估与当前页签单题型简短预估；模型档案未配置时静默省略，不吞代码异常。"""
-    if cfg is None or library is None:
+    """按题型模式的顶部全量预估、仅归类预估与当前页签单题型简短预估（复用已算材料，不重复读库和打分）。"""
+    if cfg is None or material is None or assign_plan is None or not material.tree:
         return None, None, ""
     try:
-        material = CourseMaterial(library, course)
-        if not material.tree:
-            return None, None, ""
-        assign_plan = build_assignment_plan(library, course, material)
-        assignments = display_assignments(CourseMemory(library), course, assign_plan).assignments
-        planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
         top = estimate_type_review(cfg, course, planned, assign_plan, material, include_ready=all_ready)
         classify_est = (estimate_classify(cfg, course, assign_plan, material)
                         if unclassified_pending > 0 and active_type_count == 0 else None)

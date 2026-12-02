@@ -307,15 +307,20 @@ class ChapterInput:
                 | {f"E{n}" for n in self.examples})
 
 
-def chapter_inputs(material: CourseMaterial, plan: ExamPlan | None = None) -> list[ChapterInput]:
-    """每章组装一次模型输入；plan 由调用方读一次方案传入（未传时在这里读一次，不要每章读库）。"""
+def chapter_inputs(material: CourseMaterial, plan: ExamPlan | None = None, *,
+                   include_batches: bool = True) -> list[ChapterInput]:
+    """每章组装一次模型输入；plan 由调用方读一次方案传入（未传时在这里读一次，不要每章读库）。
+
+    include_batches=False 用于只读展示与费用预估：跳过超过 MAX_CHAPTER_KPS 时的子批预切，指纹不变。
+    """
     if plan is None:
         plan = ExamPlanStore(material.library).active(material.course)
-    return [_chapter_input(material, chapter, points, plan) for chapter, points in group_by_chapter(material.tree)]
+    return [_chapter_input(material, chapter, points, plan, include_batches=include_batches)
+            for chapter, points in group_by_chapter(material.tree)]
 
 
 def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[KnowledgePoint],
-                   plan: ExamPlan | None = None) -> ChapterInput:
+                   plan: ExamPlan | None = None, *, include_batches: bool = True) -> ChapterInput:
     """组装一章的输入；plan 由 chapter_inputs 或调用方解析后传入（None 表示没有方案）。
 
     知识点超过 MAX_CHAPTER_KPS 时按顺序预切成子输入放进 data.batches（子输入自己不再切），
@@ -342,7 +347,7 @@ def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[Know
         Section("老师原话（已与录音转写核对）", quote_entries, trim_rank=2),
         Section("例题", example_entries, trim_rank=1),
     ]
-    if len(data.points) > MAX_CHAPTER_KPS:
+    if include_batches and len(data.points) > MAX_CHAPTER_KPS:
         data.batches = [_chapter_input(material, chapter, data.points[start:start + MAX_CHAPTER_KPS], plan)
                         for start in range(0, len(data.points), MAX_CHAPTER_KPS)]
     return data
@@ -750,22 +755,23 @@ class ChapterView:
     model: str
 
 
-def review_book(library: Library, course: Course, *, only_current: bool = False) -> list[ChapterView]:
-    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。
-
-    only_current 为真时只使用与当前材料指纹一致的章节；过时的旧讲义当作没有生成，改用各讲笔记原文。
-    考前报告更新总复习失败后的回退用这个模式，保证页面提示的「暂用各讲笔记原文」与实际内容一致。
-    """
+def review_book_with_plan(
+    library: Library, course: Course, *, only_current: bool = False,
+) -> tuple[list[ChapterView], list[PlannedChapter], str]:
+    """一次构造整本书的展示讲义、章节规划与系统提示词，供总复习页同时渲染与算预估（避免重复读库）。"""
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
     system = course_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
-    views = []
-    for chapter in chapter_inputs(material, plan):
+    views: list[ChapterView] = []
+    planned: list[PlannedChapter] = []
+    for chapter in chapter_inputs(material, plan, include_batches=False):
+        fingerprint = chapter.fingerprint(system)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, chapter.fingerprint(system))
+        state = chapter_state(record, fingerprint)
+        planned.append(PlannedChapter(chapter, fingerprint, state != "ready"))
         data = (StoredChapter.model_validate_json(record.result_json)
                 if record and (not only_current or state == "ready") else None)
         by_key = {entry.key: entry for entry in data.entries} if data else {}
@@ -774,7 +780,17 @@ def review_book(library: Library, course: Course, *, only_current: bool = False)
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
         views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries, state,
                                  record.created_at if record else "", record.model if record else ""))
-    return views
+    return views, planned, system
+
+
+def review_book(library: Library, course: Course, *, only_current: bool = False) -> list[ChapterView]:
+    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。
+
+    only_current 为真时只使用与当前材料指纹一致的章节；过时的旧讲义当作没有生成，改用各讲笔记原文。
+    考前报告更新总复习失败后的回退用这个模式，保证页面提示的「暂用各讲笔记原文」与实际内容一致。
+    """
+    chapters, _, _ = review_book_with_plan(library, course, only_current=only_current)
+    return chapters
 
 
 def chapter_state(record: Any, fingerprint: str) -> str:

@@ -11,7 +11,7 @@ from lecture_analyzer.pipeline.memory import Item, Section, assemble
 from lecture_analyzer.pipeline.review import (
     ChapterInput, CourseMaterial, PlannedChapter, ReviewContext, ReviewEstimate, StoredChapter, build_system_prompt,
     chapter_inputs, course_system_prompt, estimate_points_review, generate_review, kp_priority, plan_review,
-    render_review_markdown, resolve_review, review_book, update_review_for,
+    render_review_markdown, resolve_review, review_book, review_book_with_plan, update_review_for,
 )
 from lecture_analyzer.pipeline.run import LectureRunner
 from lecture_analyzer.schemas import LectureNotes, ReviewChapter
@@ -409,5 +409,49 @@ def test_multi_batch_failure_and_stop_log_prior_usage_without_partial_save(tmp_p
     summary2 = lib2.cost_summary(course2)
     assert len(summary2) == 1 and summary2[0]["calls"] == 1
     assert summary2[0]["input_tokens"] == 800 and summary2[0]["output_tokens"] == 300
+
+
+def test_chapter_inputs_skip_batches_and_review_book_with_plan(tmp_path, m1_env):
+    """include_batches=False 跳过大章预切批且指纹不变；review_book_with_plan 规划与预估和 plan_review 一致。"""
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": f"要点{i}", "slide_pages": [],
+                           "segment_ids": [i], "minutes": 5} for i in range(1, 19)],
+    ), "fake", "fake-model")
+    CourseMemory(library).apply(course, lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=i, key=i, is_new=True, name=f"知识点{i}", chapter="总论",
+                        aliases=[], role="first", minutes=5) for i in range(1, 19)],
+        signal_keys=[], references=[],
+    ))
+
+    material = CourseMaterial(library, course)
+    system = course_system_prompt(library, course)
+    [with_batches] = chapter_inputs(material, include_batches=True)
+    [without_batches] = chapter_inputs(material, include_batches=False)
+    assert len(with_batches.batches) == 2 and without_batches.batches == []
+    assert without_batches.fingerprint(system) == with_batches.fingerprint(system)
+
+    chapters, planned, built_system = review_book_with_plan(library, course)
+    full_planned = plan_review(library, course)
+    assert chapters == review_book(library, course)
+    assert built_system == system
+    assert len(planned) == 1 and planned[0].input.batches == []
+    assert planned[0].fingerprint == full_planned[0].fingerprint and planned[0].needed == full_planned[0].needed
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    est_fast = estimate_points_review(priced_cfg, planned, built_system)
+    est_full = estimate_points_review(priced_cfg, full_planned, system)
+    assert est_fast == est_full and est_fast.calls == 2
+
 
 
