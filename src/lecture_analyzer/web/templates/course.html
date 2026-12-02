@@ -247,11 +247,16 @@
       </fieldset>
       <p class="form-actions"><button class="button" type="submit">生成考前报告</button><span class="muted small">每个模型排名一次，再更新相关章节的总复习取知识点要点；在后台运行，可以离开本页</span></p>
     </form>
-    <form class="inline-form" method="post" action="/courses/{{ course.id }}/review/generate">
-      {{ csrf_field() }}
-      <button class="button button-quiet" type="submit">生成 / 更新总复习</button>
-      <label class="check-label small"><input type="checkbox" name="all" value="1"> 所有章节都重新生成</label>
-    </form>
+    <div class="review-modes" id="review-modes">
+      <h3 class="chapter-name">总复习</h3>
+      <ul class="plain-list">
+        <li>重点知识点：已生成 {{ review_chapters_done }}/{{ review_chapters_total }} 章
+          <a class="button button-quiet small" href="/courses/{{ course.id }}/review">打开重点知识点</a></li>
+        <li>按题型复习：{% if review_types_done %}已生成 {{ review_types_done }} 种题型{% else %}未生成{% endif %}
+          <a class="button button-quiet small" href="/courses/{{ course.id }}/review?mode=types">打开按题型复习</a></li>
+      </ul>
+      <p class="muted small">进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。</p>
+    </div>
     {% endif %}
 
     {% if reports %}

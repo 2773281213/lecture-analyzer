@@ -11,7 +11,9 @@ from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.cli import app as cli_app
 from lecture_analyzer.config import ScoringConfig
 from lecture_analyzer.exam_plans import (
-    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanEvidence, PlanQuestionType, normalize_type, plan_block,
+    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanEvidence, PlanQuestionType, is_phantom_other_type, normalize_type,
+    notes_plan_fingerprint, plan_block, plan_has_unconfirmed_edits, rebase_notes_plan, stale_note_lectures,
+    strip_phantom_other_types,
 )
 from lecture_analyzer.job_handlers import run_job
 from lecture_analyzer.job_runner import JobRunner
@@ -281,7 +283,7 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "本课程的考试方案" in rank_calls[0]["system"] and "最可能考的 24 个" in rank_calls[0]["system"]
     assert "适合题型：名词解释、简答题" in rank_calls[0]["parts"][0].text
     review_calls = [c for p in created for c in p.calls if c["schema"].__name__ == "ReviewChapter"]
-    assert "名词解释写成一两句" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
+    assert "重点知识点清单" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "已经按其他题型排进本次报告" in markdown
@@ -441,3 +443,175 @@ def test_moving_a_lecture_to_a_course_with_another_plan_rewrites_notes(m1_env):
         result = move_lecture(library, m1_env.cfg.data_dir, library.lecture_by_id(m1_env.lecture_id), target)
         moved = library.lecture_by_id(m1_env.lecture_id)
     assert result.rerun_from == "extract" and moved.step_state("extract") != "done"
+
+
+def test_blank_question_type_rows_do_not_create_other(m1_env):
+    """表格末尾 3 个空白新增行（默认选中「其他」）没填任何内容：保存时不得凭空生成「其他」题型。"""
+    client = _client(m1_env)
+    blank = ("", "", "")
+    saved = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **_plan_form(
+        qt_ref=("0", *blank), qt_name=("名词解释", *blank), qt_key=("term", "other", "other", "other"),
+        qt_count=("6", *blank), qt_points=("4", *blank), qt_total=("", "", "", ""), qt_note=("", "", "", ""),
+    ))
+    assert saved.status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [t.name for t in plan.question_types] == ["名词解释"]  # 只有填了内容的行才算一种题型
+    assert "其他" not in [t.name for t in plan.question_types]
+
+
+def test_phantom_other_type_detection_and_strip():
+    """只把未改名、无题数、无分值、无说明的「其他」识别为旧版空白行。"""
+    assert is_phantom_other_type(PlanQuestionType(name="其他", key="other"))
+    assert is_phantom_other_type(PlanQuestionType(name=" 其他 ", key="other"))
+    assert not is_phantom_other_type(PlanQuestionType(name="其他", key="other", count=5))
+    assert not is_phantom_other_type(PlanQuestionType(name="其他", key="other", points_each=2))
+    assert not is_phantom_other_type(PlanQuestionType(name="其他", key="other", total_points=10))
+    assert not is_phantom_other_type(PlanQuestionType(name="其他", key="other", note="含选做题"))
+    assert not is_phantom_other_type(PlanQuestionType(name="综合题", key="other"))
+    assert not is_phantom_other_type(PlanQuestionType(name="其他", key="short"))
+
+    clean_plan = ExamPlan(question_types=[
+        PlanQuestionType(name="名词解释", key="term", count=5, points_each=4),
+        PlanQuestionType(name="综合题", key="other", total_points=30),
+        PlanQuestionType(name="其他", key="other", note="口头补充"),
+    ]).computed()
+    same_plan, removed_zero = strip_phantom_other_types(clean_plan)
+    assert removed_zero == 0 and same_plan is clean_plan
+
+    dirty_plan = clean_plan.model_copy(update={"question_types": [
+        *clean_plan.question_types,
+        PlanQuestionType(name="其他", key="other"),
+        PlanQuestionType(name="其他", key="other"),
+    ]}).computed()
+    stripped, removed = strip_phantom_other_types(dirty_plan)
+    assert removed == 2
+    assert [(t.name, t.key, t.total_points, t.share) for t in stripped.question_types] == [
+        ("名词解释", "term", 20, 0.4), ("综合题", "other", 30, 0.6), ("其他", "other", 0, 0)]
+
+
+def test_clean_phantom_other_keeps_confirmed_and_notes_fresh(m1_env):
+    """清理空白「其他」后：已确认方案保持确认、不产生过时笔记、清理按钮带 CSRF 且清理后提示消失。"""
+    dirty_plan = ExamPlan(
+        exam_form="闭卷笔试",
+        question_types=[
+            PlanQuestionType(name="名词解释", key="term", count=5, points_each=4),
+            PlanQuestionType(name="综合题", key="other", total_points=30),
+            PlanQuestionType(name="其他", key="other"),
+            PlanQuestionType(name="其他", key="other"),
+        ],
+    ).computed()
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        store.save_draft(course, dirty_plan, "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+        old_fp = store.get(course).confirmed_fingerprint
+        # 第 3 讲：按清理前已确认方案整理（带 plan_fp = old_fp）
+        LectureRunner(m1_env.cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
+        # 第 4 讲：模拟升级前已整理好笔记、没有记录 plan_fp（为 None）的旧讲
+        legacy = library.add_lecture(course, 4, [make_wav(m1_env.tmp_path / "第四讲.wav")])
+        LectureRunner(m1_env.cfg, library, legacy, report=lambda _: None).run()
+        status = library.lecture_by_id(legacy.id).status
+        status["extract"].pop("plan_fp", None)
+        library.conn.execute("UPDATE lecture SET status = ? WHERE id = ?", (json.dumps(status), legacy.id))
+        library.conn.commit()
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == old_fp
+        assert notes_plan_fingerprint(library.lecture_by_id(legacy.id)) is None
+
+    client = _client(m1_env)
+    token = client.app.state.csrf_token
+    before = client.get(f"/courses/{m1_env.course_id}").text
+    assert 'id="phantom-other"' in before
+    assert "一键清理这 2 条空白「其他」行" in before
+    assert "不会重新整理已有笔记、无模型费用" in before
+    assert f'<form id="clean-other-form" method="post" action="/courses/{m1_env.course_id}/exam-plan/clean-other"' in before
+    clean_form_html = before.split('id="clean-other-form"', 1)[1].split("</form>", 1)[0]
+    assert f'name="csrf" value="{token}"' in clean_form_html
+
+    # 缺少或伪造 CSRF 必须拒绝，不改数据库
+    url = f"/courses/{m1_env.course_id}/exam-plan/clean-other"
+    assert client.post(url, data={}).status_code == 403
+    assert client.post(url, data={"csrf": "bad"}).status_code == 403
+
+    cleaned = _post(client, url)
+    assert cleaned.status_code == 303 and cleaned.headers["location"] == f"/courses/{m1_env.course_id}#exam-plan"
+
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        stored = ExamPlanStore(library).get(course)
+        assert course.exam_plan == "confirmed"
+        assert not plan_has_unconfirmed_edits(library, course)
+        assert [t.name for t in stored.plan.question_types] == ["名词解释", "综合题"]
+        assert stored.confirmed_fingerprint == stored.plan.fingerprint() != old_fp
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == stored.confirmed_fingerprint
+        assert notes_plan_fingerprint(library.lecture_by_id(legacy.id)) is None
+        assert stale_note_lectures(library, course) == []
+
+    after = client.get(f"/courses/{m1_env.course_id}").text
+    assert "已清理 2 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用" in after
+    assert 'id="phantom-other"' not in after and 'id="clean-other-form"' not in after
+    assert "的笔记按旧版考试方案整理" not in after
+
+    # 再次提交：提示无需清理
+    again = _post(client, url)
+    assert again.status_code == 303
+    assert "没有需要清理的空白「其他」题型行" in client.get(f"/courses/{m1_env.course_id}").text
+
+
+def test_clean_phantom_other_preserves_unconfirmed_edits_and_genuinely_stale_notes(m1_env):
+    """草稿态或有未确认修改时清理不同步已确认指纹；本来就过时的笔记不会被误标成最新。"""
+    _run(m1_env)
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/exam-plan/clean-other"
+
+    # 1) 草稿状态：清理空白行后仍保持 draft，不自动确认
+    draft_plan = ExamPlan(exam_form="闭卷", question_types=[
+        PlanQuestionType(name="简答题", key="short", count=4, points_each=10),
+        PlanQuestionType(name="其他", key="other"),
+    ]).computed()
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        ExamPlanStore(library).save_draft(course, draft_plan, "m")
+    assert _post(client, url).status_code == 303
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        stored = ExamPlanStore(library).get(course)
+        assert course.exam_plan == "draft" and stored.confirmed_fingerprint == ""
+        assert [t.name for t in stored.plan.question_types] == ["简答题"]
+
+    # 2) 已确认方案下，本来就按更早旧方案整理的讲（older_fp）及无方案讲（""）保持过时，不被 rebase 误改
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        store.save_draft(course, draft_plan, "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+        old_fp = store.get(course).confirmed_fingerprint
+        library.set_step_extra(m1_env.lecture_id, "extract", plan_fp="0000000000000000")
+        assert rebase_notes_plan(library, course, "", "newfp") == 0
+    assert _post(client, url).status_code == 303
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        stored = ExamPlanStore(library).get(course)
+        assert stored.confirmed_fingerprint != old_fp
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == "0000000000000000"
+        assert [lec.id for lec in stale_note_lectures(library, course)] == [m1_env.lecture_id]
+
+    # 3) 已确认方案但有「只保存」的未确认修改时，清理空白行不得静默把未确认修改变成已确认
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        confirmed_fp = store.get(course).confirmed_fingerprint
+        edited = ExamPlan(exam_form="开卷", question_types=[
+            PlanQuestionType(name="简答题", key="short", count=4, points_each=10),
+            PlanQuestionType(name="其他", key="other"),
+        ]).computed()
+        store.save_edit(course, edited)
+        assert plan_has_unconfirmed_edits(library, course)
+    assert _post(client, url).status_code == 303
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        stored = ExamPlanStore(library).get(course)
+        assert stored.confirmed_fingerprint == confirmed_fp
+        assert plan_has_unconfirmed_edits(library, course)
+        assert [t.name for t in stored.plan.question_types] == ["简答题"]

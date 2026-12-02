@@ -269,16 +269,18 @@ def test_review_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
     def with_minor_point(library, course):
         chapters = real(library, course)
         first = chapters[0]
+        second = replace(first.entries[0], key=98, name="次重点概念", priority=2)
         minor = replace(first.entries[0], key=99, name="肝药酶诱导", priority=1)
-        return [replace(first, entries=[*first.entries, minor]), *chapters[1:]]
+        return [replace(first, entries=[*first.entries, second, minor]), *chapters[1:]]
 
     monkeypatch.setattr(views, "review_book", with_minor_point)
     page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review").text
     folded = page.index('<details class="rest-points">')
-    assert page.index('id="k-1"') < folded < page.index('id="k-99"')
-    assert "其余 1 个知识点（★★ 及以下" in page and 'class="toc-rest"><a href="#k-99"' in page
+    assert page.index('id="k-1"') < folded and page.index('id="k-98"') < folded  # 默认展开 ★★ 及以上
+    assert folded < page.index('id="k-99"')
+    assert "其余 1 个知识点（★ 及以下" in page and 'class="toc-rest"><a href="#k-99"' in page
     focus = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review?focus=1").text
-    assert "肝药酶诱导" not in focus and "rest-points" not in focus  # 「只看重点」照旧只显示 ★★★
+    assert "次重点概念" in focus and "肝药酶诱导" not in focus and "rest-points" not in focus  # 只看重点保留 ★★
 
 
 def test_course_knowledge_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
@@ -318,4 +320,38 @@ def test_knowledge_point_names_link_to_their_content(m1_env):
     assert f"/courses/{m1_env.course_id}#k-" not in course + lecture  # 不再指向只有名称的课程页条目
     review = client.get(f"/courses/{m1_env.course_id}/review").text
     assert 'id="k-1"' in review and "先背三段剂量" not in course  # 链接目标确实有内容
+
+
+def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
+    """课程页展示两种总复习的已生成状态与入口，且只读轻量键集合，不调用重型讲义构建。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.web import views
+
+    client = _processed_client(m1_env)
+    monkeypatch.setattr(views, "review_book", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 review_book")))
+    monkeypatch.setattr(views, "type_review_book",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 type_review_book")))
+
+    empty_page = client.get(f"/courses/{m1_env.course_id}").text
+    assert 'id="review-modes"' in empty_page
+    assert "重点知识点：已生成 0/1 章" in empty_page
+    assert "按题型复习：未生成" in empty_page
+    assert f'href="/courses/{m1_env.course_id}/review"' in empty_page and "打开重点知识点" in empty_page
+    assert f'href="/courses/{m1_env.course_id}/review?mode=types"' in empty_page and "打开按题型复习" in empty_page
+    assert "进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。" in empty_page
+    assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_page
+
+    profile = m1_env.cfg.profile_for_step("review")
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        memory = CourseMemory(library)
+        memory.save_review(m1_env.course_id, "药理学总论", "fp-1", '{"entries": []}', profile)
+        memory.save_review(m1_env.course_id, "已删除旧章", "fp-old", '{"entries": []}', profile)
+        memory.save_type_review(m1_env.course_id, "名词解释", "term", "fp-t1", '{"entries": []}', profile)
+        memory.save_type_review(m1_env.course_id, "简答题", "short", "fp-t2", '{"entries": []}', profile)
+
+    ready_page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "重点知识点：已生成 1/1 章" in ready_page
+    assert "按题型复习：已生成 2 种题型" in ready_page
+    assert "按题型复习：未生成" not in ready_page
+
 

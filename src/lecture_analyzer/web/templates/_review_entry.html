@@ -1,9 +1,15 @@
-{# 总复习的一个知识点（需要 entry；调用处 set row = entry 供星级使用） #}
+{# 总复习的一个知识点（需要 entry；调用处 set row = entry 供星级使用）。
+   按题型模式由调用处给出 type_idx：同一知识点可能出现在多个题型下，卡片 id 改为 t-{type_idx}-k-{key}，
+   正文用本题型的答题内容，并链接回「重点知识点」里的原条目。 #}
 {% set row = entry %}
-<article id="k-{{ entry.key }}" class="card review-entry{{ ' is-reviewed' if entry.reviewed }}">
+{% set by_type = type_idx is defined %}
+<article id="{{ 't-' ~ type_idx ~ '-k-' ~ entry.key if by_type else 'k-' ~ entry.key }}" data-kp-key="{{ entry.key }}" class="card review-entry{{ ' is-reviewed' if entry.reviewed }}">
   <header class="card-head">
     <div class="entry-title">
-      {% with back = "review", toggle_name = entry.norm_name, toggle_key = entry.key, toggle_reviewed = entry.reviewed %}
+      {% with back = "review", toggle_name = entry.norm_name, toggle_key = entry.key, toggle_reviewed = entry.reviewed,
+              toggle_mode = "types" if by_type else "", toggle_type = selected_type if by_type else "",
+              toggle_focus = "1" if focus else "",
+              toggle_anchor = ('t-' ~ type_idx ~ '-k-' ~ entry.key) if by_type else ('k-' ~ entry.key) %}
       {% include "_review_toggle.html" %}
       {% endwith %}
       {% if entry.review_days is not none %}
@@ -14,14 +20,16 @@
       {% endif %}
       <h3>{{ entry.name }}</h3>
       {% include "_priority.html" %}
+      {% if not by_type and entry.question_types %}<span class="kp-types">{% for t in entry.question_types %}<span class="tag">{{ t }}</span>{% endfor %}</span>{% endif %}
     </div>
     <span class="card-meta">
       {% for s in entry.sources %}<a class="appear" href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
+      {% if by_type %}<a class="appear" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
     </span>
   </header>
   {% set shown_aliases = entry.aliases | zh_aliases %}
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
-  <div class="prose" data-recall>{{ entry.summary_md | md }}</div>
+  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ (entry.answer_md if by_type else entry.summary_md) | md }}</div>
   {% if entry.quotes %}
   <ul class="quotes">
     {% for q in entry.quotes %}

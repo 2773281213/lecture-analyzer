@@ -316,3 +316,155 @@ def test_report_shows_must_points_and_folds_the_rest(m1_env):
         report_id = ReportStore(library).add(library.course_by_id(m1_env.course_id), "考前报告 2", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
     assert "没有找到 ★★★ 必考考点" in page and "其余 1 个考点" in page
+
+
+def test_review_types_job_and_export(m1_env, monkeypatch):
+    """按题型总复习任务：mode=types 入队，生成后导出 总复习-按题型.md，book.json 带 review_by_type。"""
+    _run(m1_env)
+    classify = {"assignments": [{"kp": "K1", "question_types": ["简答题"]}]}
+    group = {"strategy_md": "先解释机制，再分点作答", "entries": [
+        {"kp": "K1", "answer_md": "**三段剂量**：小剂量抗血凝", "emphasis": [], "examples": []}]}
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider(
+        {"KPTypeClassification": [json.dumps(classify, ensure_ascii=False)],
+         "TypeReviewGroup": [json.dumps(group, ensure_ascii=False)]},
+        profile.model_copy(update={"model": "fake"})))
+    client = _client(m1_env)
+    submitted = _post(client, f"/courses/{m1_env.course_id}/review/generate", mode="types")
+    assert submitted.status_code == 303
+    job_id = int(submitted.headers["location"].rsplit("/", 1)[1])
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        assert JobStore(library).get(job_id).params == {"mode": "types", "all": False}
+    status = client.get(f"/api/jobs/{job_id}").json()
+    assert status["state"] == "done"
+    assert status["url"] == f"/courses/{m1_env.course_id}/review?mode=types"
+
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    markdown = (folder / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "简答题" in markdown and "三段剂量" in markdown
+    book = json.loads((folder / "book.json").read_text(encoding="utf-8"))
+    assert "review_by_type" in book
+    types = {row["question_type"]: row for row in book["review_by_type"]}
+    assert types["简答题"]["state"] == "ready"
+    assert types["简答题"]["entries"][0]["answer_md"] == "**三段剂量**：小剂量抗血凝"
+
+
+def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
+    """Web 提交单章、单题型、仅自动归类任务：校验参数、只更新目标范围并跳转到对应锚点/题型页签。"""
+    from urllib.parse import quote
+    from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.pipeline.review_types import StoredTypeGroup
+    from lecture_analyzer.schemas import LectureNotes
+    from .conftest import make_profile
+
+    _run(m1_env)
+    # 补充第二章知识点，构成两章课程（药理学总论、解热镇痛药）
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        notes = library.notes(m1_env.lecture_id)
+        notes.knowledge_points.append(
+            LectureNotes.model_validate({
+                "title": "t", "outline": ["o"], "examples": [], "homework": [], "signals": [],
+                "knowledge_points": [{"name": "对乙酰氨基酚", "summary_md": "肝毒性要点", "slide_pages": [],
+                                      "segment_ids": [1], "minutes": 5}],
+            }).knowledge_points[0]
+        )
+        library.save_notes(m1_env.lecture_id, notes, "fake", "fake-model")
+        CourseMemory(library).apply(course, m1_env.lecture_id, ResolvedIntegration(
+            kps=[
+                ResolvedKP(note_index=2, key=2, is_new=True, name="对乙酰氨基酚", chapter="解热镇痛药",
+                           aliases=[], role="first", minutes=5),
+            ],
+            signal_keys=[], references=[],
+        ))
+
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/review/generate"
+
+    # 参数长度与存在性校验
+    assert _post(client, url, chapter="不存在的章").status_code == 400
+    assert _post(client, url, chapter="章" * 201).status_code == 400
+    assert _post(client, url, mode="types", question_type="不存在题型").status_code == 400
+    assert _post(client, url, mode="types", question_type="题" * 81).status_code == 400
+
+    # 1) 仅自动归类（classify_only=1）：只写 review_type_map，不写 review_by_type
+    classify_payload = {"assignments": [
+        {"kp": "K1", "question_types": ["名词解释", "简答题"]},
+        {"kp": "K2", "question_types": ["简答题"]},
+    ]}
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider(
+        {"KPTypeClassification": [json.dumps(classify_payload, ensure_ascii=False)]},
+        profile.model_copy(update={"model": "fake"}),
+    ))
+    cls_resp = _post(client, url, mode="types", classify_only="1")
+    assert cls_resp.status_code == 303
+    cls_job_id = int(cls_resp.headers["location"].rsplit("/", 1)[1])
+    cls_status = client.get(f"/api/jobs/{cls_job_id}").json()
+    assert cls_status["state"] == "done" and cls_status["url"] == f"/courses/{m1_env.course_id}/review?mode=types"
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        mem = CourseMemory(library)
+        assert JobStore(library).get(cls_job_id).params == {"all": False, "mode": "types", "classify_only": True}
+        assert mem.type_map(m1_env.course_id) is not None
+        assert mem.type_reviews(m1_env.course_id) == {}
+        mem.save_type_review(m1_env.course_id, "简答题", "short", "keep-short-fp",
+                             StoredTypeGroup(strategy_md="保留简答", entries=[]).model_dump_json(), make_profile())
+
+    # 2) 单题型生成（question_type=名词解释）：只生成名词解释，保留简答题不动，回跳带 ?mode=types&type=名词解释
+    type_payload = {"strategy_md": "名解答题策略", "entries": [
+        {"kp": "K1", "answer_md": "名解答案", "emphasis": [], "examples": []},
+    ]}
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider(
+        {"TypeReviewGroup": [json.dumps(type_payload, ensure_ascii=False)]},
+        profile.model_copy(update={"model": "fake"}),
+    ))
+    type_resp = _post(client, url, mode="types", question_type="名词解释")
+    assert type_resp.status_code == 303
+    type_job_id = int(type_resp.headers["location"].rsplit("/", 1)[1])
+    type_status = client.get(f"/api/jobs/{type_job_id}").json()
+    assert type_status["state"] == "done"
+    assert type_status["url"] == f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}"
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        stored_types = CourseMemory(library).type_reviews(m1_env.course_id)
+        assert set(stored_types) == {"名词解释", "简答题"}
+        assert stored_types["简答题"].fingerprint == "keep-short-fp"
+
+    # 3) 模式一单章生成与单章重写（all=1）：只更新指定章节，另一章指纹和内容完全不动，回跳带 #ch-2
+    ch1_payload = {"overview_md": "第一章概览", "entries": [
+        {"kp": "K1", "summary_md": "第一章原内容", "sources": [], "emphasis": [], "examples": []},
+    ]}
+    ch2_payload_v1 = {"overview_md": "第二章概览v1", "entries": [
+        {"kp": "K2", "summary_md": "第二章v1", "sources": [], "emphasis": [], "examples": []},
+    ]}
+    ch2_payload_v2 = {"overview_md": "第二章概览v2", "entries": [
+        {"kp": "K2", "summary_md": "第二章重写后v2", "sources": [], "emphasis": [], "examples": []},
+    ]}
+    chapter_provider = RoutingProvider(
+        {"ReviewChapter": [
+            json.dumps(ch1_payload, ensure_ascii=False),
+            json.dumps(ch2_payload_v1, ensure_ascii=False),
+            json.dumps(ch2_payload_v2, ensure_ascii=False),
+        ]},
+        make_profile(),
+    )
+    monkeypatch.setattr(review_module, "create_provider", lambda _profile: chapter_provider)
+    assert _post(client, url, chapter="药理学总论").status_code == 303
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        reviews_1 = CourseMemory(library).reviews(m1_env.course_id)
+        assert set(reviews_1) == {"药理学总论"}
+        ch1_fp, ch1_json = reviews_1["药理学总论"].fingerprint, reviews_1["药理学总论"].result_json
+
+    ch2_resp = _post(client, url, chapter="解热镇痛药")
+    ch2_job_id = int(ch2_resp.headers["location"].rsplit("/", 1)[1])
+    ch2_status = client.get(f"/api/jobs/{ch2_job_id}").json()
+    assert ch2_status["state"] == "done" and ch2_status["url"] == f"/courses/{m1_env.course_id}/review#ch-2"
+
+    # 第二章已是 ready，点「重写本章」（chapter=解热镇痛药 & all=1）：只重做第二章，第一章完全不变
+    rewrite_resp = _post(client, url, chapter="解热镇痛药", all="1")
+    rewrite_job_id = int(rewrite_resp.headers["location"].rsplit("/", 1)[1])
+    rewrite_status = client.get(f"/api/jobs/{rewrite_job_id}").json()
+    assert rewrite_status["state"] == "done" and rewrite_status["url"] == f"/courses/{m1_env.course_id}/review#ch-2"
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        reviews_final = CourseMemory(library).reviews(m1_env.course_id)
+        assert reviews_final["药理学总论"].fingerprint == ch1_fp
+        assert reviews_final["药理学总论"].result_json == ch1_json
+        assert "第二章重写后v2" in reviews_final["解热镇痛药"].result_json
+

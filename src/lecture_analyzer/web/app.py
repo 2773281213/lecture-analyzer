@@ -42,6 +42,7 @@ from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
 from ..pipeline.report_render import evidence_text, render_report_markdown, type_brief
 from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
+from ..pipeline.review_types import render_type_review_markdown, type_review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
 from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, render_vtt, zh_aliases
@@ -164,9 +165,11 @@ def _register_pages(app: FastAPI, templates: Jinja2Templates, db_path: Path) -> 
         return templates.TemplateResponse(request, "course.html", context)
 
     @app.get("/courses/{course_id}/review", response_class=HTMLResponse)
-    def review_page(request: Request, course_id: int, focus: int = 0) -> HTMLResponse:
+    def review_page(request: Request, course_id: int, focus: int = 0, mode: str = "points",
+                    question_type: str = Query(default="", alias="type")) -> HTMLResponse:
         with Library(db_path) as library:
-            context = review_view(library, _course_or_404(library, course_id), focus=bool(focus))
+            context = review_view(library, _course_or_404(library, course_id), focus=bool(focus),
+                                  mode=mode, selected_type=question_type, cfg=app.state.cfg)
         return templates.TemplateResponse(request, "review.html", context)
 
     @app.get("/lectures/{lecture_id}", response_class=HTMLResponse)
@@ -276,12 +279,16 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         return Response(content, media_type="text/vtt; charset=utf-8", headers=inline_headers(filename))
 
     @app.get("/courses/{course_id}/review/markdown")
-    def review_markdown(course_id: int) -> Response:
+    def review_markdown(course_id: int, mode: str = "points") -> Response:
         with Library(db_path) as library:
             course = _course_or_404(library, course_id)
-            chapters = review_book(library, course)
-            content = render_review_markdown(course, chapters)
-        filename = f"{safe_name(course.name)}-总复习.md"
+            if mode == "types":
+                content = render_type_review_markdown(course, type_review_book(library, course))
+                filename = f"{safe_name(course.name)}-总复习-按题型.md"
+            else:
+                chapters = review_book(library, course)
+                content = render_review_markdown(course, chapters)
+                filename = f"{safe_name(course.name)}-总复习.md"
         return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
 
     @app.get("/api/jobs")

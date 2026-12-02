@@ -114,7 +114,7 @@
       window.alert(form.dataset.empty || "请先勾选");
       return;
     }
-    let message = form.dataset.confirm || "";
+    let message = (event.submitter && event.submitter.dataset.confirm) || form.dataset.confirm || "";
     if (count !== null) message = message.replace("{n}", String(count));
     if (message && !window.confirm(message)) {
       event.preventDefault();
@@ -1339,6 +1339,18 @@
       button.setAttribute("aria-label", on ? "取消已复习" : "标记为已复习");
       const container = form.closest(".kp-row, .review-entry");
       if (container) container.classList.toggle("is-reviewed", on);
+      // 同一个知识点可能出现在多个卡片里（如按题型复习的多个分组），把所有卡片的复习状态同步掉
+      document.querySelectorAll('[data-kp-key="' + data.key + '"]').forEach(function (card) {
+        card.classList.toggle("is-reviewed", on);
+        const input = card.querySelector('input[name="reviewed"]');
+        if (input) input.value = on ? "0" : "1";
+        const check = card.querySelector("button.check");
+        if (check) {
+          check.setAttribute("aria-pressed", on ? "true" : "false");
+          check.title = on ? "已复习，点击取消" : "标记为已复习";
+          check.setAttribute("aria-label", on ? "取消已复习" : "标记为已复习");
+        }
+      });
       syncReviewProgress(data);
     } catch (error) {
       // 网络或脚本异常时退回原生表单提交，保证用户操作不丢
@@ -1372,7 +1384,7 @@
     const button = document.createElement("button");
     button.type = "button";
     button.className = "recall-cover";
-    button.textContent = "想一想再看";
+    button.textContent = el.dataset.recallLabel || "想一想再看";
     button.addEventListener("click", function () {
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;
