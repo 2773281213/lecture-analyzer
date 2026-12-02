@@ -9,13 +9,13 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from ..books import lecture_media_type, media_type
-from ..config import AppConfig
+from ..config import AppConfig, ConfigError
 from ..config_edit import STEP_LABELS as CONFIG_STEP_LABELS
 from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
 from ..exam_plans import lecture_notes_stale
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
-from ..library import CheckedSignal, Course, Lecture, Library, LibraryError, PageRef
+from ..library import CheckedSignal, Course, Lecture, Library, PageRef
 from ..locks import is_free, lecture_lock, material_lock
 from ..materials import ITEM_KINDS, PAGE_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
@@ -341,7 +341,7 @@ def _points_estimates(
             if item.input.points and (brief := estimate_points_review(cfg, [item], system, include_ready=True).brief())
         }
         return (top if top.calls > 0 else None), per_chapter
-    except (ValueError, LibraryError):
+    except ConfigError:
         return None, {}
 
 
@@ -373,7 +373,7 @@ def _type_estimates(
             classify_est if classify_est and classify_est.calls > 0 else None,
             selected_brief,
         )
-    except (ValueError, LibraryError):
+    except ConfigError:
         return None, None, ""
 
 

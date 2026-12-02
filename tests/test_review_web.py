@@ -341,3 +341,26 @@ def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
     assert ">生成本题型</button>" in m2_missing_tab
     assert 'name="question_type" value="简答题"' in m2_missing_tab
 
+
+def test_review_estimates_only_swallow_config_error(m1_env, monkeypatch):
+    """[中-4] 预估只静默省略 ConfigError（模型未配），不吞掉数据损坏或逻辑 ValueError。"""
+    import pytest
+    from lecture_analyzer.config import ConfigError
+
+    course = _course(m1_env)
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        bad_cfg = m1_env.cfg.model_copy(update={"steps": {**m1_env.cfg.steps, "review": "不存在的模型档案"}})
+        assert views._points_estimates(bad_cfg, library, course, False) == (None, {})
+        assert views._type_estimates(bad_cfg, library, course, "", 0, 0, False) == (None, None, "")
+
+        monkeypatch.setattr(views, "plan_review", lambda *_a, **_k: (_ for _ in ()).throw(ValueError("损坏的 JSON")))
+        with pytest.raises(ValueError, match="损坏的 JSON"):
+            views._points_estimates(m1_env.cfg, library, course, False)
+
+        monkeypatch.setattr(views, "CourseMaterial",
+                            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("损坏的笔记")))
+        with pytest.raises(ValueError, match="损坏的笔记"):
+            views._type_estimates(m1_env.cfg, library, course, "", 0, 0, False)
+        assert isinstance(ConfigError("x"), ValueError)
+
+

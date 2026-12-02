@@ -12,7 +12,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
@@ -21,7 +21,6 @@ from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_ty
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
-from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..render import zh_aliases
 from ..schemas import KPTypeClassification, TypeReviewGroup
@@ -47,7 +46,6 @@ from .review import (
     example_items,
     example_views,
     extract_numbers,
-    failed_usage_logger,
     hit_view,
     kp_line,
     kp_priority_of,
@@ -59,6 +57,7 @@ from .review import (
     quote_view,
     review_state,
     round_estimate_cost,
+    run_review_batches,
     sections_char_count,
     source_view,
     strip_repeated_title,
@@ -539,17 +538,6 @@ def estimate_type_review(
         classify_in = math.ceil(classify_chars * profile.tokens_per_char)
         classify_out = math.ceil(classify_in * CLASSIFY_OUTPUT_RATIO)
 
-    has_any_primary = any(p.input.primary for p in planned)
-    if only_type is None and need_classify and not has_any_primary:
-        cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
-        return ReviewEstimate(
-            calls=classify_calls,
-            input_chars=classify_chars,
-            cost_usd=cost,
-            classify_calls=classify_calls,
-            uncertain_after_classify=True,
-        )
-
     group_calls = 0
     group_chars = 0
     for item in planned:
@@ -564,6 +552,17 @@ def estimate_type_review(
         sec_chars = sections_char_count(item.input.sections)
         group_calls += batches
         group_chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
+
+    # 尚无有效归类缓存（首次未归类，或旧缓存过期后按旧归类暂未检出待重做题型）时，归类后批次数未定
+    if only_type is None and need_classify and not cache_valid and group_calls == 0:
+        cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
+        return ReviewEstimate(
+            calls=classify_calls,
+            input_chars=classify_chars,
+            cost_usd=cost,
+            classify_calls=classify_calls,
+            uncertain_after_classify=True,
+        )
 
     total_calls = classify_calls + group_calls
     total_chars = classify_chars + group_chars
@@ -624,11 +623,14 @@ def generate_type_review(
     memory = CourseMemory(ctx.library)
     material = CourseMaterial(ctx.library, course)
     assign_plan = build_assignment_plan(ctx.library, course, material)
+    stored_map = memory.type_map(course.id)
+    cache_valid = (stored_map is not None
+                   and cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) is not None)
     if classify_only:
         if not material.tree:
             ctx.report("没有可以按题型归类的知识点")
             return []
-        if assign_plan.unclassified:
+        if assign_plan.unclassified and (regenerate_all or not cache_valid):
             ctx.report(f"本次仅自动归类：正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
         _, count = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
         ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）" if assign_plan.unclassified
@@ -639,7 +641,8 @@ def generate_type_review(
     if target_type and target_type not in {target.name for target in assign_plan.targets}:
         raise LibraryError(f"这门课没有题型「{target_type}」")
 
-    if assign_plan.unclassified:
+    need_classify = bool(assign_plan.unclassified) and ((regenerate_all and not target_type) or not cache_valid)
+    if need_classify:
         ctx.report(f"正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
     # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）；单题型重写不强制重跑全课归类
     assignments, _ = ensure_type_assignments(
@@ -668,12 +671,14 @@ def generate_type_review(
             ctx.report("按题型复习已是最新，不需要重新生成")
     systems = {index: build_type_system_prompt(course, item.input.target) for index, item in needed}
 
-    def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[BatchResult]]:
+    def write(pair: tuple[int, PlannedTypeGroup],
+              batch_stop: Callable[[], bool] | None) -> tuple[PlannedTypeGroup, list[BatchResult]]:
         index, item = pair
         name = item.input.target.name
         return item, call_batches(ctx, systems[index], item.input.batches or [item.input], TypeReviewGroup,
                                   f"请为题型「{name}」整理复习内容。",
-                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点）。")
+                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点）。",
+                                  stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedTypeGroup, list[BatchResult]]) -> None:
         item, results = outcome
@@ -686,8 +691,7 @@ def generate_type_review(
         ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
-                    stop=ctx.stop)
+        run_review_batches(ctx, course, needed, write, done)
     finally:
         if not target_type:
             memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])

@@ -468,3 +468,14 @@ def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
         assert reviews_final["药理学总论"].result_json == ch1_json
         assert "第二章重写后v2" in reviews_final["解热镇痛药"].result_json
 
+    # 4) [6b] 已是最新且无资料重映射时，再提交普通生成不触发耗时的全课导出
+    from lecture_analyzer import books as books_module
+    exported: list[str] = []
+    monkeypatch.setattr(books_module, "export_course", lambda *a, **kw: exported.append("called"))
+    noop_m1 = _post(client, url, chapter="药理学总论")
+    assert client.get(f"/api/jobs/{noop_m1.headers['location'].rsplit('/', 1)[1]}").json()["state"] == "done"
+    noop_m2 = _post(client, url, mode="types", question_type="名词解释")
+    assert client.get(f"/api/jobs/{noop_m2.headers['location'].rsplit('/', 1)[1]}").json()["state"] == "done"
+    assert exported == []
+
+

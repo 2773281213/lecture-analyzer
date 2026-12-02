@@ -333,3 +333,81 @@ def test_review_estimate_describe_and_points_calculation(course_env, m1_env):  #
     assert estimate_points_review(priced_cfg, refreshed, system).calls == 2
     assert estimate_points_review(priced_cfg, refreshed, system, include_ready=True).calls == 3
 
+
+def test_multi_batch_failure_and_stop_log_prior_usage_without_partial_save(tmp_path):
+    """[高-2] 多批章节第 2 批失败或批间被停止时：第 1 批已完成用量记进账单，且不落半份讲义。"""
+    import pytest
+    from lecture_analyzer.llm import LLMError, LLMResult, Usage
+    from lecture_analyzer.parallel import ParallelStopped
+    from lecture_analyzer.schemas import ReviewChapter
+
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": f"要点{i}", "slide_pages": [],
+                           "segment_ids": [i], "minutes": 5} for i in range(1, 19)],
+        signals=[]), "fake", "fake-model")
+    material = CourseMaterial(library, course)
+    material.hits = {}
+    material.tree = [KnowledgePoint(key=i, name=f"知识点{i}", chapter="总论", aliases=(),
+                                    appearances=(KPAppearance(lecture_id=lecture.id, seq=1, note_index=i,
+                                                              role="first", minutes=5),))
+                     for i in range(1, 19)]
+    [chapter] = chapter_inputs(material)
+    planned = [PlannedChapter(input=chapter, fingerprint="fp", needed=True)]
+    profile = make_profile()
+
+    # 1) 第 1 批成功、第 2 批抛 LLMError：两批用量均记入 call_log，review_chapter 不写半份
+    class _FailSecondBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            if self.calls == 1:
+                payload = _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 16)])
+                return LLMResult(output=ReviewChapter.model_validate_json(payload),
+                                 usage=Usage(input_tokens=1000, output_tokens=400), model="fake-model")
+            raise LLMError("第 2 批超时", usage=Usage(input_tokens=500, output_tokens=0))
+
+    fail_provider = _FailSecondBatch()
+    with pytest.raises(LLMError, match="第 2 批超时"):
+        generate_review(ReviewContext(library, fail_provider), course, planned)
+    assert fail_provider.calls == 2
+    assert CourseMemory(library).reviews(course.id) == {}
+    summary = library.cost_summary(course)
+    assert len(summary) == 1 and summary[0]["calls"] == 2
+    assert summary[0]["input_tokens"] == 1500 and summary[0]["output_tokens"] == 400
+
+    # 2) 第 1 批成功后批间 stop() 为真：不再发第 2 批，抛 ParallelStopped，且第 1 批用量已补记
+    lib2 = Library(tmp_path / "stop.db")
+    course2 = lib2.add_course("药理学", CourseSettings(subject="药理学"))
+    lec2 = lib2.add_lecture(course2, 1, [tmp_path / "1.wav"])
+    lib2.save_notes(lec2.id, library.notes(lecture.id), "fake", "fake-model")
+    stop_flag = {"stopped": False}
+
+    class _StopAfterFirst:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            stop_flag["stopped"] = True
+            payload = _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 16)])
+            return LLMResult(output=ReviewChapter.model_validate_json(payload),
+                             usage=Usage(input_tokens=800, output_tokens=300), model="fake-model")
+
+    stop_provider = _StopAfterFirst()
+    with pytest.raises(ParallelStopped):
+        generate_review(ReviewContext(lib2, stop_provider, stop=lambda: stop_flag["stopped"]), course2, planned)
+    assert stop_provider.calls == 1
+    assert CourseMemory(lib2).reviews(course2.id) == {}
+    summary2 = lib2.cost_summary(course2)
+    assert len(summary2) == 1 and summary2[0]["calls"] == 1
+    assert summary2[0]["input_tokens"] == 800 and summary2[0]["output_tokens"] == 300
+
+

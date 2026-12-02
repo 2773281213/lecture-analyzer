@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Callable, Protocol, Sequence
@@ -25,7 +26,7 @@ from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCach
 from ..library import Course, Library
 from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
 from ..llm.base import Effort
-from ..parallel import run_ordered
+from ..parallel import ParallelStopped, STOP_MESSAGE, run_ordered
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, SIGNAL_LABELS, group_by_chapter, quote_html, zh_aliases
 from ..schemas import LectureNotes, ReviewChapter, WorkedExample
@@ -523,12 +524,14 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
     notes: dict[int, str] = {}
     needed = [(index, item) for index, item in enumerate(planned) if item.needed]
 
-    def write(pair: tuple[int, PlannedChapter]) -> tuple[PlannedChapter, list[BatchResult]]:
+    def write(pair: tuple[int, PlannedChapter],
+              batch_stop: Callable[[], bool] | None) -> tuple[PlannedChapter, list[BatchResult]]:
         _index, item = pair
         name = item.input.chapter
         return item, call_batches(ctx, system, item.input.batches or [item.input], ReviewChapter,
                                   f"请为「{name}」这一章写复习讲义。",
-                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点）。")
+                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点）。",
+                                  stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedChapter, list[BatchResult]]) -> None:
         item, results = outcome
@@ -540,8 +543,7 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
         ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
-                    stop=ctx.stop)
+        run_review_batches(ctx, course, needed, write, done)
     finally:
         memory.prune_reviews(course.id, [p.input.chapter for p in planned])
     return [notes[index] for index in sorted(notes)]
@@ -550,21 +552,70 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
 # ---------- 分批调用模型（按章节与按题型共用） ----------
 
 BatchResult = tuple[Any, Assembled, LLMResult[Any]]  # (批输入, 组装好的输入, 模型结果)
+_PRIOR_USAGES_ATTR = "_review_prior_usages"  # 中途失败或停止时，把已完成批次的用量带回主线程记账
+
+
+def run_review_batches(
+    ctx: ReviewContext, course: Course, items: Sequence[Any],
+    worker: Callable[[Any, Callable[[], bool] | None], Any],
+    on_done: Callable[[int, Any], None],
+) -> None:
+    """并发或串行调度分批生成任务：统一提供线程安全的批间停止检查与失败补记账（两种模式共用）。
+
+    - 串行（workers <= 1 或仅 1 项）：worker 就在主线程执行，直接传 ctx.stop；
+    - 并发（workers > 1 且多项）：主线程通过 run_ordered 的 poll 定期调用 ctx.stop 置位 stop_event，
+      工作线程只读 stop_event.is_set，不跨线程碰 SQLite 连接。
+    """
+    concurrent = ctx.workers > 1 and len(items) > 1
+    stop_event = threading.Event()
+    batch_stop: Callable[[], bool] | None = (
+        (stop_event.is_set if ctx.stop is not None else None) if concurrent else ctx.stop
+    )
+
+    def poll_stop() -> None:
+        if ctx.stop is not None and not stop_event.is_set() and ctx.stop():
+            stop_event.set()
+
+    run_ordered(
+        items,
+        lambda item: worker(item, batch_stop),
+        workers=ctx.workers,
+        on_done=on_done,
+        on_error=failed_usage_logger(ctx, course),
+        stop=ctx.stop,
+        poll=poll_stop if (concurrent and ctx.stop is not None) else None,
+    )
 
 
 def call_batches(ctx: ReviewContext, system: str, batches: Sequence[Any], schema: type[BaseModel],
-                 first_ask: str, next_ask: str) -> list[BatchResult]:
-    """在线程里逐批调用模型：各批输入（带 sections）已在主线程组装好，这里只做纯计算和模型调用，不碰书库。"""
+                 first_ask: str, next_ask: str, *, stop: Callable[[], bool] | None = None) -> list[BatchResult]:
+    """在线程里逐批调用模型：各批输入（带 sections）已在主线程组装好，这里只做纯计算和模型调用，不碰书库。
+
+    每批前检查 stop（复用 parallel.ParallelStopped）；若中途被停止或某批报错，
+    把此前已完成批次的 (计费档案, Usage) 附在异常上带回主线程，由 failed_usage_logger 补记账，不落半份讲义。
+    """
     profile = ctx.provider.profile
     provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
     results: list[BatchResult] = []
+    prior_usages: list[tuple[ModelProfile, Usage]] = []
     for position, batch in enumerate(batches):
+        if stop is not None and stop():
+            stopped = ParallelStopped(STOP_MESSAGE)
+            if prior_usages:
+                setattr(stopped, _PRIOR_USAGES_ATTR, prior_usages)
+            raise stopped
         ask = first_ask if position == 0 else next_ask
         assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
                              fixed_chars=len(system) + len(ask))
-        result = provider.generate_structured(
-            [TextPart(assembled.text), TextPart(ask)], schema, system=system, effort=ctx.effort
-        )
+        try:
+            result = provider.generate_structured(
+                [TextPart(assembled.text), TextPart(ask)], schema, system=system, effort=ctx.effort
+            )
+        except BaseException as exc:
+            if prior_usages:
+                setattr(exc, _PRIOR_USAGES_ATTR, prior_usages)
+            raise
+        prior_usages.append((billed_profile(result, profile), result.usage))
         results.append((batch, assembled, result))
     return results
 
@@ -597,8 +648,11 @@ def batch_note(label: str, entries: Sequence[Any], trimmed: str) -> str:
 
 
 def failed_usage_logger(ctx: ReviewContext, course: Course) -> Callable[[int, BaseException], None]:
-    """失败请求已消耗的用量也要记账；0 用量由 log_call 跳过。"""
+    """失败或中途停止时补记已完成批次与失败请求的用量（均在主线程记账）；0 用量由 log_call 跳过。"""
     def failed(_index: int, exc: BaseException) -> None:
+        for used, usage in getattr(exc, _PRIOR_USAGES_ATTR, ()):
+            if usage != Usage():
+                ctx.library.log_call(None, "review", used, usage, course_id=course.id)
         if isinstance(exc, LLMError) and exc.usage != Usage():
             ctx.library.log_call(None, "review", ctx.provider.profile, exc.usage, course_id=course.id)
     return failed

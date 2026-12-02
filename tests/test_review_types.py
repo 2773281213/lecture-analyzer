@@ -674,3 +674,99 @@ def test_only_type_and_classify_only_and_type_estimates(tmp_path, m1_env):
         generate_type_review(ReviewContext(lib_two, bad_provider), course_two, only_type="病例分析题")
     assert bad_provider.calls == []
 
+
+def test_stale_type_map_estimate_stays_uncertain_and_cached_map_omits_classifying_report(tmp_path, m1_env):
+    """[高-1][6a] 归类指纹过期但旧归类恢复了已生成题型时，顶部预估仍标 uncertain_after_classify；缓存命中时不误报「正在归类」。"""
+    library, course = _single_kp_course(tmp_path)
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    provider = RoutingProvider({
+        "KPTypeClassification": [json.dumps({"assignments": [
+            {"kp": "K1", "question_types": ["简答题"]}]}, ensure_ascii=False)],
+        "TypeReviewGroup": [_type_group_response([1])],
+    }, make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+
+    # 缓存已命中时再次运行（单题型或全量）：不应误报「正在归类…」
+    msgs: list[str] = []
+    generate_type_review(
+        ReviewContext(library, RoutingProvider({}, make_profile()), report=msgs.append), course, only_type="简答题",
+    )
+    assert not any("正在归类" in msg for msg in msgs)
+
+    # 模拟归类指纹失效：display_assignments 恢复旧归类使简答题 fingerprint 仍与旧记录一致（needed=False）
+    memory = CourseMemory(library)
+    stored_map = memory.type_map(course.id)
+    assert stored_map is not None
+    memory.save_type_map(course.id, "stale-fp", stored_map.result_json, make_profile())
+
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    shown = review_types.display_assignments(memory, course, assign_plan)
+    planned = plan_type_review(library, course, assignments=shown.assignments, material=material, include_batches=False)
+    est = estimate_type_review(priced_cfg, course, planned, assign_plan, material, include_ready=False)
+    assert est.uncertain_after_classify is True and est.classify_calls == 1 and est.calls == 1
+    assert "归类后再按题型分批生成" in est.describe()
+
+
+def test_mode2_multi_batch_failure_logs_prior_usage_and_concurrent_stop(tmp_path):
+    """[高-2] 模式二多批题型中途报错时，已完成批次用量记入账单且不写入半份题型；并发下 stop 不跨线程碰书库。"""
+    from lecture_analyzer.llm import LLMError, LLMResult, Usage
+    from lecture_analyzer.parallel import ParallelStopped
+
+    library, course = _many_kp_course(tmp_path, 25)
+    profile = make_profile()
+
+    class _FailSecondTypeBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(output=TypeReviewGroup.model_validate_json(_type_group_response(range(1, 21))),
+                                 usage=Usage(input_tokens=1200, output_tokens=500), model="fake-model")
+            raise LLMError("第 2 批限流", usage=Usage(input_tokens=300, output_tokens=0))
+
+    provider = _FailSecondTypeBatch()
+    with pytest.raises(LLMError, match="第 2 批限流"):
+        generate_type_review(ReviewContext(library, provider, workers=2), course)
+    assert provider.calls == 2
+    assert CourseMemory(library).type_reviews(course.id) == {}
+    summary = library.cost_summary(course)
+    assert len(summary) == 1 and summary[0]["calls"] == 2
+    assert summary[0]["input_tokens"] == 1500 and summary[0]["output_tokens"] == 500
+
+    # 串行单题型批间 stop=True：第 1 批用量仍被记账
+    stop_flag = {"hit": False}
+
+    class _StopAfterFirstTypeBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            stop_flag["hit"] = True
+            return LLMResult(output=TypeReviewGroup.model_validate_json(_type_group_response(range(1, 21))),
+                             usage=Usage(input_tokens=900, output_tokens=350), model="fake-model")
+
+    sub = tmp_path / "stop_m2"
+    sub.mkdir()
+    lib2, course2 = _many_kp_course(sub, 25)
+    stop_provider = _StopAfterFirstTypeBatch()
+    with pytest.raises(ParallelStopped):
+        generate_type_review(
+            ReviewContext(lib2, stop_provider, stop=lambda: stop_flag["hit"]), course2,
+        )
+    assert stop_provider.calls == 1
+    assert CourseMemory(lib2).type_reviews(course2.id) == {}
+    summary2 = lib2.cost_summary(course2)
+    assert len(summary2) == 1 and summary2[0]["input_tokens"] == 900 and summary2[0]["output_tokens"] == 350
+
+
