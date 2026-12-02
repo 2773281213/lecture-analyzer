@@ -81,11 +81,36 @@ class QARetrieval(BaseModel):
     lectures: list[int] = Field(description="问题针对某几讲的整体内容时（如「第 3 讲讲了什么」）填讲次，否则留空")
 
 
+class QAQuestionRefs(BaseModel):
+    index: int = Field(description="题号，与输入中的 Q 编号一致")
+    knowledge_points: list[str] = Field(description="回答这道题需要的知识点编号，1–4 个，按重要性排序；没有相关的就留空")
+    lectures: list[int] = Field(description="题目明确要求某几讲时填写，否则留空")
+
+
+class QARetrievalBatch(BaseModel):
+    questions: list[QAQuestionRefs] = Field(description="每道题一项；题目没有相关知识点时 knowledge_points 留空")
+
+
 class QAAnswer(BaseModel):
     found: bool = Field(description="输入的课程内容里是否有回答这个问题所需的依据")
     answer_md: str = Field(description="依据课程内容的回答（Markdown），每处依据后用方括号写证据编号，如 [N2]、[T1]；"
                                        "课程内容里没有答案时直接说明没有")
     supplement_md: str = Field(description="课程内容之外的补充（通用知识或推断），没有就留空；这部分不写证据编号")
+
+
+class QAItemAnswer(BaseModel):
+    index: int = Field(description="题号，与输入中的第 N 题一致")
+    answer_md: str = Field(description="这道题依据课程内容的回答（Markdown）；没有依据时写「课程中没有找到依据」")
+    choice: str = Field(description="客观题的答案：单选填一个字母如 A，多选填全部正确字母如 ACD，判断填「对」或「错」；"
+                                    "不是客观题或 basis 不是 course 时留空")
+    basis: Literal["course", "inference", "none"] = Field(
+        description="course：回答里的结论都能引用本题课程证据；inference：通用知识或推断；none：课程中没有依据"
+    )
+    supplement_md: str = Field(description="这道题的通用知识补充；只写不是老师讲的内容，没有就留空")
+
+
+class QAAnswerBatch(BaseModel):
+    answers: list[QAItemAnswer] = Field(description="每道题一项，题号与输入一致")
 
 
 SignalType = Literal[

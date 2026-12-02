@@ -80,6 +80,24 @@ def test_upload_and_ask_with_attachment_from_web(m1_env, monkeypatch):
     assert client.get(f"{url}/{attachment['id']}").status_code == 404
 
 
+def test_truncated_attachment_is_marked_in_result(m1_env, monkeypatch):
+    """附件文字超过预算时，结果里带 truncated，页面可以提示只展开了一部分。"""
+    from lecture_analyzer import qa_attachments
+
+    _run(m1_env)
+    monkeypatch.setattr(qa_attachments, "MAX_TEXT_CHARS", 5)
+    attachment = save_attachment(m1_env.cfg.data_dir, m1_env.course_id, "长附件.txt",
+                                 "这是一段会被截断的附件文字。".encode())
+    created = _fake_models(monkeypatch)
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        result = qa_module.answer_question(
+            m1_env.cfg, library, course, "附件里的题目怎么做？", report=lambda _: None, attachments=[attachment],
+        )
+    assert result["attachments"][0]["truncated"] is True
+    assert created
+
+
 def test_attachment_limits_and_unsupported_type(m1_env):
     data_dir = m1_env.cfg.data_dir
     try:

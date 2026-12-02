@@ -228,9 +228,21 @@ def _qa(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str,
     attachments = load_job_attachments(cfg.data_dir, course.id, params.get("attachments"))
     store = QAStore(library)
     thread = int(params["thread"])
-    options = {"tutor": True} if params.get("tutor") else {}  # 关闭时不传，原有调用方式不变
+    options = {}
+    if params.get("tutor"):
+        options["tutor"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("course_only"):
+        options["course_only"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("answer_style") in ("concise", "detailed"):
+        options["answer_style"] = params["answer_style"]
+    if params.get("question_range"):
+        options["question_range"] = str(params["question_range"])
+    if params.get("ocr_multi"):
+        options["ocr_multi"] = True
+    if params.get("reask_indices"):  # 页内重答：按全局序号确定地取回原题，不解析追问文字
+        options["reask_indices"] = [int(value) for value in params["reask_indices"]]
     result = answer_question(cfg, library, course, params["question"], lecture, store.thread(course, thread), report,
-                             attachments=attachments, **options)
+                             attachments=attachments, stop=_stopped(library, job.id), **options)
     if JobStore(library).get(job.id).state != "running":  # 回答期间被取消或暂停（例如对话已被删除）：不写回
         return {"url": f"/courses/{course.id}/qa"}
     turn_id = store.add(course, lecture.id if lecture else None, thread, result["question"], result,
