@@ -67,6 +67,13 @@
       </div>
 
       <h3>题型与分值</h3>
+      {% if exam_plan_phantom_other_count %}
+      <p class="notice small" id="phantom-other">
+        检测到 {{ exam_plan_phantom_other_count }} 条旧版留下的空白「其他」题型行（没有题数、分值和说明）。
+        <button class="button button-quiet small" type="submit" form="clean-other-form">一键清理这 {{ exam_plan_phantom_other_count }} 条空白「其他」行</button>
+        <span class="muted">不会重新整理已有笔记、无模型费用。</span>
+      </p>
+      {% endif %}
       <div class="table-wrap">
         <table class="plan-table">
           <thead><tr><th>题型</th><th>归类</th><th>题数</th><th>每题分值</th><th>合计</th><th>占比</th><th>说明</th></tr></thead>
@@ -165,6 +172,10 @@
         <button class="button button-quiet" name="action" value="save">只保存</button>
       </p>
     </form>
+    {% if exam_plan_phantom_other_count %}
+    {# 独立的小表单（按钮用 form 属性关联）：只提交 CSRF，不带上表格里还没保存的修改 #}
+    <form id="clean-other-form" method="post" action="/courses/{{ course.id }}/exam-plan/clean-other" data-confirm="清理后表格里尚未保存的修改会丢失，继续吗？" hidden>{{ csrf_field() }}</form>
+    {% endif %}
   </details>
   {% endif %}
 

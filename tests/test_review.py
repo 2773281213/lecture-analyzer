@@ -9,8 +9,8 @@ from lecture_analyzer.library import Course, Library
 from lecture_analyzer.pipeline.integrate import integrate_through
 from lecture_analyzer.pipeline.memory import Item, Section, assemble
 from lecture_analyzer.pipeline.review import (
-    ChapterInput, CourseMaterial, PlannedChapter, ReviewContext, StoredChapter, build_system_prompt,
-    chapter_inputs, course_system_prompt, generate_review, kp_priority, plan_review,
+    ChapterInput, CourseMaterial, PlannedChapter, ReviewContext, ReviewEstimate, StoredChapter, build_system_prompt,
+    chapter_inputs, course_system_prompt, estimate_points_review, generate_review, kp_priority, plan_review,
     render_review_markdown, resolve_review, review_book, update_review_for,
 )
 from lecture_analyzer.pipeline.run import LectureRunner
@@ -279,3 +279,57 @@ def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
     assert [entry.key for entry in parsed.entries] == list(range(1, 19))
     assert all(entry.generated for entry in parsed.entries)
     assert notes == ["总论：18 个知识点"]
+
+
+def test_review_estimate_describe_and_points_calculation(course_env, m1_env):  # noqa: F811
+    """ReviewEstimate 覆盖有单价、无单价、归类后批次数待定三种文案；按章节估算直接复用 planned。"""
+    priced = ReviewEstimate(calls=18, input_chars=106_000, cost_usd=1.65)
+    assert priced.describe() == "预计调用 18 次、输入约 10.6 万字（约 $1.65，仅供参考）"
+    assert priced.brief() == "约 18 次调用 · 约 $1.65"
+
+    with_cls = ReviewEstimate(calls=4, input_chars=32_000, cost_usd=0.63, classify_calls=1)
+    assert with_cls.describe() == "预计调用 4 次（含 1 次自动归类）、输入约 3.2 万字（约 $0.63，仅供参考）"
+
+    unpriced = ReviewEstimate(calls=3, input_chars=6_500, cost_usd=None)
+    assert unpriced.describe() == "预计调用 3 次、输入约 6.5 千字（仅供参考）"
+    assert "$" not in unpriced.describe() and unpriced.brief() == "约 3 次调用"
+
+    uncertain_priced = ReviewEstimate(calls=1, input_chars=6_000, cost_usd=0.08, classify_calls=1,
+                                      uncertain_after_classify=True)
+    assert uncertain_priced.describe() == "预计先调用 1 次自动归类（输入约 6 千字，约 $0.08），归类后再按题型分批生成（仅供参考）"
+    assert uncertain_priced.classify_brief() == "1 次调用，约 $0.08"
+
+    uncertain_unpriced = ReviewEstimate(calls=1, input_chars=850, cost_usd=None, classify_calls=1,
+                                        uncertain_after_classify=True)
+    assert uncertain_unpriced.describe() == "预计先调用 1 次自动归类（输入约 850 字），归类后再按题型分批生成（仅供参考）"
+    assert uncertain_unpriced.classify_brief() == "1 次调用"
+
+    library, course, _ = _integrated(course_env)
+    planned = plan_review(library, course)
+    system = course_system_prompt(library, course)
+
+    # 默认测试配置无单价：只算调用次数与字数，cost_usd 为 None
+    step_name = m1_env.cfg.steps["review"]
+    base_profile = m1_env.cfg.models[step_name]
+    unpriced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models, step_name: base_profile.model_copy(update={"price_in": 0.0, "price_out": 0.0})}
+    })
+    est_no_price = estimate_points_review(unpriced_cfg, planned, system)
+    assert est_no_price.calls == 3 and est_no_price.input_chars > 0 and est_no_price.cost_usd is None
+
+    # 配置单价后：全量 3 章 3 次调用，单章仅 1 次调用；已就绪章默认跳过，include_ready=True 时计入
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: base_profile.model_copy(update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    full_est = estimate_points_review(priced_cfg, planned, system)
+    one_est = estimate_points_review(priced_cfg, planned, system, only_chapter="分类")
+    assert full_est.calls == 3 and full_est.cost_usd is not None and full_est.cost_usd > 0
+    assert one_est.calls == 1 and 0 < one_est.input_chars < full_est.input_chars
+
+    CourseMemory(library).save_review(course.id, "命名", planned[0].fingerprint,
+                                      StoredChapter(overview_md="", entries=[]).model_dump_json(), make_profile())
+    refreshed = plan_review(library, course)
+    assert estimate_points_review(priced_cfg, refreshed, system).calls == 2
+    assert estimate_points_review(priced_cfg, refreshed, system, include_ready=True).calls == 3
+

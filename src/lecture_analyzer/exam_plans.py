@@ -154,6 +154,21 @@ class ExamPlan(BaseModel):
                     or self.question_types or self.answer_rules or self.scope)
 
 
+def is_phantom_other_type(item: PlanQuestionType) -> bool:
+    """旧版本在表格里留下的空白「其他」行：没有题数、分值和说明，名称就是默认的「其他」。"""
+    return (item.key == "other" and item.name.strip() == "其他" and item.count == 0 and item.points_each == 0
+            and item.total_points == 0 and not item.note.strip())
+
+
+def strip_phantom_other_types(plan: ExamPlan) -> tuple[ExamPlan, int]:
+    """删掉方案里的空白「其他」行，返回（清理后的方案，删掉的行数）；没有这种行时原样返回。"""
+    kept = [item for item in plan.question_types if not is_phantom_other_type(item)]
+    removed = len(plan.question_types) - len(kept)
+    if not removed:
+        return plan, 0
+    return plan.model_copy(update={"question_types": kept}).computed(), removed
+
+
 @dataclass(frozen=True)
 class StoredPlan:
     course_id: int
@@ -220,6 +235,20 @@ class ExamPlanStore:
         self.conn.commit()
         return self.library.update_course(course.id, exam_plan="confirmed"), changed
 
+    def sync_confirmed_fingerprint(self, course: Course) -> str:
+        """把「已确认版本」同步为当前方案的指纹（不改确认时间和课程状态），返回新指纹。
+
+        只用于不影响笔记内容的方案清理：清理后方案仍是已确认的，不产生「未确认的修改」。
+        """
+        stored = self.get(course)
+        if stored is None or stored.plan is None:
+            raise LibraryError(f"「{course.name}」还没有考试方案：先分析或填写")
+        fingerprint = stored.plan.fingerprint()
+        self.conn.execute("UPDATE exam_plan SET confirmed_fingerprint = ? WHERE course_id = ?",
+                          (fingerprint, course.id))
+        self.conn.commit()
+        return fingerprint
+
     def skip(self, course: Course) -> Course:
         return self.library.update_course(course.id, exam_plan="skipped")
 
@@ -281,6 +310,23 @@ def stale_note_lectures(library: Library, course: Course) -> list[Lecture]:
         if lecture.id in noted and marker is not None and marker != current:
             stale.append(lecture)
     return stale
+
+
+def rebase_notes_plan(library: Library, course: Course, old: str, new: str) -> int:
+    """把「按 old 版方案整理」的笔记改记为 new 版，返回改了几讲。
+
+    只用于不影响笔记内容的方案清理（例如删掉空白的「其他」题型行）：方案指纹变了，但这些笔记
+    并不需要重新整理，所以让它们跟着新指纹走，不会被判成「按旧方案整理」。本来就有别的旧版本号
+    （已经过时）或没有记录的笔记保持原样。
+    """
+    if not old or old == new:
+        return 0
+    rebased = 0
+    for lecture in library.lectures(course):
+        if notes_plan_fingerprint(lecture) == old:
+            library.set_step_extra(lecture.id, "extract", plan_fp=new)
+            rebased += 1
+    return rebased
 
 
 def stamp_notes_plan(library: Library, course: Course, fingerprint: str) -> int:
@@ -371,6 +417,10 @@ _PLAN_USES = {
         "病例分析等大题按题数多给一些候选）；question_types 只用方案里的题型名称；方案说不考的内容不要选。\n"
     ),
     "qa": "回答「某道题怎么答」「这个知识点会怎么考」一类问题时，按方案里的题型和答题要求组织答案。\n",
+    "qa_multi": (
+        "逐题回答时，每题如标明了题型，优先按上面考试方案中该题型对应的答题要求组织答案；"
+        "未标明题型或方案未提及该题型时，按题干要求作答。\n"
+    ),
 }
 
 

@@ -321,3 +321,37 @@ def test_knowledge_point_names_link_to_their_content(m1_env):
     review = client.get(f"/courses/{m1_env.course_id}/review").text
     assert 'id="k-1"' in review and "先背三段剂量" not in course  # 链接目标确实有内容
 
+
+def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
+    """课程页展示两种总复习的已生成状态与入口，且只读轻量键集合，不调用重型讲义构建。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.web import views
+
+    client = _processed_client(m1_env)
+    monkeypatch.setattr(views, "review_book", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 review_book")))
+    monkeypatch.setattr(views, "type_review_book",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 type_review_book")))
+
+    empty_page = client.get(f"/courses/{m1_env.course_id}").text
+    assert 'id="review-modes"' in empty_page
+    assert "重点知识点：已生成 0/1 章" in empty_page
+    assert "按题型复习：未生成" in empty_page
+    assert f'href="/courses/{m1_env.course_id}/review"' in empty_page and "打开重点知识点" in empty_page
+    assert f'href="/courses/{m1_env.course_id}/review?mode=types"' in empty_page and "打开按题型复习" in empty_page
+    assert "进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。" in empty_page
+    assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_page
+
+    profile = m1_env.cfg.profile_for_step("review")
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        memory = CourseMemory(library)
+        memory.save_review(m1_env.course_id, "药理学总论", "fp-1", '{"entries": []}', profile)
+        memory.save_review(m1_env.course_id, "已删除旧章", "fp-old", '{"entries": []}', profile)
+        memory.save_type_review(m1_env.course_id, "名词解释", "term", "fp-t1", '{"entries": []}', profile)
+        memory.save_type_review(m1_env.course_id, "简答题", "short", "fp-t2", '{"entries": []}', profile)
+
+    ready_page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "重点知识点：已生成 1/1 章" in ready_page
+    assert "按题型复习：已生成 2 种题型" in ready_page
+    assert "按题型复习：未生成" not in ready_page
+
+

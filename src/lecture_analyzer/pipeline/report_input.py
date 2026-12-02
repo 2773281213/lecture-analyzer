@@ -7,15 +7,19 @@
 
 from __future__ import annotations
 
-from collections import Counter
+import math
+import re
+from collections import Counter, defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from ..knowledge import CourseMemory, LectureCache
 from ..library import Course, Library, PageRef
-from ..materials import MaterialStore
+from ..materials import MaterialStore, SLIDE_KINDS
 from ..render import SIGNAL_LABELS
+from ..schemas import PageDigest
+from ..textnorm import normalize_zh
 from ..timecode import format_ms
 from .materials import ITEM_TYPES, MaterialHit
 from .memory import Item, Section, snippet
@@ -25,6 +29,21 @@ from .scoring import KPScore, Scope, Scoring
 EXAM_KINDS = ("past_exam", "mock_exam", "exercise")  # 题型统计用的资料
 MAX_PAGES_PER_KP = 4
 MAX_EXAMPLES_PER_KP = 3
+MAX_PAGES_PER_QUESTION = 4  # 多题分支：每题最多带几页课件正文
+MAX_FALLBACK_PAGES = 2  # 某题没有标注页或标注页零重合时，全课件检索最多补几页
+FALLBACK_MIN_HITS = 2  # 清洗掉通用问句后，至少还要命中 2 个专业 2-gram（2 字术语可由标题稀有命中补足）
+FALLBACK_MIN_SCORE = 4.0  # IDF 加权门槛：随总页数缩放，避免真实课程 10–15 页专题被写死权重压成 0 分
+# 兜底检索前从题干里剔除的通用问句/套话；按长度从长到短匹配，替换成分隔符后分片取 2-gram，
+# 不许跨分隔符拼出「床治」「接原」这类桥接 2-gram。
+FALLBACK_STOP_PHRASES = (
+    "作用机制", "不良反应", "临床治疗", "直接原因", "产生原因", "主要原因",
+    "临床表现", "临床", "治疗", "主要", "采用", "产生", "直接", "原因", "作用", "机制",
+    "药物", "用药", "应用", "选择", "方案", "方面", "进行", "常见", "疾病", "发生",
+    "什么", "哪些", "如何", "怎么", "为什么", "下列", "关于", "说法", "正确", "错误",
+    "属于", "包括", "有关", "可以", "称为", "是指", "基药",
+)
+_FALLBACK_STOP_RE = re.compile("|".join(
+    re.escape(phrase) for phrase in sorted(FALLBACK_STOP_PHRASES, key=len, reverse=True)))
 
 
 @dataclass
@@ -34,12 +53,25 @@ class Evidence:
     views: dict[str, dict[str, Any]] = field(default_factory=dict)
     by_kp: dict[int, list[str]] = field(default_factory=dict)
     item_ids: dict[int, str] = field(default_factory=dict)  # 一道题对应几个知识点时共用一个 M 编号
+    page_ids: dict[PageRef, str] = field(default_factory=dict)  # 同一页课件全局只编一个 P 号
 
     def add(self, prefix: str, key: int, view: dict[str, Any]) -> str:
-        number = f"{prefix}{sum(1 for k in self.views if k.startswith(prefix)) + 1}"
+        number = self._new_number(prefix)
         self.views[number] = {"id": number, **view}
         self.link(key, number)
         return number
+
+    def add_page(self, ref: PageRef, view: dict[str, Any]) -> str:
+        """编一个 P 号但不挂到知识点上：多题分支按题归属，避免一页被所有题当成课程依据。"""
+        number = self.page_ids.get(ref)
+        if number is None:
+            number = self._new_number("P")
+            self.views[number] = {"id": number, **view}
+            self.page_ids[ref] = number
+        return number
+
+    def _new_number(self, prefix: str) -> str:
+        return f"{prefix}{sum(1 for key in self.views if key.startswith(prefix)) + 1}"
 
     def link(self, key: int, number: str) -> None:
         numbers = self.by_kp.setdefault(key, [])
@@ -50,38 +82,284 @@ class Evidence:
         return [n for n in self.by_kp.get(key, []) if n.startswith(prefix)]
 
 
-def build_evidence(library: Library, course: Course, scoring: Scoring, scope: Scope = Scope()) -> Evidence:
+def build_evidence(
+    library: Library, course: Course, scoring: Scoring, scope: Scope = Scope(), *,
+    page_chars: int = 0, page_question: str = "", page_limit: int = MAX_PAGES_PER_KP,
+    page_fallback: bool = False,
+) -> Evidence:
+    """整理证据。page_chars > 0 时把课件页识别正文也放进 P 证据（问答用）；报告不传，保持只给标题。
+
+    page_question 用于按题目文字给每个知识点的候选课件页排序；page_fallback 只在多题分支启用：
+    某个知识点没有笔记标注的课件页时，在该课程全部课件页里按题目文字找候选页。
+    """
     evidence = Evidence()
     cache = LectureCache(library)
     store = MaterialStore(library)
     examples = _examples_by_kp(library, course, cache, scope)
     all_items = [*scoring.ranked, *scoring.excluded]
-    # 一次性汇总所有知识点涉及的课件页，批量查出出处和标题，避免逐知识点查库和反序列化正文
-    kp_refs: dict[int, list[PageRef]] = {
-        item.kp.key: _kp_page_refs(cache, item)[:MAX_PAGES_PER_KP] for item in all_items
-    }
+    # 先收集每个知识点的全部候选页，再按题目文字排序；单题/报告用默认的 MAX_PAGES_PER_KP 页
+    kp_refs: dict[int, list[PageRef]] = {item.kp.key: _kp_page_refs(cache, item) for item in all_items}
+    query_grams = _bigrams(normalize_zh(page_question)) if page_chars > 0 else frozenset()
+    digests: dict[PageRef, PageDigest] = {}
+    if page_chars > 0:
+        if page_fallback:
+            all_pages = _all_slide_pages(store, course)
+            for key, refs in kp_refs.items():
+                if not refs:
+                    kp_refs[key] = all_pages
+        unique_candidates = list(dict.fromkeys(ref for refs in kp_refs.values() for ref in refs))
+        digests = store.page_digests(unique_candidates)
+        # 只按重合度做稳定排序：零重合、同分时保持笔记标注的原顺序
+        kp_refs = {
+            key: _rank_page_refs(refs, page_question, digests, page_limit, query_grams=query_grams)
+            for key, refs in kp_refs.items()
+        }
+    else:
+        kp_refs = {key: refs[:page_limit] for key, refs in kp_refs.items()}
     unique_refs = list(dict.fromkeys(ref for refs in kp_refs.values() for ref in refs))
     labels = dict(zip(unique_refs, store.page_labels(unique_refs)))
     titles = store.page_titles(unique_refs)
     for item in all_items:
-        key = item.kp.key
-        for signal in sorted(item.signals, key=lambda s: (-s.strength, s.seq)):
-            evidence.add("Q", key, {
-                "label": SIGNAL_LABELS.get(signal.type, signal.type), "type": signal.type, "strength": signal.strength,
-                "quote": signal.quote, "meaning": signal.meaning, "seq": signal.seq, "lecture_id": signal.lecture_id,
-                "t": cache.time(signal.lecture_id, signal.segment_ids),
-            })
-        for hit in item.hits:
-            _add_item(evidence, key, hit)
-        for ref in kp_refs[key]:
-            evidence.add("P", key, {"material_id": ref.material_id, "page_no": ref.page_no,
-                                    "label": labels.get(ref, ""), "title": titles.get(ref, "")})
-        for lecture_id, seq, index in examples.get(key, [])[:MAX_EXAMPLES_PER_KP]:
-            example = cache.notes(lecture_id).examples[index - 1]  # type: ignore[union-attr]
-            evidence.add("E", key, {"title": example.title, "problem_md": example.problem_md,
-                                    "solution_md": example.solution_md, "seq": seq, "lecture_id": lecture_id,
-                                    "t": cache.time(lecture_id, example.segment_ids)})
+        _add_kp_evidence(evidence, cache, item, examples)
+        for ref in kp_refs[item.kp.key]:
+            view: dict[str, Any] = {"material_id": ref.material_id, "page_no": ref.page_no,
+                                    "label": labels.get(ref, ""), "title": titles.get(ref, "")}
+            if page_chars > 0 and ref in digests:
+                view["content"] = _excerpt_with_grams(digests[ref].content_md, query_grams, page_chars)
+            evidence.add("P", item.kp.key, view)
     return evidence
+
+
+def build_multi_evidence(
+    library: Library, course: Course, scoring: Scoring,
+    queries: Sequence[tuple[int, str, Sequence[int]]], *, page_chars: int = 400, scope: Scope = Scope(),
+) -> tuple[Evidence, dict[int, list[str]]]:
+    """多题分支的证据：每道题用自己的题干（含共用材料）选课件页，P 全局去重、按题归属。
+
+    queries 是（题号，题干+共用材料，本题知识点）。返回的证据里 P 不挂在知识点上，
+    pages_by_q 记录每题可引用的 P 编号；这样 Q1 不会拿到为 Q8 选的心绞痛页当「课程依据」。
+    所有课件页只取一次、每页的 2-gram 集合只算一次，100 题 × 300 页也能在亚秒级完成。
+    """
+    evidence = Evidence()
+    cache = LectureCache(library)
+    store = MaterialStore(library)
+    examples = _examples_by_kp(library, course, cache, scope)
+    all_items = [*scoring.ranked, *scoring.excluded]
+    kp_by_key = {item.kp.key: item for item in all_items}
+    kp_refs = {key: _kp_page_refs(cache, item) for key, item in kp_by_key.items()}
+    all_pages = _all_slide_pages(store, course)
+    candidates = list(dict.fromkeys([ref for refs in kp_refs.values() for ref in refs] + all_pages))
+    digests = store.page_digests(candidates)
+    index = _PageIndex(digests)
+    for item in all_items:
+        _add_kp_evidence(evidence, cache, item, examples)
+    plan: list[tuple[int, str, list[PageRef], frozenset[str]]] = []
+    for question_index, query, keys in queries:
+        owned = list(dict.fromkeys(ref for key in keys for ref in kp_refs.get(key, [])))
+        grams = _bigrams(normalize_zh(query))
+        plan.append((question_index, query, _select_question_pages(query, owned, index, grams=grams), grams))
+    selected = list(dict.fromkeys(ref for _, _, refs, _ in plan for ref in refs))
+    labels = dict(zip(selected, store.page_labels(selected)))
+    titles = store.page_titles(selected)
+    pages_by_q: dict[int, list[str]] = {}
+    for question_index, _query, refs, grams in plan:
+        for ref in refs:
+            existing = evidence.page_ids.get(ref)
+            if existing is not None:  # 同一页被多题选中：共用 P 号，不重复做正文截取
+                pages_by_q.setdefault(question_index, []).append(existing)
+                continue
+            view: dict[str, Any] = {"material_id": ref.material_id, "page_no": ref.page_no,
+                                    "label": labels.get(ref, ""), "title": titles.get(ref, "")}
+            if ref in digests:
+                view["content"] = _excerpt_with_grams(digests[ref].content_md, grams, page_chars)
+            number = evidence.add_page(ref, view)
+            pages_by_q.setdefault(question_index, []).append(number)
+    return evidence, pages_by_q
+
+
+def _add_kp_evidence(evidence: Evidence, cache: LectureCache, item: KPScore,
+                     examples: dict[int, list[tuple[int, int, int]]]) -> None:
+    """一个知识点的原话 Q、资料题目 M、课堂例题 E（课件页 P 由调用方决定怎么编）。"""
+    key = item.kp.key
+    for signal in sorted(item.signals, key=lambda s: (-s.strength, s.seq)):
+        evidence.add("Q", key, {
+            "label": SIGNAL_LABELS.get(signal.type, signal.type), "type": signal.type, "strength": signal.strength,
+            "quote": signal.quote, "meaning": signal.meaning, "seq": signal.seq, "lecture_id": signal.lecture_id,
+            "t": cache.time(signal.lecture_id, signal.segment_ids),
+        })
+    for hit in item.hits:
+        _add_item(evidence, key, hit)
+    for lecture_id, seq, index in examples.get(key, [])[:MAX_EXAMPLES_PER_KP]:
+        example = cache.notes(lecture_id).examples[index - 1]  # type: ignore[union-attr]
+        evidence.add("E", key, {"title": example.title, "problem_md": example.problem_md,
+                                "solution_md": example.solution_md, "seq": seq, "lecture_id": lecture_id,
+                                "t": cache.time(lecture_id, example.segment_ids)})
+
+
+def _all_slide_pages(store: MaterialStore, course: Course) -> list[PageRef]:
+    """该课程所有课件类资料已识别的页；只在多题分支的兜底选页里用。"""
+    refs: list[PageRef] = []
+    for material in store.list(course, SLIDE_KINDS):
+        refs.extend(PageRef(material.id, digest.page_no) for digest in store.pages(material.id))
+    return refs
+
+
+def _bigrams(text: str) -> frozenset[str]:
+    return frozenset(text[i:i + 2] for i in range(len(text) - 1))
+
+
+def _fallback_grams(text: str) -> frozenset[str]:
+    """兜底检索专用：先剔除通用问句/套话，再按分隔符分片取 2-gram，禁止跨片拼接。"""
+    cleaned = _FALLBACK_STOP_RE.sub("\n", normalize_zh(text))
+    grams: set[str] = set()
+    for part in cleaned.split("\n"):
+        if len(part) >= 2:
+            grams.update(_bigrams(part))
+    return frozenset(grams)
+
+
+def _page_text_of(digest: PageDigest | None) -> str:
+    return f"{digest.title}\n{digest.content_md}" if digest is not None else ""
+
+
+def _overlap(question: str, text: str) -> int:
+    """题目和页面文字的 2-gram 重合数；中文不依赖分词，够用来给候选页排序。"""
+    query = normalize_zh(question)
+    content = normalize_zh(text)
+    if len(query) < 2 or len(content) < 2:
+        return 0
+    return len(_bigrams(query) & _bigrams(content))
+
+
+def _rank_page_refs(
+    refs: Sequence[PageRef], question: str, digests: dict[PageRef, PageDigest], limit: int,
+    *, query_grams: frozenset[str] | None = None,
+) -> list[PageRef]:
+    """按题目文字与页面标题/正文的重合度做稳定排序，取前 limit 页；同分保持原顺序。"""
+    if not refs:
+        return []
+    grams = _bigrams(normalize_zh(question)) if query_grams is None else query_grams
+    scored = []
+    for position, ref in enumerate(refs):
+        score = len(grams & _bigrams(normalize_zh(_page_text_of(digests.get(ref)))))
+        scored.append((-score, position, ref))
+    scored.sort(key=lambda item: item[0])  # 稳定排序：同分（含零重合）严格保持标注原顺序
+    return [item[2] for item in scored[:limit]]
+
+
+class _PageIndex:
+    """课件页的 2-gram 索引：页面只归一化一次，兜底检索只访问命中的页。"""
+
+    def __init__(self, digests: dict[PageRef, PageDigest]) -> None:
+        self.order = {ref: index for index, ref in enumerate(digests)}
+        self.grams: dict[PageRef, frozenset[str]] = {}
+        self.title_grams: dict[PageRef, frozenset[str]] = {}
+        raw: dict[str, list[PageRef]] = defaultdict(list)
+        for ref, digest in digests.items():
+            grams = _bigrams(normalize_zh(_page_text_of(digest)))
+            self.grams[ref] = grams
+            self.title_grams[ref] = _bigrams(normalize_zh(digest.title))
+            for gram in grams:
+                raw[gram].append(ref)
+        # 高频泛词（「的是」「主要」「细胞」）不参与兜底，避免把无关页顶成课程依据。
+        # 大课件收紧到 15%（300 页为 45），小课件 30% 且至少 4 页。
+        total = len(digests)
+        cutoff = max(12, int(total * 0.15)) if total >= 60 else max(4, int(total * 0.30))
+        self.total = total
+        self.df = {gram: len(refs) for gram, refs in raw.items()}
+        self.title_rare = min(15, max(3, int(total * 0.10)))
+        self.inverted = {
+            gram: refs for gram, refs in raw.items()
+            if len(refs) <= cutoff and (total >= 20 or len(refs) / max(total, 1) <= 0.35)
+        }
+
+    def search(self, grams: frozenset[str], limit: int = MAX_FALLBACK_PAGES) -> list[PageRef]:
+        """按 2-gram 的 IDF 给页打分；零重合、只靠泛词命中的页面不收录。
+
+        IDF = log((N+1)/(df+1))，N 是课程总页数。通用问句已在调用前剔除，
+        因此「心绞痛」这类专业术语能压过「临床」「治疗」等跨章节泛词；
+        2 字术语（哮喘、血栓）允许用「稀有 2-gram 命中页标题」补足命中数。
+        """
+        total = max(self.total, 1)
+        scores: Counter[PageRef] = Counter()
+        hits: Counter[PageRef] = Counter()
+        title_hits: Counter[PageRef] = Counter()
+        for gram in grams:
+            refs = self.inverted.get(gram, ())
+            if not refs:
+                continue
+            weight = math.log((total + 1) / (len(refs) + 1))
+            rare_title = self.df.get(gram, total + 1) <= self.title_rare
+            for ref in refs:
+                scores[ref] += weight
+                hits[ref] += 1
+                if rare_title and gram in self.title_grams.get(ref, frozenset()):
+                    title_hits[ref] += 1
+        ranked = sorted(
+            ((score, ref) for ref, score in scores.items()
+             if (score >= FALLBACK_MIN_SCORE and hits[ref] >= FALLBACK_MIN_HITS)
+             or title_hits[ref] >= 1),
+            key=lambda item: (-item[0], self.order[item[1]]),
+        )
+        return [ref for _, ref in ranked[:limit]]
+
+
+def _select_question_pages(
+    query: str, owned: Sequence[PageRef], index: _PageIndex, *, grams: frozenset[str] | None = None,
+) -> list[PageRef]:
+    """一题选页：先看本题知识点标注的页；零重合或没有标注页时才做全课件兜底。"""
+    query_grams = _bigrams(normalize_zh(query)) if grams is None else grams
+    if owned:
+        scored = [(len(query_grams & index.grams.get(ref, frozenset())), position, ref)
+                  for position, ref in enumerate(owned)]
+        best = max(score for score, _, _ in scored)
+        if best > 0:
+            scored.sort(key=lambda item: item[0], reverse=True)
+            return [ref for _, _, ref in scored[:MAX_PAGES_PER_QUESTION]]
+    fallback = index.search(_fallback_grams(query))
+    if fallback:
+        return fallback
+    return list(owned[:MAX_PAGES_PER_QUESTION])
+
+
+def _excerpt_around(text: str, question: str, limit: int) -> str:
+    """从页面正文里取一段：优先以题目命中处为中心，命中不到就取开头；结果压成一行。"""
+    return _excerpt_with_grams(text, _bigrams(normalize_zh(question)), limit)
+
+
+def _excerpt_with_grams(text: str, grams: frozenset[str], limit: int) -> str:
+    """2-gram 滑窗密度截取：能定位「哮喘」「血栓」「心绞痛」这类 2–3 字术语。
+
+    在原文上找所有命中位置，以命中前留 limit//4 上下文为候选窗口，取覆盖不同 2-gram
+    最多的窗口；没有命中时退回页首。
+    """
+    if len(text) <= limit:
+        return snippet(text, limit)
+    if len(grams) < 1:
+        return snippet(text, limit)
+    positions = [i for i in range(len(text) - 1) if text[i:i + 2].lower() in grams]
+    if not positions:
+        return snippet(text, limit)
+    starts = list(dict.fromkeys(
+        max(min(position - limit // 4, len(text) - limit), 0) for position in positions
+    ))
+    best_start, best_score = 0, -1
+    counts: Counter[str] = Counter()
+    low = high = 0
+    for start in starts:
+        end = start + limit
+        while high < len(positions) and positions[high] < end:
+            counts[text[positions[high]:positions[high] + 2].lower()] += 1
+            high += 1
+        while low < high and positions[low] < start:
+            gram = text[positions[low]:positions[low] + 2].lower()
+            counts[gram] -= 1
+            if counts[gram] <= 0:
+                del counts[gram]
+            low += 1
+        if len(counts) > best_score:
+            best_start, best_score = start, len(counts)
+    return snippet(text[best_start:best_start + limit], limit)
 
 
 def _add_item(evidence: Evidence, key: int, hit: MaterialHit) -> None:
@@ -182,13 +460,19 @@ def rank_sections(scoring: Scoring, evidence: Evidence, statements: Sequence[dic
     ]
 
 
-def evidence_sections(evidence: Evidence) -> list[Section]:
-    """原话、资料题目、课件页、例题四部分（报告和问答共用）；数字小的部分先精简。"""
+def evidence_sections(
+    evidence: Evidence, *, page_trim_rank: int = 1, only: set[str] | None = None,
+) -> list[Section]:
+    """原话、资料题目、课件页、例题四部分（报告和问答共用）；数字小的部分先精简。
+
+    only 不为空时只输出这些证据编号（多题分支按题/批过滤）；page_trim_rank 只在问答里调整，
+    报告保持默认 1，P 行逐字不变。
+    """
     return [
-        Section("老师原话（已与录音转写核对）", evidence_items(evidence, "Q", _quote_text), trim_rank=4),
-        Section("资料里的题目", evidence_items(evidence, "M", _item_text), trim_rank=3),
-        Section("课件页", evidence_items(evidence, "P", _page_text), trim_rank=1),
-        Section("课堂例题", evidence_items(evidence, "E", _example_text), trim_rank=2),
+        Section("老师原话（已与录音转写核对）", evidence_items(evidence, "Q", _quote_text, only), trim_rank=4),
+        Section("资料里的题目", evidence_items(evidence, "M", _item_text, only), trim_rank=3),
+        Section("课件页", evidence_items(evidence, "P", _page_text, only), trim_rank=page_trim_rank),
+        Section("课堂例题", evidence_items(evidence, "E", _example_text, only), trim_rank=2),
     ]
 
 
@@ -200,8 +484,10 @@ def _kp_line(item: KPScore) -> str:
     return f"[K{item.kp.key}] {item.kp.name}{chapter}｜{taught}{types}｜参考分 {item.score:g}"
 
 
-def evidence_items(evidence: Evidence, prefix: str, render: Any) -> list[Item]:
-    """某一类证据给模型看的文字：[编号] 所属知识点 · 内容。"""
+def evidence_items(
+    evidence: Evidence, prefix: str, render: Any, only: set[str] | None = None,
+) -> list[Item]:
+    """某一类证据给模型看的文字：[编号] 所属知识点 · 内容。only 非空时只保留这些编号。"""
     owners: dict[str, list[int]] = {}
     for key, numbers in evidence.by_kp.items():
         for number in numbers:
@@ -210,8 +496,10 @@ def evidence_items(evidence: Evidence, prefix: str, render: Any) -> list[Item]:
     for number, view in evidence.views.items():
         if not number.startswith(prefix):
             continue
+        if only is not None and number not in only:
+            continue
         keys = "、".join(f"K{key}" for key in owners.get(number, []))
-        text = f"[{number}] {keys} · {render(view)}"
+        text = f"[{number}] {keys} · {render(view)}" if keys else f"[{number}] {render(view)}"
         items.append(Item(text, "", keep=view.get("strength", 0)))
     return items
 
@@ -225,7 +513,10 @@ def _item_text(view: dict[str, Any]) -> str:
 
 
 def _page_text(view: dict[str, Any]) -> str:
-    return f"{view['label']}：{view['title']}"
+    text = f"{view['label']}：{view['title']}"
+    if view.get("content"):
+        text += f"｜{view['content']}"
+    return text
 
 
 def _example_text(view: dict[str, Any]) -> str:

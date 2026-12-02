@@ -196,6 +196,9 @@ def _report(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
 
 
 def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
+    from dataclasses import replace
+    from urllib.parse import quote
+
     from .books import export_course
     from .knowledge import CourseMemory
     from .locks import hold, memory_lock
@@ -204,31 +207,63 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
 
     course = _course(library, job)
     mode = job.params.get("mode", "points")
+    force_all = bool(job.params.get("all"))
     if mode == "types":
         from .pipeline.review_types import generate_type_review
 
         ensure_mapped(cfg, library, course, report)
         if not CourseMemory(library).tree(course):
             raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
-        # 只生成需要更新的题型、归类有缓存时不重做；都是最新时不调用模型
-        notes = generate_type_review(review_context(cfg, library, report, stop=_stopped(library, job.id)),
-                                     course, regenerate_all=bool(job.params.get("all")))
-        with hold(memory_lock(cfg.data_dir, course.id),
-                  on_wait=lambda: report("等这门课的其他操作结束后导出…")):
-            export_course(library, cfg.data_dir, course)
-        return {"url": f"/courses/{course.id}/review?mode=types", "groups": len(notes)}
+        classify_only = bool(job.params.get("classify_only"))
+        only_type = (job.params.get("question_type") or "").strip() or None
+        notes = generate_type_review(
+            review_context(cfg, library, report, stop=_stopped(library, job.id)),
+            course,
+            regenerate_all=force_all,
+            only_type=only_type,
+            classify_only=classify_only,
+        )
+        if not classify_only:
+            with hold(memory_lock(cfg.data_dir, course.id),
+                      on_wait=lambda: report("等这门课的其他操作结束后导出…")):
+                export_course(library, cfg.data_dir, course)
+        url = f"/courses/{course.id}/review?mode=types"
+        if only_type:
+            url += f"&type={quote(only_type)}"
+        result: dict[str, Any] = {"url": url, "groups": len(notes)}
+        if classify_only:
+            result["classify_only"] = True
+        return result
 
     ensure_mapped(cfg, library, course, report)
-    planned = plan_review(library, course, bool(job.params.get("all")))
+    only_chapter = (job.params.get("chapter") or "").strip() or None
+    planned = plan_review(library, course, regenerate_all=force_all and not only_chapter)
     if not planned:
         raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
-    needed = [p for p in planned if p.needed]
-    if needed:
-        report(f"将生成 {len(needed)} 章（共 {len(planned)} 章）")
-        generate_review(review_context(cfg, library, report, stop=_stopped(library, job.id)), course, planned)
+    url = f"/courses/{course.id}/review"
+    if only_chapter:
+        index = next((idx for idx, p in enumerate(planned, start=1) if p.input.chapter == only_chapter), None)
+        if index is None:
+            raise LibraryError(f"这门课没有章节「{only_chapter}」")
+        planned = [
+            replace(p, needed=(p.needed or force_all) if p.input.chapter == only_chapter else False)
+            for p in planned
+        ]
+        url = f"{url}#ch-{index}"
+        needed = [p for p in planned if p.needed]
+        if needed:
+            report(f"本次只处理第 {index} 章「{only_chapter}」（共 {len(needed[0].input.points)} 个知识点）")
+            generate_review(review_context(cfg, library, report, stop=_stopped(library, job.id)), course, planned)
+        else:
+            report(f"第 {index} 章「{only_chapter}」已是最新，不需要重新生成")
+    else:
+        needed = [p for p in planned if p.needed]
+        if needed:
+            report(f"将生成 {len(needed)} 章（共 {len(planned)} 章）")
+            generate_review(review_context(cfg, library, report, stop=_stopped(library, job.id)), course, planned)
     with hold(memory_lock(cfg.data_dir, course.id), on_wait=lambda: report("等这门课的其他操作结束后导出…")):
         export_course(library, cfg.data_dir, course)
-    return {"url": f"/courses/{course.id}/review", "chapters": len(needed)}
+    return {"url": url, "chapters": len(needed)}
 
 
 # ---------- 问答 ----------
@@ -247,15 +282,28 @@ def _qa(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str,
     attachments = load_job_attachments(cfg.data_dir, course.id, params.get("attachments"))
     store = QAStore(library)
     thread = int(params["thread"])
-    options = {"tutor": True} if params.get("tutor") else {}  # 关闭时不传，原有调用方式不变
+    options = {}
+    if params.get("tutor"):
+        options["tutor"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("course_only"):
+        options["course_only"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("answer_style") in ("concise", "detailed"):
+        options["answer_style"] = params["answer_style"]
+    if params.get("question_range"):
+        options["question_range"] = str(params["question_range"])
+    if params.get("ocr_multi"):
+        options["ocr_multi"] = True
+    if params.get("reask_indices"):  # 页内重答：按全局序号确定地取回原题，不解析追问文字
+        options["reask_indices"] = [int(value) for value in params["reask_indices"]]
     from .llm.harness import broker as harness_broker
     from .pipeline.qa import _QA_THREAD
 
+    # 本机 Harness 持久会话按问答对话区分：清掉上一轮残留的 ack，并把对话编号传给模型层
     harness_broker.clear_last_ack()
     thread_token = _QA_THREAD.set(thread)
     try:
         result = answer_question(cfg, library, course, params["question"], lecture, store.thread(course, thread),
-                                 report, attachments=attachments, **options)
+                                 report, attachments=attachments, stop=_stopped(library, job.id), **options)
     finally:
         _QA_THREAD.reset(thread_token)
     if JobStore(library).get(job.id).state != "running":  # 回答期间被取消或暂停（例如对话已被删除）：不写回
