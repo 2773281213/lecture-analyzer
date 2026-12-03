@@ -75,13 +75,18 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     ]
     backups = backup_store.list_backups(cfg.data_dir)
     latest_backup = backup_store.last_backup(cfg.data_dir)
+    audio_profiles = [name for name, p in cfg.models.items() if p.can_transcribe_audio]
+    audio_profile_options = [
+        {"name": name, "model": cfg.models[name].model} for name in audio_profiles
+    ]
     return {
         "profiles": profiles, "ready_profiles": [p for p in profiles if p["ready"]],
         "detected_harnesses": _detected_harnesses(),
         "api_profiles": [name for name, p in cfg.models.items() if not p.is_harness],
         "slow_harness_steps": slow_harness_steps,
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
-        "LOCAL_ASR": LOCAL_ASR, "audio_profiles": [name for name, p in cfg.models.items() if p.audio],
+        "LOCAL_ASR": LOCAL_ASR, "audio_profiles": audio_profiles,
+        "audio_profile_options": audio_profile_options,
         "funasr_presets": _funasr_presets(), "qwen3_sizes": list(QWEN3_REPOS),
         "local_models": {spec: _download_state(cfg, spec) for spec in LOCAL_ASR}, "model_root": cache_root(cfg),
         "env_keys": config_edit.env_keys(cfg), "home": cfg.root, "data_dir": cfg.data_dir,
@@ -130,7 +135,8 @@ def _profile_row(
             "key_set": False, "key_in_credential": False,
             "key_invalid": False, "key_optional": False,
             "ready": profile.is_configured and not auth_issue,
-            "vision": profile.vision, "audio": profile.audio, "structured": profile.structured,
+            "vision": profile.vision, "audio": profile.can_transcribe_audio, "structured": profile.structured,
+            "audio_toggleable": False,
             "gemini": False, "access_mode": "relay", "relay_host": "",
             "is_harness": True,
             "harness_name": spec.display_name if spec else (profile.harness_kind or "未配置"),
@@ -177,7 +183,8 @@ def _profile_row(
         "key_invalid": key_invalid,
         "key_optional": bool(profile.api_key_env.strip()) and allows_empty and source not in ("credential", "env"),
         "ready": profile.is_configured and not missing_url and not key_invalid and profile.has_usable_auth,
-        "vision": profile.vision, "audio": profile.audio, "structured": profile.structured,
+        "vision": profile.vision, "audio": profile.can_transcribe_audio, "structured": profile.structured,
+        "audio_toggleable": profile.adapter in ("gemini", "openai_compat"),
         "gemini": config_edit.is_gemini_profile(profile),
         "access_mode": "official" if profile.adapter == "gemini" else "relay",
         "relay_host": dataflow.relay_host(profile),
@@ -199,23 +206,29 @@ def _usable(cfg: AppConfig, step: str) -> list[str]:
 
 @router.get("/settings", response_class=HTMLResponse)
 def settings_page(request: Request, welcome: int = 0) -> HTMLResponse:
+    from .app import sync_cfg_from_disk
+
+    cfg = sync_cfg_from_disk(request.app)
     with library_of(request) as library:
         costs = library.cost_summary()
         courses = library.courses()
-    context = {**settings_view(request.app.state.cfg, courses), "costs": costs, "welcome": bool(welcome),
+    context = {**settings_view(cfg, courses), "costs": costs, "welcome": bool(welcome),
                "total_cost": sum(row["cost_usd"] or 0 for row in costs)}
     return request.app.state.templates.TemplateResponse(request, "settings.html", context)
 
 
 def _apply(request: Request, change: Callable[[AppConfig], tuple[AppConfig | None, str]]) -> None:
     """执行一项修改：成功时换上新配置并提示；取值不对（ConfigError、CredentialError 等）时提示原因。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
     try:
         cfg, message = change(request.app.state.cfg)
     except ValueError as exc:
         flash(request, str(exc), "error")
         return
     if cfg is not None:
-        request.app.state.cfg = cfg
+        set_app_cfg(request.app, cfg)
     flash(request, message)
 
 
@@ -228,6 +241,9 @@ def _profile_name(request: Request, name: str) -> str:
 @router.post("/settings/models/add-harness")
 async def add_harness(request: Request) -> RedirectResponse:
     """设置页一键添加本机 Harness 档案（原子写入 config.toml，重名自动加序号）。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
     form = await read_form(request, SETTINGS_FORM_BYTES)
     kind = form.get("harness", "").strip()
     model = form.get("model", "")
@@ -240,7 +256,7 @@ async def add_harness(request: Request) -> RedirectResponse:
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect("/settings#models")
-    request.app.state.cfg = updated
+    set_app_cfg(request.app, updated)
     msg = f"已添加本机 Harness 档案「{name}」"
     if apply_steps:
         msg += "，并将整理笔记与问答回答切换到该档案"
@@ -250,32 +266,38 @@ async def add_harness(request: Request) -> RedirectResponse:
 
 @router.post("/settings/models/{name}")
 async def save_profile(request: Request, name: str) -> RedirectResponse:
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
     form = await read_form(request, SETTINGS_FORM_BYTES)
     name = _profile_name(request, name)
     raw_key = form.get("key", "")
     if len(raw_key) > MAX_KEY_CHARS:
         raise HTTPException(400, "密钥过长")
+    audio_override = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     cfg = request.app.state.cfg
     profile = cfg.profile(name)
     if profile.is_harness:
         try:
-            updated = config_edit.set_profile(cfg, name, form.get("model", ""), "")
+            updated = config_edit.set_profile(cfg, name, form.get("model", ""), "", audio=audio_override)
         except ValueError as exc:
             flash(request, str(exc), "error")
             return redirect(f"/settings#model-{name}")
-        request.app.state.cfg = updated
+        set_app_cfg(request.app, updated)
         flash(request, f"已保存「{name}」的型号")
         return redirect(f"/settings#model-{name}")
     try:
         # 写盘前先校验密钥变量名，避免型号/地址已写盘而密钥因变量名不合法报错导致半写入
         if raw_key.strip() and profile.api_key_env:
             check_name(profile.api_key_env)
-        updated = config_edit.set_profile(cfg, name, form.get("model", ""), form.get("base_url", ""))
+        updated = config_edit.set_profile(
+            cfg, name, form.get("model", ""), form.get("base_url", ""), audio=audio_override
+        )
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect(f"/settings#model-{name}")
     # 型号和地址已成功落盘：先同步内存配置，即使后续写凭据管理器失败也不致内存与磁盘分裂
-    request.app.state.cfg = updated
+    set_app_cfg(request.app, updated)
     if raw_key.strip() and profile.api_key_env:
         try:
             config_edit.save_key(updated, profile.api_key_env, raw_key)
@@ -432,7 +454,7 @@ async def quick_steps(request: Request) -> RedirectResponse:
         previous = dict(cfg.steps)
         updated, applied, skipped = config_edit.apply_single_model(cfg, name, include_asr=include_asr)
         msg = f"已将 {len(applied)} 个步骤设为「{name}」"
-        if include_asr and updated.profile(name).audio:
+        if include_asr and updated.profile(name).can_transcribe_audio:
             msg += "，并启用大模型转写"
         if skipped:
             skipped_labels = "、".join(config_edit.STEP_LABELS[s].split("（")[0] for s in skipped)

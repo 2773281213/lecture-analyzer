@@ -166,7 +166,7 @@ class AppConfig(BaseModel):
             profile = self.models.get(self.asr.llm_profile)
             if profile is None:
                 problems.append(f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在")
-            elif not profile.audio:
+            elif not profile.can_transcribe_audio:
                 problems.append(f"[asr] llm_profile 档案「{profile.name}」不支持音频输入（audio = false）")
             elif profile.missing_base_url:
                 problems.append(f"[asr] llm_profile 档案「{profile.name}」还没有填写接口地址（/v1）")

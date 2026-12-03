@@ -28,6 +28,7 @@ from typing import Any
 
 from ...apphome import harness_cache_root
 from ..base import (
+    AudioPart,
     ContentBlockedError,
     EmptyResponseError,
     ImagePart,
@@ -236,6 +237,12 @@ def _parts_payload(parts: Any) -> list[dict[str, Any]]:
                 "mime_type": part.mime_type,
                 "data": base64.standard_b64encode(part.data).decode("ascii"),
             })
+        elif isinstance(part, AudioPart):
+            payload.append({
+                "type": "audio",
+                "mime_type": part.mime_type,
+                "data": base64.standard_b64encode(part.data).decode("ascii"),
+            })
         else:
             raise LLMError(f"本机 Harness 不支持 {type(part).__name__} 输入")
     return payload
@@ -252,6 +259,9 @@ def _parts_from_payload(payload: list[dict[str, Any]]) -> list[Any]:
         elif kind == "image":
             parts.append(ImagePart(base64.standard_b64decode(item.get("data") or ""),
                                    str(item.get("mime_type") or "image/png")))
+        elif kind == "audio":
+            parts.append(AudioPart(base64.standard_b64decode(item.get("data") or ""),
+                                   str(item.get("mime_type") or "audio/mp3")))
         else:
             raise LLMError(f"Broker 收到不支持的输入块类型：{kind or '（空）'}")
     return parts
@@ -337,7 +347,10 @@ class HarnessBrokerClient:
             if isinstance(ack, dict):
                 _LAST_ACK.value = ack
             return str(result.get("text") or ""), usage
-        raise_error(result.get("error") or {"type": "LLMError", "message": "Broker 未知错误"})
+        err = result.get("error") or {"type": "LLMError", "message": "Broker 未知错误"}
+        if isinstance(err, dict) and "不支持的输入块类型：audio" in str(err.get("message") or ""):
+            raise BrokerUnavailable("运行中的旧版 Broker 尚未支持音频输入，回退直连驱动")
+        raise_error(err)
 
     def _get_json(
         self, path: str, params: dict[str, Any] | None = None, *, timeout_s: float = 10.0, error_label: str = "本机 Harness Broker"

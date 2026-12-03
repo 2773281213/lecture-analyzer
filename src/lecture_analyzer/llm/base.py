@@ -216,6 +216,26 @@ class ModelProfile(BaseModel):
         return str(self.options.get("harness") or "").strip().lower()
 
     @property
+    def supports_audio_transport(self) -> bool:
+        """底层适配器是否支持发送音频（不代表当前型号一定支持听音频）。"""
+        if self.adapter in ("gemini", "openai_compat"):
+            return True
+        return self.is_harness and self.harness_kind == "antigravity"
+
+    @property
+    def is_antigravity_gemini(self) -> bool:
+        """是否为本机 Antigravity Harness 的 Gemini 档案（非 Claude 型号，可经 read_file 听音频）。"""
+        if not (self.is_harness and self.harness_kind == "antigravity"):
+            return False
+        model = self.model.strip().lower()
+        return bool(model) and "claude" not in model
+
+    @property
+    def can_transcribe_audio(self) -> bool:
+        """是否可用于大模型转写：显式声明 audio = true，或为 Antigravity Gemini 档案（兼容旧配置）。"""
+        return bool(self.audio) or self.is_antigravity_gemini
+
+    @property
     def harness_command(self) -> str:
         return str(self.options.get("command") or "").strip()
 

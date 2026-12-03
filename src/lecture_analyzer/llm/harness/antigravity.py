@@ -25,11 +25,14 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
 from ..base import (
+    AudioPart,
     EmptyResponseError,
     ImagePart,
     LLMError,
@@ -59,11 +62,35 @@ _CLEANUP_TIMEOUT_S = 15.0
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 _EFFORT_SUFFIX = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh)$")
 _NO_TOOL_GUARD = "重要：请勿调用任何工具、命令、文件读取或网络搜索，仅依据本消息中提供的全部内容直接作答。"
+_AUDIO_NO_TOOL_GUARD = (
+    "重要：本消息附带了待处理的本地音频文件。请先调用 read_file 工具读取本消息中列出的全部音频文件，"
+    "然后仅依据读取到的音频内容与本消息直接作答；严禁读取其他文件、写文件、执行命令或联网搜索。"
+)
 # 显式开启课程工作区时：允许按需 Read/Glob/Grep 查工作区，但仍禁写文件/执行命令/联网
 _WORKSPACE_GUARD = (
     "本会话带只读课程工作区：可以用 Read / Glob / Grep 按需查阅工作区文件（先看 INDEX.md）。"
     "严禁写文件、执行命令或联网搜索；从工作区查到的内容用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」注明。"
 )
+_AUDIO_WORKSPACE_GUARD = (
+    "本会话带只读课程工作区，且本消息附带了待处理的本地音频文件：请先调用 read_file 工具读取本消息中列出的全部音频文件，"
+    "也可按需用 Read / Glob / Grep 查阅工作区文件（先看 INDEX.md）。"
+    "严禁写文件、执行命令或联网搜索；从工作区查到的内容用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」注明。"
+)
+_AUDIO_EXT = {
+    "audio/mp3": ".mp3",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/wave": ".wav",
+    "audio/ogg": ".ogg",
+    "audio/flac": ".flac",
+    "audio/x-flac": ".flac",
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/aac": ".aac",
+    "audio/webm": ".webm",
+}
 # agy acp 会把执行器告警/错误包装成以 ⚠ 开头的 agent_message_chunk 下发；含下列特征的视为失败而非提示
 _EXECUTOR_ERROR_HINT = re.compile(
     r"\berror\b|resource_exhausted|\bcode\s+\d{3}\b|quota|exhausted",
@@ -215,18 +242,31 @@ def _set_session_model(
         return updated if isinstance(updated, list) else []
 
 
-def _build_prompt_blocks(request: HarnessRequest) -> list[dict[str, Any]]:
+def _audio_ext(mime_type: str) -> str:
+    mime = mime_type.split(";", 1)[0].strip().lower()
+    return _AUDIO_EXT.get(mime, ".mp3")
+
+
+def _has_audio(parts: Any) -> bool:
+    return any(isinstance(part, AudioPart) for part in parts)
+
+
+def _build_prompt_blocks(request: HarnessRequest, *, audio_dir: Path | None = None) -> list[dict[str, Any]]:
+    has_audio = _has_audio(request.parts)
+    if has_audio and audio_dir is None:
+        raise LLMError("Antigravity 驱动缺少音频临时目录")
     prefix_parts: list[str] = []
     if request.system and request.system.strip():
         prefix_parts.append(f"<system_instructions>\n{request.system.strip()}\n</system_instructions>")
     if bool(request.profile.options.get("workspace_access", False)):
-        prefix_parts.append(_WORKSPACE_GUARD)  # 工作区会话允许只读工具，只禁写/命令/联网
+        prefix_parts.append(_AUDIO_WORKSPACE_GUARD if has_audio else _WORKSPACE_GUARD)
     else:
-        prefix_parts.append(_NO_TOOL_GUARD)
+        prefix_parts.append(_AUDIO_NO_TOOL_GUARD if has_audio else _NO_TOOL_GUARD)
     if request.schema is not None:
         prefix_parts.append(schema_instruction(request.schema))
 
     blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(prefix_parts)}]
+    audio_index = 0
     for part in request.parts:
         if isinstance(part, TextPart):
             blocks.append({"type": "text", "text": part.text})
@@ -236,9 +276,31 @@ def _build_prompt_blocks(request: HarnessRequest) -> list[dict[str, Any]]:
                 "mimeType": part.mime_type,
                 "data": base64.standard_b64encode(part.data).decode("ascii"),
             })
+        elif isinstance(part, AudioPart):
+            assert audio_dir is not None
+            audio_index += 1
+            audio_path = audio_dir / f"audio_{audio_index}{_audio_ext(part.mime_type)}"
+            audio_path.write_bytes(part.data)
+            blocks.append({
+                "type": "text",
+                "text": f"[音频附件 {audio_index}（{part.mime_type}）：{audio_path}]",
+            })
         else:
             raise LLMError(f"Antigravity 驱动不支持 {type(part).__name__}")
     return blocks
+
+
+@contextmanager
+def _prepare_prompt_blocks(
+    request: HarnessRequest, *, parent_dir: str | Path | None = None
+) -> Iterator[list[dict[str, Any]]]:
+    """构建 ACP prompt 块；含音频时把音频落盘到本轮临时目录供 agy read_file 读取，结束后清理。"""
+    if not _has_audio(request.parts):
+        yield _build_prompt_blocks(request)
+        return
+    base = str(parent_dir) if parent_dir is not None else None
+    with tempfile.TemporaryDirectory(prefix="lec-agy-audio-", dir=base) as audio_tmp:
+        yield _build_prompt_blocks(request, audio_dir=Path(audio_tmp))
 
 
 def _parse_acp_usage(raw: Any) -> Usage:
@@ -434,6 +496,8 @@ def _run_acp_turn(
         desired_effort = request.effort if profile.supports_effort else None
         if desired_effort is None:
             desired_effort = suffix_effort  # type: ignore[assignment]
+        if desired_effort is None and _has_audio(request.parts) and profile.supports_effort:
+            desired_effort = "low"  # 音频转写/探测默认用低推理强度，避免消耗多余思考 token
         if desired_effort:
             current_thought, available_thoughts = _option_values(config_options, "thought_level")
             clamped = _clamp_effort(desired_effort, available_thoughts)
@@ -445,12 +509,13 @@ def _run_acp_turn(
                 _check_rpc_error(thought_resp, profile, client.stderr_text)
 
         warnings: list[str] = []
-        prompt_resp, text = client.call(
-            "session/prompt",
-            {"sessionId": session_id, "prompt": _build_prompt_blocks(request)},
-            collect_text=True,
-            warnings_out=warnings,
-        )
+        with _prepare_prompt_blocks(request, parent_dir=cwd) as prompt_blocks:
+            prompt_resp, text = client.call(
+                "session/prompt",
+                {"sessionId": session_id, "prompt": prompt_blocks},
+                collect_text=True,
+                warnings_out=warnings,
+            )
         _check_rpc_error(prompt_resp, profile, client.stderr_text)
 
         result = prompt_resp.get("result") or {}

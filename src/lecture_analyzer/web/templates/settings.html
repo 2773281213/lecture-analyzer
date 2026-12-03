@@ -182,6 +182,9 @@
         {% if p.missing_base_url %}
         <p class="small muted">此档案采用 OpenAI 兼容格式，留空不会自动连该厂商官方接口，请填写中转站或服务商的 <code>/v1</code> 地址。</p>
         {% endif %}
+        {% if p.audio_toggleable %}
+        <p class="small"><label class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1"{{ " checked" if p.audio }}> 支持听音频（勾选后可用于「大模型转写」）</label></p>
+        {% endif %}
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
       {% if p.gemini %}
@@ -266,12 +269,13 @@
         <select name="backend">{% for key, label in ASR_BACKENDS.items() %}<option value="{{ key }}"{{ " selected" if key == asr.backend }}>{{ label }}</option>{% endfor %}</select></label>
       <div class="field-row">
         <label class="field"><span class="field-label">大模型转写用的档案</span>
-          <select name="llm_profile">{% for name in audio_profiles %}<option{{ " selected" if name == asr.llm_profile }}>{{ name }}</option>{% endfor %}</select></label>
+          <select name="llm_profile">{% for opt in audio_profile_options %}<option value="{{ opt.name }}"{{ " selected" if opt.name == asr.llm_profile }}>{{ opt.name }}{% if opt.model %}（{{ opt.model }}）{% endif %}</option>{% endfor %}</select></label>
         <label class="field"><span class="field-label">FunASR 预设</span>
           <select name="funasr_preset">{% for key in funasr_presets %}<option{{ " selected" if key == asr.funasr_preset }}>{{ key }}</option>{% endfor %}</select></label>
         <label class="field"><span class="field-label">Qwen3-ASR 型号</span>
           <select name="qwen3_size">{% for key in qwen3_sizes %}<option{{ " selected" if key == asr.qwen3_size }}>{{ key }}</option>{% endfor %}</select></label>
       </div>
+      <p class="muted small">支持听音频的档案（含本机 Antigravity Gemini 档案）均可在此选择；其他 OpenAI 兼容档案在上方「模型和密钥」勾选「支持听音频」并保存后也会出现在此列表。</p>
       <div class="field-row">
         <label class="field"><span class="field-label">本地模型用的设备</span>
           <select name="device">{% for key, label in [("auto", "自动（有 NVIDIA 显卡就用）"), ("cuda:0", "显卡 cuda:0"), ("cpu", "CPU（很慢）")] %}<option value="{{ key }}"{{ " selected" if key == asr.device }}>{{ label }}</option>{% endfor %}</select></label>

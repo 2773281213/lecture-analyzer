@@ -28,12 +28,13 @@ from . import (
 )
 from .antigravity import (
     _AcpClient,
-    _build_prompt_blocks,
     _check_rpc_error,
     _clamp_effort,
+    _has_audio,
     _is_executor_error_warning,
     _option_values,
     _parse_acp_usage,
+    _prepare_prompt_blocks,
     _set_session_model,
     _split_model_and_effort,
 )
@@ -141,6 +142,8 @@ class AntigravityPersistentSession:
         desired_effort = request.effort if self._profile.supports_effort else None
         if desired_effort is None:
             desired_effort = self._suffix_effort
+        if desired_effort is None and _has_audio(request.parts) and self._profile.supports_effort:
+            desired_effort = "low"
         if not desired_effort:
             return
         clamped = _clamp_effort(desired_effort, self._available_thoughts)
@@ -258,14 +261,20 @@ class AntigravityPersistentSession:
                 if not started_now:
                     # 复用已存活 ACP 进程时按本轮 effort 同步 thought_level（避免沿用上一轮思考深度）
                     self._sync_thought_level(self._client, request)
-                prompt_resp, text = self._client.call(
-                    "session/prompt",
-                    {"sessionId": self.session_id, "prompt": _build_prompt_blocks(request)},
-                    collect_text=True,
-                    warnings_out=warnings,
-                    cancel_event=self._cancel_event,
-                    cancel_grace_s=_CANCEL_GRACE_S,
+                audio_parent = (
+                    self._tmp_dir.name
+                    if (self.workspace_dir is None and self._tmp_dir is not None)
+                    else None
                 )
+                with _prepare_prompt_blocks(request, parent_dir=audio_parent) as prompt_blocks:
+                    prompt_resp, text = self._client.call(
+                        "session/prompt",
+                        {"sessionId": self.session_id, "prompt": prompt_blocks},
+                        collect_text=True,
+                        warnings_out=warnings,
+                        cancel_event=self._cancel_event,
+                        cancel_grace_s=_CANCEL_GRACE_S,
+                    )
                 _check_rpc_error(prompt_resp, self._profile, self._client.stderr_text)
             except HarnessCancelled:
                 self._close_proc()

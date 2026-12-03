@@ -32,7 +32,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import __version__, backup
 from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
-from ..config import AppConfig
+from ..config import AppConfig, ConfigError, load_config
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
 from ..jobs import STATE_LABELS as JOB_STATES
@@ -68,6 +68,40 @@ STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stal
 mimetypes.add_type("font/woff2", ".woff2")
 
 
+def _cfg_signature(cfg: AppConfig) -> tuple[int, int] | None:
+    source = cfg.source
+    if source is None:
+        return None
+    try:
+        stat = source.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def set_app_cfg(app: Any, cfg: AppConfig) -> None:
+    app.state.cfg = cfg
+    app.state.cfg_signature = _cfg_signature(cfg)
+
+
+def sync_cfg_from_disk(app: Any) -> AppConfig:
+    """外部修改过 config.toml 时自动同步内存配置；文件未变化或读取失败时保留现状。"""
+    cfg: AppConfig = app.state.cfg
+    source = cfg.source
+    if source is None:
+        return cfg
+    current = _cfg_signature(cfg)
+    recorded = getattr(app.state, "cfg_signature", None)
+    if current is None or current == recorded:
+        return cfg
+    try:
+        reloaded = load_config(source)
+    except (ConfigError, OSError, ValueError):
+        return cfg
+    set_app_cfg(app, reloaded)
+    return reloaded
+
+
 def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> FastAPI:
     db_path = cfg.data_dir / "lecture.db"
 
@@ -98,7 +132,7 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
 
     app = FastAPI(title="课程书架", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
-    app.state.cfg = cfg
+    set_app_cfg(app, cfg)
     app.state.csrf_token = secrets.token_urlsafe(32)
     app.state.jobs = JobRunner(cfg, db_path)
     app.state.flash = None
