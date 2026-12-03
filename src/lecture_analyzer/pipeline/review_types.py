@@ -37,6 +37,7 @@ from .review import (
     ReviewContext,
     ReviewEstimate,
     StoredChapter,
+    balanced_chunks,
     batch_note,
     call_batches,
     chapter_state,
@@ -69,8 +70,9 @@ _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term"
               "论述题": "essay", "计算题": "calculation"}
 
 TYPE_FORMAT_GUIDES = {
-    "term": "写成 1–2 句可以直接默写的标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词；"
-            "必要时补一句与易混概念的区别。",
+    "term": "只从输入中提取真正适合考名词解释的核心术语（若原知识点包含大段药物分类、临床应用、适应证/禁忌或多项药效/不良反应清单，一律舍弃，留给简答或选择题，不要搬进名词解释；★★★/★★ 也只需把所有适合考名词解释的术语定义写完整、不漏关键限定词）。"
+            "每条术语固定按「**术语名**：1–2 句标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词。」排版，"
+            "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单。",
     "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
               "写出典型干扰项和易错点。",
     "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
@@ -415,10 +417,6 @@ def _first_seq(kp: KnowledgePoint) -> int:
     return min((a.seq for a in kp.appearances), default=10**6)
 
 
-def _chunks(values: Sequence[KnowledgePoint], size: int) -> list[list[KnowledgePoint]]:
-    return [list(values[start:start + size]) for start in range(0, len(values), size)]
-
-
 def _type_group_input(material: CourseMaterial, target: TargetType, primary: Sequence[KnowledgePoint],
                       extra: Sequence[KnowledgePoint] = ()) -> TypeGroupInput:
     """为一个题型的候选知识点组装模型输入；每个子输入独立编号 K / L / Q / E / M。"""
@@ -488,7 +486,7 @@ def plan_type_review(
         data = _type_group_input(material, target, primary, extra)
         if include_batches and len(primary) > MAX_TYPE_BATCH:
             data.batches = [_type_group_input(material, target, chunk)
-                            for chunk in _chunks(primary, MAX_TYPE_BATCH)]
+                            for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
         system = build_type_system_prompt(course, target)
         fingerprint = data.fingerprint(system)
         record = stored.get(target.name)
@@ -677,7 +675,7 @@ def generate_type_review(
         name = item.input.target.name
         return item, call_batches(ctx, systems[index], item.input.batches or [item.input], TypeReviewGroup,
                                   f"请为题型「{name}」整理复习内容。",
-                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点）。",
+                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点；格式、标题层级与详略必须严格遵循系统提示中的本题型格式要求，不要因本批知识点较少而额外展开或自创小标题，strategy_md 留空字符串即可）。",
                                   stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedTypeGroup, list[BatchResult]]) -> None:

@@ -16,7 +16,7 @@ import re
 import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence, TypeVar
 
 from pydantic import BaseModel
 
@@ -47,9 +47,26 @@ _PAREN = re.compile(r"[（(][^（）()]*[）)]")
 
 REVIEW_STALE_DAYS = 7  # 超过这么多天没复习就温和提醒「该回顾了」；不开放配置
 
-MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次拆分
-REVIEW_OUTPUT_RATIO = 0.40  # 实测 Claude Opus 正常章输出 JSON 约为输入的 0.22–0.48
-CLASSIFY_OUTPUT_RATIO = 0.25  # 轻量归类只输出各知识点的 1–3 个题型名，约为输入的四分之一
+MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次均分拆分
+REVIEW_OUTPUT_RATIO = 0.45  # 结合 Claude Opus 真实样本校准（模式一 4 次加权 0.460、模式二 0.438，合并 0.448）
+CLASSIFY_OUTPUT_RATIO = 0.18  # 归类只输出 1–3 个题型名短 JSON（实测 0.157，理论 0.14–0.20，留余量）
+
+_T = TypeVar("_T")
+
+
+def balanced_chunks(values: Sequence[_T], max_size: int) -> list[list[_T]]:
+    """把超过单批上限的序列按最少批数尽量均分，避免出现极小尾批导致跨批风格与详略漂移。"""
+    if not values:
+        return []
+    batches = math.ceil(len(values) / max_size)
+    base, extra = divmod(len(values), batches)
+    chunks: list[list[_T]] = []
+    start = 0
+    for index in range(batches):
+        step = base + (1 if index < extra else 0)
+        chunks.append(list(values[start:start + step]))
+        start += step
+    return chunks
 
 
 def _format_chars(chars: int) -> str:
@@ -348,8 +365,8 @@ def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[Know
         Section("例题", example_entries, trim_rank=1),
     ]
     if include_batches and len(data.points) > MAX_CHAPTER_KPS:
-        data.batches = [_chapter_input(material, chapter, data.points[start:start + MAX_CHAPTER_KPS], plan)
-                        for start in range(0, len(data.points), MAX_CHAPTER_KPS)]
+        data.batches = [_chapter_input(material, chapter, chunk, plan)
+                        for chunk in balanced_chunks(data.points, MAX_CHAPTER_KPS)]
     return data
 
 
@@ -535,7 +552,7 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
         name = item.input.chapter
         return item, call_batches(ctx, system, item.input.batches or [item.input], ReviewChapter,
                                   f"请为「{name}」这一章写复习讲义。",
-                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点）。",
+                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点；格式、标题层级与星级详略必须严格遵循系统提示并与前面保持一致，不要因本批知识点较少而额外展开或自创标题，overview_md 留空字符串即可）。",
                                   stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedChapter, list[BatchResult]]) -> None:
