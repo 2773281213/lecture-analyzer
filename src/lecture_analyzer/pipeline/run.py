@@ -28,7 +28,7 @@ from ..knowledge import CourseMemory
 from ..library import (
     LECTURE_STEPS as STEPS, STEP_DEPS, Course, Lecture, LecturePart, Library, LibraryError, PageRef, downstream_steps,
 )
-from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider
+from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider, fallback_metadata, reset_clause
 from ..locks import hold, lecture_lock, memory_lock
 from ..materials import PAGE_KINDS, MaterialStore
 from ..media import extract_audio, wav_duration_ms
@@ -252,8 +252,14 @@ class LectureRunner:
         if not title or (previous is not None and title == previous.title):
             self.library.update_lecture(self.lecture_id, title=notes.title)
         windows = f"，分 {result.windows} 段整理" if result.windows > 1 else ""
+        fallback = fallback_metadata(result, profile)
+        fallback_note = ""
+        if fallback is not None:
+            fallback_note = f"，备用档案 {fallback['to']} 接手"
+            if fallback.get("reset_at"):
+                fallback_note += f"，原档案额度{reset_clause(fallback['reset_at'])}"
         return "done", (f"{len(notes.knowledge_points)} 个知识点、{len(notes.signals)} 个考点信号"
-                        f"（{used.model}{windows}）")
+                        f"（{used.model}{windows}{fallback_note}）")
 
     def _step_validate(self) -> tuple[str, str]:
         notes = self.library.notes(self.lecture_id)

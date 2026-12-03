@@ -182,6 +182,7 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
             lines.append(f"{name}：就绪（{profile.model}）")
             ready.append(profile)
     if online and ready:
+        from .llm.harness.discovery import get_harness_spec, probe_harness_version
         from .llm.probe import check_capabilities, ping, short_error
 
         for profile in ready:
@@ -189,6 +190,17 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
                 ok, text = ping(profile)
             except Exception as exc:  # noqa: BLE001 —— 网络与鉴权错误统一显示摘要
                 ok, text = False, short_error(exc)
+            if not ok and profile.is_harness:
+                spec = get_harness_spec(profile.harness_kind)
+                resolved = profile.harness_resolved()
+                ver = probe_harness_version(resolved) if resolved is not None else ""
+                extra_hints: list[str] = []
+                if ver:
+                    extra_hints.append(f"CLI 版本：{ver}")
+                if spec is not None and spec.login_hint not in text:
+                    extra_hints.append(f"若未登录请先运行 `{spec.login_hint}`")
+                if extra_hints:
+                    text = f"{text}；{'，'.join(extra_hints)}"
             lines.append(f"{profile.name} 探活：{'可用' if ok else '失败'}（{text}）")
             if not ok:
                 bad += 1
@@ -712,13 +724,53 @@ def desktop_log_path() -> Path:
     return apphome.settings_file().with_name("desktop.log")
 
 
-def system_info() -> str:
+def _harness_cli_versions(cfg: AppConfig | None) -> list[str]:
+    """收集本机 Harness CLI 版本信息（只显示工具名、文件名与 --version 输出，绝不含完整路径或令牌）。"""
+    from .llm.harness.discovery import (
+        get_harness_spec,
+        probe_harness_version,
+        resolve_harness_command,
+        supported_harnesses,
+    )
+
+    entries: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, Path]] = set()
+    for kind in supported_harnesses():
+        spec = get_harness_spec(kind)
+        resolved = resolve_harness_command(kind)
+        if spec is None or resolved is None:
+            continue
+        seen.add((kind, resolved.executable))
+        ver = probe_harness_version(resolved)
+        entries.append((spec.display_name, resolved.filename, ver))
+    if cfg is not None:
+        for profile in cfg.models.values():
+            if not profile.is_harness:
+                continue
+            resolved = profile.harness_resolved()
+            if resolved is None or (profile.harness_kind, resolved.executable) in seen:
+                continue
+            seen.add((profile.harness_kind, resolved.executable))
+            spec = get_harness_spec(profile.harness_kind)
+            label = spec.display_name if spec else (profile.harness_kind or profile.name)
+            entries.append((label, resolved.filename, probe_harness_version(resolved)))
+    if not entries:
+        return []
+    lines = ["本机 Harness CLI："]
+    for label, filename, ver in entries:
+        safe_ver = redact_text(ver, reduce_paths=True) if ver else "未能获取版本号"
+        lines.append(f"- {label}（{filename}）：{safe_ver}")
+    return lines
+
+
+def system_info(cfg: AppConfig | None = None) -> str:
     return "\n".join([
         f"版本：{__version__}",
         f"运行方式：{'源码运行' if running_from_source() else '安装版'}",
         f"Python：{platform.python_version()}",
         f"平台：{platform.platform()}",
         f"架构：{platform.machine()}",
+        *_harness_cli_versions(cfg),
     ]) + "\n"
 
 
@@ -802,7 +854,7 @@ def _write_bundle(report: DoctorReport, fileobj: io.BufferedIOBase, *, now: date
             "desktop.log.tail.txt",
             _bundle_text(desktop or "（没有 desktop.log）\n", cfg, config_path=config_path, secrets=secrets),
         )
-        bundle.writestr("system.txt", _bundle_text(system_info(), cfg, config_path=config_path, secrets=secrets))
+        bundle.writestr("system.txt", _bundle_text(system_info(cfg), cfg, config_path=config_path, secrets=secrets))
         bundle.writestr(
             "database.txt", _bundle_text(database_summary(cfg), cfg, config_path=config_path, secrets=secrets)
         )

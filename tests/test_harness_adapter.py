@@ -1278,3 +1278,188 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     assert p_agy.options["workspace_access"] is False
     assert p_agy.options["cleanup_conversation"] is True
     assert updated3.steps["qa"] == "claude_local"
+
+
+def test_qa_and_settings_observability_and_slow_step_warning(tmp_path: Path):
+    import uuid
+
+    from lecture_analyzer.apphome import harness_cache_root
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.library import Library
+    from lecture_analyzer.llm.harness.sessions import SessionStore
+
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[steps]
+page_digest = "api_fast"
+match = "api_fast"
+qa_retrieve = "api_fast"
+qa = "api_fast"
+
+[models.api_fast]
+adapter = "openai_compat"
+model = "gpt-4o-mini"
+vision = true
+base_url = "https://api.example.com/v1"
+api_key_env = ""
+allow_empty_key = true
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+vision = true
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(fake_exe))}
+session_mode = "persistent"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = library.add_course("观测测试课", CourseSettings())
+
+    cache_root = harness_cache_root(cfg.data_dir)
+    SessionStore(cache_root).put(
+        course.id, "qa:1", {"native_session_id": str(uuid.uuid4()), "turn_count": 4, "last_context_tokens": 2890}
+    )
+
+    # 1) 非 Harness QA + 无 Broker：QA 页不显示上下文信息，设置页不显示池统计与慢步骤提示
+    c1 = TestClient(create_app(cfg), base_url=BASE)
+    qa_api_html = c1.get(f"/courses/{course.id}/qa?thread=1").text
+    assert "data-harness-context" not in qa_api_html
+    assert "当前池：" not in c1.get("/settings").text
+    assert "slow-harness-steps-warning" not in c1.get("/settings").text
+
+    # 2) Harness QA + 无 Broker：回退只读 SessionStore 展示上下文统计
+    cfg_harness = cfg.model_copy(update={"steps": {**cfg.steps, "qa": "claude_local"}})
+    c2 = TestClient(create_app(cfg_harness), base_url=BASE)
+    qa_off_html = c2.get(f"/courses/{course.id}/qa?thread=1").text
+    assert "上下文：4 轮 · 最近输入 2890 token" in qa_off_html
+
+    # 3) Broker 存活 + 将慢步骤设为 Harness：设置页展示当前池统计与慢步骤提示，且不泄露令牌
+    cfg_slow = cfg.model_copy(
+        update={"steps": {**cfg.steps, "page_digest": "claude_local", "qa_retrieve": "claude_local", "qa": "claude_local"}}
+    )
+    app = create_app(cfg_slow)
+    with TestClient(app, base_url=BASE) as live:
+        hb = live.app.state.harness_broker
+        hb._pool._sessions[(course.id, "qa:1", "claude-code", "claude_local", "opus", "")] = object()
+        hb._pool._sessions[(course.id, "qa:2", "claude-code", "claude_local", "opus", "")] = object()
+        hb._pool._busy.add((course.id, "qa:1", "claude-code", "claude_local", "opus", ""))
+        try:
+            settings_html = live.get("/settings").text
+            qa_live_html = live.get(f"/courses/{course.id}/qa?thread=1").text
+        finally:
+            hb._pool._sessions.clear()
+            hb._pool._busy.clear()
+        assert "当前池：活跃 1 / 空闲 1" in settings_html
+        assert "slow-harness-steps-warning" in settings_html and "2–5 秒/次" in settings_html
+        assert "上下文：4 轮 · 最近输入 2890 token" in qa_live_html
+        assert hb.token not in settings_html and hb.token not in qa_live_html
+
+
+
+def test_cli_unknown_option_gives_version_upgrade_hint_and_redacts_doctor(tmp_path: Path, monkeypatch):
+    import io
+    import uuid
+    import zipfile
+
+    from lecture_analyzer.llm.harness import HarnessRequest, classify_cli_error
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+    from lecture_analyzer.llm.harness.discovery import probe_harness_version
+
+    # 既响应 --version，又在会话模式输出未知参数错误并退出
+    stub_body = """
+    import sys
+    if "--version" in sys.argv:
+        print("2.1.318 (Claude Code)")
+        sys.exit(0)
+    sys.stderr.write("error: unknown option '--restricted'\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+    """
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_ver.py", stub_body)
+    profile = ModelProfile(
+        name="claude_local", adapter="harness", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        options={"harness": "claude-code", "workspace_access": True, "command": str(resolved.executable)},
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.discovery.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+
+    # 1) classify_cli_error 对 unknown option 附带版本与降级建议
+    err = classify_cli_error(profile, "error: unknown option '--restricted'")
+    assert isinstance(err, LLMError)
+    msg = str(err)
+    assert "CLI 版本可能不兼容" in msg and "2.1.318 (Claude Code)" in msg
+    assert "workspace_access = false" in msg and "API 档案" in msg
+
+    # 2) ClaudePersistentSession 在进程因未知参数提前退出时同样抛出归一化提示
+    sess = ClaudePersistentSession(resolved, profile, dict(os.environ), None, "", str(uuid.uuid4()))
+    with pytest.raises(LLMError, match="CLI 版本可能不兼容"):
+        sess.turn(HarnessRequest(profile=profile, parts=[TextPart("hi")], system=None, schema=None,
+                                 effort=None, max_tokens=64))
+    sess.close()
+
+    # 3) doctor --online 在 Harness 探活失败时附上 CLI 版本与登录命令提示；system.txt 带脱敏版本信息
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(resolved.executable))}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("lecture_analyzer.llm.probe.ping", lambda _profile: (False, "not logged in"))
+    report = doctor.run_doctor(cfg_path, online=True)
+    prof_check = next(c for c in report.checks if c.key == "profiles")
+    assert "CLI 版本：2.1.318 (Claude Code)" in prof_check.detail
+    assert "claude auth login" in prof_check.detail
+
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report)), "r") as zf:
+        sys_txt = zf.read("system.txt").decode("utf-8")
+    assert "本机 Harness CLI：" in sys_txt
+    assert "Claude Code（fake_claude_ver.py）：2.1.318 (Claude Code)" in sys_txt
+    assert str(tmp_path) not in sys_txt
+
+    # 4) probe_harness_version 若含路径/用户名，system.txt 必须脱敏
+    monkeypatch.setattr(
+        discovery,
+        "probe_harness_version",
+        lambda _resolved, env=None, *, timeout_s=2.0: f"3.0.0 at {tmp_path}/bin/claude.exe tok=sk-secret1234567890",
+    )
+    report2 = doctor.run_doctor(cfg_path, online=False)
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report2)), "r") as zf:
+        sys_txt2 = zf.read("system.txt").decode("utf-8")
+    assert str(tmp_path) not in sys_txt2 and "sk-secret1234567890" not in sys_txt2
+    assert "claude.exe" in sys_txt2
+    # probe_harness_version 直接测试真实返回值与缓存命中
+    monkeypatch.undo()
+    clear_discovery_cache()
+    assert probe_harness_version(resolved) == "2.1.318 (Claude Code)"

@@ -21,7 +21,7 @@ from typing import Any
 
 from ...proc import kill_tree
 from ..base import LLMError, TextPart, Usage, schema_instruction
-from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost
+from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost, classify_cli_error
 from .claude_code import _DEFAULT_SYSTEM, _build_stdin_message, _parse_stream_output
 from .discovery import ResolvedCommand
 from .process import popen_command
@@ -289,10 +289,10 @@ class ClaudePersistentSession:
                     if self._cancel_event.is_set():
                         raise HarnessCancelled("Claude Code 本轮已被取消")
                     self._start()
-                # _proc 刚就绪后检查：取消在 _start 窗口内到达时立刻补发 interrupt
+                # _proc 就绪后、写 stdin 前检查：取消若落在 _start 窗口内，不发 prompt 直接中止
                 if self._cancel_event.is_set():
-                    self._cancel_since = time.monotonic()
-                    self._write_interrupt()
+                    self._close_proc()
+                    raise HarnessCancelled("Claude Code 本轮已被取消")
                 assert self._proc is not None and self._proc.stdin is not None
                 parts = list(request.parts)
                 target_system = self._current_system()
@@ -348,7 +348,7 @@ class ClaudePersistentSession:
                     if line is None:
                         detail = self._stderr.text()
                         self._close_proc()
-                        raise LLMError(f"Claude Code 会话进程意外退出：{detail[-300:]}")
+                        raise classify_cli_error(profile, detail or "Claude Code 会话进程意外退出")
                     line = line.strip()
                     if not line.startswith("{"):
                         continue

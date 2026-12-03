@@ -30,6 +30,7 @@ from .manage_courses import LOCAL_ASR
 router = APIRouter()
 SETTINGS_FORM_BYTES = 8 * 1024
 MAX_KEY_CHARS = 400
+_SLOW_HARNESS_STEPS = ("page_digest", "match", "qa_retrieve")
 
 
 def _wants_json(request: Request) -> bool:
@@ -60,16 +61,25 @@ def _detected_harnesses() -> list[dict[str, str]]:
 
 
 def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
+    from ..llm.harness.broker import read_pool_stats
+
+    pool_stats = read_pool_stats(cfg.data_dir)
     steps = [(step, label, cfg.steps.get(step, ""), _usable(cfg, step)) for step, label in config_edit.STEP_LABELS.items()]
     compatible_counts = {name: sum(1 for _, _, _, usable in steps if name in usable) for name in cfg.models}
-    profiles = [{**_profile_row(name, profile), "compatible_steps": compatible_counts[name]}
+    profiles = [{**_profile_row(name, profile, pool_stats), "compatible_steps": compatible_counts[name]}
                 for name, profile in cfg.models.items()]
+    slow_harness_steps = [
+        label.split("（")[0]
+        for step, label, current, _ in steps
+        if step in _SLOW_HARNESS_STEPS and current in cfg.models and cfg.profile(current).is_harness
+    ]
     backups = backup_store.list_backups(cfg.data_dir)
     latest_backup = backup_store.last_backup(cfg.data_dir)
     return {
         "profiles": profiles, "ready_profiles": [p for p in profiles if p["ready"]],
         "detected_harnesses": _detected_harnesses(),
         "api_profiles": [name for name, p in cfg.models.items() if not p.is_harness],
+        "slow_harness_steps": slow_harness_steps,
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
         "LOCAL_ASR": LOCAL_ASR, "audio_profiles": [name for name, p in cfg.models.items() if p.audio],
         "funasr_presets": _funasr_presets(), "qwen3_sizes": list(QWEN3_REPOS),
@@ -98,13 +108,16 @@ def _download_state(cfg: AppConfig, spec: str) -> dict[str, int]:
     return {"missing": sum(not done for _, done in status), "total": len(status)}
 
 
-def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
+def _profile_row(
+    name: str, profile: ModelProfile, pool_stats: dict[str, dict[str, int]] | None = None
+) -> dict[str, Any]:
     if profile.is_harness:
         from ..llm.harness.discovery import get_harness_spec
 
         spec = get_harness_spec(profile.harness_kind)
         resolved = profile.harness_resolved()
         auth_issue = profile.auth_issue() or ""
+        kind_stats = pool_stats.get(profile.harness_kind, {}) if pool_stats is not None else {}
         return {
             "name": name, "adapter": profile.adapter, "model": profile.model, "base_url": "",
             "model_place": f".env 的 {profile.model_env}" if profile.model_env else "config.toml",
@@ -128,6 +141,9 @@ def _profile_row(name: str, profile: ModelProfile) -> dict[str, Any]:
             "workspace_access": bool(profile.options.get(
                 "workspace_access", profile.harness_kind == "claude-code"
             )),
+            "has_pool_stats": pool_stats is not None,
+            "pool_active": int(kind_stats.get("active", 0)),
+            "pool_idle": int(kind_stats.get("idle", 0)),
         }
     source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
     missing_url = profile.missing_base_url

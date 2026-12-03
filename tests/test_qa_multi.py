@@ -1611,3 +1611,152 @@ def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_
             assert "`materials/" not in lec2_ask
     finally:
         qa_module._QA_THREAD.reset(tok)
+
+
+
+def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch):
+    import io
+    import zipfile
+
+    from lecture_analyzer.conversations import QAStore
+    from lecture_analyzer.llm import FallbackProvider, QuotaExhaustedError, RefusalError
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.pipeline import run as run_mod
+    from lecture_analyzer.pipeline.qa_export import render_qa_docx, render_qa_markdown
+    from .test_pipeline_run import _run
+    from .test_web_analysis import _client
+
+    class _QuotaOrRefusalProvider(FakeProvider):
+        def __init__(self, exc_factory, profile):
+            super().__init__([], profile)
+            self._exc_factory = exc_factory
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None, retry_invalid=True):
+            raise self._exc_factory(schema)
+
+        def _complete(self, parts, *, system, schema, effort, max_tokens):
+            raise self._exc_factory(schema)
+
+    base_qa = m1_env.cfg.profile_for_step("qa")
+    primary = base_qa.model_copy(update={"options": {**base_qa.options, "fallback_on_quota": True}})
+    fallback = make_profile(name="claude_api", model="claude-sonnet-fallback")
+
+    # 1) 单题拒答回落：result["fallback"] reason=refusal，HTML 展示回落提示但不显示额度字样
+    answer_payload = json.dumps({"found": True, "answer_md": "小剂量 75mg [N1]", "supplement_md": ""}, ensure_ascii=False)
+    refusal_primary = _QuotaOrRefusalProvider(lambda _s: RefusalError("refused"), primary)
+    fb_routes = {
+        "QARetrieval": [json.dumps({"knowledge_points": ["K1"], "lectures": []})],
+        "QAAnswer": [answer_payload],
+    }
+    monkeypatch.setattr(
+        qa_module,
+        "create_provider",
+        lambda profile: (
+            FallbackProvider(refusal_primary, RoutingProvider(fb_routes, fallback))
+            if profile.name == primary.name
+            else RoutingProvider(fb_routes, fallback)
+        ),
+    )
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+    res_refusal = _run_answer(m1_env, monkeypatch, FallbackProvider(refusal_primary, RoutingProvider(fb_routes, fallback)),
+                              "阿司匹林小剂量？", course_id=course.id)
+    assert res_refusal["fallback"] == {
+        "from": primary.name, "to": fallback.name, "model": fallback.model, "reason": "refusal"
+    }
+
+    # 2) 单题额度用尽（带 reset_at）回落 + extract 步骤摘要回落说明
+    quota_primary = _QuotaOrRefusalProvider(
+        lambda _s: QuotaExhaustedError("quota exhausted", reset_at="2026-12-03 04:00"), primary
+    )
+    res_quota = _run_answer(m1_env, monkeypatch, FallbackProvider(quota_primary, RoutingProvider(fb_routes, fallback)),
+                            "再问一次阿司匹林？", course_id=course.id)
+    assert res_quota["fallback"] == {
+        "from": primary.name, "to": fallback.name, "model": fallback.model,
+        "reason": "quota", "reset_at": "2026-12-03 04:00",
+    }
+
+    # 3) 多题逐题作答额度回落
+    multi_att = _attachment(m1_env.tmp_path / "fb_hw.txt", course.id, "\n".join(PHARM_QUESTIONS[:3]))
+    multi_fb = FallbackProvider(
+        quota_primary,
+        DynamicMultiProvider({1: [51], 2: [46], 3: [54]}, profile=fallback),
+    )
+    multi_res = _run_answer(
+        m1_env, monkeypatch, multi_fb,
+        "请回答附件里的题目", attachment=multi_att, course_id=course.id,
+    )
+    assert multi_res["fallback"] == {
+        "from": primary.name, "to": fallback.name, "model": fallback.model,
+        "reason": "quota", "reset_at": "2026-12-03 04:00",
+    }
+
+    # 4) 未触发回落 + 兼容无 fallback 字段的旧对话
+    ok_res = _run_answer(m1_env, monkeypatch, RoutingProvider(fb_routes, fallback),
+                         "无回落问答", course_id=course.id)
+    assert "fallback" not in ok_res
+    legacy_res = {k: v for k, v in ok_res.items() if k != "fallback"}
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        c = library.course_by_id(course.id)
+        store = QAStore(library)
+        store.add(c, None, 10, "拒答问题", res_refusal, [fallback.model])
+        store.add(c, None, 11, "额度问题", res_quota, [fallback.model])
+        store.add(c, None, 12, "多题额度问题", multi_res, [fallback.model])
+        store.add(c, None, 13, "旧版本地记录", legacy_res, [fallback.model])
+
+    client = _client(m1_env)
+    html_refusal = client.get(f"/courses/{course.id}/qa?thread=10").text
+    assert f"本轮已改用备用档案 {fallback.name} 作答。" in html_refusal
+    assert "主档案额度已用尽" not in html_refusal
+
+    html_quota = client.get(f"/courses/{course.id}/qa?thread=11").text
+    assert f"本轮已改用备用档案 {fallback.name} 作答（主档案额度已用尽，预计 2026-12-03 04:00 恢复）。" in html_quota
+
+    html_multi = client.get(f"/courses/{course.id}/qa?thread=12").text
+    assert f"本轮已改用备用档案 {fallback.name} 作答（主档案额度已用尽，预计 2026-12-03 04:00 恢复）。" in html_multi
+
+    html_legacy = client.get(f"/courses/{course.id}/qa?thread=13").text
+    assert "qa-fallback-note" not in html_legacy
+
+    # 5) 导出 Word 与 Markdown（纯净版与带出处版）均不含回落提示
+    for sample in (res_refusal, res_quota, multi_res):
+        for clean in (False, True):
+            md = render_qa_markdown(course.name, sample, clean=clean)
+            assert "备用档案" not in md and "额度已用尽" not in md
+            docx_bytes = render_qa_docx(course.name, sample, clean=clean)
+            with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
+                xml_text = zf.read("word/document.xml").decode("utf-8")
+            assert "备用档案" not in xml_text and "额度已用尽" not in xml_text
+
+    # 6) extract 步回落时，任务摘要包含备用档案与预计恢复时间
+    _run(m1_env)
+    notes_obj = LectureNotes(
+        title="量效关系", outline=["剂量分段"], knowledge_points=[],
+        examples=[], homework=[], signals=[],
+    )
+
+    class _ExtractFallbackProvider(FakeProvider):
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None, retry_invalid=True):
+            if schema.__name__ == "LectureNotes":
+                return LLMResult(
+                    output=notes_obj,
+                    usage=Usage(input_tokens=10, output_tokens=5),
+                    model=fallback.model,
+                    used_profile=fallback,
+                    fallback_used=True,
+                    fallback_reason="quota",
+                    fallback_reset_at="2026-12-03 04:00",
+                )
+            return super().generate_structured(
+                parts, schema, system=system, effort=effort, max_tokens=max_tokens, retry_invalid=retry_invalid
+            )
+
+    monkeypatch.setattr(run_mod, "create_provider", lambda profile: _ExtractFallbackProvider([], profile))
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        lec = library.lecture_by_id(m1_env.lecture_id)
+        runner = run_mod.LectureRunner(m1_env.cfg, library, lec, run_mod.RunOptions(), report=lambda _: None)
+        state, detail = runner._step_extract()
+    assert state == "done"
+    assert f"备用档案 {fallback.name} 接手" in detail
+    assert "原档案额度预计 2026-12-03 04:00 恢复" in detail

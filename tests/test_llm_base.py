@@ -2,7 +2,7 @@ import pytest
 from pydantic import BaseModel
 
 from lecture_analyzer.llm import AudioPart, ImagePart, LLMError, StructuredOutputError, TextPart, Usage
-from lecture_analyzer.llm.base import extract_json_text, looks_content_blocked, schema_instruction
+from lecture_analyzer.llm.base import extract_json_text, looks_content_blocked, reset_clause, schema_instruction
 
 from .conftest import FakeProvider, make_profile
 
@@ -131,3 +131,20 @@ def test_base_url_from_env_overrides_profile(monkeypatch):
     monkeypatch.setenv("LEC_TEST_BASE_URL", "")  # 变量留空时退回档案里的地址
     assert profile.resolved_base_url() == "https://official.example/v1"
     assert make_profile().resolved_base_url() is None  # 都没有则直连官方
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("Resets in 22h57m17s", "预计 22h57m17s 后恢复"),  # agy 429 原文
+        ("resets at 3pm", "预计 3pm 恢复"),
+        ("try again in 5 minutes", "预计 5 minutes 后恢复"),
+        ("try again after 15:00", "预计 15:00 后恢复"),
+        ("2026-12-03 04:00", "预计 2026-12-03 04:00 恢复"),  # Claude rate_limit_event 的时间
+        ("", ""),
+    ],
+)
+def test_reset_clause_renders_chinese(raw, expected):
+    """额度预计恢复时间在界面与任务摘要里统一转成中文说法，不再混入英文短语。"""
+    assert reset_clause(raw) == expected
+
