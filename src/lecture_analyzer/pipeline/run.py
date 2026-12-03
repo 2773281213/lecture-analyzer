@@ -28,7 +28,7 @@ from ..knowledge import CourseMemory
 from ..library import (
     LECTURE_STEPS as STEPS, STEP_DEPS, Course, Lecture, LecturePart, Library, LibraryError, PageRef, downstream_steps,
 )
-from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider
+from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider, fallback_metadata, reset_clause
 from ..locks import hold, lecture_lock, memory_lock
 from ..materials import PAGE_KINDS, MaterialStore
 from ..media import extract_audio, wav_duration_ms
@@ -226,13 +226,21 @@ class LectureRunner:
         profile = self.cfg.profile_for_step("extract", self.options.model)
         refs, digests, sources = self._lecture_slides()
         plan = ExamPlanStore(self.library).active(self.course)
-        result = extract_lecture(
-            create_provider(profile), segments, digests, self.course.settings,
-            effort=self.cfg.effort_for_step("extract"), starts=part_starts(segments, self.lecture.part_offsets()),
-            instructions=self.course.instructions, sources=sources,
-            exam_plan=plan_block(plan, "extract"),
-            on_call=lambda used_profile, usage: self._log("extract", used_profile, usage),
-        )
+        from ..llm.harness.broker import harness_scope
+
+        # 持久会话作用域：默认按讲（同一讲多窗口共享会话）；配置 extract_session="course" 时整门课共享
+        purpose = f"extract:{self.lecture_id}"
+        if str(profile.options.get("extract_session", "lecture")) == "course":
+            purpose = f"extract-course:{self.course.id}"
+        with harness_scope(self.course.id, purpose):
+            result = extract_lecture(
+                create_provider(profile), segments, digests, self.course.settings,
+                effort=self.cfg.effort_for_step("extract"), starts=part_starts(segments, self.lecture.part_offsets()),
+                instructions=self.course.instructions, sources=sources,
+                exam_plan=plan_block(plan, "extract"),
+                on_call=lambda used_profile, usage: self._log("extract", used_profile, usage),
+                lecture_id=self.lecture_id,
+            )
         # 记下这次笔记用的方案版本：以后方案改了、用户选择「只更新打分与总复习」时，页面据此提示旧笔记
         self._notes_plan_fp = plan.fingerprint() if plan is not None else ""
         notes = result.output
@@ -244,8 +252,14 @@ class LectureRunner:
         if not title or (previous is not None and title == previous.title):
             self.library.update_lecture(self.lecture_id, title=notes.title)
         windows = f"，分 {result.windows} 段整理" if result.windows > 1 else ""
+        fallback = fallback_metadata(result, profile)
+        fallback_note = ""
+        if fallback is not None:
+            fallback_note = f"，备用档案 {fallback['to']} 接手"
+            if fallback.get("reset_at"):
+                fallback_note += f"，原档案额度{reset_clause(fallback['reset_at'])}"
         return "done", (f"{len(notes.knowledge_points)} 个知识点、{len(notes.signals)} 个考点信号"
-                        f"（{used.model}{windows}）")
+                        f"（{used.model}{windows}{fallback_note}）")
 
     def _step_validate(self) -> tuple[str, str]:
         notes = self.library.notes(self.lecture_id)

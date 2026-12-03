@@ -182,7 +182,7 @@ def test_answer_finished_after_cancel_is_not_written_back(m1_env, monkeypatch):
         course = library.course_by_id(m1_env.course_id)
         job = JobStore(library).add(course, "qa", {"thread": 1, "question": "问", "lecture_id": None})
 
-    def answer(cfg, library, course, question, lecture, history, report, attachments=()):
+    def answer(cfg, library, course, question, lecture, history, report, attachments=(), stop=None, **kwargs):
         JobStore(library).cancel(job.id)  # 回答期间对话被删除、任务被取消
         return {"question": question, "answer_md": "迟到的回答", "models": {"qa": "fake"}}
 

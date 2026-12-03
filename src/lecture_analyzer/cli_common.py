@@ -49,6 +49,10 @@ def load_cfg(config: Path | None) -> AppConfig:
     warning = sync_warning(cfg.data_dir) or sync_warning(cfg.root)
     if warning:
         console.print(f"[yellow]注意：{escape(warning)}[/yellow]")
+    # 命令行场景先尝试复用已存活的 Harness Broker（桌面端/`lec serve` 已开着时共享同一个进程池）
+    from .llm.harness.broker import discover_broker_env
+
+    discover_broker_env(cfg.data_dir)
     return cfg
 
 

@@ -53,6 +53,8 @@ def isolated_appdata(tmp_path_factory, monkeypatch):
     测试里启动的任务子进程用空的凭据管理器（PYTHON_KEYRING_BACKEND），也不碰本机真实的 Windows 凭据。
     """
     monkeypatch.setenv("APPDATA", str(tmp_path_factory.mktemp("appdata")))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path_factory.mktemp("localappdata")))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path_factory.mktemp("cache")))
     monkeypatch.delenv("LEC_CONFIG", raising=False)
     monkeypatch.setenv("PYTHON_KEYRING_BACKEND", "keyring.backends.null.Keyring")
 

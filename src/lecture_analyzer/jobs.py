@@ -264,6 +264,14 @@ def reading_jobs(library: Library, course: Course) -> list[Job]:
     return [job for job in JobStore(library).active_jobs(course) if _reading(job)]
 
 
+def review_blockers(library: Library, course: Course) -> list[Job]:
+    """删除总复习之前，正在或即将写总复习的任务：排队中/进行中的总复习，以及正在进行的考前报告。"""
+    return [
+        job for job in JobStore(library).active_jobs(course)
+        if job.kind == "review" or (job.kind == "report" and job.state == "running")
+    ]
+
+
 def material_blockers(library: Library, course: Course, material_id: int) -> list[Job]:
     """删除一份资料之前，会因此出错的、还没结束的任务：选了这份资料的考前报告，以及这门课正在进行的考前报告、
     总复习和问答。"""

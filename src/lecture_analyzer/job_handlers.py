@@ -14,6 +14,7 @@ from typing import Any
 from .config import AppConfig
 from .jobs import Job, JobStore
 from .library import Course, Lecture, Library, LibraryError
+from .llm.harness import HarnessCancelled
 
 Report = Callable[[str], None]
 Handler = Callable[[AppConfig, Library, Job, Report], dict[str, Any]]
@@ -29,6 +30,8 @@ def run_job(cfg: AppConfig, db_path: Path, job_id: int) -> None:
             return
         try:
             result = HANDLERS[job.kind](cfg, library, job, lambda message: store.report(job_id, message))
+        except HarnessCancelled:
+            raise  # 被取消/重置：不得标成 failed；任务状态已由 JobRunner 置为 cancelled，这里直接退出
         except Exception as exc:  # 任务边界：记录失败原因，网页上显示；完整的出错位置写进任务日志
             traceback.print_exc()
             store.fail(job_id, f"{type(exc).__name__}: {exc}")
@@ -280,13 +283,40 @@ def _qa(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str,
     attachments = load_job_attachments(cfg.data_dir, course.id, params.get("attachments"))
     store = QAStore(library)
     thread = int(params["thread"])
-    options = {"tutor": True} if params.get("tutor") else {}  # 关闭时不传，原有调用方式不变
-    result = answer_question(cfg, library, course, params["question"], lecture, store.thread(course, thread), report,
-                             attachments=attachments, **options)
+    options = {}
+    if params.get("tutor"):
+        options["tutor"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("course_only"):
+        options["course_only"] = True  # 关闭时不传，原有调用方式不变
+    if params.get("answer_style") in ("concise", "detailed"):
+        options["answer_style"] = params["answer_style"]
+    if params.get("question_range"):
+        options["question_range"] = str(params["question_range"])
+    if params.get("ocr_multi"):
+        options["ocr_multi"] = True
+    if params.get("reask_indices"):  # 页内重答：按全局序号确定地取回原题，不解析追问文字
+        options["reask_indices"] = [int(value) for value in params["reask_indices"]]
+    from .llm.harness import broker as harness_broker
+    from .pipeline.qa import _QA_THREAD
+
+    # 本机 Harness 持久会话按问答对话区分：清掉上一轮残留的 ack，并把对话编号传给模型层
+    harness_broker.clear_last_ack()
+    thread_token = _QA_THREAD.set(thread)
+    try:
+        result = answer_question(cfg, library, course, params["question"], lecture, store.thread(course, thread),
+                                 report, attachments=attachments, stop=_stopped(library, job.id), **options)
+    finally:
+        _QA_THREAD.reset(thread_token)
     if JobStore(library).get(job.id).state != "running":  # 回答期间被取消或暂停（例如对话已被删除）：不写回
         return {"url": f"/courses/{course.id}/qa"}
     turn_id = store.add(course, lecture.id if lecture else None, thread, result["question"], result,
                         list(result["models"].values()))
+    # 只有本轮由原生持久会话作答且落库成功才推进 last_seen_turn_id（回落/失败轮次不推进）
+    ack = harness_broker.pop_last_ack()
+    if ack and ack.get("course_id") == course.id and ack.get("purpose") == f"qa:{thread}":
+        client = harness_broker.client_from_env()
+        if client is not None:
+            client.ack_session(course.id, f"qa:{thread}", ack["request_id"], turn_id)
     return {"url": f"/courses/{course.id}/qa?thread={thread}#qa-{turn_id}", "turn_id": turn_id}
 
 

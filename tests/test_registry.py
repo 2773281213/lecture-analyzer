@@ -27,7 +27,7 @@ def test_adapters_use_base_url_from_env(monkeypatch, adapter):
 
 
 def test_all_adapter_types_registered():
-    assert set(adapter_types()) == {"anthropic", "gemini", "openai_compat"}
+    assert set(adapter_types()) == {"anthropic", "gemini", "openai_compat", "harness"}
 
 
 def test_unknown_adapter_type_rejected():

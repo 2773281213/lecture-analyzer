@@ -32,7 +32,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .. import __version__, backup
 from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
-from ..config import AppConfig
+from ..config import AppConfig, ConfigError, load_config
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
 from ..jobs import STATE_LABELS as JOB_STATES
@@ -45,6 +45,7 @@ from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_
 from ..pipeline.review_types import render_type_review_markdown, type_review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
+from ..llm import reset_clause
 from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, render_vtt, zh_aliases
 from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
@@ -67,20 +68,71 @@ STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stal
 mimetypes.add_type("font/woff2", ".woff2")
 
 
+def _cfg_signature(cfg: AppConfig) -> tuple[int, int] | None:
+    source = cfg.source
+    if source is None:
+        return None
+    try:
+        stat = source.stat()
+    except OSError:
+        return None
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def set_app_cfg(app: Any, cfg: AppConfig) -> None:
+    app.state.cfg = cfg
+    app.state.cfg_signature = _cfg_signature(cfg)
+
+
+def sync_cfg_from_disk(app: Any) -> AppConfig:
+    """外部修改过 config.toml 时自动同步内存配置；文件未变化或读取失败时保留现状。"""
+    cfg: AppConfig = app.state.cfg
+    source = cfg.source
+    if source is None:
+        return cfg
+    current = _cfg_signature(cfg)
+    recorded = getattr(app.state, "cfg_signature", None)
+    if current is None or current == recorded:
+        return cfg
+    try:
+        reloaded = load_config(source)
+    except (ConfigError, OSError, ValueError):
+        return cfg
+    set_app_cfg(app, reloaded)
+    return reloaded
+
+
 def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> FastAPI:
     db_path = cfg.data_dir / "lecture.db"
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        from ..llm.harness import broker
+
         # 启动时按间隔做一次在线热备；失败只记日志，不影响书架启动
         backup.startup_backup_quietly(db_path, cfg.data_dir)
-        app.state.jobs.start()  # 成为执行器时，先把上次没执行完的任务标为已暂停
-        yield
-        app.state.jobs.shutdown()
+        # 先拿执行器锁判定 owner，先启动共享 Broker，再启动任务队列：worker 子进程起来时 Broker 已经可用
+        owner = app.state.jobs.prepare_owner()
+        harness_broker = None
+        if owner:
+            harness_broker = broker.HarnessBrokerServer(cfg.data_dir, write_global=True)
+            harness_broker.start()
+        else:
+            broker.discover_broker_env(cfg.data_dir)
+        app.state.harness_broker = harness_broker
+        app.state.jobs.start()
+        try:
+            yield
+        finally:
+            app.state.jobs.shutdown()
+            if harness_broker is not None:
+                harness_broker.stop()
+            else:
+                broker.clear_broker_env()
 
     app = FastAPI(title="课程书架", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
-    app.state.cfg = cfg
+    set_app_cfg(app, cfg)
     app.state.csrf_token = secrets.token_urlsafe(32)
     app.state.jobs = JobRunner(cfg, db_path)
     app.state.flash = None
@@ -116,6 +168,7 @@ def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
         quote_html=lambda quote, meaning="": Markup(quote_html(quote, meaning)),  # 内容已转义
     )
     templates.env.filters["zh_aliases"] = zh_aliases
+    templates.env.filters["reset_clause"] = reset_clause  # 额度预计恢复时间的中文说法
     return templates
 
 

@@ -19,13 +19,14 @@ from typing import Any, Sequence, TypeVar
 
 from pydantic import BaseModel
 
-from .base import Effort, LLMProvider, LLMResult, Part, RefusalError
+from .base import Effort, LLMError, LLMProvider, LLMResult, Part, QuotaExhaustedError, RefusalError
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 
 class FallbackProvider(LLMProvider):
-    """先问主模型；被拒答就换备用档案重跑，用量按两家之和记账，结果里带实际作答的档案。"""
+    """先问主模型；被拒答（或本机 Harness 订阅额度用尽且允许回落）就换备用档案重跑，
+    用量按两家之和记账，结果里带实际作答的档案。"""
 
     def __init__(self, primary: LLMProvider, fallback: LLMProvider | Callable[[], LLMProvider]) -> None:
         self.primary = primary
@@ -41,6 +42,11 @@ class FallbackProvider(LLMProvider):
             self._fallback = self._fallback_factory()
         return self._fallback
 
+    def _should_fallback(self, exc: LLMError) -> bool:
+        if isinstance(exc, RefusalError):
+            return True
+        return isinstance(exc, QuotaExhaustedError) and self.primary.profile.fallback_on_quota
+
     def generate_text(
         self,
         parts: Sequence[Part],
@@ -51,9 +57,11 @@ class FallbackProvider(LLMProvider):
     ) -> LLMResult[str]:
         try:
             return self.primary.generate_text(parts, system=system, effort=effort, max_tokens=max_tokens)
-        except RefusalError as refused:
+        except (RefusalError, QuotaExhaustedError) as err:
+            if not self._should_fallback(err):
+                raise
             result = self.fallback.generate_text(parts, system=system, effort=effort, max_tokens=max_tokens)
-            return _merged(result, refused)
+            return _merged(result, err)
 
     def generate_structured(
         self,
@@ -63,16 +71,19 @@ class FallbackProvider(LLMProvider):
         system: str | None = None,
         effort: Effort | None = None,
         max_tokens: int | None = None,
+        retry_invalid: bool = True,
     ) -> LLMResult[SchemaT]:
         try:
             return self.primary.generate_structured(
-                parts, schema, system=system, effort=effort, max_tokens=max_tokens
+                parts, schema, system=system, effort=effort, max_tokens=max_tokens, retry_invalid=retry_invalid
             )
-        except RefusalError as refused:
+        except (RefusalError, QuotaExhaustedError) as err:
+            if not self._should_fallback(err):
+                raise
             result = self.fallback.generate_structured(
-                parts, schema, system=system, effort=effort, max_tokens=max_tokens
+                parts, schema, system=system, effort=effort, max_tokens=max_tokens, retry_invalid=retry_invalid
             )
-            return _merged(result, refused)
+            return _merged(result, err)
 
     def list_remote_models(self) -> list[str]:
         return self.primary.list_remote_models()
@@ -89,12 +100,28 @@ class FallbackProvider(LLMProvider):
         """只为满足基类的抽象方法：轮换发生在下面的 generate_* 里（那里能带上结构校验和用量合计）。"""
         try:
             return self.primary._complete(parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens)
-        except RefusalError as refused:
+        except (RefusalError, QuotaExhaustedError) as err:
+            if not self._should_fallback(err):
+                raise
             text, usage = self.fallback._complete(parts, system=system, schema=schema, effort=effort,
                                                   max_tokens=max_tokens)
-            return text, usage + refused.usage
+            return text, usage + err.usage
 
 
-def _merged(result: LLMResult[Any], refused: RefusalError) -> LLMResult[Any]:
-    """备用档案的结果，加上被拒答那次已经消耗的输入。"""
-    return LLMResult(result.output, result.usage + refused.usage, result.model, result.used_profile, True)
+def _merged(result: LLMResult[Any], primary_error: LLMError) -> LLMResult[Any]:
+    """备用档案的结果，加上主模型失败那次已经消耗的输入，并保留回落原因与额度恢复时间。"""
+    if result.fallback_used and result.fallback_reason:
+        reason, reset_at = result.fallback_reason, result.fallback_reset_at
+    elif isinstance(primary_error, QuotaExhaustedError):
+        reason, reset_at = "quota", primary_error.reset_at
+    else:
+        reason, reset_at = "refusal", ""
+    return LLMResult(
+        result.output,
+        result.usage + primary_error.usage,
+        result.model,
+        result.used_profile,
+        True,
+        reason,
+        reset_at,
+    )

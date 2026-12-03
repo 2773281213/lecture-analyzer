@@ -173,12 +173,16 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
             lines.append(f"{name}：缺少接口地址")
             bad += 1
         elif not profile.has_usable_auth:
-            lines.append(f"{name}：缺少密钥 {profile.api_key_env}" if profile.api_key_env else f"{name}：缺少密钥")
+            lines.append(f"{name}：{profile.auth_issue() or '缺少密钥'}")
             bad += 1
+        elif profile.is_harness:
+            lines.append(f"{name}：就绪（{profile.model}，{profile.endpoint_label()}）")
+            ready.append(profile)
         else:
             lines.append(f"{name}：就绪（{profile.model}）")
             ready.append(profile)
     if online and ready:
+        from .llm.harness.discovery import get_harness_spec, probe_harness_version
         from .llm.probe import check_capabilities, ping, short_error
 
         for profile in ready:
@@ -186,6 +190,17 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
                 ok, text = ping(profile)
             except Exception as exc:  # noqa: BLE001 —— 网络与鉴权错误统一显示摘要
                 ok, text = False, short_error(exc)
+            if not ok and profile.is_harness:
+                spec = get_harness_spec(profile.harness_kind)
+                resolved = profile.harness_resolved()
+                ver = probe_harness_version(resolved) if resolved is not None else ""
+                extra_hints: list[str] = []
+                if ver:
+                    extra_hints.append(f"CLI 版本：{ver}")
+                if spec is not None and spec.login_hint not in text:
+                    extra_hints.append(f"若未登录请先运行 `{spec.login_hint}`")
+                if extra_hints:
+                    text = f"{text}；{'，'.join(extra_hints)}"
             lines.append(f"{profile.name} 探活：{'可用' if ok else '失败'}（{text}）")
             if not ok:
                 bad += 1
@@ -295,6 +310,72 @@ def _database_check(cfg: AppConfig | None, now: datetime | None) -> Check:
     return Check("database", "数据库与备份", status, "；".join(parts))
 
 
+def _harness_check(cfg: AppConfig | None) -> Check:
+    """只读检查本机 Harness 缓存目录可写性、broker.json 存活状态与持久会话数量（绝不输出令牌）。"""
+    if cfg is None:
+        return Check("harness", "本机 Harness 进程池", STATUS_NOTE, "配置文件读不到，跳过本机 Harness 检查")
+    import json
+
+    from .llm.harness import is_session_uuid, job
+    from .llm.harness.broker import BROKER_JSON, HarnessBrokerClient
+    from .llm.harness.sessions import SessionStore
+
+    root = apphome.harness_cache_root(cfg.data_dir)
+    has_harness = any(profile.is_harness for profile in cfg.models.values())
+    if has_harness or root.exists():
+        unwritable = _writable(root)
+    else:
+        ancestor = root
+        while not ancestor.exists() and ancestor.parent != ancestor:
+            ancestor = ancestor.parent
+        unwritable = _writable(ancestor)
+    if unwritable:
+        return Check("harness", "本机 Harness 进程池", STATUS_PROBLEM, f"缓存目录不可写（{unwritable}）")
+
+    status = STATUS_OK
+    parts: list[str] = ["缓存目录可写" if (has_harness or root.exists()) else "未使用（缓存父目录可写）"]
+
+    broker_path = root / BROKER_JSON
+    if broker_path.is_file():
+        alive = False
+        pid_text = ""
+        try:
+            data = json.loads(broker_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            url = str(data.get("url") or "")
+            token = str(data.get("token") or "")
+            pid = data.get("pid")
+            try:
+                pid_ok = pid is None or job.pid_alive(int(pid))
+            except (TypeError, ValueError):
+                pid_ok = False
+            if url and token and pid_ok and HarnessBrokerClient(url, token).health(timeout_s=0.5):
+                alive = True
+                if pid is not None:
+                    pid_text = f"（PID {pid}）"
+        if alive:
+            parts.append(f"共享 Broker 运行中{pid_text}")
+        else:
+            parts.append("发现残留 broker.json（进程已退出，下次启动会自动清理）")
+            status = STATUS_NOTE
+    else:
+        parts.append("共享 Broker 未运行")
+
+    records = SessionStore(root).all()
+    invalid = sum(
+        1 for record in records
+        if record.get("native_session_id") and not is_session_uuid(str(record["native_session_id"]))
+    )
+    session_note = f"持久会话记录 {len(records)} 个"
+    if invalid:
+        session_note += f"（其中 {invalid} 条 ID 异常，下次将自动重建）"
+        status = STATUS_NOTE
+    parts.append(session_note)
+    return Check("harness", "本机 Harness 进程池", status, "；".join(parts))
+
+
 def run_doctor(config_path: Path | None = None, *, online: bool = False, now: datetime | None = None) -> DoctorReport:
     """依次执行全部只读检查；配置文件读不到时仍返回其余检查的结果。"""
     # 先快照进程环境中已有的密钥值，避免 load_config 读取 .env 覆盖同名变量后漏掉旧值
@@ -315,6 +396,7 @@ def run_doctor(config_path: Path | None = None, *, online: bool = False, now: da
         _config_check(cfg, error),
         _profile_check(cfg, online=online),
         _storage_check(cfg),
+        _harness_check(cfg),
         _sync_check(cfg),
         _local_asr_check(cfg),
         _database_check(cfg, now),
@@ -570,6 +652,17 @@ def _known_secrets(cfg: AppConfig | None, config_path: Path | None = None) -> se
                     values.add(str(value))
         except (OSError, UnicodeDecodeError):
             pass
+    if cfg is not None:
+        import json
+
+        broker_path = apphome.harness_cache_root(cfg.data_dir) / "broker.json"
+        if broker_path.is_file():
+            try:
+                token = str((json.loads(broker_path.read_text(encoding="utf-8")) or {}).get("token") or "").strip()
+                if len(token) >= 4:
+                    values.add(token)
+            except (OSError, ValueError, AttributeError):
+                pass
     return values
 
 
@@ -631,13 +724,53 @@ def desktop_log_path() -> Path:
     return apphome.settings_file().with_name("desktop.log")
 
 
-def system_info() -> str:
+def _harness_cli_versions(cfg: AppConfig | None) -> list[str]:
+    """收集本机 Harness CLI 版本信息（只显示工具名、文件名与 --version 输出，绝不含完整路径或令牌）。"""
+    from .llm.harness.discovery import (
+        get_harness_spec,
+        probe_harness_version,
+        resolve_harness_command,
+        supported_harnesses,
+    )
+
+    entries: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, Path]] = set()
+    for kind in supported_harnesses():
+        spec = get_harness_spec(kind)
+        resolved = resolve_harness_command(kind)
+        if spec is None or resolved is None:
+            continue
+        seen.add((kind, resolved.executable))
+        ver = probe_harness_version(resolved)
+        entries.append((spec.display_name, resolved.filename, ver))
+    if cfg is not None:
+        for profile in cfg.models.values():
+            if not profile.is_harness:
+                continue
+            resolved = profile.harness_resolved()
+            if resolved is None or (profile.harness_kind, resolved.executable) in seen:
+                continue
+            seen.add((profile.harness_kind, resolved.executable))
+            spec = get_harness_spec(profile.harness_kind)
+            label = spec.display_name if spec else (profile.harness_kind or profile.name)
+            entries.append((label, resolved.filename, probe_harness_version(resolved)))
+    if not entries:
+        return []
+    lines = ["本机 Harness CLI："]
+    for label, filename, ver in entries:
+        safe_ver = redact_text(ver, reduce_paths=True) if ver else "未能获取版本号"
+        lines.append(f"- {label}（{filename}）：{safe_ver}")
+    return lines
+
+
+def system_info(cfg: AppConfig | None = None) -> str:
     return "\n".join([
         f"版本：{__version__}",
         f"运行方式：{'源码运行' if running_from_source() else '安装版'}",
         f"Python：{platform.python_version()}",
         f"平台：{platform.platform()}",
         f"架构：{platform.machine()}",
+        *_harness_cli_versions(cfg),
     ]) + "\n"
 
 
@@ -721,7 +854,7 @@ def _write_bundle(report: DoctorReport, fileobj: io.BufferedIOBase, *, now: date
             "desktop.log.tail.txt",
             _bundle_text(desktop or "（没有 desktop.log）\n", cfg, config_path=config_path, secrets=secrets),
         )
-        bundle.writestr("system.txt", _bundle_text(system_info(), cfg, config_path=config_path, secrets=secrets))
+        bundle.writestr("system.txt", _bundle_text(system_info(cfg), cfg, config_path=config_path, secrets=secrets))
         bundle.writestr(
             "database.txt", _bundle_text(database_summary(cfg), cfg, config_path=config_path, secrets=secrets)
         )

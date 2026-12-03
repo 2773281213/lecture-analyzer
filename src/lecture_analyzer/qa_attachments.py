@@ -48,10 +48,14 @@ MAX_PAGES = 12
 MAX_TEXT_CHARS = 20_000  # 所有附件合计展开的文字上限（留出课程证据的预算）
 MAX_IMAGE_PAGES = 8  # 所有附件合计送给模型的页面图片上限
 MAX_IMAGE_SIDE = 1600
-MAX_XML_BYTES = 20 * 1024 * 1024  # Office 压缩包里的单个 XML 解压后的上限
+MAX_XML_BYTES = 20 * 1024 * 1024  # Office 压缩包里的单个 XML / 内嵌图片解压后的上限
 TOKEN = re.compile(r"^[0-9a-f]{24}$")
 _W_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+_M_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/math}"
 _A_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
+_R_NS = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+_PKG_REL_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_DOCX_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
 
 class AttachmentError(LibraryError):
@@ -225,19 +229,29 @@ def cleanup_unused(data_dir: Path, now: datetime | None = None) -> int:
     return count
 
 
-def read_attachments(attachments: Sequence[StoredAttachment], work_root: Path,
-                     report: Report = lambda _message: None) -> list[AttachmentContent]:
-    """把附件展开成文字和页面图片；文字总量和图片数量都有上限。"""
+def read_attachments(
+    attachments: Sequence[StoredAttachment], work_root: Path,
+    report: Report = lambda _message: None, *, max_pages: int | None = None,
+    max_text_chars: int | None = None, max_image_pages: int | None = None,
+) -> list[AttachmentContent]:
+    """把附件展开成文字和页面图片；文字总量和图片数量都有上限。
+
+    max_pages / max_text_chars / max_image_pages 只在多题作业重读或扫描件识题时放宽；
+    默认值仍是模块常量（测试会 monkeypatch）。
+    """
+    page_limit = MAX_PAGES if max_pages is None else max_pages
+    text_limit = MAX_TEXT_CHARS if max_text_chars is None else max_text_chars
+    image_limit = MAX_IMAGE_PAGES if max_image_pages is None else max_image_pages
     work_root.mkdir(parents=True, exist_ok=True)
-    remaining_text = MAX_TEXT_CHARS
-    remaining_images = MAX_IMAGE_PAGES
+    remaining_text = text_limit
+    remaining_images = image_limit
     contents: list[AttachmentContent] = []
     for item in attachments:
         report(f"正在读取附件「{item.name}」…")
         work = work_root / f"read-{item.id}"
         work.mkdir(parents=True, exist_ok=True)
         try:
-            content = _read_one(item, work, remaining_text, remaining_images)
+            content = _read_one(item, work, remaining_text, remaining_images, page_limit)
         except AttachmentError:
             raise
         except Exception as exc:  # noqa: BLE001 —— 损坏的 Office/PDF 文件会抛出各家库自己的异常
@@ -258,7 +272,8 @@ def read_attachments(attachments: Sequence[StoredAttachment], work_root: Path,
     return contents
 
 
-def _read_one(item: StoredAttachment, work: Path, text_budget: int, image_budget: int) -> AttachmentContent:
+def _read_one(item: StoredAttachment, work: Path, text_budget: int, image_budget: int,
+              max_pages: int = MAX_PAGES) -> AttachmentContent:
     suffix = item.suffix
     if suffix in TEXT_SUFFIXES:
         text = read_text_any(item.path).strip()
@@ -269,17 +284,18 @@ def _read_one(item: StoredAttachment, work: Path, text_budget: int, image_budget
         images = [(1, png)] if image_budget > 0 else []
         return AttachmentContent(item, "", 1, images=images, has_text=False, truncated=image_budget <= 0)
     if suffix == ".pdf":
-        return _read_pdf(item, text_budget, image_budget)
+        return _read_pdf(item, text_budget, image_budget, max_pages)
     if suffix == ".docx":
-        return _read_docx(item, text_budget)
+        return _read_docx(item, text_budget, image_budget)
     if suffix == ".pptx":
-        return _read_pptx(item, text_budget)
+        return _read_pptx(item, text_budget, max_pages)
     if suffix in {".doc", ".ppt"}:
-        return _read_legacy_office(item, work, text_budget, image_budget)
+        return _read_legacy_office(item, work, text_budget, image_budget, max_pages)
     raise AttachmentError(_unsupported_message(suffix))
 
 
-def _read_pdf(item: StoredAttachment, text_budget: int, image_budget: int) -> AttachmentContent:
+def _read_pdf(item: StoredAttachment, text_budget: int, image_budget: int,
+              max_pages: int = MAX_PAGES) -> AttachmentContent:
     lines: list[str] = []
     images: list[tuple[int, bytes]] = []
     remaining = max(text_budget, 0)
@@ -289,7 +305,7 @@ def _read_pdf(item: StoredAttachment, text_budget: int, image_budget: int) -> At
     with pymupdf.open(stream=item.path.read_bytes(), filetype="pdf") as doc:
         total = len(doc)
         for page_no, page in enumerate(doc, start=1):
-            if page_no > MAX_PAGES:
+            if page_no > max_pages:
                 truncated = True
                 break
             text = page.get_text("text").strip()
@@ -314,29 +330,266 @@ def _read_pdf(item: StoredAttachment, text_budget: int, image_budget: int) -> At
     return AttachmentContent(item, "\n\n".join(lines), page_count, images, has_text, truncated)
 
 
-def _read_docx(item: StoredAttachment, text_budget: int) -> AttachmentContent:
+_CN_DIGITS = ("零", "一", "二", "三", "四", "五", "六", "七", "八", "九")
+
+
+def _cn_int(value: int) -> str:
+    """1..99 转中文数字，用于还原 Word 中文编号列表（如「一、」）。"""
+    if value < 1 or value > 99:
+        return str(value)
+    if value < 10:
+        return _CN_DIGITS[value]
+    tens, ones = divmod(value, 10)
+    prefix = "" if tens == 1 else _CN_DIGITS[tens]
+    return f"{prefix}十{_CN_DIGITS[ones] if ones else ''}"
+
+
+def _format_docx_num(value: int, fmt: str) -> str:
+    if fmt in ("bullet", "none"):
+        return ""
+    if fmt == "upperLetter":
+        return chr(ord("A") + (value - 1) % 26)
+    if fmt == "lowerLetter":
+        return chr(ord("a") + (value - 1) % 26)
+    if fmt in ("chineseCounting", "chineseCountingThousand", "ideographTraditional"):
+        return _cn_int(value)
+    return str(value)
+
+
+def _docx_numbering(archive: zipfile.ZipFile, attachment_name: str) -> dict[str, dict[str, tuple[str, str, int]]]:
+    """解析 word/numbering.xml，返回 {numId: {ilvl: (numFmt, lvlText, start)}}；缺失或损坏时返回空。"""
+    if "word/numbering.xml" not in archive.namelist():
+        return {}
+    try:
+        root = ElementTree.fromstring(_read_xml_member(archive, "word/numbering.xml", attachment_name))
+    except (ElementTree.ParseError, KeyError, AttachmentError):
+        return {}
+    abstracts: dict[str, dict[str, tuple[str, str, int]]] = {}
+    for ab in root.findall(f"{_W_NS}abstractNum"):
+        ab_id = ab.attrib.get(f"{_W_NS}abstractNumId", "")
+        levels: dict[str, tuple[str, str, int]] = {}
+        for lvl in ab.findall(f"{_W_NS}lvl"):
+            ilvl = lvl.attrib.get(f"{_W_NS}ilvl", "0")
+            if not ilvl.isdigit():  # 异常的 ilvl（某些生成器会写错）：跳过这一层，不整份读取失败
+                continue
+            fmt_el = lvl.find(f"{_W_NS}numFmt")
+            txt_el = lvl.find(f"{_W_NS}lvlText")
+            start_el = lvl.find(f"{_W_NS}start")
+            fmt = fmt_el.attrib.get(f"{_W_NS}val", "decimal") if fmt_el is not None else "decimal"
+            lvl_text = (txt_el.attrib.get(f"{_W_NS}val", f"%{int(ilvl) + 1}.")
+                        if txt_el is not None else "%1.")
+            raw_start = start_el.attrib.get(f"{_W_NS}val", "1") if start_el is not None else "1"
+            start = int(raw_start) if raw_start.isdigit() else 1
+            levels[ilvl] = (fmt, lvl_text, start)
+        if ab_id:
+            abstracts[ab_id] = levels
+    result: dict[str, dict[str, tuple[str, str, int]]] = {}
+    for num in root.findall(f"{_W_NS}num"):
+        num_id = num.attrib.get(f"{_W_NS}numId", "")
+        ref = num.find(f"{_W_NS}abstractNumId")
+        ab_id = ref.attrib.get(f"{_W_NS}val", "") if ref is not None else ""
+        if not num_id or ab_id not in abstracts:
+            continue
+        levels = dict(abstracts[ab_id])
+        for override in num.findall(f"{_W_NS}lvlOverride"):
+            ilvl = override.attrib.get(f"{_W_NS}ilvl", "0")
+            start_ov = override.find(f"{_W_NS}startOverride")
+            if ilvl in levels and start_ov is not None:
+                val = start_ov.attrib.get(f"{_W_NS}val", "")
+                if val.isdigit():
+                    fmt, lvl_text, _ = levels[ilvl]
+                    levels[ilvl] = (fmt, lvl_text, int(val))
+        result[num_id] = levels
+    return result
+
+
+_PERCENT_LEVEL = re.compile(r"([.．、,，:：]?)%(\d+)")
+
+
+class _DocxNumberTracker:
+    """按段落顺序追踪 Word 自动编号计数器，还原丢在 <w:numPr> 里的题号。"""
+
+    def __init__(self, numbering: dict[str, dict[str, tuple[str, str, int]]]) -> None:
+        self.numbering = numbering
+        self.counters: dict[tuple[str, str], int] = {}
+
+    def _level_number(self, num_id: str, level: int, current: int, fmt: str,
+                      cur_level: int) -> tuple[int, str] | None:
+        """某一层此刻的编号：越界返回 None，已出现过用计数器，父层还没出现时退回它的 start。"""
+        if level > cur_level:
+            return None
+        if level == cur_level:
+            return current, fmt
+        spec = self.numbering.get(num_id, {}).get(str(level))
+        if spec is None:
+            return None
+        counted = self.counters.get((num_id, str(level)))
+        return (spec[2] if counted is None else counted), spec[0]
+
+    def _marker_text(self, num_id: str, level: int, current: int, fmt: str, cur_level: int,
+                     separator: str) -> str:
+        """替换一处 %n：越界时连同前面的分隔符一起清掉，避免留下「5..」这样的残缺编号。"""
+        got = self._level_number(num_id, level, current, fmt, cur_level)
+        return "" if got is None else separator + _format_docx_num(got[0], got[1])
+
+    def prefix(self, paragraph: ElementTree.Element, text: str) -> str:
+        ppr = paragraph.find(f"{_W_NS}pPr")
+        num_pr = ppr.find(f"{_W_NS}numPr") if ppr is not None else None
+        if num_pr is None:
+            return ""
+        num_el = num_pr.find(f"{_W_NS}numId")
+        ilvl_el = num_pr.find(f"{_W_NS}ilvl")
+        num_id = num_el.attrib.get(f"{_W_NS}val", "") if num_el is not None else ""
+        ilvl = ilvl_el.attrib.get(f"{_W_NS}val", "0") if ilvl_el is not None else "0"
+        spec = self.numbering.get(num_id, {}).get(ilvl)
+        if spec is None:
+            return ""
+        fmt, lvl_text, start = spec
+        if fmt in ("bullet", "none"):
+            return ""
+        key = (num_id, ilvl)
+        current = self.counters.get(key, start - 1) + 1
+        self.counters[key] = current
+        # 外层递增时重置同列表更深层级（如第 2 题下的子项重新从 1/A 开始）
+        cur_level = int(ilvl) if ilvl.isdigit() else 0
+        for other_num, other_ilvl in list(self.counters):
+            if other_num == num_id and other_ilvl.isdigit() and int(other_ilvl) > cur_level:
+                del self.counters[(other_num, other_ilvl)]
+        # %n 一次性正则替换：越界的 %n（连同它前面的分隔符）清掉，%10 不会被 %1 误替换
+        marker = _PERCENT_LEVEL.sub(
+            lambda match: self._marker_text(
+                num_id, int(match.group(2)) - 1, current, fmt, cur_level, match.group(1)),
+            lvl_text,
+        )
+        if not marker.strip():
+            marker = f"{_format_docx_num(current, fmt)}."
+        marker = marker.strip()
+        if not marker or text.startswith(marker):
+            return ""
+        return marker + " "
+
+
+def _docx_rels(archive: zipfile.ZipFile, attachment_name: str) -> dict[str, str]:
+    """解析 word/_rels/document.xml.rels，映射 rId → 压缩包内安全路径（拒绝外链和路径穿越）。"""
+    rel_path = "word/_rels/document.xml.rels"
+    if rel_path not in archive.namelist():
+        return {}
+    try:
+        root = ElementTree.fromstring(_read_xml_member(archive, rel_path, attachment_name))
+    except (ElementTree.ParseError, KeyError, AttachmentError):
+        return {}
+    mapping: dict[str, str] = {}
+    for rel in root.findall(f"{_PKG_REL_NS}Relationship"):
+        if rel.attrib.get("TargetMode") == "External":
+            continue
+        rid = rel.attrib.get("Id", "")
+        target = rel.attrib.get("Target", "").replace("\\", "/").lstrip("/")
+        if not rid or not target or ".." in target.split("/"):
+            continue
+        member = target if target.startswith("word/") else f"word/{target}"
+        mapping[rid] = member
+    return mapping
+
+
+def _extract_docx_images(
+    archive: zipfile.ZipFile, root: ElementTree.Element, rels: dict[str, str],
+    attachment_name: str, image_budget: int,
+) -> tuple[list[tuple[int, bytes]], bool, int, dict[str, int]]:
+    """按文档出现顺序提取 DOCX 内嵌位图；超限记截断，不支持或损坏图片跳过不中断。
+
+    返回（图片列表，是否因图片额度被截断，文档里的有效图片总数，成员路径 → 图片编号）。
+    图片总数包含超出额度的图片，纯图 DOCX 的页数才能如实反映截断。
+    """
+    names = set(archive.namelist())
+    images: list[tuple[int, bytes]] = []
+    numbers: dict[str, int] = {}
+    seen_members: set[str] = set()
+    truncated = False
+    total = 0
+    for blip in root.iter(f"{_A_NS}blip"):
+        rid = blip.attrib.get(f"{_R_NS}embed", "")
+        member = rels.get(rid, "")
+        if not member or member in seen_members or member not in names:
+            continue
+        if Path(member).suffix.lower() not in _DOCX_IMAGE_SUFFIXES:
+            continue
+        seen_members.add(member)
+        if len(images) >= image_budget:
+            # 超额图片不解压（防压缩炸弹），按 ZIP 头非空且后缀受支持计为截断
+            if archive.getinfo(member).file_size > 0:
+                truncated = True
+                total += 1
+            continue
+        try:
+            raw = _read_member_limited(archive, member, attachment_name, MAX_XML_BYTES)
+            png = pixmap_to_png(pymupdf.Pixmap(raw), MAX_IMAGE_SIDE)
+        except Exception:  # noqa: BLE001 —— 损坏或异常编码的单个内嵌图静默跳过，不计入总数
+            continue
+        total += 1
+        images.append((len(images) + 1, png))
+        numbers[member] = len(images)
+    return images, truncated, total, numbers
+
+
+def _docx_paragraph_text(
+    paragraph: ElementTree.Element, rels: dict[str, str] | None = None,
+    numbers: dict[str, int] | None = None,
+) -> str:
+    """段落文字：<w:br/> / <w:cr/> 还原成换行（软换行的选项行要靠它分行），公式 <m:t> 一并保留。
+
+    传入 rels 与 numbers 时，在图片出现的位置插入「【图 N】」标记，逐题模式据此把图随题发送。
+    """
+    parts: list[str] = []
+    for node in paragraph.iter():
+        if node.tag in (f"{_W_NS}t", f"{_M_NS}t"):
+            parts.append(node.text or "")
+        elif node.tag in (f"{_W_NS}br", f"{_W_NS}cr"):
+            parts.append("\n")
+        elif rels is not None and node.tag == f"{_A_NS}blip":
+            number = (numbers or {}).get(rels.get(node.attrib.get(f"{_R_NS}embed", ""), ""))
+            if number:
+                parts.append(f"【图 {number}】")
+    return "".join(parts)
+
+
+def _read_docx(item: StoredAttachment, text_budget: int, image_budget: int = MAX_IMAGE_PAGES) -> AttachmentContent:
+    """读取 DOCX：正文 <w:t>、OMML 公式 <m:t>、自动编号 <w:numPr> 及内嵌位图。"""
     with zipfile.ZipFile(item.path) as archive:
         xml = _read_xml_member(archive, "word/document.xml", item.name)
-    root = ElementTree.fromstring(xml)
-    paragraphs = []
-    for paragraph in root.iter(f"{_W_NS}p"):
-        text = "".join(node.text or "" for node in paragraph.iter(f"{_W_NS}t")).strip()
-        if text:
-            paragraphs.append(text)
+        numbering = _docx_numbering(archive, item.name)
+        rels = _docx_rels(archive, item.name)
+        root = ElementTree.fromstring(xml)
+        tracker = _DocxNumberTracker(numbering)
+        images, img_truncated, image_total, numbers = _extract_docx_images(
+            archive, root, rels, item.name, max(image_budget, 0))
+        paragraphs_xml = list(root.iter(f"{_W_NS}p"))
+        has_words = any(_docx_paragraph_text(paragraph).strip() for paragraph in paragraphs_xml)
+        paragraphs: list[str] = []
+        for paragraph in paragraphs_xml:
+            # 有正文时才插入图片标记：纯图 DOCX 保持「没有文字、只有图片」的判断
+            raw_text = _docx_paragraph_text(paragraph, rels, numbers).strip() if has_words else ""
+            prefix = tracker.prefix(paragraph, raw_text)
+            combined = f"{prefix}{raw_text}".strip()
+            if combined:
+                paragraphs.append(combined)
     text = "\n\n".join(paragraphs)
     fitted, cut = _fit_text(text, text_budget)
-    return AttachmentContent(item, fitted, 1, has_text=bool(text), truncated=cut)
+    has_text = bool(text)
+    # 纯图 DOCX 的页数按实际内嵌图片总数算，图片额度截断时 page_count > len(images) 才能如实反映
+    page_count = 1 if has_text else max(image_total, 1)
+    return AttachmentContent(item, fitted, page_count, images=images, has_text=has_text,
+                             truncated=cut or img_truncated)
 
 
-def _read_pptx(item: StoredAttachment, text_budget: int) -> AttachmentContent:
+def _read_pptx(item: StoredAttachment, text_budget: int, max_pages: int = MAX_PAGES) -> AttachmentContent:
     with zipfile.ZipFile(item.path) as archive:
         names = [name for name in archive.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", name)]
         names.sort(key=lambda name: int(re.search(r"(\d+)", Path(name).stem).group(1)))  # type: ignore[union-attr]
         lines: list[str] = []
         remaining = max(text_budget, 0)
         has_text = False
-        truncated = len(names) > MAX_PAGES
-        for page_no, name in enumerate(names[:MAX_PAGES], start=1):
+        truncated = len(names) > max_pages
+        for page_no, name in enumerate(names[:max_pages], start=1):
             root = ElementTree.fromstring(_read_xml_member(archive, name, item.name))
             text = "\n".join(node.text or "" for node in root.iter(f"{_A_NS}t")).strip()
             if not text:
@@ -352,7 +605,7 @@ def _read_pptx(item: StoredAttachment, text_budget: int) -> AttachmentContent:
 
 
 def _read_legacy_office(item: StoredAttachment, work: Path, text_budget: int,
-                        image_budget: int) -> AttachmentContent:
+                        image_budget: int, max_pages: int = MAX_PAGES) -> AttachmentContent:
     lines: list[str] = []
     images: list[tuple[int, bytes]] = []
     remaining = max(text_budget, 0)
@@ -361,7 +614,7 @@ def _read_legacy_office(item: StoredAttachment, work: Path, text_budget: int,
     page_count = 0
     for page in iter_pages(item.path, work, max_image_side=MAX_IMAGE_SIDE):
         page_count = page.page_no
-        if page.page_no > MAX_PAGES:
+        if page.page_no > max_pages:
             truncated = True
             break
         text = page.text.strip()
@@ -380,23 +633,26 @@ def _read_legacy_office(item: StoredAttachment, work: Path, text_budget: int,
     return AttachmentContent(item, "\n\n".join(lines), max(page_count, 1), images, has_text, truncated)
 
 
-def _read_xml_member(archive: zipfile.ZipFile, name: str, attachment_name: str) -> bytes:
-    """读 Office 压缩包里的一个 XML；先按中央目录声明的解压大小拦截，再分块读出，避免高压缩比的 XML 撑爆内存。"""
+def _read_member_limited(archive: zipfile.ZipFile, name: str, attachment_name: str, limit: int) -> bytes:
+    """分块读取 Office 压缩包里的单个成员，先按声明大小再按实际解压字节拦截压缩炸弹。"""
     info = archive.getinfo(name)
-    too_big = f"附件「{attachment_name}」内容过大（解压后超过 {human_size(MAX_XML_BYTES)}），请另存为 PDF 后再上传"
-    if info.file_size > MAX_XML_BYTES:  # 在函数体内读模块常量，测试可以 monkeypatch
+    too_big = f"附件「{attachment_name}」内容过大（解压后超过 {human_size(limit)}），请另存为 PDF 后再上传"
+    if info.file_size > limit:
         raise AttachmentError(too_big)
     chunks: list[bytes] = []
     total = 0
-    # 分块读取让 zlib 每次只解压一小块：伪造小 file_size 的压缩炸弹也占不了多少内存，
-    # 最终会因 CRC 不符抛 BadZipFile，由 read_attachments 转成 AttachmentError。
     with archive.open(info) as src:
         while chunk := src.read(64 * 1024):
             total += len(chunk)
-            if total > MAX_XML_BYTES:
+            if total > limit:
                 raise AttachmentError(too_big)
             chunks.append(chunk)
     return b"".join(chunks)
+
+
+def _read_xml_member(archive: zipfile.ZipFile, name: str, attachment_name: str) -> bytes:
+    """读 Office 压缩包里的一个 XML（在函数体内读 MAX_XML_BYTES，测试可以 monkeypatch）。"""
+    return _read_member_limited(archive, name, attachment_name, MAX_XML_BYTES)
 
 
 def _clean_name(raw_name: str) -> str:

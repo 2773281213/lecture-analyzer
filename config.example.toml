@@ -80,7 +80,7 @@ top_n = 15                     # 每个模型排出前几个考点（有考试�
 
 # ---------------------------------------------------------------------------
 # 模型档案：每个 [models.<名称>] 是一个可调用的模型
-#   adapter      接入方式：anthropic / gemini / openai_compat（GPT 和国产模型都用 openai_compat）
+#   adapter      接入方式：anthropic / gemini / openai_compat / harness（本机 CLI 直连）
 #   model        型号；留空表示尚未配置，可用 `lec models --remote <名称>` 查询服务端可用型号
 #   model_env    从 .env 的这个变量读取型号，填了就优先于 model（中转站共用一个地址时，靠型号区分模型）
 #   base_url     接口地址；不填则直连官方
@@ -206,3 +206,87 @@ max_output = 8000
 # max_retries = 0
 # # num_ctx 太小会让 Ollama 静默截断前半节课；keep_alive 太长会在本地语音识别时继续占着显存。
 # extra_body = { options = { num_ctx = 32768 }, keep_alive = "1m" }
+
+# ---------- 本机 Harness 直连（复用本机 CLI 登录/订阅，不经中转站，按需取消注释） ----------
+# 不需要填写接口地址和密钥；首次使用前请先在终端登录对应 CLI（claude auth login / agy / codex login）。
+# 注：Google 已停止对个人账号开放 Gemini CLI 登录，个人 Google 订阅请改用下方的 Antigravity（agy）。
+# 录音转写（audio = true）可使用本地语音识别、上方 API 档案，或 Antigravity 的 Gemini 档案（agy_gemini）。
+#
+# [models.claude_local]
+# adapter = "harness"
+# model = "opus"                 # 支持别名 opus / sonnet / haiku 或完整型号名
+# vision = true
+# audio = false
+# structured = "json_schema"     # 原生 --json-schema 约束
+# supports_effort = true
+# max_context = 1000000
+# max_output = 64000
+# tokens_per_char = 1.2
+#
+# [models.claude_local.options]
+# harness = "claude-code"
+# # command = ""                 # 留空自动查找；找不到时可填 claude.exe 完整路径
+# max_concurrency = 2            # 限制同一进程内同时运行的 CLI 数量；逐题作答批次数较多时可适当调高或把 qa_retrieve 留给 API 档案
+# fallback = "claude"            # 拒答或订阅额度用尽时自动回落到 API 档案（按需填写）
+# fallback_on_quota = true
+# session_mode = "persistent"    # qa/extract 走常驻持久会话（多轮记忆）；改为 "stateless" 关闭
+# workspace_access = true        # 仅作用于单题问答：给会话只读课程工作区（Read/Glob/Grep），默认 Claude 开启
+# pool_max_processes = 4         # 每个 harness 最多保留的常驻会话进程数，满员按 LRU 回收空闲进程
+# idle_timeout_s = 600           # 常驻进程空闲多少秒后关闭，下一轮按 --resume 拉起
+# extract_session = "lecture"    # extract 按讲共享会话；改为 "course" 整门课共享一个会话
+#
+# [models.agy_gemini]
+# adapter = "harness"
+# model = "gemini-4-neon"        # 可用 `lec models --remote agy_gemini` 查询可用型号
+# vision = true
+# audio = true
+# structured = "prompt"
+# supports_effort = true
+# max_context = 1000000
+# max_output = 32768
+# tokens_per_char = 0.85
+#
+# [models.agy_gemini.options]
+# harness = "antigravity"
+# max_concurrency = 2            # 逐题作答批次数较多时可适当调高，或把 qa_retrieve 留给快速 API 档案
+# cleanup_conversation = true    # 每次调用后自动清理 agy 生成的临时会话记录
+# fallback = "gemini"
+# fallback_on_quota = true
+# session_mode = "persistent"    # qa/extract 走常驻持久会话；改为 "stateless" 关闭
+# # workspace_access = true       # 默认关闭（仅作用于单题问答）。注意：agy 的文件读写不经权限回调、不受工作区目录限制，
+#                                # 只能靠空目录与提示词约束，开启前请评估风险
+#
+# [models.agy_claude]
+# adapter = "harness"
+# model = "claude-opus-5-5"      # Antigravity 同时支持 Claude 5.5（low/medium/high）
+# vision = true
+# audio = false
+# structured = "prompt"
+# supports_effort = true
+# max_context = 1000000
+# max_output = 32768
+# tokens_per_char = 1.2
+#
+# [models.agy_claude.options]
+# harness = "antigravity"
+# max_concurrency = 2
+# cleanup_conversation = true
+# fallback = "claude"
+# fallback_on_quota = true
+#
+# [models.codex_local]
+# adapter = "harness"
+# model = "gpt-6.2-sol"          # 可用 `lec models --remote codex_local` 查询可用型号
+# vision = true
+# audio = false
+# structured = "json_schema"     # 原生 --output-schema 约束
+# supports_effort = true
+# max_context = 256000
+# max_output = 32000
+#
+# [models.codex_local.options]
+# harness = "codex"
+# max_concurrency = 2
+# ignore_user_config = false     # 纯 ChatGPT OAuth 登录时可设为 true 以屏蔽 ~/.codex/config.toml
+# fallback = "gpt"
+# fallback_on_quota = true

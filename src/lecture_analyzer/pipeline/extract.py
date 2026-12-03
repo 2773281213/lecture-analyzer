@@ -127,9 +127,12 @@ def extract_lecture(
     sources: Sequence[str] = (),
     exam_plan: str = "",
     on_call: Callable[[ModelProfile, Usage], None] | None = None,
+    lecture_id: int | None = None,
 ) -> ExtractResult:
     """整理一讲的笔记。starts 为各节第一句的下标，用于插入节的分隔和按节分段；sources 为各页课件的出处。
-    on_call 提供时每完成或失败一个窗口立刻上报用量，避免多窗口中途失败丢账。"""
+    on_call 提供时每完成或失败一个窗口立刻上报用量，避免多窗口中途失败丢账。
+    lecture_id 提供且当前在持久会话作用域内时，本讲课件只发第一窗：会话里已发过则本讲全部窗口都不重发，
+    新建/重建会话时（映射里没有本讲标志）第一窗重发。"""
     system = build_system_prompt(settings, instructions, exam_plan)
     slides = "## 课件\n" + (render_slides(digests, sources) or NO_SLIDES)
     lines = transcript_lines(segments)
@@ -138,12 +141,21 @@ def extract_lecture(
     usage = Usage()
     used_profile = provider.profile
     fallback_used = False
+    fallback_reason = ""
+    fallback_reset_at = ""
+    courseware = _courseware_tracker(provider.profile, lecture_id)
+    already_sent = _courseware_already_sent(courseware)
     for number, window in enumerate(windows, start=1):
         ask = f"请按要求输出本讲的结构化笔记，笔记正文用{settings.note_language_name}。"
         if len(windows) > 1:
             ask = (f"本讲较长，分 {len(windows)} 段整理，这是第 {number} 段（S{window.start + 1}–S{window.end}），"
                    f"只整理这一段的内容。{ask}")
-        parts = [TextPart(slides), TextPart("## 课堂转写\n" + render_transcript(segments, starts, window)), TextPart(ask)]
+        parts: list[Part] = []
+        # 第一窗且会话里还没有本讲课件时重发；否则不重发（会话里已有，或后续窗沿用第一窗的课件）
+        if number == 1 and not already_sent:
+            parts.append(TextPart(slides))
+        parts.append(TextPart("## 课堂转写\n" + render_transcript(segments, starts, window)))
+        parts.append(TextPart(ask))
         try:
             result = provider.generate_structured(parts, LectureNotes, system=system, effort=effort)
         except LLMError as exc:
@@ -157,12 +169,66 @@ def extract_lecture(
         if result.fallback_used and result.used_profile is not None:
             used_profile = result.used_profile
             fallback_used = True
+            if result.fallback_reason == "quota" or not fallback_reason:
+                fallback_reason = result.fallback_reason or fallback_reason
+            if result.fallback_reset_at:
+                fallback_reset_at = result.fallback_reset_at
+        if number == 1 and not already_sent:
+            _mark_courseware_sent(courseware)
     merged = chinese_only(merge_notes(notes))
     if not digests:
         merged.signals = [signal for signal in merged.signals if signal.type not in SLIDE_SIGNALS]
     return ExtractResult(
-        merged, usage, used_profile.model, used_profile=used_profile, fallback_used=fallback_used, windows=len(windows)
+        merged,
+        usage,
+        used_profile.model,
+        used_profile=used_profile,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+        fallback_reset_at=fallback_reset_at,
+        windows=len(windows),
     )
+
+
+def _courseware_tracker(profile: ModelProfile, lecture_id: int | None) -> tuple[Any, int, str, int] | None:
+    """返回（客户端，course_id, purpose, lecture_id）用于跨窗口共享课件；非持久会话/无作用域时返回 None。"""
+    if lecture_id is None or not profile.is_harness:
+        return None
+    if str(profile.options.get("session_mode", "persistent")) != "persistent":
+        return None
+    from ..llm.harness.broker import SCOPE_VAR, client_from_env
+
+    scope = SCOPE_VAR.get()
+    if not scope or not isinstance(scope.get("course_id"), int) or not scope.get("purpose"):
+        return None
+    client = client_from_env()
+    if client is None:
+        return None
+    return client, scope["course_id"], str(scope["purpose"]), lecture_id
+
+
+def _courseware_already_sent(tracker: tuple[Any, int, str, int] | None) -> bool:
+    if tracker is None:
+        return False
+    client, course_id, purpose, lecture_id = tracker
+    try:
+        return bool(client.courseware_sent(course_id, purpose, lecture_id))
+    except Exception:  # noqa: BLE001 —— 查询失败按“没发过”处理，宁可重发
+        return False
+
+
+def _mark_courseware_sent(tracker: tuple[Any, int, str, int] | None) -> None:
+    if tracker is None:
+        return
+    client, course_id, purpose, lecture_id = tracker
+    from ..llm.harness.broker import pop_last_ack
+
+    try:
+        ack = pop_last_ack()
+        if ack and ack.get("request_id") and ack.get("course_id") == course_id and ack.get("purpose") == purpose:
+            client.mark_courseware_sent(course_id, purpose, ack["request_id"], lecture_id)
+    except Exception:  # noqa: BLE001 —— 标记失败只是下次重发课件，不影响结果
+        pass
 
 
 def chinese_only(notes: LectureNotes) -> LectureNotes:

@@ -446,4 +446,148 @@ def test_focus_mode_preserves_original_chapter_anchors(m1_env, monkeypatch):
     assert 'id="gen-ch-3"' in page and 'form="gen-ch-3"' in page
 
 
+def _seed_reviews(env):
+    """处理一讲并写入模式一、模式二（含归类缓存）和已复习进度，再导出全课文件。"""
+    from lecture_analyzer.books import export_course
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, plan_review
+    from lecture_analyzer.pipeline.review_types import (
+        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
+    )
+    from lecture_analyzer.pipeline.run import LectureRunner
+    from .conftest import make_profile
+
+    with Library(env.cfg.data_dir / "lecture.db") as library:
+        LectureRunner(env.cfg, library, library.lecture_by_id(env.lecture_id), report=lambda _: None).run()
+        course = library.course_by_id(env.course_id)
+        library.set_reviewed(course.id, "阿司匹林", True)
+        memory = CourseMemory(library)
+        [chap] = plan_review(library, course)
+        memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
+                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+
+        material = CourseMaterial(library, course)
+        assign_plan = build_assignment_plan(library, course, material)
+        memory.save_type_map(
+            course.id, assign_plan.classify_fp,
+            StoredTypeAssignments(assignments={1: ["名词解释", "简答题"]}).model_dump_json(), make_profile(),
+        )
+        type_planned = {p.input.target.name: p for p in plan_type_review(library, course, include_batches=False)}
+        for name, key in (("名词解释", "term"), ("简答题", "short")):
+            memory.save_type_review(
+                course.id, name, key, type_planned[name].fingerprint,
+                StoredTypeGroup(strategy_md=f"{name}策略", entries=[]).model_dump_json(), make_profile(),
+            )
+        export_course(library, env.cfg.data_dir, course)
+        return chap.input.chapter
+
+
+def test_remove_review_clears_db_exports_preserves_progress_and_blocks_active_job(m1_env):
+    """remove_review 同步清理库记录、book.json 与导出的 Markdown，不删已复习进度，且受活动总复习任务保护。"""
+    import json
+    import pytest
+
+    from lecture_analyzer.books import remove_review
+    from lecture_analyzer.jobs import JobStore
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.library import LibraryError
+
+    chapter_name = _seed_reviews(m1_env)
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    assert (folder / "总复习.md").exists()
+    assert (folder / "总复习-按题型.md").exists()
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = JobStore(library)
+        job = store.add(course, "review", {"mode": "points"})
+        with pytest.raises(LibraryError, match="正被后台任务用到"):
+            remove_review(library, m1_env.cfg.data_dir, course, mode="points")
+        store.cancel(job.id)
+
+        # 1) 删除单章（本课仅一章）：总复习.md 删除，模式二与已复习进度完好
+        res_ch = remove_review(library, m1_env.cfg.data_dir, course, mode="points", chapter=chapter_name)
+        assert res_ch.chapters == 1 and res_ch.deleted
+        assert not CourseMemory(library).reviews(course.id)
+        assert not (folder / "总复习.md").exists()
+        assert (folder / "总复习-按题型.md").exists()
+        assert "阿司匹林" in library.reviewed_names(course.id)
+
+        # 2) 删除单个题型：保留另一个题型和自动归类缓存
+        res_one = remove_review(library, m1_env.cfg.data_dir, course, mode="types", question_type="名词解释")
+        assert res_one.types == 1 and not res_one.cleared_type_map
+        assert list(CourseMemory(library).type_reviews(course.id)) == ["简答题"]
+        assert CourseMemory(library).type_map(course.id) is not None
+        assert (folder / "总复习-按题型.md").exists()
+        assert "简答题" in (folder / "总复习-按题型.md").read_text(encoding="utf-8")
+
+        # 3) 删除全部按题型复习：清掉剩余题型和自动归类缓存，删掉 总复习-按题型.md，并从 book.json 移除 review_by_type
+        res_all_types = remove_review(library, m1_env.cfg.data_dir, course, mode="types")
+        assert res_all_types.types == 1 and res_all_types.cleared_type_map
+        assert not CourseMemory(library).type_reviews(course.id)
+        assert CourseMemory(library).type_map(course.id) is None
+        assert not (folder / "总复习-按题型.md").exists()
+        book = json.loads((folder / "book.json").read_text(encoding="utf-8"))
+        assert "review_by_type" not in book
+        assert all(item["state"] == "missing" for item in book["review"])
+        assert "阿司匹林" in library.reviewed_names(course.id)
+
+
+def test_review_delete_routes_and_buttons(m1_env):
+    """课程页和总复习页渲染删除按钮；POST /review/delete 校验 CSRF、支持单章/单题型/整模式删除与回跳。"""
+    chapter_name = _seed_reviews(m1_env)
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+
+    course_html = client.get(f"/courses/{m1_env.course_id}").text
+    csrf = re.search(r'name="csrf"\s+value="([^"]+)"', course_html).group(1)
+    assert f'action="/courses/{m1_env.course_id}/review/delete"' in course_html
+    assert "删除总复习" in course_html and "删除按题型复习" in course_html
+
+    m1_html = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert len(_ids(m1_html)) == len(set(_ids(m1_html)))
+    assert "删除全部总复习" in m1_html and "删除本章" in m1_html
+
+    m2_html = client.get(f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}").text
+    assert len(_ids(m2_html)) == len(set(_ids(m2_html)))
+    assert "删除按题型复习" in m2_html and "删除本题型" in m2_html
+
+    # 缺少 CSRF 拒绝；非法 mode 400
+    assert client.post(f"/courses/{m1_env.course_id}/review/delete", data={"mode": "points"}).status_code == 403
+    assert client.post(f"/courses/{m1_env.course_id}/review/delete", data={"csrf": csrf, "mode": "bad"}).status_code == 400
+
+    # 1) 按题型删单个题型：保留 mode=types、type 和 focus=1
+    r1 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "types", "question_type": "名词解释", "focus": "1"},
+    )
+    assert r1.status_code == 303
+    assert r1.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}&focus=1"
+    after_one = client.get(r1.headers["location"]).text
+    assert "已删除「名词解释」的复习讲义" in after_one
+    assert "删除本题型" not in after_one
+
+    # 2) 从课程页删除全部重点知识点总复习：回跳到课程页 #review-modes，且删除 总复习.md
+    r2 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "points", "back": "course"},
+    )
+    assert r2.status_code == 303 and r2.headers["location"] == f"/courses/{m1_env.course_id}#review-modes"
+    assert not (folder / "总复习.md").exists()
+    course_after = client.get(f"/courses/{m1_env.course_id}").text
+    assert "已删除全部 1 章总复习讲义" in course_after
+    assert "重点知识点：已生成 0/1 章" in course_after
+    assert "删除总复习" not in course_after and "删除按题型复习" in course_after
+
+    # 3) 删除全部按题型复习：回跳到 mode=types，且删除 总复习-按题型.md 与按钮
+    r3 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "types"},
+    )
+    assert r3.status_code == 303 and r3.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types"
+    assert not (folder / "总复习-按题型.md").exists()
+    m2_after = client.get(r3.headers["location"]).text
+    assert "删除按题型复习" not in m2_after and "删除本题型" not in m2_after
+    assert chapter_name  # sanity check
+
 

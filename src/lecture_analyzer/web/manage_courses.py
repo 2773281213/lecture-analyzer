@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from ..asr import ASR_BACKENDS, language_problem
 from ..config import AppConfig
 from ..course import LANGUAGE_NAMES, CourseSettings, SettingsError, build_settings
+from ..jobs import JobStore
 from ..library import Course, Library
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline import organize
@@ -40,14 +41,17 @@ def asr_choices(cfg: AppConfig) -> dict[str, str]:
     choices = {"": f"默认（设置页的方案：{ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend)}）",
                "auto": ASR_BACKENDS["auto"]}
     choices.update({f"llm:{name}": f"大模型转写：{name}（{profile.model or '未填型号'}）"
-                    for name, profile in cfg.models.items() if profile.audio})
+                    for name, profile in cfg.models.items() if profile.can_transcribe_audio})
     choices.update(LOCAL_ASR)
     return choices
 
 
 def _form_context(request: Request, course: Course | None, **extra: Any) -> dict[str, Any]:
+    from .app import sync_cfg_from_disk
+
+    cfg = sync_cfg_from_disk(request.app)
     settings = course.settings if course else CourseSettings()
-    return {"course": course, "asr_choices": asr_choices(request.app.state.cfg), "LANGUAGE_NAMES": LANGUAGE_NAMES,
+    return {"course": course, "asr_choices": asr_choices(cfg), "LANGUAGE_NAMES": LANGUAGE_NAMES,
             "COMMON_LANGUAGES": COMMON_LANGUAGES, "defaults": settings,
             "teaching_other": ",".join(code for code in settings.languages if code not in COMMON_LANGUAGES),
             "current_asr": (course.asr or "") if course else "",
@@ -81,11 +85,13 @@ def new_course(request: Request) -> HTMLResponse:
 
 @router.post("/courses")
 async def create_course(request: Request) -> RedirectResponse:
+    from .app import sync_cfg_from_disk
+
     form = await read_form(request, LONG_FORM_BYTES)
     name = text_field(form, "name", "课程名", MAX_COURSE_NAME)
     if not name:
         raise HTTPException(400, "请填写课程名")
-    fields = _settings_fields(form, request.app.state.cfg)
+    fields = _settings_fields(form, sync_cfg_from_disk(request.app))
     with library_of(request) as library:
         settings = build_settings(**{key: fields[key] for key in SETTINGS_KEYS})
         course = library.add_course(name, settings, fields["asr"], fields["instructions"])
@@ -106,8 +112,10 @@ def course_settings(request: Request, course_id: int, saved: str = "") -> HTMLRe
 
 @router.post("/courses/{course_id}/settings")
 async def save_course_settings(request: Request, course_id: int) -> RedirectResponse:
+    from .app import sync_cfg_from_disk
+
     form = await read_form(request, LONG_FORM_BYTES)
-    fields = _settings_fields(form, request.app.state.cfg)
+    fields = _settings_fields(form, sync_cfg_from_disk(request.app))
     with library_of(request) as library:
         old = library.course_by_id(course_id)
         new = library.update_course(course_id, **fields)
@@ -126,6 +134,23 @@ async def remove_course(request: Request, course_id: int) -> RedirectResponse:
         delete_course(library, request.app.state.cfg.data_dir, course)
     flash(request, f"已删除课程「{course.name}」（原始音视频没有删除）")
     return redirect("/")
+
+
+@router.post("/courses/{course_id}/harness/reset")
+async def reset_harness(request: Request, course_id: int) -> RedirectResponse:
+    """重置本课 Harness 上下文：先取消本课在途任务（经 Broker 取消对应会话在途 turn），
+    再清映射、登记过的原生会话与课程工作区。"""
+    await read_form(request)
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        active = JobStore(library).active_jobs(course)
+    for job in active:
+        request.app.state.jobs.cancel(job.id)
+    from ..llm.harness.broker import reset_course_harness
+
+    cleaned = reset_course_harness(request.app.state.cfg.data_dir, course.id)
+    flash(request, f"已重置本课 Harness 上下文（清理 {cleaned} 个会话）")
+    return redirect(f"/courses/{course_id}")
 
 
 # ---------- 课件关卡、处理、重建 ----------

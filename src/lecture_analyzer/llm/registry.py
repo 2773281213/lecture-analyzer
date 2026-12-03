@@ -16,6 +16,7 @@ _ADAPTERS: dict[str, str] = {
     "anthropic": "lecture_analyzer.llm.anthropic_adapter:AnthropicProvider",
     "gemini": "lecture_analyzer.llm.gemini_adapter:GeminiProvider",
     "openai_compat": "lecture_analyzer.llm.openai_compat:OpenAICompatProvider",
+    "harness": "lecture_analyzer.llm.harness_adapter:HarnessProvider",
 }
 
 

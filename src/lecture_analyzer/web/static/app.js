@@ -351,12 +351,28 @@
   });
   let openedForPrint = [];
   window.addEventListener("beforeprint", function () {
-    openedForPrint = Array.from(document.querySelectorAll("details.rest-points:not([open])"));
+    openedForPrint = Array.from(document.querySelectorAll("details.rest-points:not([open]), details.qa-item-question:not([open])"));
     openedForPrint.forEach(function (d) { d.open = true; });
   });
   window.addEventListener("afterprint", function () {
     openedForPrint.forEach(function (d) { d.open = false; });
     openedForPrint = [];
+  });
+
+  // 问答多题卡片按依据状态筛选（全部 / 有依据 / 推断 / 未找到 / 失败）
+  document.addEventListener("click", function (event) {
+    const btn = event.target.closest("[data-qa-filter]");
+    if (!btn) return;
+    const bar = btn.closest("[data-qa-filters]");
+    const turn = btn.closest(".qa-turn");
+    if (!bar || !turn) return;
+    const wanted = btn.dataset.qaFilter;
+    bar.querySelectorAll("[data-qa-filter]").forEach(function (item) {
+      item.classList.toggle("is-active", item === btn);
+    });
+    turn.querySelectorAll(".qa-item-card[data-qa-basis]").forEach(function (card) {
+      card.hidden = wanted !== "all" && card.dataset.qaBasis !== wanted;
+    });
   });
 
   document.addEventListener("DOMContentLoaded", function () {
@@ -693,16 +709,133 @@
   const input = form.querySelector("[data-attach-input]");
   const list = form.querySelector("[data-attach-list]");
   const status = form.querySelector("[data-attach-status]");
+  const previewBox = form.querySelector("[data-qa-preview]");
+  const previewText = form.querySelector("[data-qa-preview-text]");
+  const rangeWrap = form.querySelector("[data-qa-range-wrap]");
+  const rangeInput = form.querySelector("[data-qa-range]");
+  const ocrWrap = form.querySelector("[data-qa-ocr-wrap]");
+  const ocrBox = form.querySelector("[data-qa-ocr]");
+  const ocrLabel = form.querySelector("[data-qa-ocr-label]");
   const submit = form.querySelector("[data-ask-submit]");
   const csrf = form.querySelector('input[name="csrf"]').value;
   const uploadUrl = form.dataset.uploadUrl;
+  const previewUrl = form.dataset.previewUrl || "";
   const maxFiles = Number(form.dataset.maxFiles || "6");
   const maxBytes = Number(form.dataset.maxBytes || "0");
   const allowed = [".pdf", ".doc", ".docx", ".ppt", ".pptx", ".txt", ".md", ".png", ".jpg", ".jpeg", ".bmp"];
   let pending = 0;
   let added = 0;
   let dragDepth = 0;
+  let previewSeq = 0;
+  let previewTimer = null;
   const seen = new Set();
+
+  function attachmentIds() {
+    return Array.from(form.querySelectorAll('input[name="attachment"]')).map(function (el) { return el.value; });
+  }
+
+  function syncQuestionRequired() {
+    const qInput = form.querySelector('textarea[name="question"]');
+    if (qInput) qInput.required = added === 0;
+  }
+
+  function formatPreview(p) {
+    if (p.mode === "multi") {
+      const kinds = [];
+      if (p.choice_count) kinds.push(p.choice_count + " 道客观题");
+      if (p.free_count) kinds.push(p.free_count + " 道问答题");
+      const countText = p.selected_count < p.question_count
+        ? "共识别 " + p.question_count + " 题，本次将答 " + p.selected_count + " 题"
+        : "已识别 " + p.question_count + " 题";
+      const rModel = p.retrieve_model ? "（" + p.retrieve_model + "）" : "";
+      const aModel = p.answer_model ? "（" + p.answer_model + "）" : "";
+      let text = countText + (kinds.length ? "（" + kinds.join("、") + "）" : "") +
+        " · 将进入逐题作答：预计 " + p.retrieve_calls + " 次检索" + rModel +
+        " + " + p.answer_calls + " 次回答" + aModel;
+      if (p.cost_low_usd !== null && p.cost_high_usd !== null) {
+        text += "，约 $" + Number(p.cost_low_usd).toFixed(2) + "–$" + Number(p.cost_high_usd).toFixed(2);
+      }
+      if (p.truncated) text += " · 附件较长，仅展开前面一部分";
+      if (p.range_error) text += " · " + p.range_error;
+      return text;
+    }
+    if (p.mode === "scanned") {
+      if (p.ocr_available) {
+        const modelText = p.ocr_model ? "（" + p.ocr_model + "）" : "";
+        let text = "检测到 " + p.scanned_pages + " 页图片/扫描件（默认走单题看图路径）；" +
+          "勾选下方选项可先用页面识别模型" + modelText + "转文字再逐题作答（预计增加 " + p.ocr_calls + " 次识别）";
+        if (p.truncated) text += " · 单次最多识别前 " + p.ocr_pages + " 页";
+        return text + "。";
+      }
+      return "检测到 " + p.scanned_pages + " 页图片/扫描件（当前未配置看图识别档案，将按单题看图回答）。";
+    }
+    return p.truncated ? "附件较长，仅展开前面一部分。" : "";
+  }
+
+  function resetRangeField() {
+    // 不是逐题模式时清空并禁用题号范围，避免残留的 question_range 跟着提交
+    if (rangeWrap) rangeWrap.hidden = true;
+    if (rangeInput) {
+      rangeInput.value = "";
+      rangeInput.disabled = true;
+    }
+  }
+
+  function hidePreview() {
+    if (!previewBox || !previewText) return;
+    previewBox.hidden = true;
+    previewText.textContent = "";
+    previewText.classList.remove("is-error");
+    resetRangeField();
+    if (ocrWrap) ocrWrap.hidden = true;
+    if (ocrBox) ocrBox.checked = false;
+  }
+
+  async function refreshPreview() {
+    if (!previewBox || !previewText || !previewUrl) return;
+    const ids = attachmentIds();
+    if (!ids.length) {
+      hidePreview();
+      return;
+    }
+    const seq = ++previewSeq;
+    try {
+      const resp = await fetch(previewUrl, {
+        method: "POST",
+        headers: { "X-CSRF": csrf, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          attachments: ids,
+          question_range: rangeInput ? rangeInput.value.trim() : "",
+        }),
+      });
+      if (seq !== previewSeq) return;
+      const data = await resp.json();
+      if (!resp.ok || !data || !data.preview) {
+        hidePreview();
+        return;
+      }
+      const p = data.preview;
+      const text = formatPreview(p);
+      previewText.textContent = text;
+      previewText.classList.toggle("is-error", Boolean(p.range_error));
+      if (p.mode === "multi") {
+        if (rangeWrap) rangeWrap.hidden = false;
+        if (rangeInput) rangeInput.disabled = false;
+      } else {
+        resetRangeField();
+      }
+      const showOcr = p.mode === "scanned" && Boolean(p.ocr_available);
+      if (ocrWrap) ocrWrap.hidden = !showOcr;
+      if (ocrBox && !showOcr) ocrBox.checked = false; // 默认不勾选，仅由用户主动勾选启用
+      if (ocrLabel && showOcr) {
+        ocrLabel.textContent = "先识别这 " + p.ocr_pages + " 页里的题目再逐题作答（默认不勾选）";
+      }
+      previewBox.hidden = !text && p.mode !== "multi" && !showOcr;
+    } catch (error) {
+      // 预览失败（含 403/500 等非 JSON 响应）不影响正常提问，但要把上一次的预览清掉
+      hidePreview();
+    }
+  }
 
   function setStatus(text, error) {
     status.textContent = text || "";
@@ -762,6 +895,8 @@
     if (!pending) {
       submit.disabled = false;
       setStatus(added ? "已添加 " + added + " 个附件" : "", false);
+      syncQuestionRequired();
+      refreshPreview();
     }
   }
 
@@ -812,6 +947,7 @@
       hidden.value = attachment.id;
       form.append(hidden);
       setStatus("已添加 " + added + " 个附件", false);
+      syncQuestionRequired();
     } catch (error) {
       view.row.classList.remove("is-uploading");
       view.row.classList.add("is-failed");
@@ -819,10 +955,14 @@
       view.remove.disabled = false;
       seen.delete(key);
       added = Math.max(0, added - 1);
+      syncQuestionRequired();
       setStatus(error.message || "附件上传失败", true);
     } finally {
       pending -= 1;
-      if (!pending) submit.disabled = false;
+      if (!pending) {
+        submit.disabled = false;
+        refreshPreview();
+      }
     }
   }
 
@@ -887,12 +1027,19 @@
     addFiles(event.clipboardData.files);
   });
 
+  if (rangeInput) {
+    rangeInput.addEventListener("input", function () {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshPreview, 250);
+    });
+  }
+
   // 问答输入框支持 Ctrl+Enter / Cmd+Enter 快捷发送
   const questionInput = form.querySelector('textarea[name="question"]');
   if (questionInput) {
     questionInput.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
-        if (pending || !questionInput.value.trim()) return;
+        if (pending || (!questionInput.value.trim() && added === 0)) return;
         event.preventDefault();
         if (typeof form.requestSubmit === "function") form.requestSubmit();
         else form.submit();
@@ -1287,6 +1434,23 @@
       } catch (error) {}
     });
   }
+
+  // 设置页：添加本机 Harness 档案时随工具切换自动更新默认型号（用户手动改过则保留）
+  document.addEventListener("change", function (event) {
+    const sel = event.target.closest("[data-harness-select]");
+    if (!sel || !sel.form) return;
+    const modelInput = sel.form.querySelector("[data-harness-model]");
+    const opt = sel.options[sel.selectedIndex];
+    if (!modelInput || !opt) return;
+    if (!modelInput.dataset.userEdited || modelInput.value === modelInput.dataset.lastDefault) {
+      modelInput.value = opt.dataset.defaultModel || "";
+      modelInput.dataset.lastDefault = modelInput.value;
+    }
+  });
+  document.addEventListener("input", function (event) {
+    const inp = event.target.closest("[data-harness-model]");
+    if (inp) inp.dataset.userEdited = "1";
+  });
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupRecall);
   else setupRecall();

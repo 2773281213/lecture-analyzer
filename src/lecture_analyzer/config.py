@@ -166,7 +166,7 @@ class AppConfig(BaseModel):
             profile = self.models.get(self.asr.llm_profile)
             if profile is None:
                 problems.append(f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在")
-            elif not profile.audio:
+            elif not profile.can_transcribe_audio:
                 problems.append(f"[asr] llm_profile 档案「{profile.name}」不支持音频输入（audio = false）")
             elif profile.missing_base_url:
                 problems.append(f"[asr] llm_profile 档案「{profile.name}」还没有填写接口地址（/v1）")
@@ -177,6 +177,21 @@ class AppConfig(BaseModel):
                     problems.append(
                         f"档案「{name}」的 {field_name}（{env_name}）格式不合法：只能用大写字母、数字和下划线"
                     )
+            if profile.is_harness:
+                from .llm.harness.discovery import get_harness_spec, supported_harnesses
+
+                if not profile.harness_kind or get_harness_spec(profile.harness_kind) is None:
+                    problems.append(
+                        f"档案「{name}」的 options.harness 无效（可选：{' / '.join(supported_harnesses())}）"
+                    )
+                if profile.harness_command.lower().endswith(".ps1"):
+                    problems.append(f"档案「{name}」的 options.command 不支持 .ps1，请改填 .exe 或 .cmd")
+                if "max_concurrency" in profile.options:
+                    try:
+                        if int(profile.options["max_concurrency"]) < 1:
+                            raise ValueError
+                    except (TypeError, ValueError):
+                        problems.append(f"档案「{name}」的 options.max_concurrency 必须是正整数")
             wanted = str(profile.options.get("fallback") or "").strip()
             if not wanted:
                 continue
@@ -260,6 +275,17 @@ def load_config(path: Path | None = None) -> AppConfig:
         models = {
             name: _apply_model_env(ModelProfile(name=name, **values)) for name, values in raw.get("models", {}).items()
         }
+        # 登记所有档案声明过的变量名（仅变量名，不含值），供本机 Harness 子进程清洗环境时剥离中转配置
+        env_names = [
+            getattr(profile, field_name)
+            for profile in models.values()
+            for field_name in ("api_key_env", "base_url_env", "model_env")
+            if getattr(profile, field_name)
+        ]
+        if env_names:
+            from .llm.harness.process import register_configured_env_vars
+
+            register_configured_env_vars(env_names)
         models = {name: _with_fallback(profile, models, frozenset(), 0) for name, profile in models.items()}
         steps = {**DEFAULT_STEPS, **raw.get("steps", {})}
         steps.setdefault("match", steps.get("page_digest", "gemini"))

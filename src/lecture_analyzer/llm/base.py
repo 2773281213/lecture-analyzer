@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel
 
-AdapterType = Literal["anthropic", "gemini", "openai_compat"]
+AdapterType = Literal["anthropic", "gemini", "openai_compat", "harness"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -207,12 +207,92 @@ class ModelProfile(BaseModel):
         return bool(self.options.get("allow_empty_key", False))
 
     @property
+    def is_harness(self) -> bool:
+        """是否通过本机已登录的 Harness CLI 直连（不经 API 密钥与接口地址）。"""
+        return self.adapter == "harness"
+
+    @property
+    def harness_kind(self) -> str:
+        return str(self.options.get("harness") or "").strip().lower()
+
+    @property
+    def supports_audio_transport(self) -> bool:
+        """底层适配器是否支持发送音频（不代表当前型号一定支持听音频）。"""
+        if self.adapter in ("gemini", "openai_compat"):
+            return True
+        return self.is_harness and self.harness_kind == "antigravity"
+
+    @property
+    def is_antigravity_gemini(self) -> bool:
+        """是否为本机 Antigravity Harness 的 Gemini 档案（非 Claude 型号，可经 read_file 听音频）。"""
+        if not (self.is_harness and self.harness_kind == "antigravity"):
+            return False
+        model = self.model.strip().lower()
+        return bool(model) and "claude" not in model
+
+    @property
+    def can_transcribe_audio(self) -> bool:
+        """是否可用于大模型转写：显式声明 audio = true，或为 Antigravity Gemini 档案（兼容旧配置）。"""
+        return bool(self.audio) or self.is_antigravity_gemini
+
+    @property
+    def harness_command(self) -> str:
+        return str(self.options.get("command") or "").strip()
+
+    @property
+    def fallback_on_quota(self) -> bool:
+        """遇到订阅额度用尽（QuotaExhaustedError）时是否回落备用档案；仅本机 Harness 默认开启。"""
+        if "fallback_on_quota" in self.options:
+            return bool(self.options["fallback_on_quota"])
+        return self.is_harness
+
+    def harness_resolved(self) -> Any:
+        """离线查找本机 Harness 可执行文件（带进程内缓存）；非 harness 档案返回 None。"""
+        if not self.is_harness or self.harness_command.lower().endswith(".ps1"):
+            return None
+        from .harness.discovery import resolve_harness_command
+
+        return resolve_harness_command(self.harness_kind, self.harness_command)
+
+    def auth_issue(self) -> str | None:
+        """就绪检查未通过时的简短说明；就绪时返回 None。"""
+        if self.is_harness:
+            from .harness.discovery import get_harness_spec
+
+            kind = self.harness_kind
+            if not kind:
+                return "未填写 options.harness"
+            spec = get_harness_spec(kind)
+            if spec is None:
+                return f"未知的 Harness：{kind}"
+            if self.harness_command.lower().endswith(".ps1"):
+                return "options.command 不支持 .ps1，请改填 .exe 或 .cmd"
+            if self.harness_resolved() is None:
+                return f"未找到本机 CLI（{spec.display_name}）"
+            return None
+        if bool(self.api_key()) or self.allows_empty_api_key:
+            return None
+        return f"缺少密钥 {self.api_key_env}" if self.api_key_env else "缺少密钥"
+
+    @property
     def has_usable_auth(self) -> bool:
-        """界面与命令行判断「就绪」时用的统一口径：有真实密钥，或允许空密钥。"""
+        """界面与命令行判断「就绪」时用的统一口径：有真实密钥、允许空密钥，或本机 Harness CLI 可用。"""
+        if self.is_harness:
+            return self.auth_issue() is None
         return bool(self.api_key()) or self.allows_empty_api_key
 
     def endpoint_label(self) -> str:
         """面向界面的接口地址说明（如实反映实际请求去向，避免把 openai_compat 留空误标为「官方」）。"""
+        if self.is_harness:
+            from .harness.discovery import get_harness_spec
+
+            spec = get_harness_spec(self.harness_kind)
+            if spec is None:
+                return f"本机 Harness（未配置：{self.harness_kind or '空'}）"
+            resolved = self.harness_resolved()
+            if resolved is None:
+                return f"本机 Harness：{spec.display_name}（未找到 CLI）"
+            return f"本机 Harness：{spec.display_name}（{resolved.filename}）"
         url = self.resolved_base_url()
         if url:
             return url
@@ -231,6 +311,8 @@ class ModelProfile(BaseModel):
 
     def base_url_hint(self) -> str:
         """设置页接口地址输入框的占位提示，按适配器如实说明留空行为。"""
+        if self.is_harness:
+            return "本机 Harness 复用本地登录，不需要接口地址"
         if self.adapter == "anthropic":
             return "留空直连 Anthropic 官方；走中转站时填站点根地址"
         if self.adapter == "gemini":
@@ -264,9 +346,11 @@ class LLMResult(Generic[OutT]):
     output: OutT
     usage: Usage
     model: str
-    # 实际作答的档案：主模型拒答、由备用档案接手时是备用档案，正常情况就是主档案本身
+    # 实际作答的档案：主模型拒答或额度用尽、由备用档案接手时是备用档案，正常情况就是主档案本身
     used_profile: ModelProfile | None = None
-    fallback_used: bool = False  # 这份结果是备用档案给的（主模型拒答过）
+    fallback_used: bool = False  # 这份结果是备用档案给的（主模型拒答或额度用尽）
+    fallback_reason: str = ""  # "quota" / "refusal"
+    fallback_reset_at: str = ""  # QuotaExhaustedError 携带的预计恢复时间（若有）
 
 
 def billed_profile(result: LLMResult[Any], intended: ModelProfile) -> ModelProfile:
@@ -274,6 +358,37 @@ def billed_profile(result: LLMResult[Any], intended: ModelProfile) -> ModelProfi
     if result.fallback_used and result.used_profile is not None:
         return result.used_profile
     return intended
+
+
+def fallback_metadata(result: LLMResult[Any], intended: ModelProfile) -> dict[str, str] | None:
+    """若结果由备用档案接手，返回界面和任务摘要用的结构化回落信息。"""
+    if not result.fallback_used:
+        return None
+    used = billed_profile(result, intended)
+    info: dict[str, str] = {"from": intended.name, "to": used.name, "model": used.model}
+    if result.fallback_reason:
+        info["reason"] = result.fallback_reason
+    if result.fallback_reset_at:
+        info["reset_at"] = result.fallback_reset_at
+    return info
+
+
+# 各家 CLI 的额度重置提示多为英文短语（"Resets in 22h57m17s" / "try again at 3pm"），界面里转成中文说法
+_RESET_RELATIVE = re.compile(r"^\s*(?:resets?|try again)\s+in\s+(.+?)\s*$", re.IGNORECASE)
+_RESET_AFTER = re.compile(r"^\s*try again after\s+(.+?)\s*$", re.IGNORECASE)
+_RESET_ABSOLUTE = re.compile(r"^\s*(?:resets?|try again)\s+at\s+(.+?)\s*$", re.IGNORECASE)
+
+
+def reset_clause(reset_at: str) -> str:
+    """把额度预计恢复时间转成中文短句（如「预计 22h57m17s 后恢复」）；没有时返回空串。"""
+    text = (reset_at or "").strip()
+    if not text:
+        return ""
+    relative = _RESET_RELATIVE.match(text) or _RESET_AFTER.match(text)
+    if relative:
+        return f"预计 {relative.group(1)} 后恢复"
+    absolute = _RESET_ABSOLUTE.match(text)
+    return f"预计 {absolute.group(1) if absolute else text} 恢复"
 
 
 class LLMError(RuntimeError):
@@ -315,6 +430,18 @@ class RefusalError(EmptyResponseError):
     def __init__(self, message: str, usage: Usage | None = None, category: str = "") -> None:
         super().__init__(message, usage)
         self.category = category
+
+
+class QuotaExhaustedError(LLMError):
+    """本机 Harness 订阅额度（如 5 小时/周配额）或账号配额已用尽，短时间内重试无意义。
+
+    档案开启 options.fallback_on_quota（本机 Harness 默认开启）并配了 options.fallback 时，
+    由 FallbackProvider 自动回落到备用档案（如 API/中转档案）继续完成任务。
+    """
+
+    def __init__(self, message: str, usage: Usage | None = None, reset_at: str = "") -> None:
+        super().__init__(message, usage)
+        self.reset_at = reset_at
 
 
 # 各家在请求阶段被内容审核拦下时的说法（中转站多把上游原文透传过来）：命中就当内容拦截，不当成普通的请求错误，
