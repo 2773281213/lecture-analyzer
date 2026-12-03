@@ -12,7 +12,7 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass, field
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
 
@@ -21,7 +21,6 @@ from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_ty
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
-from ..parallel import run_ordered
 from ..prompts import load_prompt
 from ..render import zh_aliases
 from ..schemas import KPTypeClassification, TypeReviewGroup
@@ -38,6 +37,7 @@ from .review import (
     ReviewContext,
     ReviewEstimate,
     StoredChapter,
+    balanced_chunks,
     batch_note,
     call_batches,
     chapter_state,
@@ -47,7 +47,6 @@ from .review import (
     example_items,
     example_views,
     extract_numbers,
-    failed_usage_logger,
     hit_view,
     kp_line,
     kp_priority_of,
@@ -59,6 +58,7 @@ from .review import (
     quote_view,
     review_state,
     round_estimate_cost,
+    run_review_batches,
     sections_char_count,
     source_view,
     strip_repeated_title,
@@ -70,8 +70,9 @@ _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term"
               "论述题": "essay", "计算题": "calculation"}
 
 TYPE_FORMAT_GUIDES = {
-    "term": "写成 1–2 句可以直接默写的标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词；"
-            "必要时补一句与易混概念的区别。",
+    "term": "只从输入中提取真正适合考名词解释的核心术语（若原知识点包含大段药物分类、临床应用、适应证/禁忌或多项药效/不良反应清单，一律舍弃，留给简答或选择题，不要搬进名词解释；★★★/★★ 也只需把所有适合考名词解释的术语定义写完整、不漏关键限定词）。"
+            "每条术语固定按「**术语名**：1–2 句标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词。」排版，"
+            "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单。",
     "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
               "写出典型干扰项和易错点。",
     "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
@@ -416,10 +417,6 @@ def _first_seq(kp: KnowledgePoint) -> int:
     return min((a.seq for a in kp.appearances), default=10**6)
 
 
-def _chunks(values: Sequence[KnowledgePoint], size: int) -> list[list[KnowledgePoint]]:
-    return [list(values[start:start + size]) for start in range(0, len(values), size)]
-
-
 def _type_group_input(material: CourseMaterial, target: TargetType, primary: Sequence[KnowledgePoint],
                       extra: Sequence[KnowledgePoint] = ()) -> TypeGroupInput:
     """为一个题型的候选知识点组装模型输入；每个子输入独立编号 K / L / Q / E / M。"""
@@ -489,7 +486,7 @@ def plan_type_review(
         data = _type_group_input(material, target, primary, extra)
         if include_batches and len(primary) > MAX_TYPE_BATCH:
             data.batches = [_type_group_input(material, target, chunk)
-                            for chunk in _chunks(primary, MAX_TYPE_BATCH)]
+                            for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
         system = build_type_system_prompt(course, target)
         fingerprint = data.fingerprint(system)
         record = stored.get(target.name)
@@ -539,17 +536,6 @@ def estimate_type_review(
         classify_in = math.ceil(classify_chars * profile.tokens_per_char)
         classify_out = math.ceil(classify_in * CLASSIFY_OUTPUT_RATIO)
 
-    has_any_primary = any(p.input.primary for p in planned)
-    if only_type is None and need_classify and not has_any_primary:
-        cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
-        return ReviewEstimate(
-            calls=classify_calls,
-            input_chars=classify_chars,
-            cost_usd=cost,
-            classify_calls=classify_calls,
-            uncertain_after_classify=True,
-        )
-
     group_calls = 0
     group_chars = 0
     for item in planned:
@@ -564,6 +550,17 @@ def estimate_type_review(
         sec_chars = sections_char_count(item.input.sections)
         group_calls += batches
         group_chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
+
+    # 尚无有效归类缓存（首次未归类，或旧缓存过期后按旧归类暂未检出待重做题型）时，归类后批次数未定
+    if only_type is None and need_classify and not cache_valid and group_calls == 0:
+        cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
+        return ReviewEstimate(
+            calls=classify_calls,
+            input_chars=classify_chars,
+            cost_usd=cost,
+            classify_calls=classify_calls,
+            uncertain_after_classify=True,
+        )
 
     total_calls = classify_calls + group_calls
     total_chars = classify_chars + group_chars
@@ -624,11 +621,14 @@ def generate_type_review(
     memory = CourseMemory(ctx.library)
     material = CourseMaterial(ctx.library, course)
     assign_plan = build_assignment_plan(ctx.library, course, material)
+    stored_map = memory.type_map(course.id)
+    cache_valid = (stored_map is not None
+                   and cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) is not None)
     if classify_only:
         if not material.tree:
             ctx.report("没有可以按题型归类的知识点")
             return []
-        if assign_plan.unclassified:
+        if assign_plan.unclassified and (regenerate_all or not cache_valid):
             ctx.report(f"本次仅自动归类：正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
         _, count = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
         ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）" if assign_plan.unclassified
@@ -639,7 +639,8 @@ def generate_type_review(
     if target_type and target_type not in {target.name for target in assign_plan.targets}:
         raise LibraryError(f"这门课没有题型「{target_type}」")
 
-    if assign_plan.unclassified:
+    need_classify = bool(assign_plan.unclassified) and ((regenerate_all and not target_type) or not cache_valid)
+    if need_classify:
         ctx.report(f"正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
     # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）；单题型重写不强制重跑全课归类
     assignments, _ = ensure_type_assignments(
@@ -668,12 +669,14 @@ def generate_type_review(
             ctx.report("按题型复习已是最新，不需要重新生成")
     systems = {index: build_type_system_prompt(course, item.input.target) for index, item in needed}
 
-    def write(pair: tuple[int, PlannedTypeGroup]) -> tuple[PlannedTypeGroup, list[BatchResult]]:
+    def write(pair: tuple[int, PlannedTypeGroup],
+              batch_stop: Callable[[], bool] | None) -> tuple[PlannedTypeGroup, list[BatchResult]]:
         index, item = pair
         name = item.input.target.name
         return item, call_batches(ctx, systems[index], item.input.batches or [item.input], TypeReviewGroup,
                                   f"请为题型「{name}」整理复习内容。",
-                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点）。")
+                                  f"请继续为题型「{name}」整理复习内容（本批只写输入里的知识点；格式、标题层级与详略必须严格遵循系统提示中的本题型格式要求，不要因本批知识点较少而额外展开或自创小标题，strategy_md 留空字符串即可）。",
+                                  stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedTypeGroup, list[BatchResult]]) -> None:
         item, results = outcome
@@ -686,8 +689,7 @@ def generate_type_review(
         ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
-                    stop=ctx.stop)
+        run_review_batches(ctx, course, needed, write, done)
     finally:
         if not target_type:
             memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
@@ -762,8 +764,10 @@ def display_assignments(memory: CourseMemory, course: Course, assign_plan: TypeA
     return DisplayAssignments(assignments, sum(bool(types) for types in cached.values()), pending)
 
 
-def type_review_book(library: Library, course: Course) -> TypeReviewBook:
-    """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
+def type_review_book_with_plan(
+    library: Library, course: Course,
+) -> tuple[TypeReviewBook, CourseMaterial, TypeAssignmentPlan, list[PlannedTypeGroup]]:
+    """一次构造按题型讲义与规划材料，供总复习页同时渲染与算预估（避免重复读库与二次打分）。"""
     memory = CourseMemory(library)
     material = CourseMaterial(library, course)
     assign_plan = build_assignment_plan(library, course, material)
@@ -799,11 +803,18 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
             strategy_md=data.strategy_md if data else "", entries=entries, extra_entries=extra_entries,
             state=state, generated_at=record.created_at if record else "", model=record.model if record else "",
         ))
-    return TypeReviewBook(
+    book = TypeReviewBook(
         groups=groups, generic=assign_plan.generic, classified=classified,
         unclassified_pending=unclassified_pending,
         single_type_hint=(not assign_plan.generic) and len(assign_plan.targets) == 1,
     )
+    return book, material, assign_plan, planned
+
+
+def type_review_book(library: Library, course: Course) -> TypeReviewBook:
+    """整门课按题型的复习讲义：纯读取，不调模型；未生成的条目用模式一要点或各讲笔记原文预览。"""
+    book, _, _, _ = type_review_book_with_plan(library, course)
+    return book
 
 
 def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:

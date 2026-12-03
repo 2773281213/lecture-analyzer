@@ -131,7 +131,9 @@ async def clean_other(request: Request, course_id: int) -> RedirectResponse:
         if clean:
             new_fingerprint = store.sync_confirmed_fingerprint(course)
             rebase_notes_plan(library, course, old_fingerprint, new_fingerprint)
-    flash(request, f"已清理 {removed} 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用")
+            flash(request, f"已清理 {removed} 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用")
+        else:
+            flash(request, f"已清理 {removed} 条旧版空白「其他」题型；方案尚未确认，请点「保存并确认」使清理生效")
     return redirect(_anchor(course_id))
 
 

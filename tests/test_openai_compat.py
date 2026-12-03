@@ -398,3 +398,90 @@ def test_other_api_errors_are_reported_without_retry():
     with pytest.raises(LLMError, match="请求失败：BadRequestError"):
         provider.generate_text([TextPart("问题")])
     assert len(completions.calls) == 1
+
+
+# 真实试看实测（药理学「名词解释」）：中转站把 Claude 的生物安全拒答透传成接口错误「claude refusal (bio)」。
+# 要认成 RefusalError，配置了 options.fallback 的档案才会换模型重跑，而不是让整次生成失败。
+RELAY_REFUSAL = "claude refusal (bio) {'message': 'claude refusal (bio)', 'type': 'invalid_request_error'}"
+
+
+def _refusing_provider(message="claude refusal (bio)", **profile_overrides):
+    completions = _Failing([_filtered_400(message)], _completion())
+    client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+    return OpenAICompatProvider(make_profile(**profile_overrides), client=client), completions
+
+
+def test_relay_refusal_is_reported_as_refusal_with_category():
+    from lecture_analyzer.llm import RefusalError
+
+    provider, completions = _refusing_provider()
+    with pytest.raises(RefusalError, match="安全原因拒答") as info:
+        provider.generate_text([TextPart("问题")])
+    assert info.value.category == "bio"
+    assert "options.fallback" in str(info.value)  # 没配备用档案时告诉学生怎么办
+    assert not isinstance(info.value, ContentBlockedError)
+    assert len(completions.calls) == 1  # 拒答原样重发仍会被拒，不重试
+
+
+def test_streamed_relay_refusal_without_status_is_refusal():
+    """真实报错就是流式请求里没有状态码的 openai.APIError。"""
+    import httpx
+    import openai
+
+    from lecture_analyzer.llm import RefusalError
+
+    rejected = openai.APIError(RELAY_REFUSAL, request=httpx.Request("POST", "https://relay.example/v1"), body=None)
+    provider, completions = _streaming_provider(_Stream([rejected]))
+    with pytest.raises(RefusalError) as info:
+        provider.generate_structured([TextPart("问题")], Answer)
+    assert info.value.category == "bio" and len(completions.calls) == 1
+
+
+def test_relay_refusal_switches_to_fallback_profile():
+    from lecture_analyzer.llm import FallbackProvider
+
+    from .conftest import FakeProvider
+
+    primary, _completions = _refusing_provider(name="gpt")
+    backup = FakeProvider(['{"answer": "备用"}'], make_profile(name="gemini"))
+    result = FallbackProvider(primary, backup).generate_structured([TextPart("问题")], Answer)
+    assert result.output.answer == "备用" and result.used_profile.name == "gemini"
+
+
+@pytest.mark.parametrize("message", [
+    "model 'gemini-9' not found",
+    "unknown provider for model gemini-4-hydrogen-xhigh",  # 真实试看里 gemini 档案的报错，是配置问题不是拒答
+    "upstream connection refused",
+])
+def test_non_refusal_400_stays_plain_error(message):
+    from lecture_analyzer.llm import RefusalError
+
+    provider, _completions = _refusing_provider(message)
+    with pytest.raises(LLMError, match="请求失败") as info:
+        provider.generate_text([TextPart("问题")])
+    assert not isinstance(info.value, RefusalError)
+
+
+def test_refusal_words_on_auth_error_are_not_a_refusal():
+    """只看 400/422 和无状态码的流式错误；鉴权失败即使消息里带 refusal 字样也按普通错误报。"""
+    import httpx
+    import openai
+
+    from lecture_analyzer.llm import RefusalError
+
+    response = httpx.Response(401, request=httpx.Request("POST", "https://relay.example/v1"))
+    denied = openai.AuthenticationError("claude refusal (bio)", response=response, body=None)
+    completions = _Failing([denied], _completion())
+    provider = OpenAICompatProvider(make_profile(), client=SimpleNamespace(chat=SimpleNamespace(completions=completions)))
+    with pytest.raises(LLMError) as info:
+        provider.generate_text([TextPart("问题")])
+    assert not isinstance(info.value, RefusalError)
+
+
+def test_refusal_hint_is_omitted_when_fallback_is_configured():
+    from lecture_analyzer.llm.base import refusal_from_error
+
+    with_fallback = make_profile(name="claude").model_copy(update={"fallback_profile": make_profile(name="gpt")})
+    refused = refusal_from_error(RELAY_REFUSAL, with_fallback)
+    assert refused is not None and refused.category == "bio" and "options.fallback" not in str(refused)
+    assert refusal_from_error("This request was blocked by Gemini's filters.", with_fallback) is None  # 内容拦截优先

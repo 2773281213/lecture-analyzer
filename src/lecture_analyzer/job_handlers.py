@@ -211,7 +211,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
     if mode == "types":
         from .pipeline.review_types import generate_type_review
 
-        ensure_mapped(cfg, library, course, report)
+        remapped = ensure_mapped(cfg, library, course, report)
         if not CourseMemory(library).tree(course):
             raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
         classify_only = bool(job.params.get("classify_only"))
@@ -223,7 +223,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
             only_type=only_type,
             classify_only=classify_only,
         )
-        if not classify_only:
+        if not classify_only and (notes or remapped):
             with hold(memory_lock(cfg.data_dir, course.id),
                       on_wait=lambda: report("等这门课的其他操作结束后导出…")):
                 export_course(library, cfg.data_dir, course)
@@ -235,7 +235,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
             result["classify_only"] = True
         return result
 
-    ensure_mapped(cfg, library, course, report)
+    remapped = ensure_mapped(cfg, library, course, report)
     only_chapter = (job.params.get("chapter") or "").strip() or None
     planned = plan_review(library, course, regenerate_all=force_all and not only_chapter)
     if not planned:
@@ -261,8 +261,9 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
         if needed:
             report(f"将生成 {len(needed)} 章（共 {len(planned)} 章）")
             generate_review(review_context(cfg, library, report, stop=_stopped(library, job.id)), course, planned)
-    with hold(memory_lock(cfg.data_dir, course.id), on_wait=lambda: report("等这门课的其他操作结束后导出…")):
-        export_course(library, cfg.data_dir, course)
+    if needed or remapped:
+        with hold(memory_lock(cfg.data_dir, course.id), on_wait=lambda: report("等这门课的其他操作结束后导出…")):
+            export_course(library, cfg.data_dir, course)
     return {"url": url, "chapters": len(needed)}
 
 

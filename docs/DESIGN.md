@@ -31,6 +31,7 @@ llm 适配器（anthropic / gemini / openai_compat），由 registry 按配置�
 - 各家能力不同，由模型档案的 `structured` 决定请求方式：原生 schema（Claude、Gemini）、严格 JSON Schema（GPT）、只保证 JSON 的 `json_object`（DeepSeek、多数通义千问），或把 schema 写进提示词。
 - 不管哪种方式，结果统一由基类做 Pydantic 校验；不合格时附上错误信息重试一次，仍失败抛 `StructuredOutputError`（携带已消耗的用量）。
 - 截断、拒答、内容过滤属于 `LLMError`，不重试，直接报出原因。
+- 中转站常把模型的安全拒答透传成 400 或流式里没有状态码的接口错误（实测「claude refusal (bio)」）：`llm/base.refusal_from_error` 只在 400/422/无状态码时按明确的拒答措辞识别为 `RefusalError`（内容拦截 `_FILTER_HINTS` 优先，鉴权、限流、模型不存在不算），这样档案配置的 `options.fallback` 才能换模型重跑。
 - 输出 schema 的约定：字段全部必填、不设默认值、不用数值范围约束、枚举只用字符串，以兼容最严格的厂商实现。
 
 ## 3. 用量与费用

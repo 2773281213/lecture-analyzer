@@ -45,6 +45,7 @@ from .base import (
     TextPart,
     Usage,
     looks_content_blocked,
+    refusal_from_error,
     retry_transient,
     schema_instruction,
 )
@@ -177,6 +178,9 @@ class OpenAICompatProvider(LLMProvider):
                     f"模型档案「{self.profile.name}」的这次输入被上游的内容审核拦下（HTTP 400），没有产生结果："
                     f"{detail[:260]}"
                 ) from exc
+            if getattr(exc, "status_code", None) in (None, 400, 422):
+                if (refused := refusal_from_error(detail, self.profile)) is not None:
+                    raise refused from exc
             raise LLMError(f"模型档案「{self.profile.name}」请求失败：{type(exc).__name__}: {detail[:300]}") from exc
 
     def _stream(self, kwargs: dict[str, Any]) -> Any:

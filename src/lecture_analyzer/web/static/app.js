@@ -121,7 +121,16 @@
       return;
     }
     if (form.method === "dialog") return;
-    form.querySelectorAll("button:not([type=button]):not(:disabled)").forEach(function (button) {
+    const buttons = new Set(form.querySelectorAll("button:not([type=button]):not(:disabled)"));
+    if (form.id) {
+      const escaped = form.id.replace(/["\\]/g, "\\$&");
+      document.querySelectorAll('button[form="' + escaped + '"]:not([type=button]):not(:disabled)')
+        .forEach(function (button) { buttons.add(button); });
+    }
+    if (event.submitter && event.submitter.tagName === "BUTTON" && !event.submitter.disabled) {
+      buttons.add(event.submitter);
+    }
+    buttons.forEach(function (button) {
       setTimeout(function () {
         button.disabled = true;
         button.dataset.submitting = button.textContent;

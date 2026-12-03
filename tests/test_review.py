@@ -9,9 +9,10 @@ from lecture_analyzer.library import Course, Library
 from lecture_analyzer.pipeline.integrate import integrate_through
 from lecture_analyzer.pipeline.memory import Item, Section, assemble
 from lecture_analyzer.pipeline.review import (
-    ChapterInput, CourseMaterial, PlannedChapter, ReviewContext, ReviewEstimate, StoredChapter, build_system_prompt,
-    chapter_inputs, course_system_prompt, estimate_points_review, generate_review, kp_priority, plan_review,
-    render_review_markdown, resolve_review, review_book, update_review_for,
+    CLASSIFY_OUTPUT_RATIO, REVIEW_OUTPUT_RATIO, ChapterInput, CourseMaterial, PlannedChapter, ReviewContext,
+    ReviewEstimate, StoredChapter, balanced_chunks, build_system_prompt, chapter_inputs, course_system_prompt,
+    estimate_points_review, generate_review, kp_priority, plan_review, render_review_markdown, resolve_review,
+    review_book, review_book_with_plan, update_review_for,
 )
 from lecture_analyzer.pipeline.run import LectureRunner
 from lecture_analyzer.schemas import LectureNotes, ReviewChapter
@@ -261,11 +262,11 @@ def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
                      for i in range(1, 19)]
     [chapter] = chapter_inputs(material)
     assert len(chapter.points) == 18
-    assert [len(batch.points) for batch in chapter.batches] == [15, 3]
+    assert [len(batch.points) for batch in chapter.batches] == [9, 9]
 
     responses = [
-        _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 16)]),
-        _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(16, 19)]),
+        _chapter("第1批导语", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 10)]),
+        _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(10, 19)]),
     ]
     provider = RoutingProvider({"ReviewChapter": responses}, make_profile())
     planned = [PlannedChapter(input=chapter,
@@ -273,9 +274,12 @@ def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
                               needed=True)]
     notes = generate_review(ReviewContext(library, provider), course, planned)
     assert len(provider.calls) == 2
-    assert "请继续为「总论」" in provider.calls[1]["parts"][1].text
+    next_ask = provider.calls[1]["parts"][1].text
+    assert "请继续为「总论」" in next_ask
+    assert "严格遵循系统提示" in next_ask and "overview_md 留空字符串即可" in next_ask
     stored = CourseMemory(library).reviews(course.id)["总论"]
     parsed = StoredChapter.model_validate_json(stored.result_json)
+    assert parsed.overview_md == "第1批导语"
     assert [entry.key for entry in parsed.entries] == list(range(1, 19))
     assert all(entry.generated for entry in parsed.entries)
     assert notes == ["总论：18 个知识点"]
@@ -332,4 +336,158 @@ def test_review_estimate_describe_and_points_calculation(course_env, m1_env):  #
     refreshed = plan_review(library, course)
     assert estimate_points_review(priced_cfg, refreshed, system).calls == 2
     assert estimate_points_review(priced_cfg, refreshed, system, include_ready=True).calls == 3
+
+
+def test_multi_batch_failure_and_stop_log_prior_usage_without_partial_save(tmp_path):
+    """[高-2] 多批章节第 2 批失败或批间被停止时：第 1 批已完成用量记进账单，且不落半份讲义。"""
+    import pytest
+    from lecture_analyzer.llm import LLMError, LLMResult, Usage
+    from lecture_analyzer.parallel import ParallelStopped
+    from lecture_analyzer.schemas import ReviewChapter
+
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": f"要点{i}", "slide_pages": [],
+                           "segment_ids": [i], "minutes": 5} for i in range(1, 19)],
+        signals=[]), "fake", "fake-model")
+    material = CourseMaterial(library, course)
+    material.hits = {}
+    material.tree = [KnowledgePoint(key=i, name=f"知识点{i}", chapter="总论", aliases=(),
+                                    appearances=(KPAppearance(lecture_id=lecture.id, seq=1, note_index=i,
+                                                              role="first", minutes=5),))
+                     for i in range(1, 19)]
+    [chapter] = chapter_inputs(material)
+    planned = [PlannedChapter(input=chapter, fingerprint="fp", needed=True)]
+    profile = make_profile()
+
+    # 1) 第 1 批成功、第 2 批抛 LLMError：两批用量均记入 call_log，review_chapter 不写半份
+    class _FailSecondBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            if self.calls == 1:
+                payload = _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 10)])
+                return LLMResult(output=ReviewChapter.model_validate_json(payload),
+                                 usage=Usage(input_tokens=1000, output_tokens=400), model="fake-model")
+            raise LLMError("第 2 批超时", usage=Usage(input_tokens=500, output_tokens=0))
+
+    fail_provider = _FailSecondBatch()
+    with pytest.raises(LLMError, match="第 2 批超时"):
+        generate_review(ReviewContext(library, fail_provider), course, planned)
+    assert fail_provider.calls == 2
+    assert CourseMemory(library).reviews(course.id) == {}
+    summary = library.cost_summary(course)
+    assert len(summary) == 1 and summary[0]["calls"] == 2
+    assert summary[0]["input_tokens"] == 1500 and summary[0]["output_tokens"] == 400
+
+    # 2) 第 1 批成功后批间 stop() 为真：不再发第 2 批，抛 ParallelStopped，且第 1 批用量已补记
+    lib2 = Library(tmp_path / "stop.db")
+    course2 = lib2.add_course("药理学", CourseSettings(subject="药理学"))
+    lec2 = lib2.add_lecture(course2, 1, [tmp_path / "1.wav"])
+    lib2.save_notes(lec2.id, library.notes(lecture.id), "fake", "fake-model")
+    stop_flag = {"stopped": False}
+
+    class _StopAfterFirst:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            stop_flag["stopped"] = True
+            payload = _chapter("", [(f"K{i}", f"要点{i}", [], []) for i in range(1, 10)])
+            return LLMResult(output=ReviewChapter.model_validate_json(payload),
+                             usage=Usage(input_tokens=800, output_tokens=300), model="fake-model")
+
+    stop_provider = _StopAfterFirst()
+    with pytest.raises(ParallelStopped):
+        generate_review(ReviewContext(lib2, stop_provider, stop=lambda: stop_flag["stopped"]), course2, planned)
+    assert stop_provider.calls == 1
+    assert CourseMemory(lib2).reviews(course2.id) == {}
+    summary2 = lib2.cost_summary(course2)
+    assert len(summary2) == 1 and summary2[0]["calls"] == 1
+    assert summary2[0]["input_tokens"] == 800 and summary2[0]["output_tokens"] == 300
+
+
+def test_chapter_inputs_skip_batches_and_review_book_with_plan(tmp_path, m1_env):
+    """include_batches=False 跳过大章预切批且指纹不变；review_book_with_plan 规划与预估和 plan_review 一致。"""
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": f"要点{i}", "slide_pages": [],
+                           "segment_ids": [i], "minutes": 5} for i in range(1, 19)],
+    ), "fake", "fake-model")
+    CourseMemory(library).apply(course, lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=i, key=i, is_new=True, name=f"知识点{i}", chapter="总论",
+                        aliases=[], role="first", minutes=5) for i in range(1, 19)],
+        signal_keys=[], references=[],
+    ))
+
+    material = CourseMaterial(library, course)
+    system = course_system_prompt(library, course)
+    [with_batches] = chapter_inputs(material, include_batches=True)
+    [without_batches] = chapter_inputs(material, include_batches=False)
+    assert len(with_batches.batches) == 2 and without_batches.batches == []
+    assert without_batches.fingerprint(system) == with_batches.fingerprint(system)
+
+    chapters, planned, built_system = review_book_with_plan(library, course)
+    full_planned = plan_review(library, course)
+    assert chapters == review_book(library, course)
+    assert built_system == system
+    assert len(planned) == 1 and planned[0].input.batches == []
+    assert planned[0].fingerprint == full_planned[0].fingerprint and planned[0].needed == full_planned[0].needed
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    est_fast = estimate_points_review(priced_cfg, planned, built_system)
+    est_full = estimate_points_review(priced_cfg, full_planned, system)
+    assert est_fast == est_full and est_fast.calls == 2
+
+
+def test_balanced_chunks_and_calibrated_output_ratios(course_env, m1_env):  # noqa: F811
+    """均衡切批保持最少批数与原始顺序且消除极小尾批；输出比例常量与预估计算一致。"""
+    import math
+    from lecture_analyzer.llm import Usage
+    from lecture_analyzer.pipeline.review import round_estimate_cost
+
+    assert balanced_chunks([], 20) == []
+    assert [len(c) for c in balanced_chunks(range(20), 20)] == [20]
+    chunks_23 = balanced_chunks(range(23), 20)
+    assert [len(c) for c in chunks_23] == [12, 11]
+    assert [item for chunk in chunks_23 for item in chunk] == list(range(23))
+    assert [len(c) for c in balanced_chunks(range(46), 20)] == [16, 15, 15]
+    assert [len(c) for c in balanced_chunks(range(18), 15)] == [9, 9]
+
+    assert REVIEW_OUTPUT_RATIO == 0.45
+    assert CLASSIFY_OUTPUT_RATIO == 0.18
+
+    library, course, _ = _integrated(course_env)
+    planned = plan_review(library, course)
+    system = course_system_prompt(library, course)
+    step_name = m1_env.cfg.steps["review"]
+    profile = m1_env.cfg.models[step_name].model_copy(
+        update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2}
+    )
+    priced_cfg = m1_env.cfg.model_copy(update={"models": {**m1_env.cfg.models, step_name: profile}})
+    est = estimate_points_review(priced_cfg, planned, system)
+    in_tokens = math.ceil(est.input_chars * profile.tokens_per_char)
+    out_tokens = math.ceil(in_tokens * REVIEW_OUTPUT_RATIO)
+    assert est.cost_usd == round_estimate_cost(profile.estimate_cost(Usage(in_tokens, out_tokens)), est.calls)
+
+
+
 

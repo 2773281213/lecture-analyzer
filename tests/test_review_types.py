@@ -18,10 +18,11 @@ from lecture_analyzer.pipeline.review import (
     CourseMaterial, ReviewContext, StoredChapter, StoredEntry, usable_question_types,
 )
 from lecture_analyzer.pipeline.review_types import (
-    DEFAULT_QUESTION_TYPES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType, TypeGroupInput,
-    build_assignment_plan, cached_assignments, ensure_type_assignments, estimate_classify, estimate_type_review,
-    generate_type_review, map_note_types, plan_type_review, render_type_review_markdown, resolve_target_types,
-    resolve_type_group, type_review_book,
+    DEFAULT_QUESTION_TYPES, TYPE_FORMAT_GUIDES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType,
+    TypeGroupInput, build_assignment_plan, build_type_system_prompt, cached_assignments, ensure_type_assignments,
+    estimate_classify, estimate_type_review, generate_type_review, map_note_types, plan_type_review,
+    render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
+    type_review_book_with_plan,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
@@ -352,12 +353,19 @@ def test_generate_type_review_end_to_end_concurrent_and_incremental(tmp_path):
 
 def test_generate_type_review_batches_over_20_kps(tmp_path):
     library, course = _many_kp_course(tmp_path, 25)
-    provider = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(1, 21)),
-                                                    _type_group_response(range(21, 26))]}, make_profile())
+    planned = plan_type_review(library, course)
+    short_group = next(p for p in planned if p.input.target.name == "简答题")
+    assert [len(batch.primary) for batch in short_group.input.batches] == [13, 12]
+
+    provider = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(1, 14), "第1批思路"),
+                                                    _type_group_response(range(14, 26), "")]}, make_profile())
     notes = generate_type_review(ReviewContext(library, provider), course)
     assert len(provider.calls) == 2
-    assert "请继续为题型「简答题」" in provider.calls[1]["parts"][1].text
+    next_ask = provider.calls[1]["parts"][1].text
+    assert "请继续为题型「简答题」" in next_ask
+    assert "严格遵循系统提示中的本题型格式要求" in next_ask and "strategy_md 留空字符串即可" in next_ask
     stored = StoredTypeGroup.model_validate_json(CourseMemory(library).type_reviews(course.id)["简答题"].result_json)
+    assert stored.strategy_md == "第1批思路"
     assert [entry.key for entry in stored.entries] == list(range(1, 26))
     assert all(entry.generated for entry in stored.entries)
     assert notes == ["简答题：25 个知识点"]
@@ -673,4 +681,207 @@ def test_only_type_and_classify_only_and_type_estimates(tmp_path, m1_env):
     with pytest.raises(LibraryError, match="没有题型「病例分析题」"):
         generate_type_review(ReviewContext(lib_two, bad_provider), course_two, only_type="病例分析题")
     assert bad_provider.calls == []
+
+
+def test_stale_type_map_estimate_stays_uncertain_and_cached_map_omits_classifying_report(tmp_path, m1_env):
+    """[高-1][6a] 归类指纹过期但旧归类恢复了已生成题型时，顶部预估仍标 uncertain_after_classify；缓存命中时不误报「正在归类」。"""
+    library, course = _single_kp_course(tmp_path)
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    provider = RoutingProvider({
+        "KPTypeClassification": [json.dumps({"assignments": [
+            {"kp": "K1", "question_types": ["简答题"]}]}, ensure_ascii=False)],
+        "TypeReviewGroup": [_type_group_response([1])],
+    }, make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+
+    # 缓存已命中时再次运行（单题型或全量）：不应误报「正在归类…」
+    msgs: list[str] = []
+    generate_type_review(
+        ReviewContext(library, RoutingProvider({}, make_profile()), report=msgs.append), course, only_type="简答题",
+    )
+    assert not any("正在归类" in msg for msg in msgs)
+
+    # 模拟归类指纹失效：display_assignments 恢复旧归类使简答题 fingerprint 仍与旧记录一致（needed=False）
+    memory = CourseMemory(library)
+    stored_map = memory.type_map(course.id)
+    assert stored_map is not None
+    memory.save_type_map(course.id, "stale-fp", stored_map.result_json, make_profile())
+
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    shown = review_types.display_assignments(memory, course, assign_plan)
+    planned = plan_type_review(library, course, assignments=shown.assignments, material=material, include_batches=False)
+    est = estimate_type_review(priced_cfg, course, planned, assign_plan, material, include_ready=False)
+    assert est.uncertain_after_classify is True and est.classify_calls == 1 and est.calls == 1
+    assert "归类后再按题型分批生成" in est.describe()
+
+
+def test_mode2_multi_batch_failure_logs_prior_usage_and_concurrent_stop(tmp_path):
+    """[高-2] 模式二多批题型中途报错时，已完成批次用量记入账单且不写入半份题型；并发下 stop 不跨线程碰书库。"""
+    from lecture_analyzer.llm import LLMError, LLMResult, Usage
+    from lecture_analyzer.parallel import ParallelStopped
+
+    library, course = _many_kp_course(tmp_path, 25)
+    profile = make_profile()
+
+    class _FailSecondTypeBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            if self.calls == 1:
+                return LLMResult(output=TypeReviewGroup.model_validate_json(_type_group_response(range(1, 14))),
+                                 usage=Usage(input_tokens=1200, output_tokens=500), model="fake-model")
+            raise LLMError("第 2 批限流", usage=Usage(input_tokens=300, output_tokens=0))
+
+    provider = _FailSecondTypeBatch()
+    with pytest.raises(LLMError, match="第 2 批限流"):
+        generate_type_review(ReviewContext(library, provider, workers=2), course)
+    assert provider.calls == 2
+    assert CourseMemory(library).type_reviews(course.id) == {}
+    summary = library.cost_summary(course)
+    assert len(summary) == 1 and summary[0]["calls"] == 2
+    assert summary[0]["input_tokens"] == 1500 and summary[0]["output_tokens"] == 500
+
+    # 串行单题型批间 stop=True：第 1 批用量仍被记账
+    stop_flag = {"hit": False}
+
+    class _StopAfterFirstTypeBatch:
+        def __init__(self) -> None:
+            self.profile = profile
+            self.calls = 0
+
+        def generate_structured(self, parts, schema, *, system="", effort=None):
+            self.calls += 1
+            stop_flag["hit"] = True
+            return LLMResult(output=TypeReviewGroup.model_validate_json(_type_group_response(range(1, 14))),
+                             usage=Usage(input_tokens=900, output_tokens=350), model="fake-model")
+
+    sub = tmp_path / "stop_m2"
+    sub.mkdir()
+    lib2, course2 = _many_kp_course(sub, 25)
+    stop_provider = _StopAfterFirstTypeBatch()
+    with pytest.raises(ParallelStopped):
+        generate_type_review(
+            ReviewContext(lib2, stop_provider, stop=lambda: stop_flag["hit"]), course2,
+        )
+    assert stop_provider.calls == 1
+    assert CourseMemory(lib2).type_reviews(course2.id) == {}
+    summary2 = lib2.cost_summary(course2)
+    assert len(summary2) == 1 and summary2[0]["input_tokens"] == 900 and summary2[0]["output_tokens"] == 350
+
+
+def test_type_review_book_with_plan_reuses_plan_and_matches_estimates(tmp_path, m1_env):
+    """type_review_book_with_plan 返回的展示书、材料、规划与预估和独立调用保持一致，且大题型不造子批。"""
+    library, course = _many_kp_course(tmp_path, 25)
+    book, material, assign_plan, planned = type_review_book_with_plan(library, course)
+    assert book == type_review_book(library, course)
+    assert len(material.tree) == 25 and not assign_plan.unclassified
+
+    short_fast = next(p for p in planned if p.input.target.name == "简答题")
+    full_planned = plan_type_review(library, course)
+    short_full = next(p for p in full_planned if p.input.target.name == "简答题")
+    assert short_fast.input.batches == [] and len(short_full.input.batches) == 2
+    assert short_fast.fingerprint == short_full.fingerprint and short_fast.needed == short_full.needed
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_cfg = m1_env.cfg.model_copy(update={
+        "models": {**m1_env.cfg.models,
+                   step_name: m1_env.cfg.models[step_name].model_copy(
+                       update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2})}
+    })
+    est_fast = estimate_type_review(priced_cfg, course, planned, assign_plan, material)
+    est_full = estimate_type_review(priced_cfg, course, full_planned, assign_plan, material)
+    assert est_fast == est_full and est_fast.calls == 2
+
+
+def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_path):
+    """按题型系统提示词包含按星级控制详略与覆盖 [M编号] 课程资料题目考查点的明确要求。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    target = TargetType("名词解释", "term", None, ("定义简洁准确",))
+    prompt = build_type_system_prompt(course, target)
+    assert "{{" not in prompt
+    assert "★★★/★★ 写完整、可直接作答的内容，★ 写紧凑精要" in prompt
+    assert "[M编号]" in prompt and "覆盖这些题目考查的设问角度和关键得分点" in prompt
+    assert "不要写 K、L、Q、E、M 编号" in prompt
+
+
+def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_path, m1_env):
+    """只收紧 term（名词解释）体例，其余 8 种题型指引逐字不变；23 条均衡切 12+11 且指纹/预估不变。"""
+    import math
+    from lecture_analyzer.llm import Usage
+    from lecture_analyzer.pipeline.review import CLASSIFY_OUTPUT_RATIO, round_estimate_cost
+
+    term_guide = TYPE_FORMAT_GUIDES["term"]
+    assert "只从输入中提取真正适合考名词解释的核心术语" in term_guide
+    assert "一律舍弃" in term_guide
+    assert "**术语名**：1–2 句标准定义" in term_guide
+    assert "不要自创「标准定义（可直接默写）」「要点补充」等小标题" in term_guide
+
+    expected_other_guides = {
+        "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
+                  "写出典型干扰项和易错点。",
+        "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
+        "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法。",
+        "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释。",
+        "essay": "用「总—分—总」提纲：**总述**（概念、地位）→ **分述**（机制、分类对比、应用、影响因素，分点）→ **小结**。",
+        "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路。",
+        "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项。",
+        "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点。",
+    }
+    assert set(TYPE_FORMAT_GUIDES) == {"term", *expected_other_guides}
+
+    sub_prompt = tmp_path / "prompt_check"
+    sub_prompt.mkdir()
+    lib_p = Library(sub_prompt / DB)
+    course_p = lib_p.add_course("药理学", CourseSettings(subject="药理学"))
+    for key, text in expected_other_guides.items():
+        assert TYPE_FORMAT_GUIDES[key] == text
+        rendered = build_type_system_prompt(course_p, TargetType(f"题型-{key}", key, None, ()))
+        assert text in rendered
+
+    # 23 个知识点均衡切批 12+11，指纹与 include_batches=False 一致，预估批数也为 2
+    sub_23 = tmp_path / "b23"
+    sub_23.mkdir()
+    lib_23, course_23 = _many_kp_course(sub_23, 23)
+    full_23 = next(p for p in plan_type_review(lib_23, course_23, include_batches=True)
+                   if p.input.target.name == "简答题")
+    read_23 = next(p for p in plan_type_review(lib_23, course_23, include_batches=False)
+                   if p.input.target.name == "简答题")
+    assert [len(b.primary) for b in full_23.input.batches] == [12, 11]
+    assert read_23.input.batches == [] and full_23.fingerprint == read_23.fingerprint
+
+    step_name = m1_env.cfg.steps["review"]
+    profile = m1_env.cfg.models[step_name].model_copy(
+        update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2}
+    )
+    priced_cfg = m1_env.cfg.model_copy(update={"models": {**m1_env.cfg.models, step_name: profile}})
+    mat_23 = CourseMaterial(lib_23, course_23)
+    assign_23 = build_assignment_plan(lib_23, course_23, mat_23)
+    est_full = estimate_type_review(priced_cfg, course_23, [full_23], assign_23, mat_23)
+    est_read = estimate_type_review(priced_cfg, course_23, [read_23], assign_23, mat_23)
+    assert est_full == est_read and est_full.calls == 2
+
+    # 仅归类预估采用校准后的 CLASSIFY_OUTPUT_RATIO = 0.18
+    sub_cls = tmp_path / "cls_ratio"
+    sub_cls.mkdir()
+    lib_cls, course_cls = _single_kp_course(sub_cls)
+    mat_cls = CourseMaterial(lib_cls, course_cls)
+    assign_cls = build_assignment_plan(lib_cls, course_cls, mat_cls)
+    cls_est = estimate_classify(priced_cfg, course_cls, assign_cls, mat_cls)
+    in_tok = math.ceil(cls_est.input_chars * profile.tokens_per_char)
+    out_tok = math.ceil(in_tok * CLASSIFY_OUTPUT_RATIO)
+    assert cls_est.cost_usd == round_estimate_cost(profile.estimate_cost(Usage(in_tok, out_tok)), 1)
+
+
+
+
 
