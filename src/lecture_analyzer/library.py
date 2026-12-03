@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
+import time
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,6 +39,8 @@ STEP_DEPS: dict[str, tuple[str, ...]] = {
 }
 MAX_INSTRUCTIONS_CHARS = 4000
 BUSY_TIMEOUT_SECONDS = 30  # 其他进程正在写书库时，最多等这么久
+_OPEN_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.35)  # Windows 强杀子进程后 -wal/-shm 句柄释放的毫秒级滞后退避（总计 0.7s）
+_TRANSIENT_OPEN_ERRORS = ("disk i/o error", "locking protocol")
 MAX_TAG_CHARS = 20
 _CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
 _UNSAFE_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
@@ -200,17 +203,44 @@ def clean_instructions(text: str) -> str:
     return value
 
 
+def _is_transient_open_error(exc: sqlite3.OperationalError) -> bool:
+    """仅匹配强杀进程瞬间可能出现的 WAL/SHM 句柄滞后错误；绝不吞掉损坏或权限错误。"""
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _TRANSIENT_OPEN_ERRORS)
+
+
+def _open_library_conn(path: Path) -> sqlite3.Connection:
+    backups = {v: str(path.with_name(f"{path.name}.bak-v{v}")) for v in range(1, SCHEMA_VERSION)}
+    for attempt in range(len(_OPEN_RETRY_DELAYS) + 1):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            # 从旧版本升级前先备份（lecture.db.bak-v1、bak-v2……），迁移出问题时可以恢复
+            migrate(conn, backups)
+        except sqlite3.OperationalError as exc:
+            if conn is not None:
+                conn.close()
+            if attempt >= len(_OPEN_RETRY_DELAYS) or not _is_transient_open_error(exc):
+                raise
+            time.sleep(_OPEN_RETRY_DELAYS[attempt])
+            continue
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+        with suppress(sqlite3.OperationalError):  # 设置一次后记在书库文件里；其他进程正占用时切换不了，下次再试
+            conn.execute("PRAGMA journal_mode = WAL")
+        return conn
+    raise AssertionError("unreachable")
+
+
 class Library:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
-        self.conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_SECONDS)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
-        # 从旧版本升级前先备份（lecture.db.bak-v1、bak-v2……），迁移出问题时可以恢复
-        migrate(self.conn, {v: str(path.with_name(f"{path.name}.bak-v{v}")) for v in range(1, SCHEMA_VERSION)})
-        with suppress(sqlite3.OperationalError):  # 设置一次后记在书库文件里；其他进程正占用时切换不了，下次再试
-            self.conn.execute("PRAGMA journal_mode = WAL")
+        self.conn = _open_library_conn(path)
 
     def close(self) -> None:
         self.conn.close()

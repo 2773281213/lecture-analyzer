@@ -393,3 +393,55 @@ def test_job_paused_elsewhere_is_stopped(runner_env):
         assert JobStore(library).pause(job_id)
     wait_for(lambda: not runner_env.runner.running(), timeout=15)
     assert _job(runner_env, job_id).state == "paused"
+
+
+def test_library_open_retries_transient_disk_io_only(tmp_path: Path, monkeypatch):
+    import sqlite3
+
+    from lecture_analyzer import library as lib_mod
+
+    monkeypatch.setattr(lib_mod, "_OPEN_RETRY_DELAYS", (0.0, 0.0, 0.0))
+    real_migrate = lib_mod.migrate
+    db = tmp_path / "lecture.db"
+
+    # 1) 瞬时 disk I/O error：重试后恢复成功
+    calls = 0
+
+    def flaky_once(conn, backups):
+        nonlocal calls
+        calls += 1
+        if calls <= 2:
+            raise sqlite3.OperationalError("disk I/O error")
+        return real_migrate(conn, backups)
+
+    monkeypatch.setattr(lib_mod, "migrate", flaky_once)
+    with Library(db) as library:
+        assert library.courses() == []
+    assert calls == 3
+
+    # 2) 真实损坏 / 非数据库错误：绝不重试，第 1 次立即抛出
+    for permanent_msg in ("database disk image is malformed", "file is not a database"):
+        perm_calls = 0
+
+        def always_corrupt(conn, backups, *, msg=permanent_msg):
+            nonlocal perm_calls
+            perm_calls += 1
+            raise sqlite3.OperationalError(msg)
+
+        monkeypatch.setattr(lib_mod, "migrate", always_corrupt)
+        with pytest.raises(sqlite3.OperationalError, match=permanent_msg):
+            Library(db)
+        assert perm_calls == 1
+
+    # 3) 瞬时错误耗尽全部重试：抛出原错误
+    exhausted_calls = 0
+
+    def always_transient(conn, backups):
+        nonlocal exhausted_calls
+        exhausted_calls += 1
+        raise sqlite3.OperationalError("locking protocol")
+
+    monkeypatch.setattr(lib_mod, "migrate", always_transient)
+    with pytest.raises(sqlite3.OperationalError, match="locking protocol"):
+        Library(db)
+    assert exhausted_calls == 1 + len(lib_mod._OPEN_RETRY_DELAYS)

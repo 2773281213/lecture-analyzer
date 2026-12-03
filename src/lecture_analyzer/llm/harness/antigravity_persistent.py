@@ -18,7 +18,14 @@ from typing import Any
 
 from ...proc import kill_tree
 from ..base import EmptyResponseError, LLMError, RefusalError, Usage
-from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost, classify_cli_error
+from . import (
+    HarnessCancelled,
+    HarnessRequest,
+    HarnessResponse,
+    HarnessSessionLost,
+    classify_cli_error,
+    is_session_uuid,
+)
 from .antigravity import (
     _AcpClient,
     _build_prompt_blocks,
@@ -72,6 +79,11 @@ class AntigravityPersistentSession:
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
         self._cancel_event = threading.Event()
         self._cancel_since: float | None = None
+        self._needs_rebuild = False  # 首轮未成功即被取消/失败：通知池侧清理映射并重建
+        self._session_created = False  # 本轮是否刚经 session/new 新建过真实服务端会话
+        self._available_thoughts: list[str] = []
+        self._active_thought: str | None = None
+        self._suffix_effort: str | None = None
 
     def _args(self) -> list[str]:
         return ["acp", "--include-default-customizations=false", "--disable-telemetry", "--sandbox"]
@@ -106,17 +118,39 @@ class AntigravityPersistentSession:
                 )
                 if _lost_session_resp(resp):
                     raise HarnessSessionLost(f"Antigravity 会话 {self.session_id} 已不存在，需要重建")
+                _check_rpc_error(resp, self._profile, client.stderr_text)
+                result = resp.get("result") or {}
+                self.session_id = str(result.get("sessionId") or self.session_id)
+                self._session_created = False
             else:
                 resp, _ = client.call("session/new", {"cwd": self._cwd(), "mcpServers": []})
-            _check_rpc_error(resp, self._profile, client.stderr_text)
-            result = resp.get("result") or {}
-            self.session_id = str(result.get("sessionId") or self.session_id)
+                _check_rpc_error(resp, self._profile, client.stderr_text)
+                result = resp.get("result") or {}
+                new_sid = str(result.get("sessionId") or "").strip()
+                if new_sid:
+                    self.session_id = new_sid
+                    self._session_created = True
 
             config_options: list[dict[str, Any]] = list(result.get("configOptions") or [])
             self._apply_config(client, config_options, request)
         except Exception:
             self._close_proc()
             raise
+
+    def _sync_thought_level(self, client: _AcpClient, request: HarnessRequest) -> None:
+        desired_effort = request.effort if self._profile.supports_effort else None
+        if desired_effort is None:
+            desired_effort = self._suffix_effort
+        if not desired_effort:
+            return
+        clamped = _clamp_effort(desired_effort, self._available_thoughts)
+        if clamped and clamped != self._active_thought:
+            thought_resp, _ = client.call(
+                "session/set_config_option",
+                {"sessionId": self.session_id, "configId": "thought_level", "value": clamped},
+            )
+            _check_rpc_error(thought_resp, self._profile, client.stderr_text)
+            self._active_thought = clamped
 
     def _apply_config(self, client: _AcpClient, config_options: list[dict[str, Any]], request: HarnessRequest) -> None:
         # 保持最严格的 default 权限模式
@@ -127,21 +161,14 @@ class AntigravityPersistentSession:
 
         current_model, available_models = _option_values(config_options, "model")
         target_model, suffix_effort = _split_model_and_effort(self._profile.model, set(available_models))
+        self._suffix_effort = suffix_effort
         if target_model and target_model != current_model:
             config_options = _set_session_model(client, self._profile, self.session_id, target_model) or config_options
 
-        desired_effort = request.effort if self._profile.supports_effort else None
-        if desired_effort is None:
-            desired_effort = suffix_effort
-        if desired_effort:
-            current_thought, available_thoughts = _option_values(config_options, "thought_level")
-            clamped = _clamp_effort(desired_effort, available_thoughts)
-            if clamped and clamped != current_thought:
-                thought_resp, _ = client.call(
-                    "session/set_config_option",
-                    {"sessionId": self.session_id, "configId": "thought_level", "value": clamped},
-                )
-                _check_rpc_error(thought_resp, self._profile, client.stderr_text)
+        current_thought, available_thoughts = _option_values(config_options, "thought_level")
+        self._available_thoughts = list(available_thoughts)
+        self._active_thought = current_thought
+        self._sync_thought_level(client, request)
 
     def _close_proc(self) -> None:
         proc = self._proc
@@ -167,6 +194,20 @@ class AntigravityPersistentSession:
         if self._tmp_dir is not None:
             self._tmp_dir.cleanup()
             self._tmp_dir = None
+        if not self.ready:
+            self._needs_rebuild = True
+            if (
+                self._session_created
+                and self._profile.options.get("cleanup_conversation", True)
+                and is_session_uuid(self.session_id)
+            ):
+                try:
+                    from . import cleanup
+
+                    cleanup.clean_agy_session(self.session_id)
+                except Exception:  # noqa: BLE001 —— 清理只是收尾，绝不阻断上层错误抛出
+                    _LOG.debug("清理未完成 Antigravity 会话 %s 失败", self.session_id, exc_info=True)
+            self._session_created = False
 
     def close(self) -> None:
         with self._lock:
@@ -208,11 +249,15 @@ class AntigravityPersistentSession:
             self._cancel_since = None
             warnings: list[str] = []
             try:
-                if self._proc is None or self._proc.poll() is not None:
+                started_now = self._proc is None or self._proc.poll() is not None
+                if started_now:
                     if self._proc is not None:
                         self._close_proc()
                     self._start(request)  # 握手 / session/resume 也在同一异常归类里，超时/崩溃转 LLMError
                 assert self._client is not None
+                if not started_now:
+                    # 复用已存活 ACP 进程时按本轮 effort 同步 thought_level（避免沿用上一轮思考深度）
+                    self._sync_thought_level(self._client, request)
                 prompt_resp, text = self._client.call(
                     "session/prompt",
                     {"sessionId": self.session_id, "prompt": _build_prompt_blocks(request)},
@@ -232,6 +277,8 @@ class AntigravityPersistentSession:
                     f"本机 Antigravity 请求超时（上限 {self._profile.timeout_s:g} 秒），已结束会话进程：{detail[-200:]}"
                 ) from exc
             except LLMError:
+                if not self.ready:
+                    self._close_proc()
                 raise  # HarnessSessionLost / 配额 / 拒答 / 内容审核等原样抛出，不得二次归类
             except RuntimeError as exc:
                 detail = self._client.stderr_text if self._client is not None else ""
@@ -244,19 +291,30 @@ class AntigravityPersistentSession:
 
             error_warnings = [w for w in warnings if _is_executor_error_warning(w)]
             if error_warnings:
+                if not self.ready:
+                    self._close_proc()
                 raise classify_cli_error(self._profile, "\n".join(error_warnings), usage=usage)
 
             if stop_reason == "refusal":
+                if not self.ready:
+                    self._close_proc()
                 raise RefusalError(f"模型档案「{self._profile.name}」拒绝了这次请求", usage, "refusal")
             if stop_reason in ("max_tokens", "length"):
+                if not self.ready:
+                    self._close_proc()
                 raise LLMError(
                     f"输出达到上限（{request.max_tokens} token）被截断，请调大模型档案「{self._profile.name}」的 max_output",
                     usage,
                 )
             if stop_reason == "cancelled":
+                if not self.ready:
+                    self._close_proc()
                 raise HarnessCancelled(f"模型档案「{self._profile.name}」的请求被取消")
             if not text.strip():
+                if not self.ready:
+                    self._close_proc()
                 raise EmptyResponseError(f"模型档案「{self._profile.name}」没有返回可用内容", usage)
 
             self.ready = True
+            self._session_created = False
             return HarnessResponse(text=text, usage=usage)

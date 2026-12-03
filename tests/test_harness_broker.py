@@ -166,6 +166,10 @@ for line in sys.stdin:
     line = line.strip()
     if not line:
         continue
+    stdin_log = os.environ.get("STUB_STDIN_LOG")
+    if stdin_log:
+        with pathlib.Path(stdin_log).open("a", encoding="utf-8") as fh:
+            fh.write(line + "\\n")
     msg = json.loads(line)
     text = "".join(b.get("text", "") for b in msg.get("message", {}).get("content", []) if b.get("type") == "text")
     if "boom" in text:
@@ -182,8 +186,11 @@ for line in sys.stdin:
     state_file.write_text(json.dumps(memory, ensure_ascii=False), encoding="utf-8")
     emit({"type": "system", "subtype": "init", "tools": [], "session_id": session_id})
     if structured:
+        payload = {"ok": True, "answer": answer}
+        if os.environ.get("STUB_STRUCTURED_JSON"):
+            payload = json.loads(os.environ["STUB_STRUCTURED_JSON"])
         emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "tool_use",
-              "structured_output": {"ok": True, "answer": answer},
+              "structured_output": payload,
               "usage": {"input_tokens": 5, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 2, "output_tokens": 3}})
     else:
         emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn", "result": answer,
@@ -526,10 +533,11 @@ def test_agy_workspace_access_default_off_explicit_on(m1_env):
     server = HarnessBrokerServer(m1_env.cfg.data_dir, write_global=False)
     agy = ModelProfile(name="agy", adapter="harness", model="gemini-4-neon", vision=True,
                        structured="prompt", options={"harness": "antigravity"})
-    assert server.workspace_for(agy, {"course_id": m1_env.course_id}) is None
+    assert server.workspace_for(agy, {"course_id": m1_env.course_id, "purpose": "qa:1"}) is None
     agy_on = agy.model_copy(update={"options": {**agy.options, "workspace_access": True}})
-    root = server.workspace_for(agy_on, {"course_id": m1_env.course_id})
+    root = server.workspace_for(agy_on, {"course_id": m1_env.course_id, "purpose": "qa:1"})
     assert root is not None and (root / "INDEX.md").is_file()
+    assert server.workspace_for(agy_on, {"course_id": m1_env.course_id, "purpose": "extract:1"}) is None
 
 
 def test_pool_lru_eviction_no_deadlock(tmp_path: Path, monkeypatch):
@@ -1434,3 +1442,353 @@ def test_qa_persistent_harness_switches_mutable_rules_per_turn(m1_env, monkeypat
     api_ans = next(c for c in calls if c["schema"].__name__ == "QAAnswer")
     assert qa_module.STYLE_INSTRUCTIONS["concise"] in api_ans["system"]
     assert qa_module.COURSE_ONLY_INSTRUCTIONS in api_ans["system"]
+
+
+def test_agy_persistent_first_turn_fail_cleans_orphan_and_syncs_effort_on_reuse(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import cleanup as cleanup_mod
+    from lecture_analyzer.llm.harness import pool as pool_mod
+
+    log_path = tmp_path / "agy_events.jsonl"
+    sid_bad = str(uuid.uuid4())
+    sid_good = str(uuid.uuid4())
+    stub_body = f"""
+import json, os, pathlib, sys
+sys.stdin.reconfigure(encoding="utf-8")
+log_path = pathlib.Path({json.dumps(str(log_path))})
+fail_flag = pathlib.Path({json.dumps(str(tmp_path / "fail_first.flag"))})
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+sid = ""
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    rid = req.get("id")
+    params = req.get("params") or {{}}
+    with log_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({{"method": method, "params": params}}, ensure_ascii=False) + "\\n")
+    if method == "initialize":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}})
+    elif method == "session/new":
+        if fail_flag.exists():
+            sid = {json.dumps(sid_bad)}
+        else:
+            sid = {json.dumps(sid_good)}
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{
+            "sessionId": sid,
+            "configOptions": [
+                {{"id": "mode", "currentValue": "default", "options": [{{"value": "default"}}]}},
+                {{"id": "model", "currentValue": "gemini-4-neon", "options": [{{"value": "gemini-4-neon"}}]}},
+                {{"id": "thought_level", "currentValue": "low", "options": [{{"value": "low"}}, {{"value": "high"}}]}},
+            ],
+        }}}})
+    elif method == "session/set_config_option":
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{}}}})
+    elif method == "session/prompt":
+        if fail_flag.exists():
+            fail_flag.unlink()
+            emit({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "refusal", "usage": {{"inputTokens": 3, "outputTokens": 1}}}}}})
+            continue
+        emit({{"jsonrpc": "2.0", "method": "session/update", "params": {{
+            "sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "OK"}}}}
+        }}}})
+        emit({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 5, "outputTokens": 2}}}}}})
+"""
+    (tmp_path / "fail_first.flag").write_text("1", encoding="utf-8")
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_v051.py", stub_body)
+    cleaned: list[str] = []
+    monkeypatch.setattr(cleanup_mod, "clean_agy_session", lambda sid: cleaned.append(sid))
+
+    store = SessionStore(tmp_path / "cache")
+    pool = HarnessPool(store)
+    profile = ModelProfile(
+        name="agy_gemini", adapter="harness", model="gemini-4-neon", vision=True, structured="prompt",
+        supports_effort=True, options={"harness": "antigravity", "cleanup_conversation": True},
+    )
+
+    class FakeProvider:
+        def __init__(self):
+            self.profile = profile
+            self._resolved = resolved
+
+        def _clean_env(self):
+            return {}
+
+    provider = FakeProvider()
+    # 1) 首轮拒绝/失败：应设置 _needs_rebuild、清理未完成孤儿会话 id，并清掉池中占位与映射
+    with pytest.raises(LLMError):
+        pool.complete(
+            provider,
+            HarnessRequest(profile=profile, parts=[TextPart("第1问")], system=None, schema=None, effort="low", max_tokens=100),
+            {"course_id": 1, "purpose": "qa:1"},
+        )
+    assert cleaned == [sid_bad]
+    assert store.get(1, "qa:1") is None
+    assert not pool._sessions
+
+    # 2) 重建成功，同进程复用并在第 3 轮动态同步 thought_level=high
+    resp2, _ = pool.complete(
+        provider,
+        HarnessRequest(profile=profile, parts=[TextPart("第2问")], system=None, schema=None, effort="low", max_tokens=100),
+        {"course_id": 1, "purpose": "qa:1"},
+    )
+    assert resp2.text == "OK"
+    session_obj = next(iter(pool._sessions.values()))
+    pid_first = session_obj._proc.pid
+    resp3, _ = pool.complete(
+        provider,
+        HarnessRequest(profile=profile, parts=[TextPart("第3问")], system=None, schema=None, effort="high", max_tokens=100),
+        {"course_id": 1, "purpose": "qa:1"},
+    )
+    assert resp3.text == "OK"
+    assert session_obj._proc.pid == pid_first
+    pool.close_all()
+
+    events = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    thought_updates = [
+        ev["params"] for ev in events
+        if ev["method"] == "session/set_config_option" and ev["params"].get("configId") == "thought_level"
+    ]
+    assert any(p.get("value") == "high" for p in thought_updates)
+
+
+def test_reset_course_sessions_epoch_and_secondary_broker_reconnect(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import pool as pool_mod
+
+    # 1) reset_course_sessions 推进 _scope_epoch，阻塞尚未落盘的首轮即使后返回也不能写回僵尸映射
+    store = SessionStore(tmp_path / "cache1")
+    pool = HarnessPool(store)
+    started = threading.Event()
+    proceed = threading.Event()
+
+    class BlockingSession:
+        def __init__(self, *args, **kwargs):
+            self.ready = False
+            self.session_id = str(uuid.uuid4())
+            self._needs_rebuild = False
+
+        def set_turn_params(self, *args):
+            pass
+
+        def turn(self, req):
+            started.set()
+            proceed.wait(timeout=5)
+            self.ready = True
+            return HarnessResponse(text="LATE", usage=Usage(input_tokens=10, output_tokens=5))
+
+        def cancel(self):
+            pass
+
+        def force_close(self):
+            pass
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(pool_mod, "ClaudePersistentSession", BlockingSession)
+    prof = ModelProfile(name="claude_local", adapter="harness", model="opus", options={"harness": "claude-code"})
+
+    class Provider:
+        profile = prof
+        _resolved = None
+
+        def _clean_env(self):
+            return {}
+
+    holder: list[Any] = []
+
+    def worker():
+        holder.append(pool.complete(
+            Provider(),
+            HarnessRequest(profile=prof, parts=[TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100),
+            {"course_id": 7, "purpose": "qa:1"},
+        ))
+
+    t = threading.Thread(target=worker)
+    t.start()
+    assert started.wait(timeout=3)
+    assert pool.reset_course_sessions(7) == 1
+    proceed.set()
+    t.join(timeout=5)
+    assert len(holder) == 1
+    assert store.get(7, "qa:1") is None
+
+    # 2) 非 owner 从属进程环境变量过期时，reset_scope_harness 经 discover_broker_env 重连宿主后再清本地
+    data_dir = tmp_path / "sec_data"
+    srv = HarnessBrokerServer(data_dir, write_global=True)
+    srv.start()
+    try:
+        broker.clear_current_broker(srv)
+        srv._store.put(9, "qa:1", {"native_session_id": str(uuid.uuid4()), "harness_kind": "claude-code"})
+        broker.set_broker_env("http://127.0.0.1:1", "dead-token")
+        cleaned = broker.reset_scope_harness(data_dir, 9, "qa:1")
+        assert cleaned == 1
+        assert srv._store.get(9, "qa:1") is None
+    finally:
+        srv.stop()
+
+
+def test_broker_observability_endpoints_require_auth_and_redact(tmp_path: Path):
+    data_dir = tmp_path / "obs_data"
+    srv = HarnessBrokerServer(data_dir, write_global=False)
+    srv.start()
+    try:
+        for path in ("/v1/pool/status", "/v1/sessions/status?course_id=1&purpose=qa:1"):
+            req = urllib.request.Request(srv.url + path)
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req, timeout=5)
+            assert exc.value.code == 401
+
+        sid = str(uuid.uuid4())
+        srv._store.put(1, "qa:1", {"native_session_id": sid, "turn_count": 3, "last_context_tokens": 4567})
+        srv._pool._sessions[(1, "qa:1", "claude-code", "claude_local", "opus", "")] = object()
+        srv._pool._sessions[(1, "qa:2", "claude-code", "claude_local", "opus", "")] = object()
+        srv._pool._busy.add((1, "qa:1", "claude-code", "claude_local", "opus", ""))
+
+        client = HarnessBrokerClient(srv.url, srv.token)
+        pools = client.pool_status()
+        assert pools == {"claude-code": {"active": 1, "idle": 1, "total": 2}}
+        sess = client.session_status(1, "qa:1")
+        assert sess == {"turn_count": 3, "last_context_tokens": 4567}
+        raw_pool = json.dumps(pools, ensure_ascii=False)
+        raw_sess = json.dumps(sess, ensure_ascii=False)
+        assert srv.token not in raw_pool and sid not in raw_sess and str(tmp_path) not in raw_pool + raw_sess
+    finally:
+        srv._pool._sessions.clear()
+        srv._pool._busy.clear()
+        srv.stop()
+
+
+
+def test_workspace_only_mounted_for_qa_not_extract(m1_env, tmp_path: Path, monkeypatch):
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import workspace as ws_mod
+
+    sync_calls = 0
+    orig_sync = ws_mod.sync_course_workspace
+
+    def spy_sync(*args, **kwargs):
+        nonlocal sync_calls
+        sync_calls += 1
+        return orig_sync(*args, **kwargs)
+
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", spy_sync)
+
+    server = HarnessBrokerServer(m1_env.cfg.data_dir, write_global=False)
+    claude_ws = ModelProfile(
+        name="claude_local", adapter="harness", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        options={"harness": "claude-code", "workspace_access": True},
+    )
+    assert server.workspace_for(claude_ws, {"course_id": m1_env.course_id, "purpose": "extract:1"}) is None
+    assert server.workspace_for(claude_ws, {"course_id": m1_env.course_id, "purpose": ""}) is None
+    assert sync_calls == 0
+
+    qa_root = server.workspace_for(claude_ws, {"course_id": m1_env.course_id, "purpose": "qa:1"})
+    assert qa_root is not None and (qa_root / "INDEX.md").is_file()
+    assert sync_calls == 1
+
+    # 端到端验证：extract_lecture 启动 Claude 参数无工作区工具；qa:1 挂载 --restricted 与 Read,Glob,Grep
+    _patch_claude_multi_stub(tmp_path, monkeypatch)
+    extract_dump = tmp_path / "extract_dump.json"
+    qa_dump = tmp_path / "qa_dump.json"
+    notes_json = json.dumps({
+        "title": "第一讲：导论",
+        "outline": ["一、引言"],
+        "knowledge_points": [],
+        "examples": [],
+        "homework": [],
+        "signals": [],
+    }, ensure_ascii=False)
+    with start_temp_broker(m1_env.cfg.data_dir):
+        extract_prof = ModelProfile(
+            name="claude_extract", adapter="harness", model="opus", vision=True,
+            structured="json_schema", supports_effort=True,
+            options={
+                "harness": "claude-code",
+                "workspace_access": True,
+                "env": {
+                    "STUB_STATE_DIR": str(tmp_path / "states_ex"),
+                    "STUB_DUMP": str(extract_dump),
+                    "STUB_STRUCTURED_JSON": notes_json,
+                },
+            },
+        )
+        with broker.harness_scope(m1_env.course_id, f"extract:{m1_env.lecture_id}"):
+            res = extract_lecture(
+                HarnessProvider(extract_prof),
+                [Segment(0, 1000, "阿司匹林小剂量抑制血小板聚集。")],
+                [],
+                CourseSettings(),
+                lecture_id=m1_env.lecture_id,
+            )
+        assert res.output.title == "第一讲：导论"
+        ex_args = json.loads(extract_dump.read_text("utf-8"))["args"]
+        ex_tools_idx = ex_args.index("--tools")
+        assert ex_args[ex_tools_idx + 1] == ""
+        assert "--restricted" not in ex_args and "Read,Glob,Grep" not in ex_args
+
+        qa_prof = ModelProfile(
+            name="claude_qa", adapter="harness", model="opus", vision=True,
+            structured="json_schema", supports_effort=True,
+            options={
+                "harness": "claude-code",
+                "workspace_access": True,
+                "env": {
+                    "STUB_STATE_DIR": str(tmp_path / "states_qa"),
+                    "STUB_DUMP": str(qa_dump),
+                },
+            },
+        )
+        with broker.harness_scope(m1_env.course_id, "qa:1"):
+            qa_res = HarnessProvider(qa_prof).generate_structured([TextPart("问")], _SampleSchema)
+        assert qa_res.output == _SampleSchema(ok=True, answer="收到")
+        qa_args = json.loads(qa_dump.read_text("utf-8"))["args"]
+        qa_tools_idx = qa_args.index("--tools")
+        assert qa_args[qa_tools_idx + 1] == "Read,Glob,Grep"
+        assert "--restricted" in qa_args
+
+
+def test_claude_persistent_cancel_during_start_before_stdin(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import claude_persistent as cp_mod
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_multi.py", _CLAUDE_MULTI_STUB)
+    stdin_log = tmp_path / "stdin.log"
+    profile = _claude_persistent_profile(tmp_path / "states")
+    env = {
+        "STUB_STATE_DIR": str(tmp_path / "states"),
+        "STUB_STDIN_LOG": str(stdin_log),
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONUTF8": "1",
+    }
+    session = ClaudePersistentSession(resolved, profile, env, None, "", str(uuid.uuid4()))
+
+    orig_popen = cp_mod.popen_command
+
+    def cancel_inside_popen(*args, **kwargs):
+        proc = orig_popen(*args, **kwargs)
+        # 模拟 _start() 已拉起子进程、尚未赋值 self._proc / 未写 prompt 时取消到达
+        session.cancel()
+        return proc
+
+    monkeypatch.setattr(cp_mod, "popen_command", cancel_inside_popen)
+    started = time.monotonic()
+    with pytest.raises(HarnessCancelled):
+        session.turn(HarnessRequest(profile=profile, parts=[TextPart("这轮不应写进 stdin")],
+                                    system=None, schema=None, effort=None, max_tokens=100))
+    elapsed = time.monotonic() - started
+    assert elapsed < 2.0  # 绝不落入 5s interrupt 宽限兜底
+    assert not stdin_log.exists() or "这轮不应写进 stdin" not in stdin_log.read_text("utf-8")
+    assert not stdin_log.exists() or stdin_log.read_text("utf-8") == ""
+    assert session._proc is None and session._needs_rebuild is True
+
+    # 下一轮恢复正常 popen_command 后可直接重建并成功对话
+    monkeypatch.setattr(cp_mod, "popen_command", orig_popen)
+    resp = session.turn(HarnessRequest(profile=profile, parts=[TextPart("记住：蓝色海豚")],
+                                       system=None, schema=None, effort=None, max_tokens=100))
+    assert resp.text == "OK" and session.ready is True
+    session.close()

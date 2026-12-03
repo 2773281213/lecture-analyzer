@@ -45,6 +45,7 @@ from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_
 from ..pipeline.review_types import render_type_review_markdown, type_review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
+from ..llm import reset_clause
 from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, render_vtt, zh_aliases
 from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
@@ -133,6 +134,7 @@ def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
         quote_html=lambda quote, meaning="": Markup(quote_html(quote, meaning)),  # 内容已转义
     )
     templates.env.filters["zh_aliases"] = zh_aliases
+    templates.env.filters["reset_clause"] = reset_clause  # 额度预计恢复时间的中文说法
     return templates
 
 

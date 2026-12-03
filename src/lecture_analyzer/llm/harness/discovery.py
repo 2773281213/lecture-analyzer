@@ -14,8 +14,9 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -126,12 +127,58 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
 
 _CACHE_LOCK = threading.Lock()
 _CACHE: dict[tuple[str, str], ResolvedCommand | None] = {}
+_VERSION_LOCK = threading.Lock()
+_VERSION_CACHE: dict[tuple[str, int], str] = {}
 
 
 def clear_discovery_cache() -> None:
-    """清空可执行文件发现缓存（供单元测试使用）。"""
+    """清空可执行文件发现与版本探测缓存（供单元测试使用）。"""
     with _CACHE_LOCK:
         _CACHE.clear()
+    with _VERSION_LOCK:
+        _VERSION_CACHE.clear()
+
+
+def probe_harness_version(
+    resolved: ResolvedCommand,
+    env: Mapping[str, str] | None = None,
+    *,
+    timeout_s: float = 5.0,
+) -> str:
+    """安全探测本机 Harness CLI 版本号（--version），按路径与 mtime 缓存；失败返回空串，绝不外泄路径。"""
+    try:
+        mtime_ns = resolved.executable.stat().st_mtime_ns
+    except OSError:
+        mtime_ns = 0
+    cache_key = (str(resolved.executable), mtime_ns)
+    with _VERSION_LOCK:
+        if cache_key in _VERSION_CACHE:
+            return _VERSION_CACHE[cache_key]
+
+    from .process import build_clean_env, run_cli_process
+
+    version = ""
+    try:
+        work_dir = resolved.executable.parent
+        proc = run_cli_process(
+            resolved,
+            ["--version"],
+            cwd=work_dir if work_dir.is_dir() else Path.cwd(),
+            env=dict(env) if env is not None else build_clean_env(),
+            timeout_s=timeout_s,
+        )
+        if proc.returncode == 0:
+            for line in (proc.stdout or proc.stderr or "").splitlines():
+                compact = " ".join(line.split()).strip()
+                if compact:
+                    version = compact[:120]
+                    break
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+
+    with _VERSION_LOCK:
+        _VERSION_CACHE[cache_key] = version
+    return version
 
 
 def get_harness_spec(kind: str) -> HarnessSpec | None:

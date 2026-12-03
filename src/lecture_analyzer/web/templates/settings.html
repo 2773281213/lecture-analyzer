@@ -173,7 +173,10 @@
         </div>
         {% if p.is_harness %}
         <p class="small muted">本机 Harness（复用本地登录）{% if p.harness_cli %} · 已检测到 CLI：<code>{{ p.harness_cli }}</code>{% endif %}{% if p.harness_login_hint %} · 如未登录，请先在终端运行 <code>{{ p.harness_login_hint }}</code>{% endif %}。</p>
-        <p class="small muted">会话模式：{{ "常驻持久会话（qa/extract 多轮记忆）" if p.session_mode == "persistent" else "无状态一次性调用" }}；工作区只读访问：{{ "开启" if p.workspace_access else "关闭" }}{% if p.harness_name == "Antigravity" and p.workspace_access %}（注意：agy 的文件读写不经权限回调且不受工作区目录限制，仅靠提示词约束）{% endif %}。</p>
+        <p class="small muted">会话模式：{{ "常驻持久会话（qa/extract 多轮记忆）" if p.session_mode == "persistent" else "无状态一次性调用" }}；工作区只读访问（仅用于单题问答）：{{ "开启" if p.workspace_access else "关闭" }}{% if p.harness_name == "Antigravity" and p.workspace_access %}（注意：agy 的文件读写不经权限回调且不受工作区目录限制，仅靠提示词约束）{% endif %}。</p>
+        {% if p.has_pool_stats %}
+        <p class="small muted" data-pool-stats>当前池：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
+        {% endif %}
         <p class="small muted">提示：逐题作答较多时，可将「问答：查找相关知识点」保留为 API 档案，或在 <code>config.toml</code> 中适当调大 <code>options.max_concurrency</code>。</p>
         {% endif %}
         {% if p.missing_base_url %}
@@ -236,6 +239,9 @@
     </form>
     <form method="post" action="/settings/steps" class="form-card">
       {{ csrf_field() }}
+      {% if slow_harness_steps %}
+      <p class="notice small" id="slow-harness-steps-warning">已将「{{ slow_harness_steps | join("、") }}」设为本机 Harness：这类无状态短请求每次冷启动约 2–5 秒/次，批量处理时速度会明显偏慢，建议在上方改用快速 API 档案。</p>
+      {% endif %}
       <div class="table-wrap">
         <table class="steps">
           {% for step, label, current, usable in steps %}

@@ -170,6 +170,31 @@ async def preview_attachments(request: Request, course_id: int) -> Response:
     return JSONResponse({"preview": summary})
 
 
+def _qa_harness_context(cfg: object, course_id: int, thread: int) -> dict[str, int] | None:
+    """只对启用持久 Harness 会话的问答线程读取上下文轮数与最近输入 token；非 Harness 档案返回 None。"""
+    if thread <= 0:
+        return None
+    try:
+        profile = cfg.profile_for_step("qa")  # type: ignore[attr-defined]
+    except ValueError:
+        return None
+    if (
+        not profile.is_harness
+        or profile.harness_kind not in ("claude-code", "antigravity")
+        or str(profile.options.get("session_mode", "persistent")) != "persistent"
+    ):
+        return None
+    from ..llm.harness.broker import read_session_status
+
+    status = read_session_status(cfg.data_dir, course_id, f"qa:{thread}")  # type: ignore[attr-defined]
+    if not status:
+        return None
+    turns = int(status.get("turn_count") or 0)
+    if turns <= 0:
+        return None
+    return {"turn_count": turns, "last_context_tokens": int(status.get("last_context_tokens") or 0)}
+
+
 @router.get("/courses/{course_id}/qa", response_class=HTMLResponse)
 def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0) -> HTMLResponse:
     """thread 为 0 时是新对话；lecture 为预先选好的提问范围（从讲的页面点「就这一讲提问」）。"""
@@ -205,6 +230,7 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
             "qa_hosts": dataflow.qa_hosts(request.app.state.cfg),
+            "harness_context": _qa_harness_context(request.app.state.cfg, course_id, thread),
         }
     return request.app.state.templates.TemplateResponse(request, "qa.html", context)
 

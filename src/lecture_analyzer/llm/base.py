@@ -326,9 +326,11 @@ class LLMResult(Generic[OutT]):
     output: OutT
     usage: Usage
     model: str
-    # 实际作答的档案：主模型拒答、由备用档案接手时是备用档案，正常情况就是主档案本身
+    # 实际作答的档案：主模型拒答或额度用尽、由备用档案接手时是备用档案，正常情况就是主档案本身
     used_profile: ModelProfile | None = None
-    fallback_used: bool = False  # 这份结果是备用档案给的（主模型拒答过）
+    fallback_used: bool = False  # 这份结果是备用档案给的（主模型拒答或额度用尽）
+    fallback_reason: str = ""  # "quota" / "refusal"
+    fallback_reset_at: str = ""  # QuotaExhaustedError 携带的预计恢复时间（若有）
 
 
 def billed_profile(result: LLMResult[Any], intended: ModelProfile) -> ModelProfile:
@@ -336,6 +338,37 @@ def billed_profile(result: LLMResult[Any], intended: ModelProfile) -> ModelProfi
     if result.fallback_used and result.used_profile is not None:
         return result.used_profile
     return intended
+
+
+def fallback_metadata(result: LLMResult[Any], intended: ModelProfile) -> dict[str, str] | None:
+    """若结果由备用档案接手，返回界面和任务摘要用的结构化回落信息。"""
+    if not result.fallback_used:
+        return None
+    used = billed_profile(result, intended)
+    info: dict[str, str] = {"from": intended.name, "to": used.name, "model": used.model}
+    if result.fallback_reason:
+        info["reason"] = result.fallback_reason
+    if result.fallback_reset_at:
+        info["reset_at"] = result.fallback_reset_at
+    return info
+
+
+# 各家 CLI 的额度重置提示多为英文短语（"Resets in 22h57m17s" / "try again at 3pm"），界面里转成中文说法
+_RESET_RELATIVE = re.compile(r"^\s*(?:resets?|try again)\s+in\s+(.+?)\s*$", re.IGNORECASE)
+_RESET_AFTER = re.compile(r"^\s*try again after\s+(.+?)\s*$", re.IGNORECASE)
+_RESET_ABSOLUTE = re.compile(r"^\s*(?:resets?|try again)\s+at\s+(.+?)\s*$", re.IGNORECASE)
+
+
+def reset_clause(reset_at: str) -> str:
+    """把额度预计恢复时间转成中文短句（如「预计 22h57m17s 后恢复」）；没有时返回空串。"""
+    text = (reset_at or "").strip()
+    if not text:
+        return ""
+    relative = _RESET_RELATIVE.match(text) or _RESET_AFTER.match(text)
+    if relative:
+        return f"预计 {relative.group(1)} 后恢复"
+    absolute = _RESET_ABSOLUTE.match(text)
+    return f"预计 {absolute.group(1) if absolute else text} 恢复"
 
 
 class LLMError(RuntimeError):

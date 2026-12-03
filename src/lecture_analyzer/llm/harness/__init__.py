@@ -22,7 +22,7 @@ from ..base import (
     Usage,
     looks_content_blocked,
 )
-from .discovery import ResolvedCommand, get_harness_spec
+from .discovery import ResolvedCommand, get_harness_spec, probe_harness_version, resolve_harness_command
 
 DEFAULT_MAX_CONCURRENCY = 2
 
@@ -138,6 +138,11 @@ _TRUNCATED_PATTERNS = re.compile(
     re.IGNORECASE,
 )
 
+_CLI_FLAG_PATTERNS = re.compile(
+    r"unknown (?:option|flag)|unrecognized (?:option|argument|flag)|invalid option|unexpected argument",
+    re.IGNORECASE,
+)
+
 _RESET_HINT = re.compile(
     r"(?:resets?\s+(?:at|in)\s+[^\n.;,]{2,40}|try again (?:at|in|after)\s+[^\n.;,]{2,40})",
     re.IGNORECASE,
@@ -200,6 +205,17 @@ def classify_cli_error(
     if _TRUNCATED_PATTERNS.search(detail):
         return LLMError(
             f"输出达到上限被截断，请调大模型档案「{profile.name}」的 max_output：{snippet}", usage
+        )
+    if _CLI_FLAG_PATTERNS.search(detail):
+        explicit = str(profile.options.get("command") or "").strip()
+        resolved = resolve_harness_command(profile.harness_kind, explicit) if profile.harness_kind else None
+        version = probe_harness_version(resolved) if resolved is not None else ""
+        ver_info = f"（当前版本：{version}）" if version else ""
+        return LLMError(
+            f"本机 {label} CLI 版本可能不兼容{ver_info}：参数被拒绝（{snippet}）。"
+            "请升级本程序或检查 CLI 版本；若开启了只读工作区，可在 config.toml 暂时设置 "
+            "options.workspace_access = false 或改用 API 档案",
+            usage,
         )
     if _TRANSIENT_PATTERNS.search(detail):
         return HarnessTransientError(f"{label} 暂时不可用：{snippet}")

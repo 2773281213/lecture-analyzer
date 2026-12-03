@@ -25,7 +25,7 @@ from ..conversations import QATurn
 from ..exam_plans import QUESTION_TYPES, ExamPlanStore, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider
+from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider, fallback_metadata
 from ..llm.harness import HarnessCancelled
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
@@ -107,7 +107,7 @@ _TUTOR_MARKER = re.compile(r"^\s*(?:\*\*)?[-—]{2,}\s*完整答案\s*[-—]{2,}
 
 
 def workspace_enabled(profile: ModelProfile) -> bool:
-    """该档案是否会给持久会话带只读课程工作区（与 broker.workspace_for 同一口径：Claude 默认开、agy 默认关）。"""
+    """该档案是否会给单题问答持久会话带只读课程工作区（与 broker.workspace_for 同一口径：Claude 默认开、agy 默认关）。"""
     return profile.is_harness and bool(
         profile.options.get("workspace_access", profile.harness_kind == "claude-code")
     )
@@ -166,6 +166,7 @@ class QAContext:
     # 完整对话：追问查题号用，也用于本机 Harness 持久会话的漏轮补齐；给模型看的仍是最近几轮
     full_history: Sequence[QATurn] = ()
     thread: int | None = None  # 对话编号；None 表示按无状态/无会话处理
+    answer_fallback: dict[str, str] | None = None  # 回答阶段主档案触发拒答/额度回落时的实际备用信息
 
     @property
     def lectures(self) -> list[Lecture]:
@@ -429,6 +430,8 @@ def answer_question(
         "models": {"retrieve": retrieve_model, "answer": answer_model},
         "note": combined_note,
     }
+    if ctx.answer_fallback:
+        result["fallback"] = ctx.answer_fallback
     if retrieval_fallback:
         result["retrieval_fallback"] = True
     if tutor:
@@ -1578,6 +1581,7 @@ def _answer_multi(
     notes_by_index: dict[int, str] = {}
     errors_by_index: dict[int, Exception] = {}
     models_by_index: dict[int, str] = {}
+    fallbacks_by_index: dict[int, dict[str, str]] = {}
 
     def finish(index: int, task: _AnswerTask) -> None:
         state["completed"] += 1
@@ -1593,6 +1597,9 @@ def _answer_multi(
         ctx.library.log_call(None, "qa", used, task.result.usage, course_id=ctx.course.id)
         state["succeeded"] += 1
         models_by_index[index] = used.model
+        meta = fallback_metadata(task.result, task.profile)
+        if meta is not None:
+            fallbacks_by_index[index] = meta
         if task.note:
             notes_by_index[index] = task.note
         by_index = {answer.index: answer for answer in task.result.output.answers}
@@ -1614,10 +1621,14 @@ def _answer_multi(
         raise first
     notes = [notes_by_index[index] for index in sorted(notes_by_index)]
     answer_model = models_by_index[min(models_by_index)] if models_by_index else ctx.cfg.profile_for_step("qa").model
+    answer_fallback = None
+    if fallbacks_by_index:
+        ordered_fb = [fallbacks_by_index[i] for i in sorted(fallbacks_by_index)]
+        answer_fallback = next((fb for fb in ordered_fb if fb.get("reason") == "quota"), ordered_fb[0])
     return _merge_multi(
         ctx, questions, items, evidence, kps, keys_by_q, seqs, retrieve_model, answer_model, notes,
         retrieval_fallback, tutor=tutor, reask=reask, followup_note=followup_note,
-        filtered_from=filtered_from, ocr_multi=ocr_multi,
+        filtered_from=filtered_from, ocr_multi=ocr_multi, answer_fallback=answer_fallback,
     )
 
 
@@ -1889,6 +1900,7 @@ def _merge_multi(
     kps: Sequence[KnowledgePoint], keys_by_q: dict[int, list[int]], seqs: Sequence[int], retrieve_model: str,
     answer_model: str, notes: Sequence[str], retrieval_fallback: bool, *, tutor: bool, reask: bool,
     followup_note: str, filtered_from: int | None = None, ocr_multi: bool = False,
+    answer_fallback: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """把逐题结果合并成完整 answer_md、逐题 questions[] 和 coverage。"""
     kps_by_key = {kp.key: kp for kp in kps}
@@ -1948,6 +1960,8 @@ def _merge_multi(
     }
     if retrieval_fallback:
         result["retrieval_fallback"] = True
+    if answer_fallback:
+        result["fallback"] = answer_fallback
     if tutor:
         result["tutor_skipped"] = True  # 逐题作答暂不支持引导思考：不写 tutor，页面明确告知
     if reask:
@@ -2103,6 +2117,7 @@ def _answer(
             ctx.library.log_call(None, "qa", profile, exc.usage, course_id=ctx.course.id)
         raise
     used = billed_profile(result, profile)
+    ctx.answer_fallback = fallback_metadata(result, profile)
     ctx.library.log_call(None, "qa", used, result.usage, course_id=ctx.course.id)
     return result.output, used.model, trimmed_note(assembled.trimmed)
 
