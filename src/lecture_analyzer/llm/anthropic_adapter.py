@@ -11,7 +11,8 @@ import httpx2
 from pydantic import BaseModel
 
 from .base import (
-    Effort, ImagePart, LLMError, LLMProvider, ModelProfile, Part, RefusalError, TextPart, Usage, retry_transient,
+    Effort, ImagePart, LLMError, LLMProvider, ModelProfile, Part, RefusalError, TextPart, Usage,
+    refusal_from_error, retry_transient,
 )
 
 # 服务端拒答回退（Anthropic 推荐默认开启）：请求被安全分类器拒绝时，由服务端换模型重跑。
@@ -73,6 +74,11 @@ class AnthropicProvider(LLMProvider):
                 max_retries=self.profile.options.get("max_retries"),
             )
         except anthropic.APIError as exc:
+            body = getattr(exc, "body", None)
+            detail = str(exc) if body is None else f"{exc} {body}"
+            if getattr(exc, "status_code", None) in (None, 400, 422):
+                if (refused := refusal_from_error(detail, self.profile)) is not None:
+                    raise refused from exc
             raise LLMError(f"模型档案「{self.profile.name}」请求失败：{type(exc).__name__}: {str(exc)[:300]}") from exc
 
         usage = _to_usage(message.usage)

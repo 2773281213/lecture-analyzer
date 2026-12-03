@@ -339,6 +339,41 @@ def looks_content_blocked(text: str) -> bool:
     return bool(_FILTER_HINTS.search(text))
 
 
+# 中转站透传的模型安全拒答说法（实测 Claude 经中转站抛 APIError「claude refusal (bio)」）；
+# 仅匹配明确拒答措辞，不把网络层的 connection refused、鉴权、限流、模型不存在等普通错误误判为拒答。
+_REFUSAL_HINTS = re.compile(
+    r"\brefusal\b"
+    r"|(?:model|claude|assistant|request|output|response|safety)[^.\n]{0,20}\brefused\b"
+    r"|\brefused\s+to\s+(?:answer|respond|comply|generate|fulfill|process)\b",
+    re.IGNORECASE,
+)
+_REFUSAL_CATEGORY = re.compile(
+    r"\brefusal\b\s*\(\s*([a-z0-9_-]{1,32})\s*\)"
+    r"|\bcategory\b\s*[\"']?\s*[:=]\s*[\"']?([a-z0-9_-]{1,32})",
+    re.IGNORECASE,
+)
+
+
+def refusal_from_error(
+    detail: str,
+    profile: ModelProfile | None = None,
+    usage: Usage | None = None,
+) -> RefusalError | None:
+    """识别中转站透传的拒答报错并构造 RefusalError；与内容审核拦截冲突时内容拦截优先，其余返回 None。"""
+    if not detail or looks_content_blocked(detail) or not _REFUSAL_HINTS.search(detail):
+        return None
+    match = _REFUSAL_CATEGORY.search(detail)
+    category = next((group.lower() for group in match.groups() if group), "") if match else ""
+    reason = f"（category={category}）" if category else ""
+    hint = (
+        ""
+        if profile is not None and profile.fallback_profile is not None
+        else "，可以在模型档案里配置 options.fallback 换一个模型重试"
+    )
+    prefix = f"模型档案「{profile.name}」的" if profile is not None and profile.name else ""
+    return RefusalError(f"{prefix}模型以安全原因拒答{reason}{hint}：{detail[:260]}", usage, category)
+
+
 RETRY_DELAYS = (5.0, 20.0, 60.0)  # 临时错误重试前等待的秒数（共重试三次）
 # 服务端暂时不可用：请求超时、冲突、限流、内部错误、网关错误、容量不足、过载（与 SDK 自带重试的范围相同）。
 # 中转站号池容量不足（503 No capacity available）往往要等几十秒才恢复（M4 验收实测），SDK 的快速重试不够
