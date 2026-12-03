@@ -264,16 +264,16 @@ def test_review_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
 
     from lecture_analyzer.web import views
 
-    real = views.review_book
+    real = views.review_book_with_plan
 
     def with_minor_point(library, course):
-        chapters = real(library, course)
+        chapters, planned, system = real(library, course)
         first = chapters[0]
         second = replace(first.entries[0], key=98, name="次重点概念", priority=2)
         minor = replace(first.entries[0], key=99, name="肝药酶诱导", priority=1)
-        return [replace(first, entries=[*first.entries, second, minor]), *chapters[1:]]
+        return [replace(first, entries=[*first.entries, second, minor]), *chapters[1:]], planned, system
 
-    monkeypatch.setattr(views, "review_book", with_minor_point)
+    monkeypatch.setattr(views, "review_book_with_plan", with_minor_point)
     page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review").text
     folded = page.index('<details class="rest-points">')
     assert page.index('id="k-1"') < folded and page.index('id="k-98"') < folded  # 默认展开 ★★ 及以上
@@ -328,9 +328,10 @@ def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
     from lecture_analyzer.web import views
 
     client = _processed_client(m1_env)
-    monkeypatch.setattr(views, "review_book", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 review_book")))
-    monkeypatch.setattr(views, "type_review_book",
-                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 type_review_book")))
+    monkeypatch.setattr(views, "review_book_with_plan",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 review_book_with_plan")))
+    monkeypatch.setattr(views, "type_review_book_with_plan",
+                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 type_review_book_with_plan")))
 
     empty_page = client.get(f"/courses/{m1_env.course_id}").text
     assert 'id="review-modes"' in empty_page
