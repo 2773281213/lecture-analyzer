@@ -41,14 +41,17 @@ def asr_choices(cfg: AppConfig) -> dict[str, str]:
     choices = {"": f"默认（设置页的方案：{ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend)}）",
                "auto": ASR_BACKENDS["auto"]}
     choices.update({f"llm:{name}": f"大模型转写：{name}（{profile.model or '未填型号'}）"
-                    for name, profile in cfg.models.items() if profile.audio})
+                    for name, profile in cfg.models.items() if profile.can_transcribe_audio})
     choices.update(LOCAL_ASR)
     return choices
 
 
 def _form_context(request: Request, course: Course | None, **extra: Any) -> dict[str, Any]:
+    from .app import sync_cfg_from_disk
+
+    cfg = sync_cfg_from_disk(request.app)
     settings = course.settings if course else CourseSettings()
-    return {"course": course, "asr_choices": asr_choices(request.app.state.cfg), "LANGUAGE_NAMES": LANGUAGE_NAMES,
+    return {"course": course, "asr_choices": asr_choices(cfg), "LANGUAGE_NAMES": LANGUAGE_NAMES,
             "COMMON_LANGUAGES": COMMON_LANGUAGES, "defaults": settings,
             "teaching_other": ",".join(code for code in settings.languages if code not in COMMON_LANGUAGES),
             "current_asr": (course.asr or "") if course else "",
@@ -82,11 +85,13 @@ def new_course(request: Request) -> HTMLResponse:
 
 @router.post("/courses")
 async def create_course(request: Request) -> RedirectResponse:
+    from .app import sync_cfg_from_disk
+
     form = await read_form(request, LONG_FORM_BYTES)
     name = text_field(form, "name", "课程名", MAX_COURSE_NAME)
     if not name:
         raise HTTPException(400, "请填写课程名")
-    fields = _settings_fields(form, request.app.state.cfg)
+    fields = _settings_fields(form, sync_cfg_from_disk(request.app))
     with library_of(request) as library:
         settings = build_settings(**{key: fields[key] for key in SETTINGS_KEYS})
         course = library.add_course(name, settings, fields["asr"], fields["instructions"])
@@ -107,8 +112,10 @@ def course_settings(request: Request, course_id: int, saved: str = "") -> HTMLRe
 
 @router.post("/courses/{course_id}/settings")
 async def save_course_settings(request: Request, course_id: int) -> RedirectResponse:
+    from .app import sync_cfg_from_disk
+
     form = await read_form(request, LONG_FORM_BYTES)
-    fields = _settings_fields(form, request.app.state.cfg)
+    fields = _settings_fields(form, sync_cfg_from_disk(request.app))
     with library_of(request) as library:
         old = library.course_by_id(course_id)
         new = library.update_course(course_id, **fields)

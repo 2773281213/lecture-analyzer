@@ -115,6 +115,30 @@ class HarnessPool:
             for key in list(self._sessions):
                 self._drop_locked(key)
 
+    def pool_stats(self) -> dict[str, dict[str, int]]:
+        """返回各 Harness 当前存活进程统计（仅计数，不含路径或会话 ID）。"""
+        counts: dict[str, dict[str, int]] = {}
+        with self._lock:
+            for key in self._sessions:
+                kind = str(key[2])
+                bucket = counts.setdefault(kind, {"active": 0, "idle": 0, "total": 0})
+                if key in self._busy:
+                    bucket["active"] += 1
+                else:
+                    bucket["idle"] += 1
+                bucket["total"] += 1
+        return counts
+
+    def session_status(self, course_id: int, purpose: str) -> dict[str, Any] | None:
+        """读取指定作用域的上下文统计（仅返回轮数与最近输入 token，不回传原生 ID 或路径）。"""
+        record = self._store.get(course_id, purpose)
+        if not isinstance(record, dict):
+            return None
+        return {
+            "turn_count": int(record.get("turn_count") or 0),
+            "last_context_tokens": int(record.get("last_context_tokens") or 0),
+        }
+
     # ---- 取消与重置 ----
 
     def _register_inflight(self, request_id: str, session: Any, job_id: int | None,
@@ -227,6 +251,8 @@ class HarnessPool:
             keys = [k for k in self._sessions if k[0] == course_id]
             sessions = []
             for key in keys:
+                # 同步推进纪元：防止尚未落盘的在途首轮在课程重置后写回僵尸映射
+                self._scope_epoch[(key[0], key[1])] = self._scope_epoch.get((key[0], key[1]), 0) + 1
                 session = self._sessions.pop(key, None)
                 self._last_used.pop(key, None)
                 self._busy.discard(key)

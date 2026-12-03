@@ -101,9 +101,10 @@ def check_capabilities(profile: ModelProfile) -> list[CapabilityResult]:
     复用各适配器的标准请求路径；沿用探活的 60 秒短超时、不重试、不触发备用档案。
     未声明（vision/audio 为 false，structured 为 prompt）的能力不发请求，直接标为「未声明」。
     """
+    audio_declared = bool(profile.can_transcribe_audio)
     checks = [
         ("vision", "看图", bool(profile.vision)),
-        ("audio", "听音频", bool(profile.audio)),
+        ("audio", "听音频", audio_declared),
         ("structured", "结构化输出", profile.structured != "prompt"),
     ]
     results = [CapabilityResult(key, label, "skipped" if not declared else "failed", "未声明" if not declared else "")
@@ -112,6 +113,8 @@ def check_capabilities(profile: ModelProfile) -> list[CapabilityResult]:
         return results
 
     direct = _probe_profile(profile)
+    if audio_declared and not direct.audio:
+        direct = direct.model_copy(update={"audio": True})
     try:
         provider = create_provider(direct)
     except Exception as exc:  # noqa: BLE001 —— 配置或 SDK 初始化错误，统一显示摘要

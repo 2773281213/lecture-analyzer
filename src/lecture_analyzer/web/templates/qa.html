@@ -44,6 +44,9 @@
     <header class="book-head">
       <p class="eyebrow">{{ course.name }} · 依据这门课的录音、笔记和资料回答，每处依据都附出处</p>
       <h1>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1>
+      {% if harness_context %}
+      <p class="muted small" data-harness-context>上下文：{{ harness_context.turn_count }} 轮 · 最近输入 {{ harness_context.last_context_tokens }} token</p>
+      {% endif %}
       {% if thread and turns %}
       <p class="head-actions no-print">
         {% if has_multi_turns %}
@@ -77,7 +80,10 @@
       </p>
       {{ saved_files(r.get("attachments", []), course.id, r.get("multi")) }}
       {% if r.get("retrieval_fallback") %}<p class="muted small">检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
-      {% if r.get("note") %}<p class="muted small qa-note">{{ r.get("note") }}</p>{% endif %}
+      {% if r.get("note") %}<p class="muted small qa-note">{{ r.get("note").lstrip("；") }}</p>{% endif %}
+      {% if r.get("fallback") %}
+      <p class="muted small qa-fallback-note">本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
+      {% endif %}
       {% if not r.found %}
       <p class="notice qa-not-found">
         {{ "课程内容和附件里都没有找到答案" if r.get("attachments") else "课程内容里没有找到答案" }}。

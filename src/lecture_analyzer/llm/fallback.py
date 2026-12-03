@@ -109,5 +109,19 @@ class FallbackProvider(LLMProvider):
 
 
 def _merged(result: LLMResult[Any], primary_error: LLMError) -> LLMResult[Any]:
-    """备用档案的结果，加上主模型失败那次已经消耗的输入。"""
-    return LLMResult(result.output, result.usage + primary_error.usage, result.model, result.used_profile, True)
+    """备用档案的结果，加上主模型失败那次已经消耗的输入，并保留回落原因与额度恢复时间。"""
+    if result.fallback_used and result.fallback_reason:
+        reason, reset_at = result.fallback_reason, result.fallback_reset_at
+    elif isinstance(primary_error, QuotaExhaustedError):
+        reason, reset_at = "quota", primary_error.reset_at
+    else:
+        reason, reset_at = "refusal", ""
+    return LLMResult(
+        result.output,
+        result.usage + primary_error.usage,
+        result.model,
+        result.used_profile,
+        True,
+        reason,
+        reset_at,
+    )

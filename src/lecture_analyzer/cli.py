@@ -90,7 +90,7 @@ def _capabilities(profile: ModelProfile) -> str:
     caps = [profile.structured]
     if profile.vision:
         caps.append("看图")
-    if profile.audio:
+    if profile.can_transcribe_audio:
         caps.append("听音频")
     context = profile.max_context
     caps.append(f"{context / 1_000_000:g}M 上下文" if context >= 1_000_000 else f"{context // 1000}K 上下文")

@@ -210,7 +210,7 @@ max_output = 8000
 # ---------- 本机 Harness 直连（复用本机 CLI 登录/订阅，不经中转站，按需取消注释） ----------
 # 不需要填写接口地址和密钥；首次使用前请先在终端登录对应 CLI（claude auth login / agy / codex login）。
 # 注：Google 已停止对个人账号开放 Gemini CLI 登录，个人 Google 订阅请改用下方的 Antigravity（agy）。
-# 录音转写（audio = true）请继续使用本地语音识别或上方的 API 档案。
+# 录音转写（audio = true）可使用本地语音识别、上方 API 档案，或 Antigravity 的 Gemini 档案（agy_gemini）。
 #
 # [models.claude_local]
 # adapter = "harness"
@@ -230,7 +230,7 @@ max_output = 8000
 # fallback = "claude"            # 拒答或订阅额度用尽时自动回落到 API 档案（按需填写）
 # fallback_on_quota = true
 # session_mode = "persistent"    # qa/extract 走常驻持久会话（多轮记忆）；改为 "stateless" 关闭
-# workspace_access = true        # 给会话只读课程工作区（Read/Glob/Grep），默认 Claude 开启
+# workspace_access = true        # 仅作用于单题问答：给会话只读课程工作区（Read/Glob/Grep），默认 Claude 开启
 # pool_max_processes = 4         # 每个 harness 最多保留的常驻会话进程数，满员按 LRU 回收空闲进程
 # idle_timeout_s = 600           # 常驻进程空闲多少秒后关闭，下一轮按 --resume 拉起
 # extract_session = "lecture"    # extract 按讲共享会话；改为 "course" 整门课共享一个会话
@@ -239,7 +239,7 @@ max_output = 8000
 # adapter = "harness"
 # model = "gemini-4-neon"        # 可用 `lec models --remote agy_gemini` 查询可用型号
 # vision = true
-# audio = false
+# audio = true
 # structured = "prompt"
 # supports_effort = true
 # max_context = 1000000
@@ -253,7 +253,7 @@ max_output = 8000
 # fallback = "gemini"
 # fallback_on_quota = true
 # session_mode = "persistent"    # qa/extract 走常驻持久会话；改为 "stateless" 关闭
-# # workspace_access = true       # 默认关闭。注意：agy 的文件读写不经权限回调、不受工作区目录限制，
+# # workspace_access = true       # 默认关闭（仅作用于单题问答）。注意：agy 的文件读写不经权限回调、不受工作区目录限制，
 #                                # 只能靠空目录与提示词约束，开启前请评估风险
 #
 # [models.agy_claude]

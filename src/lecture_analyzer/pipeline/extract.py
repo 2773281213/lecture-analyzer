@@ -141,6 +141,8 @@ def extract_lecture(
     usage = Usage()
     used_profile = provider.profile
     fallback_used = False
+    fallback_reason = ""
+    fallback_reset_at = ""
     courseware = _courseware_tracker(provider.profile, lecture_id)
     already_sent = _courseware_already_sent(courseware)
     for number, window in enumerate(windows, start=1):
@@ -167,13 +169,24 @@ def extract_lecture(
         if result.fallback_used and result.used_profile is not None:
             used_profile = result.used_profile
             fallback_used = True
+            if result.fallback_reason == "quota" or not fallback_reason:
+                fallback_reason = result.fallback_reason or fallback_reason
+            if result.fallback_reset_at:
+                fallback_reset_at = result.fallback_reset_at
         if number == 1 and not already_sent:
             _mark_courseware_sent(courseware)
     merged = chinese_only(merge_notes(notes))
     if not digests:
         merged.signals = [signal for signal in merged.signals if signal.type not in SLIDE_SIGNALS]
     return ExtractResult(
-        merged, usage, used_profile.model, used_profile=used_profile, fallback_used=fallback_used, windows=len(windows)
+        merged,
+        usage,
+        used_profile.model,
+        used_profile=used_profile,
+        fallback_used=fallback_used,
+        fallback_reason=fallback_reason,
+        fallback_reset_at=fallback_reset_at,
+        windows=len(windows),
     )
 
 

@@ -585,6 +585,17 @@ for line in sys.stdin:
         elif mode == "prompt_timeout":
             import time
             time.sleep(5)
+        elif mode == "audio_check":
+            import re
+            texts = [p.get("text", "") for p in params.get("prompt", []) if p.get("type") == "text"]
+            joined = chr(10).join(texts)
+            m = re.search(r"\\[音频附件 1（([^）]+)）：([^\\]]+)\\]", joined)
+            audio_path = m.group(2) if m else ""
+            exists_now = os.path.isfile(audio_path) if audio_path else False
+            size_now = os.path.getsize(audio_path) if exists_now else -1
+            log({"audio_path": audio_path, "audio_mime": m.group(1) if m else "", "exists_now": exists_now, "size_now": size_now, "has_read_file_guard": "read_file" in joined})
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": '{"ok": true, "answer": "音频已读"}'}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 42, "outputTokens": 9}}})
     elif method == "session/close":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
         break
@@ -1278,3 +1289,347 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     assert p_agy.options["workspace_access"] is False
     assert p_agy.options["cleanup_conversation"] is True
     assert updated3.steps["qa"] == "claude_local"
+
+
+def test_qa_and_settings_observability_and_slow_step_warning(tmp_path: Path):
+    import uuid
+
+    from lecture_analyzer.apphome import harness_cache_root
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.library import Library
+    from lecture_analyzer.llm.harness.sessions import SessionStore
+
+    fake_exe = tmp_path / "claude.exe"
+    fake_exe.write_bytes(b"")
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[steps]
+page_digest = "api_fast"
+match = "api_fast"
+qa_retrieve = "api_fast"
+qa = "api_fast"
+
+[models.api_fast]
+adapter = "openai_compat"
+model = "gpt-4o-mini"
+vision = true
+base_url = "https://api.example.com/v1"
+api_key_env = ""
+allow_empty_key = true
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+vision = true
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(fake_exe))}
+session_mode = "persistent"
+""",
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = library.add_course("观测测试课", CourseSettings())
+
+    cache_root = harness_cache_root(cfg.data_dir)
+    SessionStore(cache_root).put(
+        course.id, "qa:1", {"native_session_id": str(uuid.uuid4()), "turn_count": 4, "last_context_tokens": 2890}
+    )
+
+    # 1) 非 Harness QA + 无 Broker：QA 页不显示上下文信息，设置页不显示池统计与慢步骤提示
+    c1 = TestClient(create_app(cfg), base_url=BASE)
+    qa_api_html = c1.get(f"/courses/{course.id}/qa?thread=1").text
+    assert "data-harness-context" not in qa_api_html
+    assert "当前池：" not in c1.get("/settings").text
+    assert "slow-harness-steps-warning" not in c1.get("/settings").text
+
+    # 2) Harness QA + 无 Broker：回退只读 SessionStore 展示上下文统计
+    cfg_harness = cfg.model_copy(update={"steps": {**cfg.steps, "qa": "claude_local"}})
+    c2 = TestClient(create_app(cfg_harness), base_url=BASE)
+    qa_off_html = c2.get(f"/courses/{course.id}/qa?thread=1").text
+    assert "上下文：4 轮 · 最近输入 2890 token" in qa_off_html
+
+    # 3) Broker 存活 + 将慢步骤设为 Harness：设置页展示当前池统计与慢步骤提示，且不泄露令牌
+    cfg_slow = cfg.model_copy(
+        update={"steps": {**cfg.steps, "page_digest": "claude_local", "qa_retrieve": "claude_local", "qa": "claude_local"}}
+    )
+    app = create_app(cfg_slow)
+    with TestClient(app, base_url=BASE) as live:
+        hb = live.app.state.harness_broker
+        hb._pool._sessions[(course.id, "qa:1", "claude-code", "claude_local", "opus", "")] = object()
+        hb._pool._sessions[(course.id, "qa:2", "claude-code", "claude_local", "opus", "")] = object()
+        hb._pool._busy.add((course.id, "qa:1", "claude-code", "claude_local", "opus", ""))
+        try:
+            settings_html = live.get("/settings").text
+            qa_live_html = live.get(f"/courses/{course.id}/qa?thread=1").text
+        finally:
+            hb._pool._sessions.clear()
+            hb._pool._busy.clear()
+        assert "当前池：活跃 1 / 空闲 1" in settings_html
+        assert "slow-harness-steps-warning" in settings_html and "2–5 秒/次" in settings_html
+        assert "上下文：4 轮 · 最近输入 2890 token" in qa_live_html
+        assert hb.token not in settings_html and hb.token not in qa_live_html
+
+
+
+def test_cli_unknown_option_gives_version_upgrade_hint_and_redacts_doctor(tmp_path: Path, monkeypatch):
+    import io
+    import uuid
+    import zipfile
+
+    from lecture_analyzer.llm.harness import HarnessRequest, classify_cli_error
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+    from lecture_analyzer.llm.harness.discovery import probe_harness_version
+
+    # 既响应 --version，又在会话模式输出未知参数错误并退出
+    stub_body = """
+    import sys
+    if "--version" in sys.argv:
+        print("2.1.318 (Claude Code)")
+        sys.exit(0)
+    sys.stderr.write("error: unknown option '--restricted'\\n")
+    sys.stderr.flush()
+    sys.exit(1)
+    """
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_ver.py", stub_body)
+    profile = ModelProfile(
+        name="claude_local", adapter="harness", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        options={"harness": "claude-code", "workspace_access": True, "command": str(resolved.executable)},
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.discovery.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+
+    # 1) classify_cli_error 对 unknown option 附带版本与降级建议
+    err = classify_cli_error(profile, "error: unknown option '--restricted'")
+    assert isinstance(err, LLMError)
+    msg = str(err)
+    assert "CLI 版本可能不兼容" in msg and "2.1.318 (Claude Code)" in msg
+    assert "workspace_access = false" in msg and "API 档案" in msg
+
+    # 2) ClaudePersistentSession 在进程因未知参数提前退出时同样抛出归一化提示
+    sess = ClaudePersistentSession(resolved, profile, dict(os.environ), None, "", str(uuid.uuid4()))
+    with pytest.raises(LLMError, match="CLI 版本可能不兼容"):
+        sess.turn(HarnessRequest(profile=profile, parts=[TextPart("hi")], system=None, schema=None,
+                                 effort=None, max_tokens=64))
+    sess.close()
+
+    # 3) doctor --online 在 Harness 探活失败时附上 CLI 版本与登录命令提示；system.txt 带脱敏版本信息
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text(
+        f"""
+[paths]
+data_dir = "data"
+
+[models.claude_local]
+adapter = "harness"
+model = "opus"
+
+[models.claude_local.options]
+harness = "claude-code"
+command = {json.dumps(str(resolved.executable))}
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("lecture_analyzer.llm.probe.ping", lambda _profile: (False, "not logged in"))
+    report = doctor.run_doctor(cfg_path, online=True)
+    prof_check = next(c for c in report.checks if c.key == "profiles")
+    assert "CLI 版本：2.1.318 (Claude Code)" in prof_check.detail
+    assert "claude auth login" in prof_check.detail
+
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report)), "r") as zf:
+        sys_txt = zf.read("system.txt").decode("utf-8")
+    assert "本机 Harness CLI：" in sys_txt
+    assert "Claude Code（fake_claude_ver.py）：2.1.318 (Claude Code)" in sys_txt
+    assert str(tmp_path) not in sys_txt
+
+    # 4) probe_harness_version 若含路径/用户名，system.txt 必须脱敏
+    monkeypatch.setattr(
+        discovery,
+        "probe_harness_version",
+        lambda _resolved, env=None, *, timeout_s=2.0: f"3.0.0 at {tmp_path}/bin/claude.exe tok=sk-secret1234567890",
+    )
+    report2 = doctor.run_doctor(cfg_path, online=False)
+    with zipfile.ZipFile(io.BytesIO(doctor.bundle_bytes(report2)), "r") as zf:
+        sys_txt2 = zf.read("system.txt").decode("utf-8")
+    assert str(tmp_path) not in sys_txt2 and "sk-secret1234567890" not in sys_txt2
+    assert "claude.exe" in sys_txt2
+    # probe_harness_version 直接测试真实返回值与缓存命中
+    monkeypatch.undo()
+    clear_discovery_cache()
+    assert probe_harness_version(resolved) == "2.1.318 (Claude Code)"
+
+
+def test_agy_audio_input_broker_roundtrip_and_cleanup(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import broker as broker_mod
+
+    # 1) Broker AudioPart 编解码往返
+    encoded = broker_mod._parts_payload([AudioPart(b"ID3fake-mp3", "audio/mp3"), TextPart("转写")])
+    decoded = broker_mod._parts_from_payload(encoded)
+    assert isinstance(decoded[0], AudioPart)
+    assert decoded[0].data == b"ID3fake-mp3" and decoded[0].mime_type == "audio/mp3"
+    assert isinstance(decoded[1], TextPart) and decoded[1].text == "转写"
+
+    # 2) Antigravity 无状态驱动：AudioPart 落盘临时文件、prompt 放行 read_file、默认 thought_level=low、调用后清理
+    log_path = tmp_path / "agy_audio.jsonl"
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_audio.py", _AGY_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    profile = ModelProfile(
+        name="agy_gemini",
+        adapter="harness",
+        model="gemini-4-neon",
+        vision=True,
+        audio=True,
+        structured="prompt",
+        supports_effort=True,
+        options={"harness": "antigravity", "cleanup_conversation": False,
+                 "env": {"STUB_MODE": "audio_check", "STUB_LOG": str(log_path)}},
+    )
+    provider = HarnessProvider(profile)
+    res = provider.generate_structured([AudioPart(b"RIFF1234WAVE", "audio/wav"), TextPart("请转写")], _SampleSchema)
+    assert res.output == _SampleSchema(ok=True, answer="音频已读")
+    records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    assert any(r.get("set_config") == ["thought_level", "low"] for r in records)
+    audio_rec = next(r for r in records if "audio_path" in r)
+    assert audio_rec["exists_now"] is True
+    assert audio_rec["size_now"] == len(b"RIFF1234WAVE")
+    assert audio_rec["audio_mime"] == "audio/wav"
+    assert audio_rec["audio_path"].endswith(".wav")
+    assert audio_rec["has_read_file_guard"] is True
+    assert not Path(audio_rec["audio_path"]).exists()  # 结束后临时音频文件已清理
+
+
+def test_multi_profile_llm_asr_selection_and_external_config_sync(example_config: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from lecture_analyzer.asr import create_backend
+    from lecture_analyzer.llm.probe import check_capabilities
+
+    for env_key in ("GPT_MODEL", "OPENAI_BASE_URL", "GEMINI_MODEL", "GEMINI_BASE_URL"):
+        monkeypatch.setenv(env_key, "")  # 先登记到 monkeypatch，确保测试里 set_env 写入的变量在 teardown 时自动清理
+        monkeypatch.delenv(env_key, raising=False)
+
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.discovery.resolve_harness_command",
+        lambda kind, explicit="": (
+            ResolvedCommand(Path("C:/mock/agy.cmd"), ("C:/mock/agy.cmd",), is_batch=True)
+            if kind == "antigravity"
+            else None
+        ),
+    )
+    # 模拟从 v0.5.0/v0.5.1 升级：config.toml 里已有 agy_gemini 但旧配置写着 audio = false
+    raw = example_config.read_text(encoding="utf-8") + """
+[models.agy_gemini]
+adapter = "harness"
+model = "gemini-4-neon"
+vision = true
+audio = false
+structured = "prompt"
+supports_effort = true
+
+[models.agy_gemini.options]
+harness = "antigravity"
+cleanup_conversation = true
+"""
+    example_config.write_text(raw, encoding="utf-8")
+    cfg = load_config(example_config)
+    assert cfg.profile("agy_gemini").can_transcribe_audio is True
+    client = TestClient(create_app(cfg), base_url=BASE)
+    csrf = client.app.state.csrf_token
+
+    # 1) 设置页与新建课程页均应同时列出 gemini 与 agy_gemini（多选可用）
+    settings_html = client.get("/settings").text
+    assert 'value="gemini"' in settings_html and 'value="agy_gemini"' in settings_html
+    course_html = client.get("/courses/new").text
+    assert 'value="llm:gemini"' in course_html and 'value="llm:agy_gemini"' in course_html
+
+    # 2) 在设置页把大模型转写切到 agy_gemini，自动升级 config.toml 里的 audio = true
+    res = client.post("/settings/asr", data={"csrf": csrf, "backend": "llm", "llm_profile": "agy_gemini"},
+                      follow_redirects=False)
+    assert res.status_code == 303
+    reloaded = load_config(example_config)
+    assert reloaded.asr.llm_profile == "agy_gemini"
+    assert reloaded.profile("agy_gemini").audio is True
+    assert not any("[asr]" in problem for problem in reloaded.check())
+
+    # 3) 通过网页勾选 gpt 的「支持听音频」，保存后 gpt 也出现在大模型转写选项中；deepseek 未勾选仍被拒绝
+    res_gpt = client.post(
+        "/settings/models/gpt",
+        data={"csrf": csrf, "model": "gpt-4o-audio", "base_url": "https://relay.example/v1",
+              "audio_present": "1", "audio": "1"},
+        follow_redirects=False,
+    )
+    assert res_gpt.status_code == 303
+    settings_html2 = client.get("/settings").text
+    assert 'value="gpt"' in settings_html2
+    assert "gpt" in load_config(example_config).models and load_config(example_config).profile("gpt").audio is True
+
+    # 4) 新增 Antigravity 档案：Gemini 默认 audio=True，Claude 默认 audio=False
+    res_add_gem = client.post("/settings/models/add-harness",
+                              data={"csrf": csrf, "harness": "antigravity", "model": "gemini-4-carbon"},
+                              follow_redirects=False)
+    assert res_add_gem.status_code == 303
+    res_add_claude = client.post("/settings/models/add-harness",
+                                 data={"csrf": csrf, "harness": "antigravity", "model": "claude-opus-5-5"},
+                                 follow_redirects=False)
+    assert res_add_claude.status_code == 303
+    after_add = load_config(example_config)
+    assert after_add.profile("agy_gemini_2").audio is True
+    assert after_add.profile("agy_gemini_3").audio is False
+    assert after_add.profile("agy_gemini_3").can_transcribe_audio is False
+
+    # 5) 外部直接修改 config.toml 后，刷新设置页能自动同步磁盘上的新配置
+    ext_text = example_config.read_text(encoding="utf-8").replace(
+        'llm_profile = "agy_gemini"', 'llm_profile = "agy_gemini_2"'
+    )
+    example_config.write_text(ext_text, encoding="utf-8")
+    page_after_ext = client.get("/settings").text
+    assert client.app.state.cfg.asr.llm_profile == "agy_gemini_2"
+    assert 'value="agy_gemini_2" selected' in page_after_ext
+
+    # 6) create_backend 与 check_capabilities 兼容旧配置（audio=False 的 agy_gemini 仍可创建转写器并探测音频）
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": ResolvedCommand(Path("C:/mock/agy.cmd"), ("C:/mock/agy.cmd",), is_batch=True)
+        if kind == "antigravity" else None,
+    )
+    legacy_cfg = load_config(example_config)
+    legacy_profile = legacy_cfg.profile("agy_gemini").model_copy(update={"audio": False})
+    legacy_cfg = legacy_cfg.model_copy(update={"models": {**legacy_cfg.models, "agy_gemini": legacy_profile}})
+    backend = create_backend(legacy_cfg, "llm:agy_gemini", work_dir=example_config.parent / "asr_work")
+    assert backend.name == "llm:agy_gemini" and backend.provider.profile.audio is True
+
+    seen_audio: list[bool] = []
+
+    class _FakeProbeProvider:
+        def __init__(self, profile):
+            self.profile = profile
+
+        def generate_text(self, parts, **_kwargs):
+            if any(isinstance(p, AudioPart) for p in parts):
+                seen_audio.append(self.profile.audio)
+            return SimpleNamespace(output="OK", usage=Usage())
+
+    monkeypatch.setattr("lecture_analyzer.llm.probe.create_provider", _FakeProbeProvider)
+    cap_results = check_capabilities(legacy_profile)
+    assert any(r.key == "audio" and r.status == "ok" for r in cap_results)
+    assert seen_audio == [True]

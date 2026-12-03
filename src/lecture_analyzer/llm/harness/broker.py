@@ -28,6 +28,7 @@ from typing import Any
 
 from ...apphome import harness_cache_root
 from ..base import (
+    AudioPart,
     ContentBlockedError,
     EmptyResponseError,
     ImagePart,
@@ -236,6 +237,12 @@ def _parts_payload(parts: Any) -> list[dict[str, Any]]:
                 "mime_type": part.mime_type,
                 "data": base64.standard_b64encode(part.data).decode("ascii"),
             })
+        elif isinstance(part, AudioPart):
+            payload.append({
+                "type": "audio",
+                "mime_type": part.mime_type,
+                "data": base64.standard_b64encode(part.data).decode("ascii"),
+            })
         else:
             raise LLMError(f"本机 Harness 不支持 {type(part).__name__} 输入")
     return payload
@@ -252,6 +259,9 @@ def _parts_from_payload(payload: list[dict[str, Any]]) -> list[Any]:
         elif kind == "image":
             parts.append(ImagePart(base64.standard_b64decode(item.get("data") or ""),
                                    str(item.get("mime_type") or "image/png")))
+        elif kind == "audio":
+            parts.append(AudioPart(base64.standard_b64decode(item.get("data") or ""),
+                                   str(item.get("mime_type") or "audio/mp3")))
         else:
             raise LLMError(f"Broker 收到不支持的输入块类型：{kind or '（空）'}")
     return parts
@@ -337,21 +347,44 @@ class HarnessBrokerClient:
             if isinstance(ack, dict):
                 _LAST_ACK.value = ack
             return str(result.get("text") or ""), usage
-        raise_error(result.get("error") or {"type": "LLMError", "message": "Broker 未知错误"})
+        err = result.get("error") or {"type": "LLMError", "message": "Broker 未知错误"}
+        if isinstance(err, dict) and "不支持的输入块类型：audio" in str(err.get("message") or ""):
+            raise BrokerUnavailable("运行中的旧版 Broker 尚未支持音频输入，回退直连驱动")
+        raise_error(err)
 
-    def session_last_seen(self, course_id: int, purpose: str) -> int | None:
-        query = urllib.parse.urlencode({"course_id": course_id, "purpose": purpose})
-        req = urllib.request.Request(
-            self.url + "/v1/sessions/last_seen?" + query, headers=self._headers(), method="GET"
-        )
+    def _get_json(
+        self, path: str, params: dict[str, Any] | None = None, *, timeout_s: float = 10.0, error_label: str = "本机 Harness Broker"
+    ) -> dict[str, Any]:
+        target = self.url + path + (("?" + urllib.parse.urlencode(params)) if params else "")
+        req = urllib.request.Request(target, headers=self._headers(), method="GET")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise BrokerUnavailable(f"无法查询会话进度：{exc}") from exc
-        if isinstance(data, dict):
-            return data.get("last_seen_turn_id")
-        return None
+            raise BrokerUnavailable(f"无法连接{error_label}：{exc}") from exc
+        if not isinstance(data, dict):
+            raise BrokerUnavailable("Broker 返回了无法解析的响应")
+        return data
+
+    def pool_status(self) -> dict[str, dict[str, int]]:
+        data = self._get_json("/v1/pool/status", timeout_s=2.0, error_label="共享 Broker 池状态")
+        pools = data.get("pools")
+        return dict(pools) if isinstance(pools, dict) else {}
+
+    def session_status(self, course_id: int, purpose: str) -> dict[str, Any] | None:
+        data = self._get_json(
+            "/v1/sessions/status", {"course_id": course_id, "purpose": purpose},
+            timeout_s=2.0, error_label="会话上下文状态",
+        )
+        session = data.get("session")
+        return dict(session) if isinstance(session, dict) else None
+
+    def session_last_seen(self, course_id: int, purpose: str) -> int | None:
+        data = self._get_json(
+            "/v1/sessions/last_seen", {"course_id": course_id, "purpose": purpose},
+            timeout_s=10.0, error_label="会话进度",
+        )
+        return data.get("last_seen_turn_id")
 
     def ack_session(self, course_id: int, purpose: str, request_id: str, turn_id: int) -> bool:
         """回写 last_seen_turn_id；失败只返回 False（下次调用会重新补齐漏轮），不影响问答结果。"""
@@ -447,16 +480,26 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self) -> None:  # noqa: N802
-        if self.path == "/v1/health":
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/v1/health":
             if not self._authenticated():
                 self._send_json(401, {"ok": False, "error": "令牌无效"})
                 return
             self._send_json(200, {"ok": True, "pid": os.getpid(), "version": PROTOCOL_VERSION})
             return
-        if self.path.startswith("/v1/sessions/last_seen"):
+        if path == "/v1/pool/status":
+            if not self._authenticated():
+                self._send_json(401, {"ok": False, "error": "令牌无效"})
+                return
+            self._send_json(200, {"ok": True, "pools": self.broker._pool.pool_stats()})
+            return
+        if path == "/v1/sessions/status":
+            self._handle_session_status()
+            return
+        if path == "/v1/sessions/last_seen":
             self._handle_last_seen()
             return
-        if self.path.startswith("/v1/sessions/courseware"):
+        if path == "/v1/sessions/courseware":
             self._handle_courseware_get()
             return
         self._send_json(404, {"ok": False, "error": "没有这个接口"})
@@ -520,17 +563,33 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             return
         self._send_json(200, self.broker.handle_ack(payload))
 
-    def _handle_last_seen(self) -> None:
-        if not self._authenticated():
-            self._send_json(401, {"ok": False, "error": "令牌无效"})
-            return
+    def _parse_course_purpose_query(self) -> tuple[int, str] | None:
         query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
         try:
             course_id = int(query.get("course_id", ["0"])[0] or 0)
         except ValueError:
             self._send_json(400, {"ok": False, "error": "course_id 必须是整数"})
+            return None
+        return course_id, query.get("purpose", [""])[0]
+
+    def _handle_session_status(self) -> None:
+        if not self._authenticated():
+            self._send_json(401, {"ok": False, "error": "令牌无效"})
             return
-        purpose = query.get("purpose", [""])[0]
+        parsed = self._parse_course_purpose_query()
+        if parsed is None:
+            return
+        course_id, purpose = parsed
+        self._send_json(200, {"ok": True, "session": self.broker._pool.session_status(course_id, purpose)})
+
+    def _handle_last_seen(self) -> None:
+        if not self._authenticated():
+            self._send_json(401, {"ok": False, "error": "令牌无效"})
+            return
+        parsed = self._parse_course_purpose_query()
+        if parsed is None:
+            return
+        course_id, purpose = parsed
         record = self.broker._store.get(course_id, purpose)
         self._send_json(200, {"ok": True, "last_seen_turn_id": record.get("last_seen_turn_id") if record else None})
 
@@ -702,11 +761,14 @@ class HarnessBrokerServer:
     # ---- 处理请求 ----
 
     def workspace_for(self, profile: ModelProfile, scope: dict[str, Any]) -> Any:
-        """为持久会话准备只读课程工作区；未启用工作区或同步失败时返回 None（会话仍照常，只是不带文件工具）。
+        """为单题问答持久会话（purpose='qa:*'）准备只读课程工作区；extract 等非问答步骤或未启用时返回 None。
 
         默认 Claude Code 开启、Antigravity 关闭（agy 文件读写不经权限回调且不受 cwd 限制）；
         用户显式 workspace_access = true 时允许 agy 使用，风险由设置页/配置注释说明。
         """
+        purpose = str(scope.get("purpose") or "")
+        if not purpose.startswith("qa:"):
+            return None
         default_access = profile.harness_kind == "claude-code"
         if not bool(profile.options.get("workspace_access", default_access)):
             return None
@@ -968,29 +1030,104 @@ def _reset_scope_local(data_dir: Path, course_id: int | None, purpose: str) -> i
     return 1
 
 
-def reset_scope_harness(data_dir: Path, course_id: int | None, purpose: str) -> int:
-    """重置一个会话作用域：优先本地 Broker，其次共享 Broker HTTP；HTTP 失败回退本地清文件。"""
+def _local_broker_for(data_dir: Path) -> HarnessBrokerServer | None:
     broker = current_broker()
-    if broker is not None:
-        return broker.reset_scope(course_id, purpose)
+    if broker is not None and broker.root == harness_cache_root(data_dir):
+        return broker
+    return None
+
+
+def _readonly_client(data_dir: Path) -> HarnessBrokerClient | None:
+    """面向网页只读状态展示的客户端：只探活、不改进程环境变量，也不向外泄露 url/token。"""
+    env_client = client_from_env(timeout_s=1.5)
+    if env_client is not None and env_client.health(timeout_s=1.0):
+        return env_client
+    info = read_broker_info(data_dir)
+    if not info:
+        return None
+    candidate = HarnessBrokerClient(str(info["url"]), str(info["token"]), timeout_s=1.5)
+    return candidate if candidate.health(timeout_s=1.0) else None
+
+
+def read_pool_stats(data_dir: Path) -> dict[str, dict[str, int]] | None:
+    """读取存活 Broker 进程池活跃/空闲计数；无存活 Broker 时返回 None。"""
+    local = _local_broker_for(data_dir)
+    if local is not None:
+        return local._pool.pool_stats()
+    client = _readonly_client(data_dir)
+    if client is None:
+        return None
+    try:
+        return client.pool_status()
+    except BrokerUnavailable:
+        return None
+
+
+def read_session_status(data_dir: Path, course_id: int, purpose: str) -> dict[str, Any] | None:
+    """读取指定会话上下文统计；Broker 存活优先走池查询，否则直接只读 SessionStore。"""
+    local = _local_broker_for(data_dir)
+    if local is not None:
+        return local._pool.session_status(course_id, purpose)
+    client = _readonly_client(data_dir)
+    if client is not None:
+        try:
+            return client.session_status(course_id, purpose)
+        except BrokerUnavailable:
+            pass
+    record = SessionStore(harness_cache_root(data_dir)).get(course_id, purpose)
+    if not isinstance(record, dict):
+        return None
+    return {
+        "turn_count": int(record.get("turn_count") or 0),
+        "last_context_tokens": int(record.get("last_context_tokens") or 0),
+    }
+
+
+def _reset_via_broker(
+    data_dir: Path,
+    local_action: Any,
+    client_action: Any,
+    local_fallback: Any,
+    warn_label: str,
+) -> int:
+    local = _local_broker_for(data_dir)
+    if local is not None:
+        return int(local_action(local))
     client = client_from_env()
     if client is not None:
         try:
-            return client.reset_scope(course_id, purpose)
+            return int(client_action(client))
         except BrokerUnavailable:
-            _LOG.warning("共享 Broker 不可达，回退本地清理会话作用域 %s/%s", course_id, purpose)
-    return _reset_scope_local(data_dir, course_id, purpose)
+            clear_broker_env()
+    # 非 owner 从属网页进程在宿主重启 Broker 后，先从最新 broker.json 重连再决定是否本地降级
+    if discover_broker_env(data_dir):
+        reconnected = client_from_env()
+        if reconnected is not None:
+            try:
+                return int(client_action(reconnected))
+            except BrokerUnavailable:
+                clear_broker_env()
+    _LOG.warning("共享 Broker 不可达，回退本地清理%s", warn_label)
+    return int(local_fallback())
+
+
+def reset_scope_harness(data_dir: Path, course_id: int | None, purpose: str) -> int:
+    """重置一个会话作用域：优先本地 Broker，其次共享 Broker HTTP（失效先重连）；仍失败回退本地清文件。"""
+    return _reset_via_broker(
+        data_dir,
+        lambda broker: broker.reset_scope(course_id, purpose),
+        lambda client: client.reset_scope(course_id, purpose),
+        lambda: _reset_scope_local(data_dir, course_id, purpose),
+        f"会话作用域 {course_id}/{purpose}",
+    )
 
 
 def reset_course_harness(data_dir: Path, course_id: int) -> int:
-    """重置一门课的全部 Harness 上下文（删课程/重置本课上下文时调用）；HTTP 失败回退本地清文件。"""
-    broker = current_broker()
-    if broker is not None:
-        return broker.reset_course(course_id)
-    client = client_from_env()
-    if client is not None:
-        try:
-            return client.reset_course(course_id)
-        except BrokerUnavailable:
-            _LOG.warning("共享 Broker 不可达，回退本地清理课程 %s 的 Harness 上下文", course_id)
-    return _reset_course_local(data_dir, course_id)
+    """重置一门课的全部 Harness 上下文（删课程/重置本课上下文时调用）；HTTP 失效先重连再本地降级。"""
+    return _reset_via_broker(
+        data_dir,
+        lambda broker: broker.reset_course(course_id),
+        lambda client: client.reset_course(course_id),
+        lambda: _reset_course_local(data_dir, course_id),
+        f"课程 {course_id} 的 Harness 上下文",
+    )

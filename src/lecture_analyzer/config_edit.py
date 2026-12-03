@@ -115,9 +115,11 @@ def apply_single_model(
             continue
         changes[("steps", step)] = name
         applied.append(step)
-    if include_asr and profile.audio:
+    if include_asr and profile.can_transcribe_audio:
         changes[("asr", "backend")] = "llm"
         changes[("asr", "llm_profile")] = name
+        if not profile.audio:
+            changes[("models", name, "audio")] = True
     return update_config(cfg, changes), applied, skipped
 
 
@@ -134,8 +136,12 @@ def set_asr(cfg: AppConfig, values: dict[str, str]) -> AppConfig:
             raise ConfigError(f"[asr] {key} 的取值不对：{value}")
         if key == "device" and not _DEVICE.match(value):
             raise ConfigError("设备只能是 auto、cpu 或 cuda:0 这样的写法")
-        if key == "llm_profile" and not cfg.profile(value).audio:
-            raise ConfigError(f"模型档案「{value}」不支持音频输入，不能用来转写")
+        if key == "llm_profile":
+            target_profile = cfg.profile(value)
+            if not target_profile.can_transcribe_audio:
+                raise ConfigError(f"模型档案「{value}」不支持音频输入，不能用来转写")
+            if not target_profile.audio:
+                changes[("models", value, "audio")] = True
         if key not in (*choices, "device", "llm_profile", "model_dir"):
             raise ConfigError(f"不能在这里修改 [asr] {key}")
         changes[("asr", key)] = value
@@ -172,7 +178,7 @@ _HARNESS_PRESETS: dict[str, dict[str, Any]] = {
         "base_name": "agy_gemini",
         "default_model": "gemini-4-neon",
         "vision": True,
-        "audio": False,
+        "audio": True,
         "structured": "prompt",
         "supports_effort": True,
         "max_context": 1_000_000,
@@ -217,12 +223,15 @@ def add_harness_profile(
             raise ConfigError(f"备用档案「{chosen_fallback}」不存在")
         if cfg.profile(chosen_fallback).is_harness:
             raise ConfigError("备用档案请填写原有的 API / 中转档案")
+    audio_cap = bool(preset["audio"])
+    if kind == "antigravity" and "claude" in chosen_model.lower():
+        audio_cap = False
     name = _next_profile_name(cfg, str(preset["base_name"]))
     changes: dict[tuple[str, ...], Any] = {
         ("models", name, "adapter"): "harness",
         ("models", name, "model"): chosen_model,
         ("models", name, "vision"): preset["vision"],
-        ("models", name, "audio"): preset["audio"],
+        ("models", name, "audio"): audio_cap,
         ("models", name, "structured"): preset["structured"],
         ("models", name, "supports_effort"): preset["supports_effort"],
         ("models", name, "max_context"): preset["max_context"],
@@ -244,22 +253,32 @@ def add_harness_profile(
     return update_config(cfg, changes), name
 
 
-def set_profile(cfg: AppConfig, name: str, model: str, url: str) -> AppConfig:
-    """同时保存档案的型号和接口地址：两项都校验通过后才落盘，避免前一项已写、后一项报错造成半写入。"""
+def set_profile(
+    cfg: AppConfig, name: str, model: str, url: str, *, audio: bool | None = None
+) -> AppConfig:
+    """同时保存档案的型号、接口地址与音频能力：全部校验通过后才落盘，避免半写入。"""
     profile = cfg.profile(name)
     model_value = clean_value(model)
     if profile.is_harness:
+        toml_changes: dict[tuple[str, ...], Any] = {}
         if profile.model_env:
             check_name(profile.model_env)
             set_env(cfg, profile.model_env, model_value)
-            return load_config(config_file(cfg))
-        return update_config(cfg, {("models", name, "model"): model_value})
+        else:
+            toml_changes[("models", name, "model")] = model_value
+        if audio is not None and profile.supports_audio_transport:
+            toml_changes[("models", name, "audio")] = bool(audio)
+        elif profile.harness_kind == "antigravity":
+            toml_changes[("models", name, "audio")] = bool(model_value) and "claude" not in model_value.lower()
+        if toml_changes:
+            return update_config(cfg, toml_changes)
+        return load_config(config_file(cfg))
     url_value = _validate_base_url(url)
     if profile.model_env:
         check_name(profile.model_env)
     if profile.base_url_env:
         check_name(profile.base_url_env)
-    toml_changes: dict[tuple[str, ...], Any] = {}
+    toml_changes = {}
     if profile.model_env:
         set_env(cfg, profile.model_env, model_value)
     else:
@@ -268,6 +287,8 @@ def set_profile(cfg: AppConfig, name: str, model: str, url: str) -> AppConfig:
         set_env(cfg, profile.base_url_env, url_value)
     else:
         toml_changes[("models", name, "base_url")] = url_value or None
+    if audio is not None and profile.supports_audio_transport:
+        toml_changes[("models", name, "audio")] = bool(audio)
     if toml_changes:
         return update_config(cfg, toml_changes)
     return load_config(config_file(cfg))
