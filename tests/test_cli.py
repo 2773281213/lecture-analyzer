@@ -220,3 +220,50 @@ def test_cli_review_mode_types(m1_env, monkeypatch):
     assert "总复习-按题型.md" in result.output
     exported = (m1_env.cfg.data_dir / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
     assert "简答题" in exported and "三段剂量" in exported
+
+
+def test_cli_review_delete(m1_env):
+    """lec review --delete 支持按章节、按题型与全部删除，并同步删掉导出的 Markdown。"""
+    from lecture_analyzer.books import export_course
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, plan_review
+    from lecture_analyzer.pipeline.review_types import (
+        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
+    )
+    from .conftest import make_profile
+    from .test_pipeline_run import _run
+
+    _run(m1_env)
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        [chap] = plan_review(library, course)
+        memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
+                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+        material = CourseMaterial(library, course)
+        assign_plan = build_assignment_plan(library, course, material)
+        memory.save_type_map(
+            course.id, assign_plan.classify_fp,
+            StoredTypeAssignments(assignments={1: ["简答题"]}).model_dump_json(), make_profile(),
+        )
+        type_planned = {p.input.target.name: p for p in plan_type_review(library, course, include_batches=False)}
+        memory.save_type_review(
+            course.id, "简答题", "short", type_planned["简答题"].fingerprint,
+            StoredTypeGroup(strategy_md="策略", entries=[]).model_dump_json(), make_profile(),
+        )
+        export_course(library, m1_env.cfg.data_dir, course)
+
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    args = ["--config", str(m1_env.cfg.root / "config.toml")]
+
+    bad = CliRunner().invoke(cli.app, ["review", "药理学", "--delete", "--all", *args])
+    assert bad.exit_code == 1
+
+    deleted = CliRunner().invoke(cli.app, ["review", "药理学", "--delete", "--mode", "both", *args])
+    assert deleted.exit_code == 0, deleted.output
+    assert "已删除" in deleted.output
+    assert not (folder / "总复习.md").exists()
+    assert not (folder / "总复习-按题型.md").exists()
+
+    again = CliRunner().invoke(cli.app, ["review", "药理学", "--delete", "--mode", "both", *args])
+    assert again.exit_code == 0 and "没有可删除的总复习讲义" in again.output

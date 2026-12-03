@@ -383,6 +383,17 @@ class CourseMemory:
         self.conn.executemany("DELETE FROM review_chapter WHERE course_id = ? AND chapter = ?", removed)
         self.conn.commit()
 
+    def delete_review(self, course_id: int, chapter: str | None = None) -> int:
+        """删除按章节生成的复习讲义（不传 chapter 时删整门课）；返回删掉的章数。"""
+        if chapter is None:
+            cursor = self.conn.execute("DELETE FROM review_chapter WHERE course_id = ?", (course_id,))
+        else:
+            cursor = self.conn.execute(
+                "DELETE FROM review_chapter WHERE course_id = ? AND chapter = ?", (course_id, chapter),
+            )
+        self.conn.commit()
+        return max(cursor.rowcount, 0)
+
     # ---------- 总复习（按题型） ----------
 
     def type_reviews(self, course_id: int) -> dict[str, StoredTypeReview]:
@@ -429,6 +440,26 @@ class CourseMemory:
         """清掉题型归类缓存（知识点有变动、需要重新归类时）。"""
         self.conn.execute("DELETE FROM review_type_map WHERE course_id = ?", (course_id,))
         self.conn.commit()
+
+    def delete_type_review(
+        self, course_id: int, question_type: str | None = None, *, clear_map: bool = False,
+    ) -> tuple[int, bool]:
+        """删除按题型生成的复习讲义（不传 question_type 时删整门课）；clear_map 为真时一并清掉自动归类缓存。
+        返回 (删掉的题型数, 是否清掉了归类缓存)。"""
+        if question_type is None:
+            cursor = self.conn.execute("DELETE FROM review_by_type WHERE course_id = ?", (course_id,))
+        else:
+            cursor = self.conn.execute(
+                "DELETE FROM review_by_type WHERE course_id = ? AND question_type = ?",
+                (course_id, question_type),
+            )
+        deleted = max(cursor.rowcount, 0)
+        cleared_map = False
+        if clear_map:
+            map_cursor = self.conn.execute("DELETE FROM review_type_map WHERE course_id = ?", (course_id,))
+            cleared_map = map_cursor.rowcount > 0
+        self.conn.commit()
+        return deleted, cleared_map
 
 
 def _unique(names: Sequence[str], canonical: str) -> list[str]:

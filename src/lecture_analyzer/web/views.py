@@ -174,14 +174,17 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
     }
 
 
-def review_status(library: Library, course: Course, chapters: list[tuple[str, list[KPRow]]]) -> dict[str, int]:
+def review_status(library: Library, course: Course, chapters: list[tuple[str, list[KPRow]]]) -> dict[str, Any]:
     """课程页「总复习」状态条：只读已生成讲义的键（不跑 review_book，不查是否过时），耗时可忽略。"""
     memory = CourseMemory(library)
     names = {chapter for chapter, _ in chapters}
+    reviews = memory.reviews(course.id)
     return {
-        "review_chapters_done": len(names & memory.reviews(course.id).keys()),
+        "review_chapters_done": len(names & reviews.keys()),
+        "review_chapters_stored": len(reviews),
         "review_chapters_total": len(names),
         "review_types_done": len(memory.type_reviews(course.id)),
+        "review_has_type_map": memory.type_map(course.id) is not None,
     }
 
 
@@ -277,6 +280,13 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         type_groups = [current] if (current is not None and current.entries) else []
         recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
         all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
+        has_stored_type_review = bool(
+            ready_type_count or stale_types or book.classified > 0
+            or (library is not None and (
+                bool(CourseMemory(library).type_reviews(course.id))
+                or CourseMemory(library).type_map(course.id) is not None
+            ))
+        )
         review_estimate, classify_estimate, selected_type_estimate = _type_estimates(
             cfg, library, course, chosen_name, active_type_count, book.unclassified_pending, all_ready,
         )
@@ -286,6 +296,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             **course_progress(library, course),
             "chapters": [], "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
+            "has_stored_review": False, "has_stored_type_review": has_stored_type_review,
             "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
@@ -301,6 +312,10 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
     pending_count = len(missing) + len(stale)
     total_chapters = len(chapters)
     all_ready = total_chapters > 0 and pending_count == 0
+    has_stored_review = bool(
+        ready_count or stale
+        or (library is not None and bool(CourseMemory(library).reviews(course.id)))
+    )
     review_estimate, chapter_estimates = _points_estimates(cfg, library, course, all_ready)
     summary = progress([entry for chapter in chapters for entry in chapter.entries])
     if focus:
@@ -314,6 +329,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "chapters": chapters, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
+        "has_stored_review": has_stored_review, "has_stored_type_review": False,
         "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
         "active_type_count": 0, "recall_label": "",
         "missing_types": [], "stale_types": [],

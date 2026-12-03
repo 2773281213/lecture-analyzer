@@ -227,6 +227,12 @@
     <h2>考前分析</h2>
     {% if not chapters %}
     <p class="muted">课程记忆还没有建立：处理完至少一讲后才能分析。</p>
+    {% if review_chapters_stored or review_types_done or review_has_type_map %}
+    <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课残留的总复习讲义和自动归类缓存？各讲笔记和「已复习」进度不会受影响。">
+      {{ csrf_field() }}<input type="hidden" name="mode" value="both"><input type="hidden" name="back" value="course">
+      <button class="button button-quiet small">删除残留总复习</button>
+    </form>
+    {% endif %}
     {% else %}
     <form class="analysis" method="post" action="/courses/{{ course.id }}/report">
       {{ csrf_field() }}
@@ -251,9 +257,23 @@
       <h3 class="chapter-name">总复习</h3>
       <ul class="plain-list">
         <li>重点知识点：已生成 {{ review_chapters_done }}/{{ review_chapters_total }} 章
-          <a class="button button-quiet small" href="/courses/{{ course.id }}/review">打开重点知识点</a></li>
+          <a class="button button-quiet small" href="/courses/{{ course.id }}/review">打开重点知识点</a>
+          {% if review_chapters_stored %}
+          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课已生成的全部重点知识点总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">
+            {{ csrf_field() }}<input type="hidden" name="mode" value="points"><input type="hidden" name="back" value="course">
+            <button class="button button-quiet small">删除总复习</button>
+          </form>
+          {% endif %}
+        </li>
         <li>按题型复习：{% if review_types_done %}已生成 {{ review_types_done }} 种题型{% else %}未生成{% endif %}
-          <a class="button button-quiet small" href="/courses/{{ course.id }}/review?mode=types">打开按题型复习</a></li>
+          <a class="button button-quiet small" href="/courses/{{ course.id }}/review?mode=types">打开按题型复习</a>
+          {% if review_types_done or review_has_type_map %}
+          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">
+            {{ csrf_field() }}<input type="hidden" name="mode" value="types"><input type="hidden" name="back" value="course">
+            <button class="button button-quiet small">{{ "删除按题型复习" if review_types_done else "清除自动归类" }}</button>
+          </form>
+          {% endif %}
+        </li>
       </ul>
       <p class="muted small">进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。</p>
     </div>
