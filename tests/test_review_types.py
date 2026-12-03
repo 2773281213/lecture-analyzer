@@ -19,9 +19,9 @@ from lecture_analyzer.pipeline.review import (
 )
 from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType, TypeGroupInput,
-    build_assignment_plan, cached_assignments, ensure_type_assignments, estimate_classify, estimate_type_review,
-    generate_type_review, map_note_types, plan_type_review, render_type_review_markdown, resolve_target_types,
-    resolve_type_group, type_review_book, type_review_book_with_plan,
+    build_assignment_plan, build_type_system_prompt, cached_assignments, ensure_type_assignments, estimate_classify,
+    estimate_type_review, generate_type_review, map_note_types, plan_type_review, render_type_review_markdown,
+    resolve_target_types, resolve_type_group, type_review_book, type_review_book_with_plan,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
@@ -792,6 +792,19 @@ def test_type_review_book_with_plan_reuses_plan_and_matches_estimates(tmp_path, 
     est_fast = estimate_type_review(priced_cfg, course, planned, assign_plan, material)
     est_full = estimate_type_review(priced_cfg, course, full_planned, assign_plan, material)
     assert est_fast == est_full and est_fast.calls == 2
+
+
+def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_path):
+    """按题型系统提示词包含按星级控制详略与覆盖 [M编号] 课程资料题目考查点的明确要求。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    target = TargetType("名词解释", "term", None, ("定义简洁准确",))
+    prompt = build_type_system_prompt(course, target)
+    assert "{{" not in prompt
+    assert "★★★/★★ 写完整、可直接作答的内容，★ 写紧凑精要" in prompt
+    assert "[M编号]" in prompt and "覆盖这些题目考查的设问角度和关键得分点" in prompt
+    assert "不要写 K、L、Q、E、M 编号" in prompt
+
 
 
 
