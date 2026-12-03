@@ -10,13 +10,15 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .archive import ARCHIVE_SUFFIXES
 from .exam_plans import ExamPlan, ExamPlanStore, StoredPlan, plan_text
+from .jobs import ensure_unblocked, review_blockers
 from .knowledge import CourseMemory, KnowledgePoint
-from .library import EXAM_PLAN_LABELS, Course, Lecture, Library, safe_name
+from .library import EXAM_PLAN_LABELS, Course, Lecture, Library, LibraryError, safe_name
 from .locks import UI_WAIT, hold, memory_lock
 from .materials import MaterialStore
 from .pipeline.report_render import render_report_markdown
@@ -209,10 +211,14 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     (folder / "课程总览.md").write_text(overview, encoding="utf-8")
     if any(chapter.state != "missing" for chapter in review):
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
+    else:
+        (folder / "总复习.md").unlink(missing_ok=True)
     if type_book is not None and any(group.state != "missing" for group in type_book.groups):
         (folder / "总复习-按题型.md").write_text(
             render_type_review_markdown(course, type_book), encoding="utf-8"
         )
+    else:
+        (folder / "总复习-按题型.md").unlink(missing_ok=True)
     if stored is not None and stored.plan is not None:
         (folder / "考试方案.md").write_text(render_exam_plan_markdown(course, stored.plan), encoding="utf-8")
     return folders
@@ -232,6 +238,58 @@ def render_exam_plan_markdown(course: Course, plan: ExamPlan) -> str:
 def report_filename(report: StoredReport) -> str:
     stamp = report.created_at.replace("-", "").replace(":", "").replace("T", "-")[:13]
     return f"考前报告-{stamp}-{report.id}.md"
+
+
+@dataclass(frozen=True)
+class ReviewDeleteResult:
+    chapters: int = 0
+    types: int = 0
+    cleared_type_map: bool = False
+
+    @property
+    def deleted(self) -> bool:
+        return bool(self.chapters or self.types or self.cleared_type_map)
+
+
+def remove_review(
+    library: Library,
+    data_dir: Path,
+    course: Course,
+    *,
+    mode: str = "points",
+    chapter: str | None = None,
+    question_type: str | None = None,
+) -> ReviewDeleteResult:
+    """删除总复习讲义（按章节、按题型或两者），保留各讲笔记与「已复习」进度，并同步导出文件。"""
+    if mode not in ("points", "types", "both"):
+        raise LibraryError(f"未知的复习模式：{mode}")
+    if chapter is not None and mode != "points":
+        raise LibraryError("按章节删除只适用于重点知识点模式")
+    if question_type is not None and mode != "types":
+        raise LibraryError("按题型删除只适用于按题型模式")
+    ensure_unblocked(review_blockers(library, course), f"「{course.name}」的总复习", "删除总复习")
+    memory = CourseMemory(library)
+    with hold(memory_lock(data_dir, course.id), wait=UI_WAIT,
+              busy=f"「{course.name}」正在后台整合课程记忆或导出，请过一会儿再删除总复习"):
+        ensure_unblocked(review_blockers(library, course), f"「{course.name}」的总复习", "删除总复习")
+        chapters_deleted = 0
+        types_deleted = 0
+        cleared_map = False
+        if mode in ("points", "both"):
+            chapters_deleted = memory.delete_review(course.id, chapter)
+        if mode in ("types", "both"):
+            types_deleted, cleared_map = memory.delete_type_review(
+                course.id, question_type, clear_map=(question_type is None),
+            )
+        result = ReviewDeleteResult(chapters=chapters_deleted, types=types_deleted, cleared_type_map=cleared_map)
+        folder = course_dir(data_dir, course)
+        stale_md = (
+            (mode in ("points", "both") and (folder / "总复习.md").exists())
+            or (mode in ("types", "both") and (folder / "总复习-按题型.md").exists())
+        )
+        if result.deleted or stale_md:
+            export_course(library, data_dir, course)
+    return result
 
 
 def remove_report(library: Library, data_dir: Path, course: Course, report: StoredReport) -> None:

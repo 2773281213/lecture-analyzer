@@ -70,6 +70,12 @@
       {% endif %}
       {% if type_book.classified > 0 %}<p class="meta">其中 {{ type_book.classified }} 个知识点由模型自动归类。</p>{% endif %}
       {% if not active_type_count and not type_book.unclassified_pending %}
+      {% if has_stored_type_review %}
+      <div class="notice form-actions no-print">
+        <span>还有残留的旧按题型复习讲义或归类缓存。</span>
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课残留的按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
+      </div>
+      {% endif %}
       {% elif ready_type_count == 0 and not stale_types %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
@@ -79,6 +85,9 @@
         {% if classify_estimate %}
         <button class="button button-quiet" name="classify_only" value="1">仅自动归类（{{ classify_estimate.classify_brief() }}）</button>
         {% endif %}
+        {% if has_stored_type_review %}
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。">清除自动归类</button>
+        {% endif %}
       </form>
       {% elif pending_type_count > 0 or type_book.unclassified_pending > 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
@@ -86,6 +95,7 @@
         <input type="hidden" name="mode" value="types">
         <span>{% if missing_types %}还有 {{ missing_types | length }} 种题型未生成：{{ missing_types[:5] | join("、") }}{% if missing_types | length > 5 %} 等 {{ missing_types | length - 5 }} 种{% endif %}；{% endif %}{% if stale_types %}这些题型的内容有更新，待重新生成：{{ stale_types[:5] | join("、") }}{% if stale_types | length > 5 %} 等 {{ stale_types | length - 5 }} 种{% endif %}；{% endif %}{% if type_book.unclassified_pending %}还有 {{ type_book.unclassified_pending }} 个知识点待自动归类。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button">生成剩余 / 更新题型</button>
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
       </form>
       {% elif active_type_count > 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
@@ -93,6 +103,14 @@
         <input type="hidden" name="mode" value="types">
         <span>全部 {{ active_type_count }} 种题型的复习讲义已是最新。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button button-quiet" name="all" value="1" data-confirm="重新生成全部题型的复习讲义？会重新调用模型。">重新生成全部题型</button>
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
+      </form>
+      {% endif %}
+      {% if has_stored_type_review %}
+      <form id="del-review-types" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="mode" value="types">
+        {% if focus %}<input type="hidden" name="focus" value="1">{% endif %}
       </form>
       {% endif %}
       {% if type_tabs %}
@@ -111,18 +129,35 @@
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>还没有生成复习讲义，下面先按章节列出各讲笔记原文和老师原话。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button">生成总复习</button>
+        {% if has_stored_review %}
+        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除旧版总复习</button>
+        {% endif %}
       </form>
       {% elif pending_count > 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>{% if missing %}还有 {{ missing | length }} 章未生成：{{ missing[:5] | join("、") }}{% if missing | length > 5 %} 等 {{ missing | length - 5 }} 章{% endif %}；{% endif %}{% if stale %}这些章节的内容有更新，待重新生成：{{ stale[:5] | join("、") }}{% if stale | length > 5 %} 等 {{ stale | length - 5 }} 章{% endif %}。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button">生成剩余 / 更新章节</button>
+        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除本课已生成的全部总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除全部总复习</button>
       </form>
       {% elif total_chapters > 0 %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <span>全部 {{ total_chapters }} 章复习讲义已是最新。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button button-quiet" name="all" value="1" data-confirm="重新生成全部章节的复习讲义？会重新调用模型。">重新生成全部</button>
+        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除本课已生成的全部总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除全部总复习</button>
+      </form>
+      {% elif has_stored_review %}
+      <div class="notice form-actions no-print">
+        <span>还有残留的旧总复习讲义。</span>
+        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除总复习</button>
+      </div>
+      {% endif %}
+      {% if has_stored_review %}
+      <form id="del-review-points" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="mode" value="points">
+        {% if focus %}<input type="hidden" name="focus" value="1">{% endif %}
       </form>
       {% endif %}
       {% endif %}
@@ -132,12 +167,20 @@
     {% for group in type_groups %}
     {% set type_idx = loop.index %}
     <section id="t-{{ type_idx }}" class="block">
-      <h2>{{ group.question_type }} <span class="count">{{ group.entries | length }} 个知识点</span>{% if group.plan_row %} <span class="count">{{ type_brief(group.plan_row) }}</span>{% endif %}{% if group.state == "missing" %} <span class="chip state-pending">未生成</span>{% elif group.state == "stale" %} <span class="chip state-stale">待更新</span>{% endif %}<span class="grow"></span>{% if selected_type_estimate %}<span class="count no-print">{{ selected_type_estimate }}</span>{% endif %}<button class="button button-quiet small no-print" type="submit" form="gen-type-{{ type_idx }}"{% if group.state == "ready" %} name="all" value="1" data-confirm="重新生成「{{ group.question_type }}」的复习讲义？会重新调用模型。"{% endif %}>{{ "生成本题型" if group.state == "missing" else ("更新本题型" if group.state == "stale" else "重新生成本题型") }}</button></h2>
+      <h2>{{ group.question_type }} <span class="count">{{ group.entries | length }} 个知识点</span>{% if group.plan_row %} <span class="count">{{ type_brief(group.plan_row) }}</span>{% endif %}{% if group.state == "missing" %} <span class="chip state-pending">未生成</span>{% elif group.state == "stale" %} <span class="chip state-stale">待更新</span>{% endif %}<span class="grow"></span>{% if selected_type_estimate %}<span class="count no-print">{{ selected_type_estimate }}</span>{% endif %}<button class="button button-quiet small no-print" type="submit" form="gen-type-{{ type_idx }}"{% if group.state == "ready" %} name="all" value="1" data-confirm="重新生成「{{ group.question_type }}」的复习讲义？会重新调用模型。"{% endif %}>{{ "生成本题型" if group.state == "missing" else ("更新本题型" if group.state == "stale" else "重新生成本题型") }}</button>{% if group.state != "missing" %}<button class="button button-quiet small no-print" type="submit" form="del-type-{{ type_idx }}" data-confirm="删除「{{ group.question_type }}」的复习讲义？各讲笔记和「已复习」进度不会受影响。">删除本题型</button>{% endif %}</h2>
       <form id="gen-type-{{ type_idx }}" method="post" action="/courses/{{ course.id }}/review/generate" class="no-print" hidden>
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">
         <input type="hidden" name="question_type" value="{{ group.question_type }}">
       </form>
+      {% if group.state != "missing" %}
+      <form id="del-type-{{ type_idx }}" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="mode" value="types">
+        <input type="hidden" name="question_type" value="{{ group.question_type }}">
+        {% if focus %}<input type="hidden" name="focus" value="1">{% endif %}
+      </form>
+      {% endif %}
       {% if group.rules or group.strategy_md %}
       <div class="type-strategy">
         {% if group.rules %}<div class="prose"><strong>答题要求</strong><ul>{% for rule in group.rules %}<li>{{ rule }}</li>{% endfor %}</ul></div>{% endif %}
@@ -159,11 +202,19 @@
     {% for chapter in chapters %}
     {% set ch_est = chapter_estimates.get(chapter.chapter, "") %}
     <section id="ch-{{ loop.index }}" class="block">
-      <h2>{{ chapter.chapter }}{% if chapter.state == "missing" %} <span class="chip state-pending">未生成</span>{% endif %}{% if chapter.state == "stale" %} <span class="chip state-stale">待更新</span>{% endif %}<span class="grow"></span>{% if ch_est %}<span class="count no-print">{{ ch_est }}</span>{% endif %}<button class="button button-quiet small no-print" type="submit" form="gen-ch-{{ loop.index }}"{% if chapter.state == "ready" %} name="all" value="1" data-confirm="重新生成「{{ chapter.chapter }}」这一章的复习讲义？会重新调用模型。"{% endif %}>{{ "生成本章" if chapter.state == "missing" else ("更新本章" if chapter.state == "stale" else "重写本章") }}</button></h2>
+      <h2>{{ chapter.chapter }}{% if chapter.state == "missing" %} <span class="chip state-pending">未生成</span>{% endif %}{% if chapter.state == "stale" %} <span class="chip state-stale">待更新</span>{% endif %}<span class="grow"></span>{% if ch_est %}<span class="count no-print">{{ ch_est }}</span>{% endif %}<button class="button button-quiet small no-print" type="submit" form="gen-ch-{{ loop.index }}"{% if chapter.state == "ready" %} name="all" value="1" data-confirm="重新生成「{{ chapter.chapter }}」这一章的复习讲义？会重新调用模型。"{% endif %}>{{ "生成本章" if chapter.state == "missing" else ("更新本章" if chapter.state == "stale" else "重写本章") }}</button>{% if chapter.state != "missing" %}<button class="button button-quiet small no-print" type="submit" form="del-ch-{{ loop.index }}" data-confirm="删除「{{ chapter.chapter }}」这一章的复习讲义？各讲笔记和「已复习」进度不会受影响。">删除本章</button>{% endif %}</h2>
       <form id="gen-ch-{{ loop.index }}" method="post" action="/courses/{{ course.id }}/review/generate" class="no-print" hidden>
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="chapter" value="{{ chapter.chapter }}">
       </form>
+      {% if chapter.state != "missing" %}
+      <form id="del-ch-{{ loop.index }}" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="mode" value="points">
+        <input type="hidden" name="chapter" value="{{ chapter.chapter }}">
+        {% if focus %}<input type="hidden" name="focus" value="1">{% endif %}
+      </form>
+      {% endif %}
       {% if chapter.overview_md %}<div class="prose overview">{{ chapter.overview_md | md }}</div>{% endif %}
       {% set must = chapter.entries | selectattr("priority", "ge", 2) | list %}
       {% set rest = chapter.entries | rejectattr("priority", "ge", 2) | list %}

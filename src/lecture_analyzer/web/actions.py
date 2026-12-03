@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 
-from ..books import remove_report
+from ..books import ReviewDeleteResult, remove_report, remove_review
 from ..exam_plans import ExamPlanStore
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
@@ -175,6 +175,61 @@ async def submit_review(request: Request, course_id: int) -> RedirectResponse:
                 raise LibraryError(f"这门课没有章节「{chapter}」")
             params["chapter"] = chapter
         return submit_job(request, library, course, "review", params)
+
+
+@router.post("/courses/{course_id}/review/delete")
+async def delete_review(request: Request, course_id: int) -> RedirectResponse:
+    form = await read_form(request)
+    mode = form.get("mode", "points").strip() or "points"
+    if mode not in ("points", "types", "both"):
+        raise HTTPException(400, "未知的复习模式")
+    chapter = text_field(form, "chapter", "章节名称", limit=200) or None
+    question_type = text_field(form, "question_type", "题型名称", limit=80) or None
+    with library_of(request) as library:
+        course = library.course_by_id(course_id)
+        outcome = remove_review(
+            library, request.app.state.cfg.data_dir, course,
+            mode=mode, chapter=chapter, question_type=question_type,
+        )
+    flash(request, _review_delete_message(mode, chapter, question_type, outcome))
+    if form.get("back") == "course":
+        return redirect(f"/courses/{course_id}#review-modes")
+    params: list[tuple[str, str]] = []
+    if mode == "types":
+        params.append(("mode", "types"))
+        if question_type:
+            params.append(("type", question_type[:MAX_NAME_CHARS]))
+    if form.get("focus") == "1":
+        params.append(("focus", "1"))
+    query = f"?{urlencode(params)}" if params else ""
+    return redirect(f"/courses/{course_id}/review{query}")
+
+
+def _review_delete_message(
+    mode: str, chapter: str | None, question_type: str | None, outcome: ReviewDeleteResult,
+) -> str:
+    if not outcome.deleted:
+        return "没有可删除的总复习讲义"
+    if chapter:
+        return f"已删除「{chapter}」的复习讲义"
+    if question_type:
+        return f"已删除「{question_type}」的复习讲义"
+    if mode == "points":
+        return f"已删除全部 {outcome.chapters} 章总复习讲义"
+    if mode == "types":
+        if outcome.types and outcome.cleared_type_map:
+            return f"已删除 {outcome.types} 种题型的复习讲义和自动归类缓存"
+        if outcome.types:
+            return f"已删除 {outcome.types} 种题型的复习讲义"
+        return "已清除题型自动归类缓存"
+    parts: list[str] = []
+    if outcome.chapters:
+        parts.append(f"{outcome.chapters} 章重点知识点讲义")
+    if outcome.types:
+        parts.append(f"{outcome.types} 种题型讲义")
+    elif outcome.cleared_type_map:
+        parts.append("题型自动归类缓存")
+    return "已删除本课总复习（" + "、".join(parts) + "）"
 
 
 # ---------- 后台任务：取消、暂停、继续、重试 ----------
