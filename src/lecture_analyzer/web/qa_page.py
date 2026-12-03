@@ -19,9 +19,9 @@ from ..knowledge import CourseMemory
 from ..library import Course, Library, LibraryError, safe_name
 from ..pipeline.qa import (
     ANSWER_STYLE_LABELS, ANSWER_STYLES, DEFAULT_ATTACHMENT_QUESTION, MAX_QUESTION_CHARS,
-    current_homework_items, label_base, preview_homework,
+    current_homework_items, has_choice_prefix, label_base, preview_homework,
 )
-from ..pipeline.qa_export import merge_thread_questions, render_qa_docx, render_qa_markdown
+from ..pipeline.qa_export import choice_quick_entries, merge_thread_questions, render_qa_docx, render_qa_markdown
 from ..qa_attachments import (
     MAX_FILE_BYTES, MAX_FILES, AttachmentError, discard_attachment, discard_saved, get_attachment, human_size,
     mark_used, resolve_attachments, save_attachment,
@@ -195,12 +195,23 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
         ready = _ready_lectures(library, course)
         scope = lecture or last_scope or 0
         has_multi_turns = any(bool(turn.result.get("questions")) for turn in turns)
+        latest_multi_turn_id = next((turn.id for turn in reversed(turns) if turn.result.get("questions")), 0)
+        current_unsolved = _unsolved_current_items(turns) if latest_multi_turn_id else []
+        choice_quick_by_turn = {
+            turn.id: entries
+            for turn in turns
+            if (entries := choice_quick_entries(turn.result.get("questions") or []))
+        }
         context = {
             "course": course, "spine": spine_color(course), "threads": _all_threads(library, course), "thread": thread,
             "turns": turns, "pending": pending, "failed": failed, "lectures": library.lectures(course),
             "scope": scope if scope in ready else 0, "ready": ready, "tutor_default": last_tutor,
             "course_only_default": last_course_only, "answer_style_default": last_style,
             "ANSWER_STYLE_LABELS": ANSWER_STYLE_LABELS, "has_multi_turns": has_multi_turns,
+            "latest_multi_turn_id": latest_multi_turn_id,
+            "current_unsolved_count": len(current_unsolved),
+            "choice_quick_by_turn": choice_quick_by_turn,
+            "has_choice_prefix": has_choice_prefix,
             "max_bulk_reask": MAX_BULK_REASK,
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
@@ -257,6 +268,16 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
 def _thread_homework_items(turns: list[QATurn]) -> list[dict[str, object]]:
     """收集当前作业的合法题目（与按题号追问共用同一套止步规则）。"""
     return current_homework_items(turn.result for turn in turns)
+
+
+def _unsolved_current_items(turns: list[QATurn]) -> list[dict[str, object]]:
+    """当前作业仍未解决的题：已解决的自动扣除，失败（error）优先排在未找到（none）之前。"""
+    unsolved = [
+        item for item in _thread_homework_items(turns)
+        if item.get("basis") not in ("course", "inference")
+    ]
+    unsolved.sort(key=lambda item: (0 if item.get("basis") == "error" else 1, int(item.get("index") or 0)))  # type: ignore[arg-type]
+    return unsolved
 
 
 def _canonical_ref_text(item: dict[str, object]) -> str:
@@ -318,19 +339,19 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
             raise HTTPException(404, "这段对话里还没有可重答的题目")
         ready = _ready_lectures(library, course)
         if mode == "unsolved":
-            turn_id = int_field(form, "reask_turn", "问答轮次", required=True)
-            target = next((t for t in turns if t.id == turn_id), None)
-            if target is None or not isinstance(target.result.get("questions"), list):
+            turn_id = int_field(form, "reask_turn", "问答轮次", required=False)
+            if turn_id:
+                target = next((t for t in turns if t.id == turn_id), None)
+                if target is None or not isinstance(target.result.get("questions"), list):
+                    raise HTTPException(400, "找不到要重答的逐题记录")
+            elif not _thread_homework_items(turns):
                 raise HTTPException(400, "找不到要重答的逐题记录")
-            unsolved = [
-                item for item in target.result["questions"]
-                if isinstance(item, dict) and item.get("basis") in ("none", "error")
-            ][:MAX_BULK_REASK]
+            unsolved = _unsolved_current_items(turns)[:MAX_BULK_REASK]
             if not unsolved:
-                raise HTTPException(400, "这一轮没有未找到或回答失败的题目")
+                raise HTTPException(400, "当前作业已经没有未找到或回答失败的题目")
             refs = "、".join(_canonical_ref_text(item) for item in unsolved)
             question = f"{refs}，请再仔细从课程笔记和课件中查找依据并作答"
-            indices = [int(item["index"]) for item in unsolved]
+            indices = [int(item["index"]) for item in unsolved]  # type: ignore[arg-type]
         else:
             raw_label = form.get("reask_label", "").strip()
             items = _thread_homework_items(turns)

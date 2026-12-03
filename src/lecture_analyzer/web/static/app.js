@@ -352,6 +352,17 @@
 
   // 问答多题卡片按依据状态筛选（全部 / 有依据 / 推断 / 未找到 / 失败）
   document.addEventListener("click", function (event) {
+    const chip = event.target.closest(".qa-quick-chip");
+    if (chip) {
+      const targetId = (chip.getAttribute("href") || "").replace(/^#/, "");
+      const target = targetId ? document.getElementById(targetId) : null;
+      const turn = chip.closest(".qa-turn");
+      if (target && target.hidden && turn) {
+        const allBtn = turn.querySelector('[data-qa-filter="all"]');
+        if (allBtn) allBtn.click();
+      }
+      return;
+    }
     const btn = event.target.closest("[data-qa-filter]");
     if (!btn) return;
     const bar = btn.closest("[data-qa-filters]");
@@ -365,6 +376,17 @@
       card.hidden = wanted !== "all" && card.dataset.qaBasis !== wanted;
     });
   });
+
+  // 问答重答讲次复选框按需挂载，避免 100 题时在 DOM 里复制数千个隐藏节点
+  document.addEventListener("toggle", function (event) {
+    const details = event.target;
+    if (!details || !details.classList || !details.classList.contains("qa-reask") || !details.open) return;
+    const slot = details.querySelector("[data-qa-hint-slot]");
+    if (!slot || slot.childElementCount > 0) return;
+    const turn = details.closest(".qa-turn");
+    const tpl = turn ? turn.querySelector("template[data-qa-hint-tpl]") : null;
+    if (tpl && tpl.content) slot.appendChild(tpl.content.cloneNode(true));
+  }, true);
 
   document.addEventListener("DOMContentLoaded", function () {
     revealHash();
@@ -745,6 +767,14 @@
         " + " + p.answer_calls + " 次回答" + aModel;
       if (p.cost_low_usd !== null && p.cost_high_usd !== null) {
         text += "，约 $" + Number(p.cost_low_usd).toFixed(2) + "–$" + Number(p.cost_high_usd).toFixed(2);
+      } else if (p.answer_is_harness || p.retrieve_is_harness) {
+        text += " · 使用本机 Harness 订阅额度（不按 API 美元计费）";
+        if (p.answer_is_harness && p.answer_concurrency) {
+          text += "，问答并发上限 " + p.answer_concurrency + " 批";
+          if (p.answer_calls > p.answer_concurrency) text += "（批数较多时耗时偏长）";
+        }
+      } else {
+        text += "（未填模型单价，无法估算费用）";
       }
       if (p.truncated) text += " · 附件较长，仅展开前面一部分";
       if (p.range_error) text += " · " + p.range_error;
