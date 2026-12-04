@@ -22,11 +22,22 @@ from typing import Any
 from ..asr.base import Segment
 from ..config import AppConfig, ConfigError
 from ..conversations import QATurn
-from ..exam_plans import QUESTION_TYPES, ExamPlanStore, plan_block
+from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_type, plan_block, strip_phantom_other_types
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider, fallback_metadata
-from ..llm.harness import HarnessCancelled
+from ..llm import (
+    HarnessChannel,
+    ImagePart,
+    LLMError,
+    ModelProfile,
+    Part,
+    TextPart,
+    Usage,
+    billed_profile,
+    create_provider,
+    fallback_metadata,
+)
+from ..llm.harness import DEFAULT_MAX_CONCURRENCY, HarnessCancelled
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
@@ -41,6 +52,7 @@ from .qa_questions import IMAGE_PLACEHOLDER, Question, _section_prefix, detect_h
 from .report import normalize_id
 from .report_input import Evidence, build_evidence, build_multi_evidence, evidence_items, evidence_sections
 from .review import kp_priority
+from .review_types import TYPE_FORMAT_GUIDES, resolve_target_types
 from .scoring import KPScore, Scope, Scoring, score_course
 
 Report = Callable[[str], None]
@@ -49,7 +61,7 @@ MAX_LECTURES = 3
 MAX_APPEARANCES = 3  # 每个知识点最多取几讲的笔记和转写
 HISTORY_TURNS = 3  # 追问时带上最近几轮对话
 HISTORY_ANSWER_CHARS = 600  # 追问时每轮回答的摘要长度；引导思考优先取完整答案
-MULTI_MISSED_CHARS = 2400  # 漏轮为逐题多题结果时，紧凑摘要的字符上限
+MULTI_MISSED_CHARS = 4800  # 漏轮为逐题多题结果时，紧凑摘要的字符上限（足够覆盖约 100 道客观题）
 EXCERPT_CHARS = 800  # 转写片段的长度
 QA_BUDGET = 40_000  # 每次请求的输入上限（token），还受模型上下文约束
 MAX_QUESTION_CHARS = 2000
@@ -77,6 +89,9 @@ TUTOR_INSTRUCTIONS = """这是一次「引导思考」练习：不要一上来�
 WORKSPACE_HINT = """本会话可在课程工作区中按需查阅资料：工作区根目录的 INDEX.md 是导览，lectures/ 下每讲有 笔记.md 与 转写.txt（[S编号][时间]），materials/ 下有页面文字、拆出的题目与页面图片。可以用 Read / Glob / Grep 查阅这些文件。
 重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在工作区检索问题里的关键词或专有名词，把查到的原文写进 answer_md 并按下面格式注明出处；在检索之前不得回答「课程内容里没有提到」。只有确实检索不到时才说明「课程内容里没有提到」。
 从工作区自行查到的内容，请用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」文字注明，不要新造输入里没有的证据编号。
+"""
+SCOPED_WORKSPACE_HINT = """本会话限定只用第 {seq} 讲，可在课程工作区中只读查阅这一讲的文件：只限 `lectures/{seq:02d}_*/` 下的 `笔记.md` 与 `转写.txt`（[S编号][时间]），可以用 Read / Glob / Grep 查阅该文件夹；**严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/` 资料目录**。
+重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在第 {seq} 讲工作区文件夹里检索关键词，把查到的原文写进 answer_md 并用「（第 {seq} 讲 HH:MM）」注明出处；在查阅第 {seq} 讲之前不得回答「课程内容里没有提到」。不要新造输入里没有的证据编号。
 """
 COURSE_ONLY_INSTRUCTIONS = """【只用课程内容】学生要求所有内容必须来自课程记忆：不要使用通用知识或推断；supplement_md 必须为空；
 课程内容里没有依据时直接说明「课程中没有找到依据」，不要编造。"""
@@ -113,20 +128,19 @@ def workspace_enabled(profile: ModelProfile) -> bool:
     )
 
 
-def qa_system_with_workspace(system: str, profile: ModelProfile, has_thread: bool) -> str:
-    """仅在「问答确实走了持久会话（有 thread）且档案启用了工作区」时追加工作区查阅说明；否则提示词逐字不变。"""
+def qa_system_with_workspace(
+    system: str, profile: ModelProfile, has_thread: bool, *, lecture_seq: int | None = None,
+) -> str:
+    """仅在「问答确实走了持久会话（有 thread）且档案启用了工作区」时追加工作区查阅说明；限定某一讲时收紧目录范围。"""
     if has_thread and workspace_enabled(profile):
-        return system + "\n\n" + WORKSPACE_HINT
+        hint = SCOPED_WORKSPACE_HINT.format(seq=lecture_seq) if lecture_seq is not None else WORKSPACE_HINT
+        return system + "\n\n" + hint
     return system
 
 
-def _uses_persistent_qa_harness(profile: ModelProfile, has_thread: bool) -> bool:
-    return (
-        has_thread
-        and profile.is_harness
-        and profile.harness_kind in ("claude-code", "antigravity")
-        and str(profile.options.get("session_mode", "persistent")) == "persistent"
-    )
+def _uses_persistent_qa_harness(profile: ModelProfile | HarnessChannel, has_thread: bool) -> bool:
+    """问答是否走持久 Harness 会话：与 Broker 同一口径（HarnessChannel.uses_persistent_session）。"""
+    return has_thread and isinstance(profile, HarnessChannel) and profile.uses_persistent_session
 
 
 def _qa_turn_rules(tutor: bool, course_only: bool, answer_style: str) -> str:
@@ -388,7 +402,7 @@ def answer_question(
             stop=stop, workers=workers, filtered_from=filtered_from, ocr_multi=ocr_used,
         )
     # 没有新的多题附件时，才按题号追问上一轮的作业
-    followup, followup_note = _followup_questions(ctx, reask_indices)
+    followup, followup_note = _followup_questions(ctx, reask_indices, question_range=question_range)
     if followup and multi is not False:
         return _answer_multi(
             ctx, tree, followup, report, tutor=tutor, reask=True, followup_note=followup_note,
@@ -516,9 +530,16 @@ _SECTION_REF_RES = (
     re.compile(rf"([一二三四五六七八九十]+)\s*[、.．]\s*第?\s*({_NUM})\s*题"),
     re.compile(rf"(第\s*[一二三四五六七八九十\d]+\s*(?:部分|大题|节))\s*[、.．：:，,\s]*第?\s*({_NUM})\s*题"),
 )
+_UNIT_FOLLOW = r"(?:\s*(?:mg|ug|μg|g|kg|ml|l|mmol|mol|iu|u|mmhg|%|％|度|分|秒|小时|h|min|天|周|月|年|岁|次|例|讲|章|页|组|项|类|个))"
 _NUMBER_SPEC_RES = (
     re.compile(rf"第\s*({_NUM}(?:\s*(?:{_RANGE_SEP}|{_LIST_SEP})\s*第?\s*{_NUM})*)\s*题"),
     re.compile(rf"(?<![\d第])(\d{{1,3}}(?:\s*(?:{_RANGE_SEP}|[、,，])\s*\d{{1,3}})+)\s*题"),
+    # 裸范围如「1-3 请重答」：排除年份日期、小数、连缀编号和计量单位
+    re.compile(
+        rf"(?<![\d第.\-])(?!19\d\d[-–—]|20\d\d[-–—])(\d{{1,3}}\s*(?:[-–—~～]|到|至)\s*\d{{1,3}})"
+        rf"(?!\s*[-–—~～.\d])(?!{_UNIT_FOLLOW})",
+        re.IGNORECASE,
+    ),
 )
 
 
@@ -605,11 +626,16 @@ def _section_of_label(label: str) -> str:
 
 def _followup_note(number: int, chosen_label: str, other_section: str) -> str:
     example = other_section or _section_of_label(chosen_label)
-    # 没有节号（多附件重号）时必须给出完整的示例标签，不能留下「、第 3 题」这种残缺提示
-    hint = (f"请写明如「{example}、第 {number} 题」" if example
-            else f"请写明原题号（如「{chosen_label}」）")
-    return (f"本次作业分节重新编号，已按全文顺序定位到第 {number} 题（{chosen_label}）；"
-            f"如需其他节的第 {number} 题，{hint}。")
+    if not example:
+        # 多附件无节重号（如「1-3」与「2-3」）：「2-3」在追问里会被当成 2..3 范围，引导用户点卡片按钮重答
+        return (
+            f"多份附件均有第 {number} 题，已按全文顺序定位到第 {number} 题（{chosen_label}）；"
+            f"如需重答其他附件对应的题目，请展开对应题卡片点击「重答这道题」。"
+        )
+    return (
+        f"本次作业分节重新编号，已按全文顺序定位到第 {number} 题（{chosen_label}）；"
+        f"如需其他节的第 {number} 题，请写明如「{example}、第 {number} 题」。"
+    )
 
 
 _RANGE_LIST_SEP = re.compile(r"[,，、;；]|和|与|及")
@@ -746,6 +772,16 @@ def _estimate_multi_cost(
     return round(r_low + a_low, 2), round(r_high + a_high, 2)  # type: ignore[operator]
 
 
+def _harness_conc(profile: ModelProfile | None) -> int | None:
+    if profile is None or not profile.is_harness:
+        return None
+    raw = profile.options.get("max_concurrency", DEFAULT_MAX_CONCURRENCY)
+    try:
+        return max(1, int(raw))
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_CONCURRENCY
+
+
 def preview_homework(
     cfg: AppConfig, attachments: Sequence[StoredAttachment], question_range: str = "",
 ) -> dict[str, Any]:
@@ -756,6 +792,9 @@ def preview_homework(
     retrieve_profile = _profile_safe(cfg, "qa_retrieve")
     answer_profile = _profile_safe(cfg, "qa")
     truncated = any(content.truncated for content in contents)
+    retrieve_is_harness = bool(retrieve_profile and retrieve_profile.is_harness)
+    answer_is_harness = bool(answer_profile and answer_profile.is_harness)
+    answer_concurrency = _harness_conc(answer_profile)
     if detected:
         range_error = ""
         selected = list(detected)
@@ -780,6 +819,9 @@ def preview_homework(
             "answer_calls": len(batches),
             "retrieve_model": retrieve_profile.model if retrieve_profile else "",
             "answer_model": answer_profile.model if answer_profile else "",
+            "retrieve_is_harness": retrieve_is_harness,
+            "answer_is_harness": answer_is_harness,
+            "answer_concurrency": answer_concurrency,
             "cost_low_usd": low_usd,
             "cost_high_usd": high_usd,
             "truncated": truncated,
@@ -804,6 +846,9 @@ def preview_homework(
         "question_count": 0,
         "retrieve_calls": 1,
         "answer_calls": 1,
+        "retrieve_is_harness": retrieve_is_harness,
+        "answer_is_harness": answer_is_harness,
+        "answer_concurrency": answer_concurrency,
         "truncated": truncated,
     }
 
@@ -833,22 +878,27 @@ def current_homework_items(results: Iterable[Mapping[str, Any]]) -> list[dict[st
 
 
 def _followup_questions(
-    ctx: QAContext, indices: Sequence[int] = (),
+    ctx: QAContext, indices: Sequence[int] = (), *, question_range: str = "",
 ) -> tuple[list[Question], str]:
     """追问提到题号时，从完整历史里的多题记录取回这些题。
 
     倒序遍历完整对话（不受给模型看的最近 3 轮限制），在最近一条非追问的多题记录处止步，
     避免跨过新上传的作业去捞旧作业的题。indices 是页内重答传下来的全局序号：命中时
-    直接按序号定位，不再依赖自然语言解析（多附件重号时自然语言无法唯一确定）。
-    多节重号时按全局序号定位并写 followup_note。
+    直接按序号定位，不再依赖自然语言解析；未传 indices 时优先看显式 question_range，
+    再退回解析追问里的自然语言题号。多节重号时按全局序号定位并写 followup_note。
     """
     targets = list(dict.fromkeys(int(value) for value in indices))
-    if not targets:
-        refs = _question_refs_in(ctx.question)
+    spec = question_range.strip()
+    if targets:
+        refs: list[_QuestionRef] = []
+    elif spec:
+        refs = _parse_range_refs(spec)
         if not refs:
             return [], ""
     else:
-        refs = []
+        refs = _question_refs_in(ctx.question)
+        if not refs:
+            return [], ""
     items = current_homework_items(turn.result for turn in ctx.full_history)
     merged = {int(item["index"]): item for item in items}
     selected: list[dict[str, Any]] = []
@@ -1094,21 +1144,23 @@ def _summarize_multi_turn(turn: QATurn, limit: int = MULTI_MISSED_CHARS) -> str:
     """把漏掉的逐题多题轮压成「每题一行」紧凑摘要，供后续持久会话追问使用。"""
     questions = turn.result.get("questions") or []
     header = f"问：{snippet(turn.question, 100)}\n逐题结果摘要："
+    compact = len(questions) > 40
+    q_cap, a_cap = (16, 20) if compact else (28, 45)
     lines: list[str] = []
     used_chars = len(header)
     for item in questions:
         if not isinstance(item, dict):
             continue
         label = str(item.get("label") or item.get("index") or "")
-        q_head = snippet(str(item.get("question") or "").replace("\n", " "), 28)
+        q_head = snippet(str(item.get("question") or "").replace("\n", " "), q_cap)
         basis = str(item.get("basis") or "")
         if basis == "course":
             choice = str(item.get("choice") or "")
-            ans = snippet(str(item.get("answer_md") or "").replace("\n", " "), 45)
+            ans = snippet(str(item.get("answer_md") or "").replace("\n", " "), a_cap)
             verdict = f"选{choice}（{ans}）" if choice else ans
         elif basis == "inference":
             choice = str(item.get("inferred_choice") or "")
-            inf = snippet(str(item.get("inferred_md") or item.get("answer_md") or "").replace("\n", " "), 40)
+            inf = snippet(str(item.get("inferred_md") or item.get("answer_md") or "").replace("\n", " "), a_cap)
             verdict = f"[推断]选{choice}（{inf}）" if choice else f"[推断]{inf}"
         elif basis == "error":
             verdict = "回答失败"
@@ -1452,19 +1504,20 @@ def _retrieve_batch(
     ctx: QAContext, tree: list[KnowledgePoint], questions: Sequence[Question], report: Report,
     *, attachments_for: Callable[[Sequence[Question]], Sequence[AttachmentContent]] | None = None,
     stop: Callable[[], bool] | None = None, workers: int | None = None,
+    failed_questions: set[int] | None = None, failed_notes: list[str] | None = None,
 ) -> tuple[dict[int, list[int]], list[int], str, bool]:
     """逐题检索：每批返回 {题号: [K 编号]}，以及模型给出的讲次线索。
 
     检索成功但某题返回空列表时尊重模型的判断（交给回答阶段标「课程中没有找到依据」），
-    只有检索调用抛 LLMError 时才对该批逐题做词法兜底并标记 retrieval_fallback。
-    各批检索互不依赖：读库、组装输入在主线程，线程里只调模型，记账和进度在 on_done。
+    只有检索调用抛 LLMError 时才对该批逐题做词法兜底并标记 retrieval_fallback；
+    若某批检索失败且词法兜底也未命中，记入 failed_questions，避免把报错伪装成「没有找到依据」。
     """
     profile = ctx.cfg.profile_for_step("qa_retrieve")
     hits = {} if ctx.lecture else material_hits(ctx.library, ctx.course)
     scope = Scope(frozenset({ctx.lecture.id}), frozenset()) if ctx.lecture else Scope()
     scored = score_course(ctx.library, ctx.course, ctx.cfg.scoring, scope).by_key()
     outlines = [Item(line) for line in _outlines(ctx, ctx.lectures)]
-    exam_plan_block = plan_block(ExamPlanStore(ctx.library).active(ctx.course), "qa")
+    exam_plan_block = plan_block(_active_qa_plan(ctx), "qa")
     hint = _retrieval_hint_section(ctx, tree, hits)
     batches = _batch_list(questions, RETRIEVE_BATCH)
     prepared = []
@@ -1480,20 +1533,27 @@ def _retrieve_batch(
     lecture_seqs: set[int] = set()
     valid = {knowledge.key for knowledge in tree}
     in_scope = {lecture.seq for lecture in ctx.lectures}
-    state = {"fallback": False, "model": profile.model, "completed": 0}
+    state = {"fallback": False, "model": profile.model, "completed": 0, "succeeded": 0}
+    errors_by_batch: dict[int, BaseException] = {}
 
-    def finish(_index: int, task: _RetrieveTask) -> None:
+    def finish(index: int, task: _RetrieveTask) -> None:
         state["completed"] += 1
         report(f"已完成逐题检索（{state['completed']}/{len(prepared)} 批）…")
         if task.error is not None:
             if isinstance(task.error, LLMError) and task.error.usage != Usage():
                 ctx.library.log_call(None, "qa_retrieve", task.profile, task.error.usage, course_id=ctx.course.id)
             state["fallback"] = True
+            errors_by_batch[index] = task.error
             for question in task.batch:
                 keys_by_q[question.index] = _lexical_fallback(
                     tree, _question_query(question), scored, MAX_KPS_PER_QUESTION)
             _cap_batch_keys(keys_by_q, task.batch)
+            if failed_questions is not None:
+                for question in task.batch:
+                    if not keys_by_q[question.index]:
+                        failed_questions.add(question.index)
             return
+        state["succeeded"] += 1
         used = billed_profile(task.result, task.profile)
         ctx.library.log_call(None, "qa_retrieve", used, task.result.usage, course_id=ctx.course.id)
         state["model"] = used.model
@@ -1512,6 +1572,12 @@ def _retrieve_batch(
         report(f"正在逐题检索（共 {len(prepared)} 批）…")
         run_ordered(prepared, _retrieve_worker, workers=workers if workers is not None else 2,
                     on_done=finish, stop=stop)
+        if state["succeeded"] == 0 and errors_by_batch and not any(keys_by_q.values()):
+            first = errors_by_batch[min(errors_by_batch)]
+            raise first
+        if errors_by_batch and failed_notes is not None:
+            reasons = list(dict.fromkeys(_short_error_note(errors_by_batch[i]) for i in sorted(errors_by_batch)))
+            failed_notes.append(f"部分批次检索失败（未命中词法兜底的题已标为失败可点重答）：{'；'.join(reasons[:3])}")
     return keys_by_q, sorted(lecture_seqs)[:MAX_LECTURES], str(state["model"]), bool(state["fallback"])
 
 
@@ -1537,9 +1603,11 @@ def _answer_multi(
             *(images[question.index] for question in batch if question.index in images),
         ])
 
+    retrieve_failed_q: set[int] = set()
+    retrieve_notes: list[str] = []
     keys_by_q, lecture_seqs, retrieve_model, retrieval_fallback = _retrieve_batch(
         ctx, list(tree), questions, report, attachments_for=batch_files,
-        stop=stop, workers=workers)
+        stop=stop, workers=workers, failed_questions=retrieve_failed_q, failed_notes=retrieve_notes)
     all_keys = list(dict.fromkeys(key for question in questions for key in keys_by_q[question.index]))
     seqs = sorted(set(lecture_seqs) | (_lecture_seqs_in_question(ctx.question) if reask else set()))
     if ctx.lecture is not None:
@@ -1562,17 +1630,22 @@ def _answer_multi(
             or question.index in images
         )
 
-    pre_missing = {question.index: _missing_item(question) for question in questions if not answerable(question)}
+    pre_missing = {
+        question.index: (_error_item(question) if question.index in retrieve_failed_q else _missing_item(question))
+        for question in questions if not answerable(question)
+    }
     answerable_questions = [question for question in questions if answerable(question)]
     batches = _answer_batches(answerable_questions)
     answer_outlines = [Item(line) for line in _outlines(ctx, [x for x in ctx.lectures if x.seq in seqs])]
-    answer_exam_plan = plan_block(ExamPlanStore(ctx.library).active(ctx.course), "qa_multi")
+    active_plan = _active_qa_plan(ctx)
+    answer_exam_plan = plan_block(active_plan, "qa_multi")
     prepared = [
         _prepare_answer(
             ctx, evidence, batch, keys_by_q, kps_by_key, pages_by_q, extra_ids_by_q, seqs,
             course_only=ctx.course_only, attachments=batch_files(batch),
             attachment_numbers=_attachment_numbers(ctx, batch_files(batch)),
             outlines=answer_outlines, exam_plan_block=answer_exam_plan,
+            type_guidance=_batch_type_guidance(active_plan, batch),
         )
         for batch in batches
     ]
@@ -1619,7 +1692,10 @@ def _answer_multi(
     if prepared and state["succeeded"] == 0:
         first = errors_by_index[min(errors_by_index)] if errors_by_index else LLMError("逐题回答全部失败，请稍后重新提问")
         raise first
-    notes = [notes_by_index[index] for index in sorted(notes_by_index)]
+    notes = [*retrieve_notes, *(notes_by_index[index] for index in sorted(notes_by_index))]
+    if errors_by_index:
+        reasons = list(dict.fromkeys(_short_error_note(errors_by_index[idx]) for idx in sorted(errors_by_index)))
+        notes.append(f"部分批次回答失败（已标为失败可点重答）：{'；'.join(reasons[:3])}")
     answer_model = models_by_index[min(models_by_index)] if models_by_index else ctx.cfg.profile_for_step("qa").model
     answer_fallback = None
     if fallbacks_by_index:
@@ -1719,12 +1795,22 @@ def _answer_worker(item: _PreparedAnswer) -> _AnswerTask:
     return _AnswerTask(item.batch, item.profile, result=result, note=trimmed_note(item.trimmed))
 
 
+def _short_error_note(exc: BaseException) -> str:
+    """把部分批次失败原因压缩成脱敏的简短说明，避免堆栈或长报错刷屏。"""
+    msg = re.sub(r"\s+", " ", str(exc)).strip()
+    msg = re.sub(r"Bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}", "[已脱敏]", msg, flags=re.IGNORECASE)
+    label = type(exc).__name__
+    short = snippet(msg, 80) if msg else ""
+    return f"{label}（{short}）" if short else label
+
+
 def _prepare_answer(
     ctx: QAContext, evidence: Evidence, questions: Sequence[Question], keys_by_q: dict[int, list[int]],
     kps_by_key: dict[int, KnowledgePoint], pages_by_q: dict[int, list[str]],
     extra_ids_by_q: dict[int, list[str]], seqs: Sequence[int], *, course_only: bool,
     attachments: Sequence[AttachmentContent] = (), attachment_numbers: Sequence[int] | None = None,
     outlines: Sequence[Item] | None = None, exam_plan_block: str | None = None,
+    type_guidance: str = "",
 ) -> _PreparedAnswer:
     """主线程组装一批回答输入：本批题目、本题可引用编号、证据正文都在这里取完。"""
     profile = ctx.cfg.profile_for_step("qa")
@@ -1758,6 +1844,8 @@ def _prepare_answer(
         sections.append(Section("学生上传的补充附件",
                                 _attachment_items(attachments, full=True, vision=profile.vision, numbers=numbers),
                                 trim_rank=5))
+    if type_guidance:
+        sections.append(Section("本批题型作答要求", [Item(type_guidance)]))
     sections += [
         Section("本批题目（每题只能引用各自「本题可引用编号」中的证据）",
                 [_question_block(question, ids_by_q[question.index], keys_by_q, kps_by_key, attachment_ids)
@@ -1791,9 +1879,24 @@ def _normalize_choice(raw: str, question: Question) -> str:
         return "对"
     if re.fullmatch(r"错|错误|×|false", text, re.IGNORECASE):
         return "错"
-    if _JUDGE_WORD.search(question.text) and text.upper() in ("T", "F"):
+    if (question.question_type == "judge" or _JUDGE_WORD.search(question.text)) and text.upper() in ("T", "F"):
         return "对" if text.upper() == "T" else "错"
     return "".join(sorted({ch for ch in text.upper() if ch in "ABCDEFGH"}))
+
+
+def has_choice_prefix(text: str, choice: str) -> bool:
+    """判断回答正文首行是否已写出同一选项答案（如「**答案：B**」「答案：B」），避免导出/网页重复题头。"""
+    clean = str(choice or "").strip()
+    if not text or not clean:
+        return False
+    lines = text.lstrip().splitlines()
+    if not lines:
+        return False
+    return bool(re.match(
+        rf"^(?:\*{{1,2}})?(?:标准)?答案(?:\*{{1,2}})?\s*[:：]\s*(?:\*{{1,2}})?{re.escape(clean)}(?:\*{{1,2}})?(?:[\s，。,.;；]|$)",
+        lines[0].strip(),
+        re.IGNORECASE,
+    ))
 
 
 def _validate_item(
@@ -1922,7 +2025,7 @@ def _merge_multi(
         lines.append(f"\n{_item_heading(item)}")
         lines.append(f"**题目**：{item['question']}")
         if item["basis"] == "course":
-            if item.get("choice") and not item["answer_md"].lstrip().startswith(f"答案：{item['choice']}"):
+            if item.get("choice") and not has_choice_prefix(item["answer_md"], str(item["choice"])):
                 lines.append(f"**答案：{item['choice']}**")
             lines.append(item["answer_md"])
         elif item["basis"] == "inference":
@@ -2057,7 +2160,9 @@ def _answer(
     """返回（回答，模型型号，输入被精简时的说明）。"""
     profile = ctx.cfg.profile_for_step("qa")
     system = _prompt(ctx, "qa_answer")
-    system = qa_system_with_workspace(system, profile, ctx.thread is not None)
+    system = qa_system_with_workspace(
+        system, profile, ctx.thread is not None, lecture_seq=ctx.lecture.seq if ctx.lecture else None,
+    )
     has_thread = ctx.thread is not None
     persistent_qa = _uses_persistent_qa_harness(profile, has_thread)
     if not persistent_qa:
@@ -2340,12 +2445,53 @@ def _excerpt_text(view: dict[str, Any]) -> str:
     return f"{view['label']}：{view['text']}"
 
 
+def _active_qa_plan(ctx: QAContext) -> ExamPlan | None:
+    """获取已确认的考试方案并剔除旧版遗留的空白「其他」占位行（不修改总复习/方案表）。"""
+    plan = ExamPlanStore(ctx.library).active(ctx.course)
+    if plan is None:
+        return None
+    cleaned, _removed = strip_phantom_other_types(plan)
+    return cleaned
+
+
+def _batch_type_guidance(plan: ExamPlan | None, questions: Sequence[Question]) -> str:
+    """复用 review_types 的格式指导与已解析方案规则，仅为本批实际出现的题型生成作答要求。"""
+    codes = list(dict.fromkeys(q.question_type for q in questions if q.question_type))
+    if not codes:
+        return ""
+    has_plan = plan is not None and not plan.is_empty
+    targets = resolve_target_types(plan)[0] if has_plan else []
+    by_key: dict[str, list[Any]] = {}
+    for target in targets:
+        by_key.setdefault(target.key, []).append(target)
+    lines: list[str] = []
+    for code in codes:
+        label = QUESTION_TYPES.get(code, code)
+        guide = TYPE_FORMAT_GUIDES.get(code, "")
+        matched = by_key.get(code, [])
+        scheme_names = list(dict.fromkeys(t.name for t in matched if t.name != label))
+        rules = list(dict.fromkeys(r for t in matched for r in t.rules))
+        if has_plan and not matched and plan is not None:
+            rules = list(dict.fromkeys(
+                r.text.strip() for r in plan.answer_rules
+                if r.text.strip() and r.question_type.strip() and normalize_type(r.question_type) == code
+            ))
+        header = label + (f"（对应考试方案：{'、'.join(scheme_names)}）" if scheme_names else "")
+        parts = [guide]
+        if rules:
+            parts.append("方案答题要求：" + "；".join(rules))
+        body = "；".join(p for p in parts if p)
+        if body:
+            lines.append(f"- {header}：{body}")
+    return "\n".join(lines)
+
+
 def _prompt(ctx: QAContext, name: str) -> str:
     settings = ctx.course.settings
     return load_prompt(name, subject=settings.subject or ctx.course.name, teaching=settings.teaching_description,
                        note_language=settings.note_language_name, term_rule=settings.term_rule,
                        instructions=instructions_block(ctx.course.instructions),
-                       exam_plan=plan_block(ExamPlanStore(ctx.library).active(ctx.course), "qa"))
+                       exam_plan=plan_block(_active_qa_plan(ctx), "qa"))
 
 
 def _prompt_batch(
@@ -2357,8 +2503,7 @@ def _prompt_batch(
     exam_plan_block 由调用方在批次循环外算好，避免每批重复查考试方案。
     """
     settings = ctx.course.settings
-    exam_plan = exam_plan_block if exam_plan_block is not None else plan_block(
-        ExamPlanStore(ctx.library).active(ctx.course), "qa_multi")
+    exam_plan = exam_plan_block if exam_plan_block is not None else plan_block(_active_qa_plan(ctx), "qa_multi")
     return load_prompt(name, subject=settings.subject or ctx.course.name, teaching=settings.teaching_description,
                        note_language=settings.note_language_name, term_rule=settings.term_rule,
                        instructions=instructions_block(ctx.course.instructions),

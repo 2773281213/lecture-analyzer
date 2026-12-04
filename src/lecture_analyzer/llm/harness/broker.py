@@ -832,12 +832,7 @@ class HarnessBrokerServer:
                 effort=payload.get("effort"),
                 max_tokens=max_tokens,
             )
-            use_persistent = (
-                bool(scope.get("purpose"))
-                and profile.is_harness
-                and profile.harness_kind in ("claude-code", "antigravity", "deepseek-harness", "custom-acp")
-                and str(profile.options.get("session_mode", "persistent")) == "persistent"
-            )
+            use_persistent = bool(scope.get("purpose")) and profile.uses_persistent_session
             if use_persistent:
                 workspace_dir = self.workspace_for(profile, scope)
                 job_id = payload.get("job_id")

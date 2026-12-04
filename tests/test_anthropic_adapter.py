@@ -173,3 +173,29 @@ def test_stream_interrupted_is_retried_and_api_errors_are_reported(monkeypatch):
     with pytest.raises(LLMError, match="请求失败：BadRequestError"):
         provider.generate_text([TextPart("问题")])
     assert len(flaky.calls) == 1
+
+
+def test_relay_refusal_from_anthropic_endpoint_is_refusal():
+    """中转站的 Anthropic 接口同样可能把拒答透传成 400「claude refusal (bio)」：要认成 RefusalError 才能换模型。"""
+    import anthropic
+    import httpx
+
+    from lecture_analyzer.llm import RefusalError
+
+    request = httpx.Request("POST", "https://relay.example/v1/messages")
+    body = {"error": {"message": "claude refusal (bio)", "type": "invalid_request_error"}}
+    refused = anthropic.BadRequestError(f"Error code: 400 - {body}", response=httpx.Response(400, request=request),
+                                        body=body)
+
+    class Refusing(StubMessages):
+        def stream(self, **kwargs):
+            self.calls.append(kwargs)
+            raise refused
+
+    messages = Refusing(_message())
+    client = SimpleNamespace(messages=messages, beta=SimpleNamespace(messages=messages))
+    provider = AnthropicProvider(make_profile(adapter="anthropic", model="claude-opus-5-5", base_url="https://relay.example"),
+                                 client=client)
+    with pytest.raises(RefusalError) as info:
+        provider.generate_text([TextPart("问题")])
+    assert info.value.category == "bio" and len(messages.calls) == 1

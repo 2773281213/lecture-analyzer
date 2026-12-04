@@ -80,6 +80,7 @@
       </p>
       {{ saved_files(r.get("attachments", []), course.id, r.get("multi")) }}
       {% if r.get("retrieval_fallback") %}<p class="muted small">检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
+      {% if r.get("note") %}<p class="muted small qa-note">{{ r.get("note").lstrip("；") }}</p>{% endif %}
       {% if r.get("fallback") %}
       <p class="muted small qa-fallback-note">本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
       {% endif %}
@@ -97,7 +98,6 @@
       {% if r.get("questions") %}
       {% if r.get("tutor_skipped") %}<p class="muted small qa-multi-hint">逐题作答暂不支持引导思考，已直接给出逐题答案。</p>{% endif %}
       {% if r.get("followup_note") %}<p class="muted small qa-followup-note">{{ r.followup_note }}</p>{% endif %}
-      {% set unsolved_count = (r.coverage.get("missing", 0) or 0) + (r.coverage.get("failed", 0) or 0) %}
       <div class="qa-multi-summary">
         <p class="muted small">共 {{ r.coverage.total }} 题：课程有依据 {{ r.coverage.grounded }} 题，推断 {{ r.coverage.inferred }} 题，未找到 {{ r.coverage.missing }} 题{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} 题{% endif %}。</p>
         <div class="qa-multi-actions no-print">
@@ -110,7 +110,7 @@
             {% if r.coverage.failed %}<button type="button" class="pill" data-qa-filter="error">失败 ({{ r.coverage.failed }})</button>{% endif %}
           </div>
           {% endif %}
-          {% if thread and unsolved_count > 0 and has_memory %}
+          {% if thread and turn.id == latest_multi_turn_id and current_unsolved_count > 0 and has_memory %}
           <form method="post" action="/courses/{{ course.id }}/qa/reask" class="inline-form">
             {{ csrf_field() }}
             <input type="hidden" name="thread" value="{{ thread }}">
@@ -118,7 +118,7 @@
             <input type="hidden" name="reask_turn" value="{{ turn.id }}">
             {% if r.get("course_only") %}<input type="hidden" name="course_only" value="1">{% endif %}
             {% if r.get("answer_style") in ANSWER_STYLE_LABELS %}<input type="hidden" name="answer_style" value="{{ r.get('answer_style') }}">{% endif %}
-            <button class="button button-quiet small" title="{% if unsolved_count > max_bulk_reask %}单次最多重答 {{ max_bulk_reask }} 题，其余可用范围分批{% else %}重新检索并作答这些题目{% endif %}">重答未找到/失败的 {{ unsolved_count if unsolved_count <= max_bulk_reask else max_bulk_reask }} 题{% if unsolved_count > max_bulk_reask %}（共 {{ unsolved_count }} 题）{% endif %}</button>
+            <button class="button button-quiet small" title="{% if current_unsolved_count > max_bulk_reask %}单次最多重答 {{ max_bulk_reask }} 题（优先失败题），完成后可继续下一批{% else %}重新检索并作答当前仍失败或未找到的题目{% endif %}">重答当前仍失败/未找到的 {{ current_unsolved_count if current_unsolved_count <= max_bulk_reask else max_bulk_reask }} 题{% if current_unsolved_count > max_bulk_reask %}（共 {{ current_unsolved_count }} 题，每次最多 {{ max_bulk_reask }} 题，完成后可继续下一批）{% endif %}</button>
           </form>
           {% endif %}
           {% if thread %}
@@ -128,9 +128,28 @@
           </span>
           {% endif %}
         </div>
+        {% set quick = choice_quick_by_turn.get(turn.id, []) %}
+        {% if quick %}
+        <details class="qa-quick-key" open>
+          <summary class="small">答案速查（{{ quick | length }} 题，点击跳到对应题卡）</summary>
+          <div class="qa-quick-grid">
+            {% for entry in quick %}
+            <a class="qa-quick-chip qa-basis-{{ entry.basis }}" href="#qa-t{{ turn.id }}-q{{ entry.index }}">{{ entry.label }}：{{ entry.answer }}</a>
+            {% endfor %}
+          </div>
+        </details>
+        {% endif %}
       </div>
+      {% if thread and has_memory and lectures %}
+      <template data-qa-hint-tpl>
+        <div class="qa-hint-lectures small">
+          <span class="muted">提示讲次（最多 3 讲）：</span>
+          {% for l in lectures %}{% if l.id in ready %}<label class="check-label"><input type="checkbox" name="hint_lecture" value="{{ l.id }}"> 第{{ l.seq }}讲</label>{% endif %}{% endfor %}
+        </div>
+      </template>
+      {% endif %}
       {% for q in r.questions %}
-      <article class="qa-item-card qa-basis-{{ q.basis }}" data-qa-basis="{{ q.basis }}">
+      <article class="qa-item-card qa-basis-{{ q.basis }}" id="qa-t{{ turn.id }}-q{{ q.index }}" data-qa-basis="{{ q.basis }}">
         <p class="qa-item-head">
           <span class="role">第 {{ q.index }} 题{% if q.get("label") and q.get("label") != (q.index|string) %}（{{ q.get("label") }}）{% endif %}</span>
           {% if q.basis == "course" %}<span class="chip">课程有依据</span>
@@ -139,7 +158,7 @@
           {% else %}<span class="chip">课程中没有找到依据</span>{% endif %}
         </p>
         <details class="qa-item-question"><summary>查看题目</summary><div class="prose">{{ q.question | md }}</div></details>
-        {% if q.basis == "course" and q.choice %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
+        {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
         <div class="prose">{{ q.answer_md | md | cite(r.evidence) }}</div>
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
@@ -158,13 +177,10 @@
             <input type="hidden" name="thread" value="{{ thread }}">
             <input type="hidden" name="reask_label" value="{{ q.get('label') or q.index }}">
             {% if lectures %}
-            <div class="qa-hint-lectures small">
-              <span class="muted">提示讲次（最多 3 讲）：</span>
-              {% for l in lectures %}{% if l.id in ready %}<label class="check-label"><input type="checkbox" name="hint_lecture" value="{{ l.id }}"> 第{{ l.seq }}讲</label>{% endif %}{% endfor %}
-            </div>
+            <div class="qa-hint-slot" data-qa-hint-slot></div>
             {% endif %}
             <div class="qa-reask-row">
-              <input type="text" name="note" maxlength="300" placeholder="补充说明（可选，如：从课件里找 / 详细一点 / 写出代表药）">
+              <input type="text" name="note" maxlength="300" placeholder="补充说明（可选，如：第8讲 / 从课件里找 / 详细一点 / 写出代表药）">
               <select name="answer_style" aria-label="回答风格">
                 <option value="default">风格：默认</option>
                 <option value="concise"{{ " selected" if r.get("answer_style") == "concise" }}>简练标准答案</option>

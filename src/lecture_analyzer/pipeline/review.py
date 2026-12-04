@@ -13,9 +13,10 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import threading
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Any, Callable, Protocol, Sequence
+from typing import Any, Callable, Protocol, Sequence, TypeVar
 
 from pydantic import BaseModel
 
@@ -25,7 +26,7 @@ from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCach
 from ..library import Course, Library
 from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
 from ..llm.base import Effort
-from ..parallel import run_ordered
+from ..parallel import ParallelStopped, STOP_MESSAGE, run_ordered
 from ..prompts import load_prompt
 from ..render import ROLE_LABELS, SIGNAL_LABELS, group_by_chapter, quote_html, zh_aliases
 from ..schemas import LectureNotes, ReviewChapter, WorkedExample
@@ -46,9 +47,26 @@ _PAREN = re.compile(r"[（(][^（）()]*[）)]")
 
 REVIEW_STALE_DAYS = 7  # 超过这么多天没复习就温和提醒「该回顾了」；不开放配置
 
-MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次拆分
-REVIEW_OUTPUT_RATIO = 0.40  # 实测 Claude Opus 正常章输出 JSON 约为输入的 0.22–0.48
-CLASSIFY_OUTPUT_RATIO = 0.25  # 轻量归类只输出各知识点的 1–3 个题型名，约为输入的四分之一
+MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次均分拆分
+REVIEW_OUTPUT_RATIO = 0.45  # 结合 Claude Opus 真实样本校准（模式一 4 次加权 0.460、模式二 0.438，合并 0.448）
+CLASSIFY_OUTPUT_RATIO = 0.18  # 归类只输出 1–3 个题型名短 JSON（实测 0.157，理论 0.14–0.20，留余量）
+
+_T = TypeVar("_T")
+
+
+def balanced_chunks(values: Sequence[_T], max_size: int) -> list[list[_T]]:
+    """把超过单批上限的序列按最少批数尽量均分，避免出现极小尾批导致跨批风格与详略漂移。"""
+    if not values:
+        return []
+    batches = math.ceil(len(values) / max_size)
+    base, extra = divmod(len(values), batches)
+    chunks: list[list[_T]] = []
+    start = 0
+    for index in range(batches):
+        step = base + (1 if index < extra else 0)
+        chunks.append(list(values[start:start + step]))
+        start += step
+    return chunks
 
 
 def _format_chars(chars: int) -> str:
@@ -306,15 +324,20 @@ class ChapterInput:
                 | {f"E{n}" for n in self.examples})
 
 
-def chapter_inputs(material: CourseMaterial, plan: ExamPlan | None = None) -> list[ChapterInput]:
-    """每章组装一次模型输入；plan 由调用方读一次方案传入（未传时在这里读一次，不要每章读库）。"""
+def chapter_inputs(material: CourseMaterial, plan: ExamPlan | None = None, *,
+                   include_batches: bool = True) -> list[ChapterInput]:
+    """每章组装一次模型输入；plan 由调用方读一次方案传入（未传时在这里读一次，不要每章读库）。
+
+    include_batches=False 用于只读展示与费用预估：跳过超过 MAX_CHAPTER_KPS 时的子批预切，指纹不变。
+    """
     if plan is None:
         plan = ExamPlanStore(material.library).active(material.course)
-    return [_chapter_input(material, chapter, points, plan) for chapter, points in group_by_chapter(material.tree)]
+    return [_chapter_input(material, chapter, points, plan, include_batches=include_batches)
+            for chapter, points in group_by_chapter(material.tree)]
 
 
 def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[KnowledgePoint],
-                   plan: ExamPlan | None = None) -> ChapterInput:
+                   plan: ExamPlan | None = None, *, include_batches: bool = True) -> ChapterInput:
     """组装一章的输入；plan 由 chapter_inputs 或调用方解析后传入（None 表示没有方案）。
 
     知识点超过 MAX_CHAPTER_KPS 时按顺序预切成子输入放进 data.batches（子输入自己不再切），
@@ -341,9 +364,9 @@ def _chapter_input(material: CourseMaterial, chapter: str, points: Sequence[Know
         Section("老师原话（已与录音转写核对）", quote_entries, trim_rank=2),
         Section("例题", example_entries, trim_rank=1),
     ]
-    if len(data.points) > MAX_CHAPTER_KPS:
-        data.batches = [_chapter_input(material, chapter, data.points[start:start + MAX_CHAPTER_KPS], plan)
-                        for start in range(0, len(data.points), MAX_CHAPTER_KPS)]
+    if include_batches and len(data.points) > MAX_CHAPTER_KPS:
+        data.batches = [_chapter_input(material, chapter, chunk, plan)
+                        for chunk in balanced_chunks(data.points, MAX_CHAPTER_KPS)]
     return data
 
 
@@ -523,12 +546,14 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
     notes: dict[int, str] = {}
     needed = [(index, item) for index, item in enumerate(planned) if item.needed]
 
-    def write(pair: tuple[int, PlannedChapter]) -> tuple[PlannedChapter, list[BatchResult]]:
+    def write(pair: tuple[int, PlannedChapter],
+              batch_stop: Callable[[], bool] | None) -> tuple[PlannedChapter, list[BatchResult]]:
         _index, item = pair
         name = item.input.chapter
         return item, call_batches(ctx, system, item.input.batches or [item.input], ReviewChapter,
                                   f"请为「{name}」这一章写复习讲义。",
-                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点）。")
+                                  f"请继续为「{name}」这一章写复习讲义（本批只写输入里的知识点；格式、标题层级与星级详略必须严格遵循系统提示并与前面保持一致，不要因本批知识点较少而额外展开或自创标题，overview_md 留空字符串即可）。",
+                                  stop=batch_stop)
 
     def done(index: int, outcome: tuple[PlannedChapter, list[BatchResult]]) -> None:
         item, results = outcome
@@ -540,8 +565,7 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
         ctx.report(notes[index])
 
     try:
-        run_ordered(needed, write, workers=ctx.workers, on_done=done, on_error=failed_usage_logger(ctx, course),
-                    stop=ctx.stop)
+        run_review_batches(ctx, course, needed, write, done)
     finally:
         memory.prune_reviews(course.id, [p.input.chapter for p in planned])
     return [notes[index] for index in sorted(notes)]
@@ -550,21 +574,70 @@ def generate_review(ctx: ReviewContext, course: Course, planned: Sequence[Planne
 # ---------- 分批调用模型（按章节与按题型共用） ----------
 
 BatchResult = tuple[Any, Assembled, LLMResult[Any]]  # (批输入, 组装好的输入, 模型结果)
+_PRIOR_USAGES_ATTR = "_review_prior_usages"  # 中途失败或停止时，把已完成批次的用量带回主线程记账
+
+
+def run_review_batches(
+    ctx: ReviewContext, course: Course, items: Sequence[Any],
+    worker: Callable[[Any, Callable[[], bool] | None], Any],
+    on_done: Callable[[int, Any], None],
+) -> None:
+    """并发或串行调度分批生成任务：统一提供线程安全的批间停止检查与失败补记账（两种模式共用）。
+
+    - 串行（workers <= 1 或仅 1 项）：worker 就在主线程执行，直接传 ctx.stop；
+    - 并发（workers > 1 且多项）：主线程通过 run_ordered 的 poll 定期调用 ctx.stop 置位 stop_event，
+      工作线程只读 stop_event.is_set，不跨线程碰 SQLite 连接。
+    """
+    concurrent = ctx.workers > 1 and len(items) > 1
+    stop_event = threading.Event()
+    batch_stop: Callable[[], bool] | None = (
+        (stop_event.is_set if ctx.stop is not None else None) if concurrent else ctx.stop
+    )
+
+    def poll_stop() -> None:
+        if ctx.stop is not None and not stop_event.is_set() and ctx.stop():
+            stop_event.set()
+
+    run_ordered(
+        items,
+        lambda item: worker(item, batch_stop),
+        workers=ctx.workers,
+        on_done=on_done,
+        on_error=failed_usage_logger(ctx, course),
+        stop=ctx.stop,
+        poll=poll_stop if (concurrent and ctx.stop is not None) else None,
+    )
 
 
 def call_batches(ctx: ReviewContext, system: str, batches: Sequence[Any], schema: type[BaseModel],
-                 first_ask: str, next_ask: str) -> list[BatchResult]:
-    """在线程里逐批调用模型：各批输入（带 sections）已在主线程组装好，这里只做纯计算和模型调用，不碰书库。"""
+                 first_ask: str, next_ask: str, *, stop: Callable[[], bool] | None = None) -> list[BatchResult]:
+    """在线程里逐批调用模型：各批输入（带 sections）已在主线程组装好，这里只做纯计算和模型调用，不碰书库。
+
+    每批前检查 stop（复用 parallel.ParallelStopped）；若中途被停止或某批报错，
+    把此前已完成批次的 (计费档案, Usage) 附在异常上带回主线程，由 failed_usage_logger 补记账，不落半份讲义。
+    """
     profile = ctx.provider.profile
     provider = ctx.provider if ctx.provider_factory is None else ctx.provider_factory()
     results: list[BatchResult] = []
+    prior_usages: list[tuple[ModelProfile, Usage]] = []
     for position, batch in enumerate(batches):
+        if stop is not None and stop():
+            stopped = ParallelStopped(STOP_MESSAGE)
+            if prior_usages:
+                setattr(stopped, _PRIOR_USAGES_ATTR, prior_usages)
+            raise stopped
         ask = first_ask if position == 0 else next_ask
         assembled = assemble(batch.sections, input_budget(profile, ctx.budget), profile,
                              fixed_chars=len(system) + len(ask))
-        result = provider.generate_structured(
-            [TextPart(assembled.text), TextPart(ask)], schema, system=system, effort=ctx.effort
-        )
+        try:
+            result = provider.generate_structured(
+                [TextPart(assembled.text), TextPart(ask)], schema, system=system, effort=ctx.effort
+            )
+        except BaseException as exc:
+            if prior_usages:
+                setattr(exc, _PRIOR_USAGES_ATTR, prior_usages)
+            raise
+        prior_usages.append((billed_profile(result, profile), result.usage))
         results.append((batch, assembled, result))
     return results
 
@@ -597,8 +670,11 @@ def batch_note(label: str, entries: Sequence[Any], trimmed: str) -> str:
 
 
 def failed_usage_logger(ctx: ReviewContext, course: Course) -> Callable[[int, BaseException], None]:
-    """失败请求已消耗的用量也要记账；0 用量由 log_call 跳过。"""
+    """失败或中途停止时补记已完成批次与失败请求的用量（均在主线程记账）；0 用量由 log_call 跳过。"""
     def failed(_index: int, exc: BaseException) -> None:
+        for used, usage in getattr(exc, _PRIOR_USAGES_ATTR, ()):
+            if usage != Usage():
+                ctx.library.log_call(None, "review", used, usage, course_id=course.id)
         if isinstance(exc, LLMError) and exc.usage != Usage():
             ctx.library.log_call(None, "review", ctx.provider.profile, exc.usage, course_id=course.id)
     return failed
@@ -696,22 +772,23 @@ class ChapterView:
     model: str
 
 
-def review_book(library: Library, course: Course, *, only_current: bool = False) -> list[ChapterView]:
-    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。
-
-    only_current 为真时只使用与当前材料指纹一致的章节；过时的旧讲义当作没有生成，改用各讲笔记原文。
-    考前报告更新总复习失败后的回退用这个模式，保证页面提示的「暂用各讲笔记原文」与实际内容一致。
-    """
+def review_book_with_plan(
+    library: Library, course: Course, *, only_current: bool = False,
+) -> tuple[list[ChapterView], list[PlannedChapter], str]:
+    """一次构造整本书的展示讲义、章节规划与系统提示词，供总复习页同时渲染与算预估（避免重复读库）。"""
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
     system = course_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
-    views = []
-    for chapter in chapter_inputs(material, plan):
+    views: list[ChapterView] = []
+    planned: list[PlannedChapter] = []
+    for chapter in chapter_inputs(material, plan, include_batches=False):
+        fingerprint = chapter.fingerprint(system)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, chapter.fingerprint(system))
+        state = chapter_state(record, fingerprint)
+        planned.append(PlannedChapter(chapter, fingerprint, state != "ready"))
         data = (StoredChapter.model_validate_json(record.result_json)
                 if record and (not only_current or state == "ready") else None)
         by_key = {entry.key: entry for entry in data.entries} if data else {}
@@ -720,7 +797,17 @@ def review_book(library: Library, course: Course, *, only_current: bool = False)
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
         views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries, state,
                                  record.created_at if record else "", record.model if record else ""))
-    return views
+    return views, planned, system
+
+
+def review_book(library: Library, course: Course, *, only_current: bool = False) -> list[ChapterView]:
+    """整本书的复习讲义：已生成的章节用模型写的要点，没生成的用各讲笔记原文；重要程度和原话都由代码填入。
+
+    only_current 为真时只使用与当前材料指纹一致的章节；过时的旧讲义当作没有生成，改用各讲笔记原文。
+    考前报告更新总复习失败后的回退用这个模式，保证页面提示的「暂用各讲笔记原文」与实际内容一致。
+    """
+    chapters, _, _ = review_book_with_plan(library, course, only_current=only_current)
+    return chapters
 
 
 def chapter_state(record: Any, fingerprint: str) -> str:

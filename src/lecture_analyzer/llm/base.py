@@ -333,6 +333,19 @@ class HarnessChannel(BaseModel):
         return self.harness.strip().lower()
 
     @property
+    def uses_persistent_session(self) -> bool:
+        """是否走常驻持久会话（Broker、问答流水线、问答页共用同一口径）。
+
+        claude-code 与各 ACP 渠道（规格表里登记过的）支持持久会话，按 session_mode 决定；
+        codex 等无状态驱动一律不走持久会话。
+        """
+        if self.session_mode != "persistent":
+            return False
+        from .harness.acp import get_acp_spec
+
+        return self.harness_kind == "claude-code" or get_acp_spec(self.harness_kind) is not None
+
+    @property
     def harness_command(self) -> str:
         return self.command.strip()
 
@@ -595,6 +608,41 @@ _FILTER_HINTS = re.compile(
 def looks_content_blocked(text: str) -> bool:
     """这段错误说明是不是「被内容审核拦下了这次输入」。"""
     return bool(_FILTER_HINTS.search(text))
+
+
+# 中转站透传的模型安全拒答说法（实测 Claude 经中转站抛 APIError「claude refusal (bio)」）；
+# 仅匹配明确拒答措辞，不把网络层的 connection refused、鉴权、限流、模型不存在等普通错误误判为拒答。
+_REFUSAL_HINTS = re.compile(
+    r"\brefusal\b"
+    r"|(?:model|claude|assistant|request|output|response|safety)[^.\n]{0,20}\brefused\b"
+    r"|\brefused\s+to\s+(?:answer|respond|comply|generate|fulfill|process)\b",
+    re.IGNORECASE,
+)
+_REFUSAL_CATEGORY = re.compile(
+    r"\brefusal\b\s*\(\s*([a-z0-9_-]{1,32})\s*\)"
+    r"|\bcategory\b\s*[\"']?\s*[:=]\s*[\"']?([a-z0-9_-]{1,32})",
+    re.IGNORECASE,
+)
+
+
+def refusal_from_error(
+    detail: str,
+    profile: ModelProfile | None = None,
+    usage: Usage | None = None,
+) -> RefusalError | None:
+    """识别中转站透传的拒答报错并构造 RefusalError；与内容审核拦截冲突时内容拦截优先，其余返回 None。"""
+    if not detail or looks_content_blocked(detail) or not _REFUSAL_HINTS.search(detail):
+        return None
+    match = _REFUSAL_CATEGORY.search(detail)
+    category = next((group.lower() for group in match.groups() if group), "") if match else ""
+    reason = f"（category={category}）" if category else ""
+    hint = (
+        ""
+        if profile is not None and profile.fallback_profile is not None
+        else "，可以在模型档案里配置 options.fallback 换一个模型重试"
+    )
+    prefix = f"模型档案「{profile.name}」的" if profile is not None and profile.name else ""
+    return RefusalError(f"{prefix}模型以安全原因拒答{reason}{hint}：{detail[:260]}", usage, category)
 
 
 RETRY_DELAYS = (5.0, 20.0, 60.0)  # 临时错误重试前等待的秒数（共重试三次）

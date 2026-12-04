@@ -740,6 +740,25 @@ def test_dsh_switches_when_only_group_differs():
     assert _plan_model_switch(AGY_SPEC, "gemini-4-carbon", agy_options)[3] is True
 
 
+def test_uses_persistent_session_single_rule_for_all_callers():
+    """Broker、问答流水线、问答页共用 HarnessChannel.uses_persistent_session：claude 与各 ACP 渠道按 session_mode，codex 不走。"""
+    from lecture_analyzer.pipeline.qa import _uses_persistent_qa_harness
+
+    def channel(kind: str, mode: str = "persistent") -> HarnessChannel:
+        return HarnessChannel(name=f"c_{kind}", harness=kind, model="m", session_mode=mode, command="x")
+
+    for kind in ("claude-code", "antigravity", "deepseek-harness", "custom-acp"):
+        assert channel(kind).uses_persistent_session is True, kind
+        assert channel(kind, "stateless").uses_persistent_session is False, kind
+        assert _uses_persistent_qa_harness(channel(kind), True) is True, kind
+        assert _uses_persistent_qa_harness(channel(kind), False) is False, kind
+    assert channel("codex").uses_persistent_session is False
+    assert _uses_persistent_qa_harness(channel("codex"), True) is False
+    # API 档案永远不走持久 Harness 会话
+    api = ModelProfile(name="relay", adapter="openai_compat", model="gpt-x", base_url="https://relay.example.com/v1")
+    assert _uses_persistent_qa_harness(api, True) is False
+
+
 def test_custom_acp_uses_channel_args(tmp_path: Path, monkeypatch):
     captured = _patch_acp_turn(monkeypatch)
     resolved = ResolvedCommand(Path("fake-acp"), ("fake-acp",))

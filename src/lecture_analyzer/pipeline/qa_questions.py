@@ -37,7 +37,7 @@ _OPTION = re.compile(r"^\s*[A-H](?:\s*[、.．：:)]\s*|\s+\S|\s*$)")
 _CHOICE_HINT = re.compile(r"单选题|多选题|选择题|判断题")
 _CHOICE_WORD_HINT = re.compile(r"单选|多选|选择题")  # 不含「判断题」：判断题的题干里也常出现这两个字
 _HEADER_SIGNAL = re.compile(r"作业|题量\s*[:：]|共\s*\d+\s*题|单选题|选择题")
-_SECTION_CN = re.compile(r"^\s*([一二三四五六七八九十]+)\s*[、.．]\s*([^\n]{0,30})$")
+_SECTION_CN = re.compile(r"^\s*([一二三四五六七八九十]+)\s*[、.．]\s*([^\n]{0,45})$")
 _SECTION_PART = re.compile(
     r"^\s*(第\s*[一二三四五六七八九十\d]+\s*(?:部分|大题))\s*[：:、.．]?\s*([^\n]{0,30})$"
 )
@@ -190,7 +190,7 @@ def _section_prefix(line: str) -> tuple[str, str] | None:
     match = _SECTION_CN.match(line)
     if match is not None:
         title = match.group(2).strip()
-        if title == "" or _SECTION_HINT.search(title):
+        if title == "" or (_SECTION_HINT.search(title) and not re.search(r"[？?。！!]", title)):
             return match.group(1), line
     match = _SECTION_PART.match(line)
     if match is not None:
@@ -276,7 +276,12 @@ def _to_question(block: _Block, index: int, shared: str, restarted: bool) -> Que
     if not body:
         body = IMAGE_PLACEHOLDER
     label = _section_label(block.section, block.number) if restarted else str(block.number)
-    is_choice = _looks_like_choice(body) or bool(re.search(r"单选|多选|选择|判断", block.section_title))
+    section_code = normalize_type(block.section_title) if block.section_title else "other"
+    is_choice = (
+        _looks_like_choice(body)
+        or section_code in ("choice", "judge")
+        or bool(re.search(r"单选|多选|选择|判断|是非|正误", block.section_title))
+    )
     return Question(
         index=index,
         text=body,

@@ -33,14 +33,17 @@ MAX_PAGES_PER_QUESTION = 4  # 多题分支：每题最多带几页课件正文
 MAX_FALLBACK_PAGES = 2  # 某题没有标注页或标注页零重合时，全课件检索最多补几页
 FALLBACK_MIN_HITS = 2  # 清洗掉通用问句后，至少还要命中 2 个专业 2-gram（2 字术语可由标题稀有命中补足）
 FALLBACK_MIN_SCORE = 4.0  # IDF 加权门槛：随总页数缩放，避免真实课程 10–15 页专题被写死权重压成 0 分
+MIN_RESCUE_RARE_HITS = 6  # 未标注在知识点下的正文强相关页至少命中 6 个稀有领域 2-gram 才补入
+MIN_PEER_RARE_HITS = 4  # 同批同知识点已选中的共享页，对本题至少命中 4 个稀有领域 2-gram 才跨题共享
 # 兜底检索前从题干里剔除的通用问句/套话；按长度从长到短匹配，替换成分隔符后分片取 2-gram，
 # 不许跨分隔符拼出「床治」「接原」这类桥接 2-gram。
 FALLBACK_STOP_PHRASES = (
     "作用机制", "不良反应", "临床治疗", "直接原因", "产生原因", "主要原因",
-    "临床表现", "临床", "治疗", "主要", "采用", "产生", "直接", "原因", "作用", "机制",
-    "药物", "用药", "应用", "选择", "方案", "方面", "进行", "常见", "疾病", "发生",
-    "什么", "哪些", "如何", "怎么", "为什么", "下列", "关于", "说法", "正确", "错误",
-    "属于", "包括", "有关", "可以", "称为", "是指", "基药",
+    "临床表现", "过程中", "过程", "临床", "治疗", "主要", "采用", "产生", "直接", "原因", "作用", "机制",
+    "药物", "用药", "应用", "使用", "选择", "方案", "方面", "进行", "常见", "疾病", "发生",
+    "简述", "论述", "说明", "代表", "什么", "哪些", "如何", "怎么", "为什么", "下列", "关于", "说法",
+    "正确", "错误", "属于", "包括", "有关", "可以", "称为", "是指", "基药",
+    "以及", "及其", "及", "与", "和", "的",
 )
 _FALLBACK_STOP_RE = re.compile("|".join(
     re.escape(phrase) for phrase in sorted(FALLBACK_STOP_PHRASES, key=len, reverse=True)))
@@ -153,16 +156,32 @@ def build_multi_evidence(
     index = _PageIndex(digests)
     for item in all_items:
         _add_kp_evidence(evidence, cache, item, examples)
-    plan: list[tuple[int, str, list[PageRef], frozenset[str]]] = []
+    plan: list[tuple[int, str, list[PageRef], frozenset[str], Sequence[int]]] = []
     for question_index, query, keys in queries:
         owned = list(dict.fromkeys(ref for key in keys for ref in kp_refs.get(key, [])))
         grams = _bigrams(normalize_zh(query))
-        plan.append((question_index, query, _select_question_pages(query, owned, index, grams=grams), grams))
-    selected = list(dict.fromkeys(ref for _, _, refs, _ in plan for ref in refs))
+        plan.append((question_index, query, _select_question_pages(query, owned, index, grams=grams), grams, keys))
+    peer_by_key: dict[int, list[PageRef]] = defaultdict(list)
+    for _qi, _query, refs, _grams, keys in plan:
+        for key in keys:
+            peer_by_key[key].extend(refs)
+    refined_plan: list[tuple[int, list[PageRef]]] = []
+    ref_users: Counter[PageRef] = Counter()
+    ref_grams: dict[PageRef, set[str]] = defaultdict(set)
+    for question_index, query, refs, grams, keys in plan:
+        peers = list(dict.fromkeys(ref for key in keys for ref in peer_by_key.get(key, ()) if ref not in refs))
+        if peers and len(keys) > 0:
+            owned = list(dict.fromkeys(ref for key in keys for ref in kp_refs.get(key, [])))
+            refs = _select_question_pages(query, owned, index, grams=grams, peer_refs=peers)
+        refined_plan.append((question_index, refs))
+        for ref in refs:
+            ref_users[ref] += 1
+            ref_grams[ref].update(grams)
+    selected = list(dict.fromkeys(ref for _qi, refs in refined_plan for ref in refs))
     labels = dict(zip(selected, store.page_labels(selected)))
     titles = store.page_titles(selected)
     pages_by_q: dict[int, list[str]] = {}
-    for question_index, _query, refs, grams in plan:
+    for question_index, refs in refined_plan:
         for ref in refs:
             existing = evidence.page_ids.get(ref)
             if existing is not None:  # 同一页被多题选中：共用 P 号，不重复做正文截取
@@ -171,7 +190,9 @@ def build_multi_evidence(
             view: dict[str, Any] = {"material_id": ref.material_id, "page_no": ref.page_no,
                                     "label": labels.get(ref, ""), "title": titles.get(ref, "")}
             if ref in digests:
-                view["content"] = _excerpt_with_grams(digests[ref].content_md, grams, page_chars)
+                # 同一页被多题复用时按共用题的关键词合集截取，并适度放宽字数避免截断后半页定义
+                limit = min(page_chars * 2, page_chars + 150 * max(ref_users[ref] - 1, 0))
+                view["content"] = _excerpt_with_grams(digests[ref].content_md, frozenset(ref_grams[ref]), limit)
             number = evidence.add_page(ref, view)
             pages_by_q.setdefault(question_index, []).append(number)
     return evidence, pages_by_q
@@ -209,8 +230,9 @@ def _bigrams(text: str) -> frozenset[str]:
 
 
 def _fallback_grams(text: str) -> frozenset[str]:
-    """兜底检索专用：先剔除通用问句/套话，再按分隔符分片取 2-gram，禁止跨片拼接。"""
-    cleaned = _FALLBACK_STOP_RE.sub("\n", normalize_zh(text))
+    """兜底检索专用：归一化常见问法（如「分几类」→「分类」）并剔除通用问句/连词后分片取 2-gram。"""
+    normalized = re.sub(r"分[几哪]?类", "分类", normalize_zh(text))
+    cleaned = _FALLBACK_STOP_RE.sub("\n", normalized)
     grams: set[str] = set()
     for part in cleaned.split("\n"):
         if len(part) >= 2:
@@ -273,13 +295,31 @@ class _PageIndex:
             if len(refs) <= cutoff and (total >= 20 or len(refs) / max(total, 1) <= 0.35)
         }
 
-    def search(self, grams: frozenset[str], limit: int = MAX_FALLBACK_PAGES) -> list[PageRef]:
-        """按 2-gram 的 IDF 给页打分；零重合、只靠泛词命中的页面不收录。
+    def _weight(self, gram: str) -> float:
+        refs = self.inverted.get(gram, ())
+        return math.log((max(self.total, 1) + 1) / (len(refs) + 1)) if refs else 0.0
 
-        IDF = log((N+1)/(df+1))，N 是课程总页数。通用问句已在调用前剔除，
-        因此「心绞痛」这类专业术语能压过「临床」「治疗」等跨章节泛词；
-        2 字术语（哮喘、血栓）允许用「稀有 2-gram 命中页标题」补足命中数。
-        """
+    def score_ref(self, ref: PageRef, grams: frozenset[str]) -> tuple[float, int, int]:
+        """计算单页在给定 2-gram 集合下的 (IDF 加权分, 稀有命中数, 标题稀有命中数)。"""
+        p_grams = self.grams.get(ref, frozenset())
+        t_grams = self.title_grams.get(ref, frozenset())
+        total = max(self.total, 1)
+        score = 0.0
+        hits = 0
+        t_hits = 0
+        for gram in (grams & p_grams):
+            if gram not in self.inverted:
+                continue
+            t_hit = gram in t_grams
+            score += self._weight(gram) * (2.0 if t_hit else 1.0)
+            hits += 1
+            if t_hit and self.df.get(gram, total + 1) <= self.title_rare:
+                t_hits += 1
+        return score, hits, t_hits
+
+    def _scored_search(
+        self, grams: frozenset[str], limit: int = MAX_FALLBACK_PAGES,
+    ) -> list[tuple[float, int, int, PageRef]]:
         total = max(self.total, 1)
         scores: Counter[PageRef] = Counter()
         hits: Counter[PageRef] = Counter()
@@ -288,35 +328,92 @@ class _PageIndex:
             refs = self.inverted.get(gram, ())
             if not refs:
                 continue
-            weight = math.log((total + 1) / (len(refs) + 1))
+            weight = self._weight(gram)
             rare_title = self.df.get(gram, total + 1) <= self.title_rare
             for ref in refs:
-                scores[ref] += weight
+                t_hit = gram in self.title_grams.get(ref, frozenset())
+                scores[ref] += weight * (2.0 if t_hit else 1.0)
                 hits[ref] += 1
-                if rare_title and gram in self.title_grams.get(ref, frozenset()):
+                if rare_title and t_hit:
                     title_hits[ref] += 1
         ranked = sorted(
-            ((score, ref) for ref, score in scores.items()
+            ((score, hits[ref], title_hits[ref], ref) for ref, score in scores.items()
              if (score >= FALLBACK_MIN_SCORE and hits[ref] >= FALLBACK_MIN_HITS)
              or title_hits[ref] >= 1),
-            key=lambda item: (-item[0], self.order[item[1]]),
+            key=lambda item: (-item[0], self.order[item[3]]),
         )
-        return [ref for _, ref in ranked[:limit]]
+        return ranked[:limit]
+
+    def search(self, grams: frozenset[str], limit: int = MAX_FALLBACK_PAGES) -> list[PageRef]:
+        """按 2-gram 的 IDF 给页打分；零重合、只靠泛词命中的页面不收录。
+
+        IDF = log((N+1)/(df+1))，N 是课程总页数。通用问句已在调用前剔除，
+        因此「心绞痛」这类专业术语能压过「临床」「治疗」等跨章节泛词；
+        2 字术语（哮喘、血栓）允许用「稀有 2-gram 命中页标题」补足命中数。
+        """
+        return [ref for _, _, _, ref in self._scored_search(grams, limit)]
+
+    def rare_title_hits(self, ref: PageRef, grams: frozenset[str]) -> int:
+        return self.score_ref(ref, grams)[2]
+
+
+def _insert_extra_page(chosen: list[PageRef], extra_ref: PageRef) -> list[PageRef]:
+    if extra_ref in chosen:
+        return chosen
+    if len(chosen) >= MAX_PAGES_PER_QUESTION:
+        return [*chosen[:MAX_PAGES_PER_QUESTION - 1], extra_ref]
+    return [*chosen, extra_ref]
 
 
 def _select_question_pages(
-    query: str, owned: Sequence[PageRef], index: _PageIndex, *, grams: frozenset[str] | None = None,
+    query: str, owned: Sequence[PageRef], index: _PageIndex, *,
+    grams: frozenset[str] | None = None, peer_refs: Sequence[PageRef] = (),
 ) -> list[PageRef]:
-    """一题选页：先看本题知识点标注的页；零重合或没有标注页时才做全课件兜底。"""
+    """一题选页：先用专业词与标题加权选本题知识点标注的页，再补入高稀有标题/正文强相关未标注页或同知识点高相关共享页；零重合才全课件兜底。"""
     query_grams = _bigrams(normalize_zh(query)) if grams is None else grams
+    domain_grams = _fallback_grams(query)
     if owned:
-        scored = [(len(query_grams & index.grams.get(ref, frozenset())), position, ref)
-                  for position, ref in enumerate(owned)]
-        best = max(score for score, _, _ in scored)
+        scored = [
+            (
+                len(domain_grams & index.grams.get(ref, frozenset()))
+                + 2 * len(domain_grams & index.title_grams.get(ref, frozenset())),
+                len(query_grams & index.grams.get(ref, frozenset())),
+                -position,
+                ref,
+            )
+            for position, ref in enumerate(owned)
+        ]
+        best = max(item[0] for item in scored) or max(item[1] for item in scored)
         if best > 0:
-            scored.sort(key=lambda item: item[0], reverse=True)
-            return [ref for _, _, ref in scored[:MAX_PAGES_PER_QUESTION]]
-    fallback = index.search(_fallback_grams(query))
+            scored.sort(key=lambda item: (-item[0], -item[1], -item[2]))
+            chosen = [item[3] for item in scored[:MAX_PAGES_PER_QUESTION]]
+            best_owned_idf = max((index.score_ref(ref, domain_grams)[0] for ref in owned), default=0.0)
+            # 1) 全课件中未被本知识点收录、但标题多处直击或正文稀有术语明显强于已有标注页的页面（如「一步增殖曲线」下定义潜伏期的页）
+            extra = [
+                ref for sc, hits, t_hits, ref in index._scored_search(domain_grams)
+                if ref not in owned and (
+                    t_hits >= 2 or (hits >= MIN_RESCUE_RARE_HITS and sc > best_owned_idf * 1.5)
+                )
+            ]
+            if extra:
+                return _insert_extra_page(chosen, extra[0])
+            # 2) 同批同知识点其他题已选中、且对本题也明显相关的共享页（短题干或同一知识点多页挤出时兜底）
+            if peer_refs:
+                owned_set = set(owned)
+                worst_chosen_idf = min((index.score_ref(ref, domain_grams)[0] for ref in chosen), default=0.0)
+                peer_candidates = []
+                for ref in peer_refs:
+                    if ref in chosen:
+                        continue
+                    sc, hits, _t_hits = index.score_ref(ref, domain_grams)
+                    bar = worst_chosen_idf * 1.5 if ref in owned_set else best_owned_idf * 1.2
+                    if hits >= MIN_PEER_RARE_HITS and sc >= FALLBACK_MIN_SCORE and sc > bar:
+                        peer_candidates.append((sc, hits, -index.order.get(ref, 0), ref))
+                if peer_candidates:
+                    peer_candidates.sort(reverse=True)
+                    return _insert_extra_page(chosen, peer_candidates[0][3])
+            return chosen
+    fallback = index.search(domain_grams)
     if fallback:
         return fallback
     return list(owned[:MAX_PAGES_PER_QUESTION])

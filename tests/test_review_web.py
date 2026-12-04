@@ -44,7 +44,7 @@ def test_review_view_reports_missing_and_stale_separately(m1_env, monkeypatch):
     """一章已生成、一章未生成时：generated 只看 ready，missing 与 pending_count 分开统计。"""
     course = _course(m1_env)
     chapters = [_chapter("第一章", "ready", [_entry(1, 3)]), _chapter("第二章", "missing", [])]
-    monkeypatch.setattr(views, "review_book", lambda library, course: chapters)
+    monkeypatch.setattr(views, "review_book_with_plan", lambda library, course: (chapters, [], ""))
     monkeypatch.setattr(views, "JobStore", _FakeJobStore)
     result = views.review_view(None, course, focus=False)
     assert result["generated"] is True
@@ -58,7 +58,7 @@ def test_review_view_focus_keeps_priority_2_and_3(m1_env, monkeypatch):
     """「只看重点」两种模式都按 priority >= 2 过滤：保留 3 和 2，排除 1 和 0。"""
     course = _course(m1_env)
     chapters = [_chapter("第一章", "ready", [_entry(1, 3), _entry(2, 2), _entry(3, 1), _entry(4, 0)])]
-    monkeypatch.setattr(views, "review_book", lambda library, course: chapters)
+    monkeypatch.setattr(views, "review_book_with_plan", lambda library, course: (chapters, [], ""))
     monkeypatch.setattr(views, "JobStore", _FakeJobStore)
     focused = views.review_view(None, course, focus=True)["chapters"][0].entries
     assert [entry.priority for entry in focused] == [3, 2]
@@ -84,7 +84,7 @@ def test_review_view_mode_types_and_markdown_download(m1_env):
 
 
 def _page(env, monkeypatch, path: str, **patches) -> str:
-    """打开总复习页面；patches 替换 views 里的数据来源（review_book / type_review_book）。"""
+    """打开总复习页面；patches 替换 views 里的数据来源（review_book_with_plan / type_review_book_with_plan）。"""
     for name, value in patches.items():
         monkeypatch.setattr(views, name, value)
     client = TestClient(create_app(env.cfg), base_url=BASE, follow_redirects=False)
@@ -101,7 +101,7 @@ def test_partial_missing_chapters_still_show_generate_button_and_chip(m1_env, mo
     """以前只要有一章生成过，生成按钮就消失；现在部分章节未生成时仍能生成剩余章节，并标出「未生成」。"""
     chapters = [_chapter("第一章", "ready", [_entry(1, 3)]), _chapter("第二章", "missing", [_entry(2, 2)])]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
-                 review_book=lambda library, course: chapters)
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
     assert f'action="/courses/{m1_env.course_id}/review/generate"' in page
     assert "生成剩余 / 更新章节" in page and "还有 1 章未生成：第二章" in page
     assert '<span class="chip state-pending">未生成</span>' in page
@@ -110,7 +110,7 @@ def test_partial_missing_chapters_still_show_generate_button_and_chip(m1_env, mo
 def test_all_ready_chapters_show_regenerate_all_button(m1_env, monkeypatch):
     chapters = [_chapter("第一章", "ready", [_entry(1, 3)])]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
-                 review_book=lambda library, course: chapters)
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
     assert 'name="all" value="1"' in page and "全部 1 章复习讲义已是最新" in page
     assert "生成剩余 / 更新章节" not in page
 
@@ -135,7 +135,7 @@ def test_mode_types_page_single_tab_recall_label_and_generic_notice(m1_env, monk
         generic=True, classified=2, unclassified_pending=0, single_type_hint=False,
     )
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
-                 type_review_book=lambda library, course: book)
+                 type_review_book_with_plan=lambda library, course: (book, None, None, []))
     ids = _ids(page)
     assert len(ids) == len(set(ids))
     assert "<h1>药理学 · 总复习 · 名词解释</h1>" in page
@@ -150,7 +150,7 @@ def test_mode_types_page_single_tab_recall_label_and_generic_notice(m1_env, monk
     # 切换到第二个题型页签：展示简答题主卡、折叠 extra 卡与简答题自测提示语
     page2 = _page(m1_env, monkeypatch,
                   f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}",
-                  type_review_book=lambda library, course: book)
+                  type_review_book_with_plan=lambda library, course: (book, None, None, []))
     ids2 = _ids(page2)
     assert len(ids2) == len(set(ids2))
     assert "<h1>药理学 · 总复习 · 简答题</h1>" in page2
@@ -170,12 +170,12 @@ def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
     # 不存在的题型回退到第一个题型（非 focus 时填空题有条目）
     fallback = _page(m1_env, monkeypatch,
                      f"/courses/{m1_env.course_id}/review?mode=types&type={quote('不存在')}",
-                     type_review_book=lambda library, course: book)
+                     type_review_book_with_plan=lambda library, course: (book, None, None, []))
     assert "<h1>药理学 · 总复习 · 填空题</h1>" in fallback
 
     # focus=1 且未指定 type 时跳过 0 重点的填空题，直接落到有重点的论述题
     focused = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&focus=1",
-                    type_review_book=lambda library, course: book)
+                    type_review_book_with_plan=lambda library, course: (book, None, None, []))
     assert "<h1>药理学 · 总复习 · 论述题</h1>" in focused
     assert 'data-recall-label="想一想答题提纲再看"' in focused
     assert "全部 2 种题型的复习讲义已是最新" in focused
@@ -186,7 +186,7 @@ def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
         generic=False, classified=0, unclassified_pending=0, single_type_hint=False,
     )
     empty_focus = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&focus=1",
-                        type_review_book=lambda library, course: only_low)
+                        type_review_book_with_plan=lambda library, course: (only_low, None, None, []))
     assert "全部 2 种题型的复习讲义已是最新" in empty_focus
     assert "重新生成全部题型" in empty_focus and "没有标为重点的知识点" in empty_focus
 
@@ -194,7 +194,7 @@ def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
 def test_empty_course_hides_generate_buttons_and_all_stale_shows_update(m1_env, monkeypatch):
     """空课程两种模式都不渲染生成按钮；模式二全部题型 stale 时提示待更新而非未生成。"""
     empty_m1 = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
-                     review_book=lambda library, course: [])
+                     review_book_with_plan=lambda library, course: ([], [], ""))
     assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_m1
     assert "课程记忆还没有建立" in empty_m1
 
@@ -203,7 +203,7 @@ def test_empty_course_hides_generate_buttons_and_all_stale_shows_update(m1_env, 
         generic=False, classified=0, unclassified_pending=0, single_type_hint=True,
     )
     empty_m2 = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
-                     type_review_book=lambda library, course: empty_m2_book)
+                     type_review_book_with_plan=lambda library, course: (empty_m2_book, None, None, []))
     assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_m2
 
     stale_book = TypeReviewBook(
@@ -212,7 +212,7 @@ def test_empty_course_hides_generate_buttons_and_all_stale_shows_update(m1_env, 
         generic=True, classified=2, unclassified_pending=2, single_type_hint=False,
     )
     stale_page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
-                       type_review_book=lambda library, course: stale_book)
+                       type_review_book_with_plan=lambda library, course: (stale_book, None, None, []))
     assert "按题型复习还没有生成" not in stale_page
     assert "这些题型的内容有更新，待重新生成" in stale_page
     assert "还有 2 个知识点待自动归类" in stale_page and "生成剩余 / 更新题型" in stale_page
@@ -340,4 +340,254 @@ def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
     m2_missing_tab = client.get(f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}").text
     assert ">生成本题型</button>" in m2_missing_tab
     assert 'name="question_type" value="简答题"' in m2_missing_tab
+
+
+def test_review_estimates_only_swallow_config_error(m1_env, monkeypatch):
+    """[中-4] 预估只静默省略 ConfigError（模型未配），不吞掉数据损坏或逻辑 ValueError。"""
+    import pytest
+    from lecture_analyzer.config import ConfigError
+    from lecture_analyzer.pipeline.run import LectureRunner
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        LectureRunner(m1_env.cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
+        course = library.course_by_id(m1_env.course_id)
+        _, planned_pts, system = views.review_book_with_plan(library, course)
+        _, material, assign_plan, planned_types = views.type_review_book_with_plan(library, course)
+        assert planned_pts and material.tree
+
+        bad_cfg = m1_env.cfg.model_copy(update={"steps": {**m1_env.cfg.steps, "review": "不存在的模型档案"}})
+        assert views._points_estimates(bad_cfg, planned_pts, system, False) == (None, {})
+        assert views._type_estimates(bad_cfg, course, material, assign_plan, planned_types, "", 0, 1, False) == (
+            None, None, "",
+        )
+
+        monkeypatch.setattr(views, "estimate_points_review",
+                            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("损坏的 JSON")))
+        with pytest.raises(ValueError, match="损坏的 JSON"):
+            views._points_estimates(m1_env.cfg, planned_pts, system, False)
+
+        monkeypatch.setattr(views, "estimate_type_review",
+                            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("损坏的笔记")))
+        with pytest.raises(ValueError, match="损坏的笔记"):
+            views._type_estimates(m1_env.cfg, course, material, assign_plan, planned_types, "", 0, 1, False)
+        assert isinstance(ConfigError("x"), ValueError)
+
+
+def test_review_view_builds_course_material_and_scoring_only_once(m1_env, monkeypatch):
+    """总复习双模式复用规划结果：带 cfg 算预估时只构造 1 次 CourseMaterial，模式二只调用 1 次 score_course。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline import review as review_mod
+    from lecture_analyzer.pipeline import review_types as review_types_mod
+    from lecture_analyzer.pipeline.review_types import StoredTypeAssignments, build_assignment_plan
+    from lecture_analyzer.pipeline.run import LectureRunner
+    from .conftest import make_profile
+
+    step_name = m1_env.cfg.steps["review"]
+    priced_profile = m1_env.cfg.models[step_name].model_copy(
+        update={"price_in": 4.0, "price_out": 20.0, "tokens_per_char": 1.2}
+    )
+    priced_cfg = m1_env.cfg.model_copy(update={"models": {**m1_env.cfg.models, step_name: priced_profile}})
+
+    with Library(priced_cfg.data_dir / "lecture.db") as library:
+        LectureRunner(priced_cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
+        course = library.course_by_id(m1_env.course_id)
+
+        counts = {"material": 0, "score": 0}
+        real_init = review_mod.CourseMaterial.__init__
+        real_score = review_types_mod.score_course
+
+        def counted_init(self, *args, **kwargs):
+            counts["material"] += 1
+            return real_init(self, *args, **kwargs)
+
+        def counted_score(*args, **kwargs):
+            counts["score"] += 1
+            return real_score(*args, **kwargs)
+
+        monkeypatch.setattr(review_mod.CourseMaterial, "__init__", counted_init)
+        monkeypatch.setattr(review_types_mod, "score_course", counted_score)
+
+        # 模式一（按章节）带预估：CourseMaterial 只建 1 次
+        m1_ctx = views.review_view(library, course, focus=False, mode="points", cfg=priced_cfg)
+        assert counts["material"] == 1 and counts["score"] == 0
+        assert m1_ctx["review_estimate"] is not None and m1_ctx["chapter_estimates"]
+
+        # 模式二未归类（含 classify_estimate）：CourseMaterial 与 score_course 各 1 次
+        counts["material"] = counts["score"] = 0
+        m2_before = views.review_view(library, course, focus=False, mode="types", cfg=priced_cfg)
+        assert counts["material"] == 1 and counts["score"] == 1
+        assert m2_before["review_estimate"] is not None and m2_before["classify_estimate"] is not None
+
+        # 模式二已归类（含选中题型单题型预估）：CourseMaterial 与 score_course 仍各 1 次
+        assign_plan = build_assignment_plan(library, course, review_mod.CourseMaterial(library, course))
+        CourseMemory(library).save_type_map(
+            course.id, assign_plan.classify_fp,
+            StoredTypeAssignments(assignments={1: ["名词解释"]}).model_dump_json(), make_profile(),
+        )
+        counts["material"] = counts["score"] = 0
+        m2_after = views.review_view(library, course, focus=False, mode="types", cfg=priced_cfg)
+        assert counts["material"] == 1 and counts["score"] == 1
+        assert m2_after["review_estimate"] is not None and m2_after["selected_type_estimate"]
+
+
+def test_focus_mode_preserves_original_chapter_anchors(m1_env, monkeypatch):
+    """?focus=1 隐藏无重点的整章时，其余章节仍保留原始 1-based #ch-N 锚点与表单编号。"""
+    chapters = [
+        _chapter("第 1 章 绪论", "ready", [_entry(1, 1)]),
+        _chapter("第 2 章 受体", "ready", [_entry(2, 3)]),
+        _chapter("第 3 章 代谢", "missing", [_entry(3, 2)]),
+    ]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?focus=1",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert "第 1 章 绪论" not in page and 'id="ch-1"' not in page and 'href="#ch-1"' not in page
+    assert 'id="ch-2"' in page and 'href="#ch-2"' in page
+    assert 'id="gen-ch-2"' in page and 'form="gen-ch-2"' in page
+    assert 'id="ch-3"' in page and 'href="#ch-3"' in page
+    assert 'id="gen-ch-3"' in page and 'form="gen-ch-3"' in page
+
+
+def _seed_reviews(env):
+    """处理一讲并写入模式一、模式二（含归类缓存）和已复习进度，再导出全课文件。"""
+    from lecture_analyzer.books import export_course
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, plan_review
+    from lecture_analyzer.pipeline.review_types import (
+        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
+    )
+    from lecture_analyzer.pipeline.run import LectureRunner
+    from .conftest import make_profile
+
+    with Library(env.cfg.data_dir / "lecture.db") as library:
+        LectureRunner(env.cfg, library, library.lecture_by_id(env.lecture_id), report=lambda _: None).run()
+        course = library.course_by_id(env.course_id)
+        library.set_reviewed(course.id, "阿司匹林", True)
+        memory = CourseMemory(library)
+        [chap] = plan_review(library, course)
+        memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
+                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+
+        material = CourseMaterial(library, course)
+        assign_plan = build_assignment_plan(library, course, material)
+        memory.save_type_map(
+            course.id, assign_plan.classify_fp,
+            StoredTypeAssignments(assignments={1: ["名词解释", "简答题"]}).model_dump_json(), make_profile(),
+        )
+        type_planned = {p.input.target.name: p for p in plan_type_review(library, course, include_batches=False)}
+        for name, key in (("名词解释", "term"), ("简答题", "short")):
+            memory.save_type_review(
+                course.id, name, key, type_planned[name].fingerprint,
+                StoredTypeGroup(strategy_md=f"{name}策略", entries=[]).model_dump_json(), make_profile(),
+            )
+        export_course(library, env.cfg.data_dir, course)
+        return chap.input.chapter
+
+
+def test_remove_review_clears_db_exports_preserves_progress_and_blocks_active_job(m1_env):
+    """remove_review 同步清理库记录、book.json 与导出的 Markdown，不删已复习进度，且受活动总复习任务保护。"""
+    import json
+    import pytest
+
+    from lecture_analyzer.books import remove_review
+    from lecture_analyzer.jobs import JobStore
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.library import LibraryError
+
+    chapter_name = _seed_reviews(m1_env)
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    assert (folder / "总复习.md").exists()
+    assert (folder / "总复习-按题型.md").exists()
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = JobStore(library)
+        job = store.add(course, "review", {"mode": "points"})
+        with pytest.raises(LibraryError, match="正被后台任务用到"):
+            remove_review(library, m1_env.cfg.data_dir, course, mode="points")
+        store.cancel(job.id)
+
+        # 1) 删除单章（本课仅一章）：总复习.md 删除，模式二与已复习进度完好
+        res_ch = remove_review(library, m1_env.cfg.data_dir, course, mode="points", chapter=chapter_name)
+        assert res_ch.chapters == 1 and res_ch.deleted
+        assert not CourseMemory(library).reviews(course.id)
+        assert not (folder / "总复习.md").exists()
+        assert (folder / "总复习-按题型.md").exists()
+        assert "阿司匹林" in library.reviewed_names(course.id)
+
+        # 2) 删除单个题型：保留另一个题型和自动归类缓存
+        res_one = remove_review(library, m1_env.cfg.data_dir, course, mode="types", question_type="名词解释")
+        assert res_one.types == 1 and not res_one.cleared_type_map
+        assert list(CourseMemory(library).type_reviews(course.id)) == ["简答题"]
+        assert CourseMemory(library).type_map(course.id) is not None
+        assert (folder / "总复习-按题型.md").exists()
+        assert "简答题" in (folder / "总复习-按题型.md").read_text(encoding="utf-8")
+
+        # 3) 删除全部按题型复习：清掉剩余题型和自动归类缓存，删掉 总复习-按题型.md，并从 book.json 移除 review_by_type
+        res_all_types = remove_review(library, m1_env.cfg.data_dir, course, mode="types")
+        assert res_all_types.types == 1 and res_all_types.cleared_type_map
+        assert not CourseMemory(library).type_reviews(course.id)
+        assert CourseMemory(library).type_map(course.id) is None
+        assert not (folder / "总复习-按题型.md").exists()
+        book = json.loads((folder / "book.json").read_text(encoding="utf-8"))
+        assert "review_by_type" not in book
+        assert all(item["state"] == "missing" for item in book["review"])
+        assert "阿司匹林" in library.reviewed_names(course.id)
+
+
+def test_review_delete_routes_and_buttons(m1_env):
+    """课程页和总复习页渲染删除按钮；POST /review/delete 校验 CSRF、支持单章/单题型/整模式删除与回跳。"""
+    chapter_name = _seed_reviews(m1_env)
+    folder = m1_env.cfg.data_dir / "books" / "药理学"
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+
+    course_html = client.get(f"/courses/{m1_env.course_id}").text
+    csrf = re.search(r'name="csrf"\s+value="([^"]+)"', course_html).group(1)
+    assert f'action="/courses/{m1_env.course_id}/review/delete"' in course_html
+    assert "删除总复习" in course_html and "删除按题型复习" in course_html
+
+    m1_html = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert len(_ids(m1_html)) == len(set(_ids(m1_html)))
+    assert "删除全部总复习" in m1_html and "删除本章" in m1_html
+
+    m2_html = client.get(f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}").text
+    assert len(_ids(m2_html)) == len(set(_ids(m2_html)))
+    assert "删除按题型复习" in m2_html and "删除本题型" in m2_html
+
+    # 缺少 CSRF 拒绝；非法 mode 400
+    assert client.post(f"/courses/{m1_env.course_id}/review/delete", data={"mode": "points"}).status_code == 403
+    assert client.post(f"/courses/{m1_env.course_id}/review/delete", data={"csrf": csrf, "mode": "bad"}).status_code == 400
+
+    # 1) 按题型删单个题型：保留 mode=types、type 和 focus=1
+    r1 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "types", "question_type": "名词解释", "focus": "1"},
+    )
+    assert r1.status_code == 303
+    assert r1.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}&focus=1"
+    after_one = client.get(r1.headers["location"]).text
+    assert "已删除「名词解释」的复习讲义" in after_one
+    assert "删除本题型" not in after_one
+
+    # 2) 从课程页删除全部重点知识点总复习：回跳到课程页 #review-modes，且删除 总复习.md
+    r2 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "points", "back": "course"},
+    )
+    assert r2.status_code == 303 and r2.headers["location"] == f"/courses/{m1_env.course_id}#review-modes"
+    assert not (folder / "总复习.md").exists()
+    course_after = client.get(f"/courses/{m1_env.course_id}").text
+    assert "已删除全部 1 章总复习讲义" in course_after
+    assert "重点知识点：已生成 0/1 章" in course_after
+    assert "删除总复习" not in course_after and "删除按题型复习" in course_after
+
+    # 3) 删除全部按题型复习：回跳到 mode=types，且删除 总复习-按题型.md 与按钮
+    r3 = client.post(
+        f"/courses/{m1_env.course_id}/review/delete",
+        data={"csrf": csrf, "mode": "types"},
+    )
+    assert r3.status_code == 303 and r3.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types"
+    assert not (folder / "总复习-按题型.md").exists()
+    m2_after = client.get(r3.headers["location"]).text
+    assert "删除按题型复习" not in m2_after and "删除本题型" not in m2_after
+    assert chapter_name  # sanity check
+
 

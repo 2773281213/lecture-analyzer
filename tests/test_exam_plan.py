@@ -574,6 +574,8 @@ def test_clean_phantom_other_preserves_unconfirmed_edits_and_genuinely_stale_not
         course = library.course_by_id(m1_env.course_id)
         ExamPlanStore(library).save_draft(course, draft_plan, "m")
     assert _post(client, url).status_code == 303
+    draft_page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "方案尚未确认，请点「保存并确认」使清理生效" in draft_page
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         stored = ExamPlanStore(library).get(course)

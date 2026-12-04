@@ -403,7 +403,7 @@ def _docx_numbering(archive: zipfile.ZipFile, attachment_name: str) -> dict[str,
     return result
 
 
-_PERCENT_LEVEL = re.compile(r"([.．、,，:：]?)%(\d+)")
+_PERCENT_LEVEL = re.compile(r"([.．、,，:：\-—]?)%(\d+)")
 
 
 class _DocxNumberTracker:
@@ -425,12 +425,6 @@ class _DocxNumberTracker:
             return None
         counted = self.counters.get((num_id, str(level)))
         return (spec[2] if counted is None else counted), spec[0]
-
-    def _marker_text(self, num_id: str, level: int, current: int, fmt: str, cur_level: int,
-                     separator: str) -> str:
-        """替换一处 %n：越界时连同前面的分隔符一起清掉，避免留下「5..」这样的残缺编号。"""
-        got = self._level_number(num_id, level, current, fmt, cur_level)
-        return "" if got is None else separator + _format_docx_num(got[0], got[1])
 
     def prefix(self, paragraph: ElementTree.Element, text: str) -> str:
         ppr = paragraph.find(f"{_W_NS}pPr")
@@ -456,12 +450,25 @@ class _DocxNumberTracker:
             if other_num == num_id and other_ilvl.isdigit() and int(other_ilvl) > cur_level:
                 del self.counters[(other_num, other_ilvl)]
         # %n 一次性正则替换：越界的 %n（连同它前面的分隔符）清掉，%10 不会被 %1 误替换
-        marker = _PERCENT_LEVEL.sub(
-            lambda match: self._marker_text(
-                num_id, int(match.group(2)) - 1, current, fmt, cur_level, match.group(1)),
-            lvl_text,
-        )
-        if not marker.strip():
+        stripped_gap = False
+
+        def replace_level(match: re.Match[str]) -> str:
+            nonlocal stripped_gap
+            got = self._level_number(num_id, int(match.group(2)) - 1, current, fmt, cur_level)
+            if got is None:
+                stripped_gap = True
+                return ""
+            return match.group(1) + _format_docx_num(got[0], got[1])
+
+        marker = _PERCENT_LEVEL.sub(replace_level, lvl_text)
+        if stripped_gap:
+            # 极端异形模板被清除越界 %n 后，再清理残余空括号、前导/连续/尾随连字符
+            marker = re.sub(r"\(\s*\)|（\s*）|\[\s*\]|【\s*】", "", marker)
+            marker = re.sub(r"^[.．、,，:：\-—\s]+", "", marker)
+            marker = re.sub(r"([.．、,，:：\-—])\1+", r"\1", marker)
+            marker = marker.rstrip("-— ")
+        has_numeral = bool(re.search(r"[0-9A-Za-z一二三四五六七八九十百千万壹贰叁肆伍陆柒捌玖拾]", marker))
+        if not marker.strip() or (stripped_gap and not has_numeral):
             marker = f"{_format_docx_num(current, fmt)}."
         marker = marker.strip()
         if not marker or text.startswith(marker):

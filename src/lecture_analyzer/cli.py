@@ -540,11 +540,51 @@ def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_a
 def review(
     course: Annotated[str, typer.Argument(help="课程名")],
     regenerate_all: Annotated[bool, typer.Option("--all", help="所有章节都重新生成")] = False,
+    delete: Annotated[bool, typer.Option("--delete", help="删除已生成的总复习讲义（不删各讲笔记和「已复习」进度）")] = False,
+    chapter: Annotated[Optional[str], typer.Option("--chapter", help="与 --delete 配合：只删除这一章的复习讲义")] = None,
+    question_type: Annotated[Optional[str], typer.Option("--type", help="与 --delete --mode types 配合：只删除这种题型的复习讲义")] = None,
     model: Annotated[Optional[str], typer.Option(help="临时指定写复习讲义用的模型档案")] = None,
-    mode: Annotated[ReviewMode, typer.Option("--mode", help="复习模式：points 按章节 / types 按题型 / both 两种都生成")] = ReviewMode.points,
+    mode: Annotated[ReviewMode, typer.Option("--mode", help="复习模式：points 按章节 / types 按题型 / both 两种都处理")] = ReviewMode.points,
     config: ConfigOption = None,
 ) -> None:
-    """生成或更新这门课的总复习讲义：按章节或按题型调用模型，内容没变的不会重新生成。"""
+    """生成、更新或删除这门课的总复习讲义：按章节或按题型调用模型，内容没变的不会重新生成。"""
+    if delete:
+        if regenerate_all:
+            console.print("[red]--delete 不能与 --all 同时使用[/red]")
+            raise typer.Exit(1)
+        if chapter and question_type:
+            console.print("[red]--chapter 和 --type 不能同时指定[/red]")
+            raise typer.Exit(1)
+        from .books import remove_review
+
+        cfg = load_cfg(config)
+        with friendly_errors(), open_library(cfg) as library:
+            target = library.course(course)
+            outcome = remove_review(
+                library, cfg.data_dir, target, mode=mode.value, chapter=chapter, question_type=question_type,
+            )
+        if not outcome.deleted:
+            console.print("没有可删除的总复习讲义")
+            return
+        if chapter:
+            console.print(f"[green]已删除[/green]「{escape(course)}」章节「{escape(chapter)}」的复习讲义")
+        elif question_type:
+            console.print(f"[green]已删除[/green]「{escape(course)}」题型「{escape(question_type)}」的复习讲义")
+        else:
+            parts: list[str] = []
+            if outcome.chapters:
+                parts.append(f"{outcome.chapters} 章重点知识点讲义")
+            if outcome.types:
+                parts.append(f"{outcome.types} 种题型讲义")
+            if outcome.cleared_type_map:
+                parts.append("题型自动归类缓存")
+            console.print(f"[green]已删除[/green]「{escape(course)}」总复习：" + "、".join(parts))
+        return
+
+    if chapter or question_type:
+        console.print("[red]--chapter / --type 目前仅用于 --delete[/red]")
+        raise typer.Exit(1)
+
     cfg = load_cfg(config)
     with friendly_errors(), open_library(cfg) as library:
         target = library.course(course)

@@ -319,7 +319,7 @@ def test_r7_1_reask_validation_and_bulk_cap(m1_env):
     html = client.get(f"/courses/{course.id}/qa?thread=1").text
     assert 'data-qa-filter="none"' in html
     assert "重答 / 补充提示" in html
-    assert "重答未找到/失败的 30 题（共 35 题）" in html
+    assert "重答当前仍失败/未找到的 30 题（共 35 题" in html
     assert '<details class="qa-sources">' in html  # >20 题默认折叠
 
     # 非法标签、跨课讲次、未整合讲次、超过 3 讲、无 CSRF 均拒绝
@@ -799,7 +799,7 @@ def test_review_reask_multi_attachment_sections_and_numbering(m1_env, monkeypatc
     assert [q.label for q in plain] == ["1-1", "1-2", "1-3", "2-1", "2-2", "2-3"]
     _selected, note, filtered_from = _filter_detected_questions(plain, "回答作业", "1-3")
     assert filtered_from == 6  # 整份作业 6 题里只答了 3 题
-    assert "「、第" not in note and "请写明原题号" in note and "1-3" in note
+    assert "「、第" not in note and "请写明原题号" not in note and "1-3" in note and "重答这道题" in note
 
     rows = [{"index": q.index, "label": q.label, "question": q.text, "shared": "", "is_choice": False,
              "kps": [], "answer_md": "课程中没有找到依据。", "supplement_md": "", "choice": "",

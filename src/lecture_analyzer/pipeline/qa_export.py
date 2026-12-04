@@ -16,7 +16,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..conversations import QATurn
-from .qa import clean_citations
+from .qa import clean_citations, has_choice_prefix
 from .report_render import evidence_text
 
 _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
@@ -200,28 +200,37 @@ def _item_title(item: dict[str, Any]) -> str:
     return f"第 {index} 题{extra}"
 
 
-def _choice_key_rows(questions: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
-    """选择题答案速查条目：(显示题号, 选项或状态)；客观题少于 3 道时返回空。"""
+def choice_quick_entries(questions: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """选择题答案速查条目（网页速查条与导出速查表共用）；客观题少于 3 道时返回空。"""
     choice_items = [
         q for q in questions
-        if q.get("is_choice") or q.get("choice") or q.get("inferred_choice")
+        if isinstance(q, dict) and (q.get("is_choice") or q.get("choice") or q.get("inferred_choice"))
     ]
     if len(choice_items) < 3:
         return []
-    rows: list[tuple[str, str]] = []
+    entries: list[dict[str, Any]] = []
     for item in choice_items:
         label = str(item.get("label") or item.get("index", ""))
-        basis = item.get("basis")
-        if basis == "course" and item.get("choice"):
+        raw_basis = str(item.get("basis") or "none")
+        if raw_basis == "course" and item.get("choice"):
             ans = str(item["choice"])
+            state = "course"
         elif item.get("inferred_choice"):
             ans = f"{item['inferred_choice']}（推断）"
-        elif basis == "error":
+            state = "inference"
+        elif raw_basis == "error":
             ans = "失败"
+            state = "error"
         else:
             ans = "—"
-        rows.append((label, ans))
-    return rows
+            state = "none"
+        entries.append({"index": item.get("index", ""), "label": label, "answer": ans, "basis": state})
+    return entries
+
+
+def _choice_key_rows(questions: Sequence[dict[str, Any]]) -> list[tuple[str, str]]:
+    """选择题答案速查条目：(显示题号, 选项或状态)；客观题少于 3 道时返回空。"""
+    return [(entry["label"], entry["answer"]) for entry in choice_quick_entries(questions)]
 
 
 def _coverage_line(data: dict[str, Any]) -> str:
@@ -267,9 +276,9 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
             lines += ["", "## 共用材料", "", shared]
         status = _BASIS_LABELS.get(str(item.get("basis") or "none"), "课程中没有找到依据")
         lines += ["", f"## {_item_title(item)}（{status}）", "", f"**题目**：{item.get('question', '')}"]
-        if item.get("basis") == "course" and item.get("choice"):
-            lines += ["", f"**答案**：{item['choice']}"]
         body = _answer_body(item, evidence, clean=clean)
+        if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(body, str(item["choice"])):
+            lines += ["", f"**答案**：{item['choice']}"]
         if body:
             lines += ["", body]
         extra = _inference_text(item)
@@ -453,9 +462,10 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = Fals
             status = _BASIS_LABELS.get(str(item.get("basis") or "none"), "课程中没有找到依据")
             _docx_paragraph(body, f"{_item_title(item)}（{status}）", style="Heading2")
             _docx_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
-            if item.get("basis") == "course" and item.get("choice"):
+            text = _answer_body(item, evidence, clean=clean)
+            if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(text, str(item["choice"])):
                 _docx_paragraph(body, str(item["choice"]), bold_prefix="答案：")
-            _docx_markdown_blocks(body, _answer_body(item, evidence, clean=clean))
+            _docx_markdown_blocks(body, text)
             extra = _inference_text(item)
             if extra:
                 _docx_paragraph(body, extra, bold_prefix="推断（不是老师讲的，不要直接背）：")
