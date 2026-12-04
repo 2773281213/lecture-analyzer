@@ -16,6 +16,7 @@ from ..jobs import Job, JobStore, lecture_blockers, material_blockers
 from ..exam_plans import lecture_notes_stale
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import CheckedSignal, Course, Lecture, Library, PageRef
+from ..llm.base import HarnessChannel, ModelProfile
 from ..locks import is_free, lecture_lock, material_lock
 from ..materials import ITEM_KINDS, PAGE_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
@@ -566,9 +567,23 @@ def material_view(library: Library, data_dir: Any, material: Material) -> dict[s
 
 
 def ready_profiles(cfg: AppConfig) -> list[str]:
-    """填好了型号、必要接口地址和密钥（或本机免密）、可以直接调用的模型档案。"""
-    return [name for name, profile in cfg.models.items()
-            if profile.is_configured and not profile.missing_base_url and profile.has_usable_auth]
+    """填好了型号、必要接口地址和密钥（或本机免密）、可以直接调用的模型档案与 Harness 渠道。"""
+    ready = [name for name, profile in cfg.models.items()
+             if profile.is_configured and not profile.missing_base_url and profile.has_usable_auth]
+    for name, channel in cfg.harnesses.items():
+        if channel.is_configured and channel.has_usable_auth:
+            ready.append(f"harness:{name}")
+    return ready
+
+
+def _canonical_ref(cfg: AppConfig, ref: str) -> str:
+    """把步骤/转写里的引用规范成与 ready_profiles 一致的口径：harness:<name> 或裸档案名。"""
+    target = cfg._resolve_optional_target(ref)
+    if isinstance(target, HarnessChannel):
+        return f"harness:{target.name}"
+    if isinstance(target, ModelProfile):
+        return target.name
+    return (ref or "").strip()
 
 
 def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list[str]]]:
@@ -581,8 +596,9 @@ def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list
         uses.insert(0, ("转写", cfg.asr.llm_profile))
     missing: dict[str, list[str]] = {}
     for label, name in uses:
-        if name not in ready:
-            missing.setdefault(name, []).append(label)
+        canonical = _canonical_ref(cfg, name)
+        if canonical not in ready:
+            missing.setdefault(canonical, []).append(label)
     return list(missing.items())
 
 

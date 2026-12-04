@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import shlex
 from collections.abc import Callable
 from datetime import datetime
 from typing import Any
@@ -22,10 +23,11 @@ from ..asr.models import QWEN3_REPOS, cache_root, model_status
 from ..config import AppConfig, ConfigError
 from ..credentials import SOURCE_LABELS, check_name, delete_secret, secret_source
 from ..doctor import BundleError, bundle_bytes, run_doctor
-from ..llm import LLMError, ModelProfile
+from ..llm import HarnessChannel, LLMError, ModelProfile
 from ..llm.probe import CapabilityResult, check_capabilities, list_remote_models, ping, short_error
 from .forms import attachment_headers, enqueue, flash, int_field, library_of, read_form, redirect
 from .manage_courses import LOCAL_ASR
+from .model_select import profile_option_groups
 
 router = APIRouter()
 SETTINGS_FORM_BYTES = 8 * 1024
@@ -38,11 +40,11 @@ def _wants_json(request: Request) -> bool:
 
 
 def _detected_harnesses() -> list[dict[str, str]]:
-    """离线探测本机可用的 Claude Code / Antigravity CLI，只返回文件名与默认参数。"""
+    """离线探测本机可用的 Harness CLI，只返回文件名与默认参数。"""
     from ..llm.harness.discovery import get_harness_spec, resolve_harness_command
 
     items: list[dict[str, str]] = []
-    for kind in ("claude-code", "antigravity"):
+    for kind in ("claude-code", "antigravity", "deepseek-harness", "codex"):
         spec = get_harness_spec(kind)
         if spec is None:
             continue
@@ -50,9 +52,12 @@ def _detected_harnesses() -> list[dict[str, str]]:
         if resolved is None:
             continue
         preset = config_edit.harness_preset(kind)
+        display_name = spec.display_name
+        if kind == "codex":
+            display_name = f"{spec.display_name}（实验性 · 无状态只读）"
         items.append({
             "kind": kind,
-            "display_name": spec.display_name,
+            "display_name": display_name,
             "cli": resolved.filename,
             "default_model": str(preset["default_model"]),
             "login_hint": spec.login_hint,
@@ -60,33 +65,80 @@ def _detected_harnesses() -> list[dict[str, str]]:
     return items
 
 
+def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
+    """目标卡片的页面锚点：Harness 渠道用 harness-<name>，API 档案用 model-<name>。"""
+    return f"harness-{target.name}" if isinstance(target, HarnessChannel) else f"model-{target.name}"
+
+
 def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     from ..llm.harness.broker import read_pool_stats
 
     pool_stats = read_pool_stats(cfg.data_dir)
     steps = [(step, label, cfg.steps.get(step, ""), _usable(cfg, step)) for step, label in config_edit.STEP_LABELS.items()]
-    compatible_counts = {name: sum(1 for _, _, _, usable in steps if name in usable) for name in cfg.models}
-    profiles = [{**_profile_row(name, profile, pool_stats), "compatible_steps": compatible_counts[name]}
-                for name, profile in cfg.models.items()]
-    slow_harness_steps = [
-        label.split("（")[0]
-        for step, label, current, _ in steps
-        if step in _SLOW_HARNESS_STEPS and current in cfg.models and cfg.profile(current).is_harness
-    ]
+    api_rows = [_profile_row(name, profile, pool_stats) for name, profile in cfg.models.items()]
+    harness_rows = [_harness_row(name, channel, pool_stats, cfg) for name, channel in cfg.harnesses.items()]
+    for row in api_rows:
+        row["ref"] = row["name"]
+    for row in harness_rows:
+        row["ref"] = f"harness:{row['name']}"
+    rows = [*api_rows, *harness_rows]
+    compatible_counts = {row["ref"]: sum(1 for _, _, _, usable in steps if row["ref"] in usable) for row in rows}
+    for row in rows:
+        row["compatible_steps"] = compatible_counts[row["ref"]]
+    # 删除与替代改指交互：为每个卡片预计算引用位置与能力兼容的替代者
+    for row in rows:
+        row["refs"] = config_edit.reference_locations(cfg, row["name"], courses=courses)
+        row["replacements"] = config_edit.compatible_replacements(cfg, row["name"], courses)
+    slow_harness_steps = []
+    for step, label, current, _ in steps:
+        if step not in _SLOW_HARNESS_STEPS:
+            continue
+        if isinstance(cfg._resolve_optional_target(current), HarnessChannel):
+            slow_harness_steps.append(label.split("（")[0])
     backups = backup_store.list_backups(cfg.data_dir)
     latest_backup = backup_store.last_backup(cfg.data_dir)
-    audio_profiles = [name for name, p in cfg.models.items() if p.can_transcribe_audio]
-    audio_profile_options = [
-        {"name": name, "model": cfg.models[name].model} for name in audio_profiles
-    ]
+    ready_rows = [row for row in rows if row["ready"]]
+    # 已就绪/已配置的目标下拉：API 用裸名，Harness 用 harness:<name>（添加表单与卡片 fallback 共用）
+    fallback_refs = {row["ref"] for row in rows if row["ready"] or row["model"]}
+    # 全站 <optgroup> 分组下拉：只在这里构造两组选项与规范选中值，模板只做循环渲染。
+    quick_default = ready_rows[0] if ready_rows else (rows[0] if rows else None)
+    quick_groups = profile_option_groups(
+        cfg,
+        quick_default["ref"] if quick_default else "",
+        allowed={row["ref"] for row in rows},
+        attrs={row["ref"]: {"data_steps": str(row["compatible_steps"])} for row in rows},
+    )
+    step_groups = {
+        step: profile_option_groups(cfg, current, allowed=set(usable))
+        for step, _, current, usable in steps
+    }
+    asr_llm_groups = profile_option_groups(cfg, cfg.asr.llm_profile, audio_only=True)
+    fallback_groups = profile_option_groups(cfg, "", allowed=fallback_refs)
+    for row in rows:
+        row["replacement_groups"] = profile_option_groups(
+            cfg, "", allowed={item["ref"] for item in row["replacements"]}
+        )
+    for row in harness_rows:
+        row["fallback_groups"] = profile_option_groups(
+            cfg, row["fallback"], allowed=fallback_refs, exclude=row["ref"]
+        )
     return {
-        "profiles": profiles, "ready_profiles": [p for p in profiles if p["ready"]],
+        "profiles": api_rows,
+        "harness_profiles": harness_rows,
+        "all_profiles": rows,
+        "ready_profiles": ready_rows,
+        "quick_default": quick_default,
+        "quick_groups": quick_groups,
+        "step_groups": step_groups,
+        "asr_llm_groups": asr_llm_groups,
+        "fallback_groups": fallback_groups,
         "detected_harnesses": _detected_harnesses(),
-        "api_profiles": [name for name, p in cfg.models.items() if not p.is_harness],
+        "api_profiles": list(cfg.models),
+        "harness_names": list(cfg.harnesses),
+        "legacy_harness_models": sorted(cfg.legacy_harness_models),
         "slow_harness_steps": slow_harness_steps,
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
-        "LOCAL_ASR": LOCAL_ASR, "audio_profiles": audio_profiles,
-        "audio_profile_options": audio_profile_options,
+        "LOCAL_ASR": LOCAL_ASR, "audio_profiles": [row["ref"] for row in rows if row["audio"]],
         "funasr_presets": _funasr_presets(), "qwen3_sizes": list(QWEN3_REPOS),
         "local_models": {spec: _download_state(cfg, spec) for spec in LOCAL_ASR}, "model_root": cache_root(cfg),
         "env_keys": config_edit.env_keys(cfg), "home": cfg.root, "data_dir": cfg.data_dir,
@@ -116,41 +168,6 @@ def _download_state(cfg: AppConfig, spec: str) -> dict[str, int]:
 def _profile_row(
     name: str, profile: ModelProfile, pool_stats: dict[str, dict[str, int]] | None = None
 ) -> dict[str, Any]:
-    if profile.is_harness:
-        from ..llm.harness.discovery import get_harness_spec
-
-        spec = get_harness_spec(profile.harness_kind)
-        resolved = profile.harness_resolved()
-        auth_issue = profile.auth_issue() or ""
-        kind_stats = pool_stats.get(profile.harness_kind, {}) if pool_stats is not None else {}
-        return {
-            "name": name, "adapter": profile.adapter, "model": profile.model, "base_url": "",
-            "model_place": f".env 的 {profile.model_env}" if profile.model_env else "config.toml",
-            "url_place": "config.toml",
-            "url_placeholder": profile.base_url_hint(),
-            "endpoint_label": profile.endpoint_label(),
-            "requires_base_url": False,
-            "missing_base_url": False,
-            "key_env": "", "key_source": "本机 Harness（复用本地登录）",
-            "key_set": False, "key_in_credential": False,
-            "key_invalid": False, "key_optional": False,
-            "ready": profile.is_configured and not auth_issue,
-            "vision": profile.vision, "audio": profile.can_transcribe_audio, "structured": profile.structured,
-            "audio_toggleable": False,
-            "gemini": False, "access_mode": "relay", "relay_host": "",
-            "is_harness": True,
-            "harness_name": spec.display_name if spec else (profile.harness_kind or "未配置"),
-            "harness_cli": resolved.filename if resolved else "",
-            "harness_login_hint": spec.login_hint if spec else "",
-            "auth_issue": auth_issue,
-            "session_mode": str(profile.options.get("session_mode", "persistent")),
-            "workspace_access": bool(profile.options.get(
-                "workspace_access", profile.harness_kind == "claude-code"
-            )),
-            "has_pool_stats": pool_stats is not None,
-            "pool_active": int(kind_stats.get("active", 0)),
-            "pool_idle": int(kind_stats.get("idle", 0)),
-        }
     source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
     missing_url = profile.missing_base_url
     key_invalid = source == "invalid"
@@ -192,16 +209,62 @@ def _profile_row(
     }
 
 
+def _harness_row(
+    name: str, channel: HarnessChannel, pool_stats: dict[str, dict[str, int]] | None, cfg: AppConfig
+) -> dict[str, Any]:
+    """渲染一个本机 Harness 渠道卡片需要的数据（不渲染 base_url / 密钥框）。"""
+    from ..llm.harness.discovery import get_harness_spec
+
+    spec = get_harness_spec(channel.harness_kind)
+    resolved = channel.harness_resolved()
+    auth_issue = channel.auth_issue() or ""
+    kind_stats = pool_stats.get(channel.harness_kind, {}) if pool_stats is not None else {}
+    return {
+        "name": name, "adapter": channel.adapter, "model": channel.model, "base_url": "",
+        "model_place": "config.toml", "url_place": "config.toml",
+        "url_placeholder": channel.base_url_hint(),
+        "endpoint_label": channel.endpoint_label(),
+        "requires_base_url": False, "missing_base_url": False,
+        "key_env": "", "key_source": "本机 Harness（复用本地登录）",
+        "key_set": False, "key_in_credential": False,
+        "key_invalid": False, "key_optional": False,
+        "ready": channel.is_configured and not auth_issue,
+        "vision": channel.vision, "audio": channel.can_transcribe_audio, "structured": channel.structured,
+        "audio_toggleable": False,
+        "gemini": False, "access_mode": "relay", "relay_host": "",
+        "is_harness": True,
+        "harness_name": spec.display_name if spec else (channel.harness_kind or "未配置"),
+        "harness_kind": channel.harness_kind,
+        "harness_cli": resolved.filename if resolved else "",
+        "harness_login_hint": spec.login_hint if spec else "",
+        "auth_issue": auth_issue,
+        "session_mode": channel.session_mode,
+        "workspace_access": channel.workspace_access,
+        "is_legacy": name in cfg.legacy_harness_models,
+        "is_custom_acp": channel.harness_kind == "custom-acp",
+        "is_codex": channel.harness_kind == "codex",
+        "is_dsh": channel.harness_kind == "deepseek-harness",
+        "is_antigravity": channel.harness_kind == "antigravity",
+        "supports_audio_transport": channel.supports_audio_transport,
+        "command": channel.command,
+        "args": shlex.join(channel.args),
+        "fallback": channel.fallback or "",
+        "has_pool_stats": pool_stats is not None,
+        "pool_active": int(kind_stats.get("active", 0)),
+        "pool_idle": int(kind_stats.get("idle", 0)),
+    }
+
+
 def _usable(cfg: AppConfig, step: str) -> list[str]:
-    """能用于这一步的档案（具备需要的能力）。"""
-    names = []
-    for name in cfg.models:
+    """能用于这一步的目标引用（API 档案裸名，Harness 渠道 harness:<name>）。"""
+    refs: list[str] = []
+    for name in [*cfg.models, *(f"harness:{n}" for n in cfg.harnesses)]:
         try:
             cfg.profile_for_step(step, name)
         except ValueError:
             continue
-        names.append(name)
-    return names
+        refs.append(name)
+    return refs
 
 
 @router.get("/settings", response_class=HTMLResponse)
@@ -238,6 +301,41 @@ def _profile_name(request: Request, name: str) -> str:
     return name
 
 
+def _harness_name(request: Request, name: str) -> str:
+    if name not in request.app.state.cfg.harnesses:
+        raise HTTPException(404, "没有这个本机 Harness 渠道")
+    return name
+
+
+@router.post("/settings/models/add")
+async def add_api_profile(request: Request) -> RedirectResponse:
+    """设置页添加 API / 中转站档案（原子写入 [models.<name>]，保留注释）。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
+    form = await read_form(request, SETTINGS_FORM_BYTES)
+    name = form.get("name", "").strip()
+    try:
+        updated = config_edit.add_api_profile(
+            request.app.state.cfg,
+            name,
+            form.get("adapter", "").strip(),
+            form.get("model", ""),
+            form.get("base_url", ""),
+            form.get("api_key_env", ""),
+            vision=form.get("vision") == "1",
+            audio=form.get("audio") == "1",
+            structured=form.get("structured", "json_object").strip() or "json_object",
+        )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return redirect("/settings#models")
+    set_app_cfg(request.app, updated)
+    flash(request, f"已添加 API / 中转站档案「{name}」")
+    return redirect(f"/settings#model-{name}")
+
+
+@router.post("/settings/harnesses/add")
 @router.post("/settings/models/add-harness")
 async def add_harness(request: Request) -> RedirectResponse:
     """设置页一键添加本机 Harness 档案（原子写入 config.toml，重名自动加序号）。"""
@@ -255,13 +353,58 @@ async def add_harness(request: Request) -> RedirectResponse:
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
-        return redirect("/settings#models")
+        return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
     msg = f"已添加本机 Harness 档案「{name}」"
     if apply_steps:
         msg += "，并将整理笔记与问答回答切换到该档案"
     flash(request, msg)
-    return redirect(f"/settings#model-{name}")
+    return redirect(f"/settings#harness-{name}")
+
+
+@router.post("/settings/harnesses/add-custom")
+async def add_custom_acp(request: Request) -> RedirectResponse:
+    """设置页添加自定义 ACP 工具：command 必填，args 经 shlex 解析成列表后原子写盘。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
+    form = await read_form(request, SETTINGS_FORM_BYTES)
+    command = form.get("command", "")
+    model = form.get("model", "")
+    fallback = form.get("fallback", "").strip()
+    apply_steps = form.get("apply_steps") == "1"
+    try:
+        args = config_edit.parse_custom_acp_args(form.get("args", ""))
+        updated, name = config_edit.add_harness_profile(
+            request.app.state.cfg, "custom-acp", model, fallback,
+            apply_steps=apply_steps, command=command, args=args,
+        )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return redirect("/settings#harnesses")
+    set_app_cfg(request.app, updated)
+    flash(request, f"已添加自定义 ACP 渠道「{name}」")
+    return redirect(f"/settings#harness-{name}")
+
+
+@router.post("/settings/harnesses/migrate")
+async def migrate_harnesses(request: Request) -> RedirectResponse:
+    """把旧 [models.x] adapter="harness" 显式迁移到 [harnesses.x]（保留注释、原子替换）。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
+    await read_form(request)
+    try:
+        updated, moved = config_edit.migrate_legacy_harnesses(request.app.state.cfg)
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return redirect("/settings#harnesses")
+    set_app_cfg(request.app, updated)
+    if moved:
+        flash(request, f"已迁移 {len(moved)} 个旧格式渠道：{'、'.join(moved)}")
+    else:
+        flash(request, "没有需要迁移的旧格式渠道")
+    return redirect("/settings#harnesses")
 
 
 @router.post("/settings/models/{name}")
@@ -277,15 +420,6 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     audio_override = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     cfg = request.app.state.cfg
     profile = cfg.profile(name)
-    if profile.is_harness:
-        try:
-            updated = config_edit.set_profile(cfg, name, form.get("model", ""), "", audio=audio_override)
-        except ValueError as exc:
-            flash(request, str(exc), "error")
-            return redirect(f"/settings#model-{name}")
-        set_app_cfg(request.app, updated)
-        flash(request, f"已保存「{name}」的型号")
-        return redirect(f"/settings#model-{name}")
     try:
         # 写盘前先校验密钥变量名，避免型号/地址已写盘而密钥因变量名不合法报错导致半写入
         if raw_key.strip() and profile.api_key_env:
@@ -308,6 +442,101 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     else:
         flash(request, f"已保存「{name}」的型号和接口地址")
     return redirect(f"/settings#model-{name}")
+
+
+async def _delete_target_from_form(request: Request, name: str, section: str) -> tuple[AppConfig | None, str]:
+    """删除 API 档案 / 本机 Harness 渠道共用的前半段：读表单 → 打开书库 → delete_target。
+
+    出错时已 flash 并返回 (None, 出错锚点)；成功返回 (新配置, 出错锚点)（成功时锚点不用）。
+    """
+    from .app import sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
+    form = await read_form(request, SETTINGS_FORM_BYTES)
+    if section == "harnesses":
+        name = _harness_name(request, name)
+        anchor = f"/settings#harness-{name}"
+    else:
+        name = _profile_name(request, name)
+        anchor = f"/settings#model-{name}"
+    replacement = form.get("replacement", "").strip()
+    try:
+        with library_of(request) as library:
+            updated = config_edit.delete_target(
+                request.app.state.cfg, name, library=library, replacement=replacement
+            )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return None, anchor
+    return updated, anchor
+
+
+@router.post("/settings/models/{name}/delete")
+async def delete_api_profile(request: Request, name: str) -> RedirectResponse:
+    """删除 API / 中转站档案：不删凭据管理器密钥；被引用时默认阻止并列出全部引用，可选替代者改指。"""
+    from .app import set_app_cfg
+
+    updated, anchor = await _delete_target_from_form(request, name, "models")
+    if updated is None:
+        return redirect(anchor)
+    set_app_cfg(request.app, updated)
+    flash(request, f"已删除 API / 中转站档案「{name}」（凭据管理器里的密钥未自动删除，如不再共用可在清理前单独删除）")
+    return redirect("/settings#models")
+
+
+@router.post("/settings/harnesses/{name}")
+async def save_harness(request: Request, name: str) -> RedirectResponse:
+    """保存本机 Harness 渠道：型号、回落、会话模式、工作区、音频；custom-acp 可改 command/args。"""
+    from .app import set_app_cfg, sync_cfg_from_disk
+
+    sync_cfg_from_disk(request.app)
+    form = await read_form(request, SETTINGS_FORM_BYTES)
+    name = _harness_name(request, name)
+    audio = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
+    workspace_access = (form.get("workspace_access") == "1") if form.get("workspace_access_present") == "1" else None
+    session_mode = form.get("session_mode", "").strip() or None
+    fallback = form.get("fallback", "").strip()
+    command = form.get("command")
+    args_raw = form.get("args")
+    try:
+        args = config_edit.parse_custom_acp_args(args_raw) if args_raw is not None else None
+        updated = config_edit.set_harness_channel(
+            request.app.state.cfg,
+            name,
+            form.get("model", ""),
+            audio=audio,
+            session_mode=session_mode,
+            workspace_access=workspace_access,
+            fallback=fallback,
+            command=command,
+            args=args,
+        )
+    except ValueError as exc:
+        flash(request, str(exc), "error")
+        return redirect(f"/settings#harness-{name}")
+    set_app_cfg(request.app, updated)
+    flash(request, f"已保存「{name}」的设置")
+    return redirect(f"/settings#harness-{name}")
+
+
+@router.post("/settings/harnesses/{name}/delete")
+async def delete_harness(request: Request, name: str) -> RedirectResponse:
+    """删除本机 Harness 渠道：写盘成功后清理运行态；被引用时默认阻止并列出全部引用。"""
+    from .app import set_app_cfg
+    from ..llm.harness.broker import reset_channel_harness
+
+    updated, anchor = await _delete_target_from_form(request, name, "harnesses")
+    if updated is None:
+        return redirect(anchor)
+    # 先换上新配置，再在线程池清理 Broker 在途 turn、池进程、映射与已登记原生会话
+    set_app_cfg(request.app, updated)
+    try:
+        cleaned = await run_in_threadpool(reset_channel_harness, updated.data_dir, name)
+    except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只警告，不把删除改成失败
+        flash(request, f"已删除本机 Harness 渠道「{name}」，但运行态清理失败：{short_error(exc)}", "error")
+        return redirect("/settings#harnesses")
+    flash(request, f"已删除本机 Harness 渠道「{name}」（并清理 {cleaned} 个关联会话）")
+    return redirect("/settings#harnesses")
 
 
 @router.post("/settings/models/{name}/access")
@@ -355,22 +584,21 @@ async def delete_key(request: Request, name: str) -> RedirectResponse:
     return redirect(f"/settings#model-{name}")
 
 
-@router.post("/settings/models/{name}/test", response_model=None)
-async def test_profile(request: Request, name: str) -> Response:
-    await read_form(request)
-    profile = request.app.state.cfg.profile(_profile_name(request, name))
-    if not profile.is_configured:
-        msg = f"「{name}」还没有填写型号"
+async def _probe_test(request: Request, target: ModelProfile | HarnessChannel) -> Response:
+    """测试连接：API 档案与 Harness 渠道共用同一套 JSON/重定向响应逻辑。"""
+    anchor = _target_anchor(target)
+    if not target.is_configured:
+        msg = f"「{target.name}」还没有填写型号"
         if _wants_json(request):
             return JSONResponse({"ok": False, "message": msg, "detail": msg})
         flash(request, msg, "error")
-        return redirect(f"/settings#model-{name}")
-    ok, text = await run_in_threadpool(ping, profile)
-    msg = f"「{name}」（{profile.model}）{'连接成功' if ok else '连接失败'}：{text}"
+        return redirect(f"/settings#{anchor}")
+    ok, text = await run_in_threadpool(ping, target)
+    msg = f"「{target.name}」（{target.model}）{'连接成功' if ok else '连接失败'}：{text}"
     if _wants_json(request):
         return JSONResponse({"ok": ok, "message": msg, "detail": text})
     flash(request, msg, "ok" if ok else "error")
-    return redirect(f"/settings#model-{name}")
+    return redirect(f"/settings#{anchor}")
 
 
 def _capability_text(result: CapabilityResult) -> str:
@@ -381,24 +609,64 @@ def _capability_text(result: CapabilityResult) -> str:
     return "未声明"
 
 
+async def _probe_capabilities(request: Request, target: ModelProfile | HarnessChannel) -> Response:
+    """检测能力：API 档案与 Harness 渠道共用同一套 JSON/重定向响应逻辑。"""
+    anchor = _target_anchor(target)
+    if not target.is_configured:
+        msg = f"「{target.name}」还没有填写型号"
+        if _wants_json(request):
+            return JSONResponse({"ok": False, "message": msg, "detail": msg})
+        flash(request, msg, "error")
+        return redirect(f"/settings#{anchor}")
+    results = await run_in_threadpool(check_capabilities, target)
+    text = "；".join(f"{result.label}：{_capability_text(result)}" for result in results)
+    msg = f"「{target.name}」能力检测：{text}"
+    if _wants_json(request):
+        return JSONResponse({"ok": True, "message": msg, "results": [result.as_dict() for result in results]})
+    flash(request, msg, "error" if any(result.status == "failed" for result in results) else "ok")
+    return redirect(f"/settings#{anchor}")
+
+
+async def _probe_remote(
+    request: Request, target: ModelProfile | HarnessChannel, raw_url: str = ""
+) -> Response:
+    """获取可用型号：API 档案与 Harness 渠道共用同一套 JSON/重定向响应逻辑。"""
+    anchor = _target_anchor(target)
+    try:
+        if raw_url:
+            validated_url = config_edit._validate_base_url(raw_url)
+            target = target.model_copy(update={"base_url": validated_url, "base_url_env": ""})
+        models = await run_in_threadpool(list_remote_models, target)
+    except (ConfigError, LLMError, NotImplementedError) as exc:
+        message = str(exc)
+        if _wants_json(request):
+            return JSONResponse({"ok": False, "error": message})
+        flash(request, f"查询「{target.name}」可用型号失败：{message}", "error")
+        return redirect(f"/settings#{anchor}")
+    except Exception as exc:  # noqa: BLE001 —— 服务端网络或鉴权异常，统一转成友好提示
+        message = short_error(exc)
+        if _wants_json(request):
+            return JSONResponse({"ok": False, "error": message})
+        flash(request, f"查询「{target.name}」可用型号失败：{message}", "error")
+        return redirect(f"/settings#{anchor}")
+    if _wants_json(request):
+        return JSONResponse({"ok": True, "models": models})
+    preview = "、".join(models[:15]) + (f"……（共 {len(models)} 个）" if len(models) > 15 else "")
+    flash(request, f"「{target.name}」可用型号：{preview}" if models else f"「{target.name}」服务端没有返回可用型号")
+    return redirect(f"/settings#{anchor}")
+
+
+@router.post("/settings/models/{name}/test", response_model=None)
+async def test_profile(request: Request, name: str) -> Response:
+    await read_form(request)
+    return await _probe_test(request, request.app.state.cfg.profile(_profile_name(request, name)))
+
+
 @router.post("/settings/models/{name}/capabilities", response_model=None)
 async def check_profile_capabilities(request: Request, name: str) -> Response:
     """按档案声明的能力逐项探测；支持 AJAX JSON 与无 JS 表单降级。"""
     await read_form(request)
-    profile = request.app.state.cfg.profile(_profile_name(request, name))
-    if not profile.is_configured:
-        msg = f"「{name}」还没有填写型号"
-        if _wants_json(request):
-            return JSONResponse({"ok": False, "message": msg, "detail": msg})
-        flash(request, msg, "error")
-        return redirect(f"/settings#model-{name}")
-    results = await run_in_threadpool(check_capabilities, profile)
-    text = "；".join(f"{result.label}：{_capability_text(result)}" for result in results)
-    msg = f"「{name}」能力检测：{text}"
-    if _wants_json(request):
-        return JSONResponse({"ok": True, "message": msg, "results": [result.as_dict() for result in results]})
-    flash(request, msg, "error" if any(result.status == "failed" for result in results) else "ok")
-    return redirect(f"/settings#model-{name}")
+    return await _probe_capabilities(request, request.app.state.cfg.profile(_profile_name(request, name)))
 
 
 @router.post("/settings/models/{name}/remote", response_model=None)
@@ -406,29 +674,25 @@ async def fetch_remote_models(request: Request, name: str) -> Response:
     """查询该模型档案服务端可用的型号列表（支持 AJAX JSON 与无 JS 表单降级）。"""
     form = await read_form(request, SETTINGS_FORM_BYTES)
     profile = request.app.state.cfg.profile(_profile_name(request, name))
-    raw_url = form.get("base_url", "").strip()
-    try:
-        if raw_url:
-            validated_url = config_edit._validate_base_url(raw_url)
-            profile = profile.model_copy(update={"base_url": validated_url, "base_url_env": ""})
-        models = await run_in_threadpool(list_remote_models, profile)
-    except (ConfigError, LLMError, NotImplementedError) as exc:
-        message = str(exc)
-        if _wants_json(request):
-            return JSONResponse({"ok": False, "error": message})
-        flash(request, f"查询「{name}」可用型号失败：{message}", "error")
-        return redirect(f"/settings#model-{name}")
-    except Exception as exc:  # noqa: BLE001 —— 服务端网络或鉴权异常，统一转成友好提示
-        message = short_error(exc)
-        if _wants_json(request):
-            return JSONResponse({"ok": False, "error": message})
-        flash(request, f"查询「{name}」可用型号失败：{message}", "error")
-        return redirect(f"/settings#model-{name}")
-    if _wants_json(request):
-        return JSONResponse({"ok": True, "models": models})
-    preview = "、".join(models[:15]) + (f"……（共 {len(models)} 个）" if len(models) > 15 else "")
-    flash(request, f"「{name}」可用型号：{preview}" if models else f"「{name}」服务端没有返回可用型号")
-    return redirect(f"/settings#model-{name}")
+    return await _probe_remote(request, profile, form.get("base_url", "").strip())
+
+
+@router.post("/settings/harnesses/{name}/test", response_model=None)
+async def test_harness(request: Request, name: str) -> Response:
+    await read_form(request)
+    return await _probe_test(request, request.app.state.cfg.channel(_harness_name(request, name)))
+
+
+@router.post("/settings/harnesses/{name}/capabilities", response_model=None)
+async def check_harness_capabilities(request: Request, name: str) -> Response:
+    await read_form(request)
+    return await _probe_capabilities(request, request.app.state.cfg.channel(_harness_name(request, name)))
+
+
+@router.post("/settings/harnesses/{name}/remote", response_model=None)
+async def fetch_harness_remote_models(request: Request, name: str) -> Response:
+    await read_form(request, SETTINGS_FORM_BYTES)
+    return await _probe_remote(request, request.app.state.cfg.channel(_harness_name(request, name)))
 
 
 @router.post("/settings/keys/move")
@@ -445,16 +709,20 @@ async def move_keys(request: Request) -> RedirectResponse:
 
 @router.post("/settings/steps/quick")
 async def quick_steps(request: Request) -> RedirectResponse:
-    """单模型快速配置：选一个已配置档案，一键套用到所有能力兼容的步骤。"""
+    """单模型快速配置：选一个已配置档案（或本机 Harness 渠道），一键套用到所有能力兼容的步骤。"""
     form = await read_form(request, SETTINGS_FORM_BYTES)
-    name = _profile_name(request, form.get("profile", "").strip())
+    name = form.get("profile", "").strip()
+    try:
+        request.app.state.cfg.resolve_target(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
     include_asr = form.get("use_for_asr") == "1"
 
     def change(cfg: AppConfig) -> tuple[AppConfig, str]:
         previous = dict(cfg.steps)
         updated, applied, skipped = config_edit.apply_single_model(cfg, name, include_asr=include_asr)
         msg = f"已将 {len(applied)} 个步骤设为「{name}」"
-        if include_asr and updated.profile(name).can_transcribe_audio:
+        if include_asr and cfg.resolve_target(name).can_transcribe_audio:
             msg += "，并启用大模型转写"
         if skipped:
             skipped_labels = "、".join(config_edit.STEP_LABELS[s].split("（")[0] for s in skipped)

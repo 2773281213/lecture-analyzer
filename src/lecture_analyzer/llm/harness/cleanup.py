@@ -81,3 +81,31 @@ def clean_agy_session(session_id: str) -> None:
         _cleanup_conversation(resolved, session_id, build_clean_env())
     except Exception:  # noqa: BLE001 —— 清理只是收尾
         _LOG.debug("清理 Antigravity 会话 %s 失败", session_id, exc_info=True)
+
+
+def clean_native_session(kind: str, session_id: str) -> None:
+    """按渠道清理已登记过的原生会话（删除渠道时统一入口）。"""
+    if not is_session_uuid(session_id):
+        _LOG.warning("拒绝清理非 UUID 的 %s 会话 id：%r", kind, session_id)
+        return
+    if kind == "claude-code":
+        delete_claude_session(session_id)
+        return
+    if kind == "antigravity":
+        clean_agy_session(session_id)
+        return
+    from .acp import _cleanup_native, get_acp_spec
+
+    spec = get_acp_spec(kind)
+    if spec is None or not spec.cleanup_command:
+        return
+    try:
+        resolved = resolve_harness_command(kind, "")
+    except Exception:  # noqa: BLE001
+        resolved = None
+    if resolved is None:
+        return
+    try:
+        _cleanup_native(resolved, spec, session_id, build_clean_env())
+    except Exception:  # noqa: BLE001 —— 清理只是收尾
+        _LOG.debug("清理 %s 会话 %s 失败", kind, session_id, exc_info=True)

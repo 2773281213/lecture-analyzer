@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from ..base import (
     ContentBlockedError,
     Effort,
+    HarnessChannel,
     LLMError,
     ModelProfile,
     Part,
@@ -55,7 +56,7 @@ def is_session_uuid(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class HarnessRequest:
-    profile: ModelProfile
+    profile: ModelProfile | HarnessChannel
     parts: Sequence[Part]
     system: str | None
     schema: type[BaseModel] | None
@@ -117,7 +118,8 @@ _AUTH_PATTERNS = re.compile(
 _QUOTA_PATTERNS = re.compile(
     r"hit your (?:usage |)limit|usage[_ ]?limit[_ ]?reached|quota(?: has been)? (?:exceeded|reached)"
     r"|weekly limit|five[- ]?hour limit|out of (?:credits|quota|usage)"
-    r"|insufficient[_ ]?quota|plan limit|subscription limit|exhausted.*quota",
+    r"|insufficient[_ ]?(?:quota|balance)|plan limit|subscription limit|exhausted.*quota"
+    r"|额度(已用尽|不足)|余额不足",
     re.IGNORECASE,
 )
 
@@ -159,7 +161,12 @@ def extract_reset_hint(text: str) -> str:
     return match.group(0).strip() if match else ""
 
 
-def quota_error(profile: ModelProfile, detail: str, usage: Usage | None = None, reset_at: str = "") -> QuotaExhaustedError:
+def quota_error(
+    profile: ModelProfile | HarnessChannel,
+    detail: str,
+    usage: Usage | None = None,
+    reset_at: str = "",
+) -> QuotaExhaustedError:
     """构造统一的订阅额度用尽异常；未配备用档案时提示如何配置 fallback。"""
     spec = get_harness_spec(profile.harness_kind)
     label = spec.display_name if spec else (profile.harness_kind or profile.name)
@@ -177,7 +184,7 @@ def quota_error(profile: ModelProfile, detail: str, usage: Usage | None = None, 
 
 
 def classify_cli_error(
-    profile: ModelProfile,
+    profile: ModelProfile | HarnessChannel,
     detail: str,
     *,
     usage: Usage | None = None,
@@ -213,11 +220,18 @@ def classify_cli_error(
         ver_info = f"（当前版本：{version}）" if version else ""
         return LLMError(
             f"本机 {label} CLI 版本可能不兼容{ver_info}：参数被拒绝（{snippet}）。"
-            "请升级本程序或检查 CLI 版本；若开启了只读工作区，可在 config.toml 暂时设置 "
-            "options.workspace_access = false 或改用 API 档案",
+            "请升级本程序或检查 CLI 版本；若开启了只读工作区，可在设置页关闭该渠道的工作区"
+            "（即 [harnesses.<名称>] 的 workspace_access = false），或改用 API 档案",
             usage,
         )
     if _TRANSIENT_PATTERNS.search(detail):
         return HarnessTransientError(f"{label} 暂时不可用：{snippet}")
     code_info = f"（退出码 {returncode}）" if returncode not in (None, 0) else ""
-    return LLMError(f"本机 {label} 调用失败{code_info}：{snippet or '无错误输出'}", usage)
+    generic = LLMError(f"本机 {label} 调用失败{code_info}：{snippet or '无错误输出'}", usage)
+    generic.generic_cli_failure = True  # 没能归到具体类别（登录/额度/拒答/拦截/截断/参数/瞬时）
+    return generic
+
+
+def is_generic_cli_failure(exc: Exception) -> bool:
+    """classify_cli_error 是否只给出了兜底的「调用失败」（调用方可据此再结合 stderr 归类一次）。"""
+    return bool(getattr(exc, "generic_cli_failure", False))

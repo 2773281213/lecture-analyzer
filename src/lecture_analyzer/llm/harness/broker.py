@@ -31,6 +31,7 @@ from ..base import (
     AudioPart,
     ContentBlockedError,
     EmptyResponseError,
+    HarnessChannel,
     ImagePart,
     LLMError,
     ModelProfile,
@@ -134,7 +135,7 @@ def harness_scope(course_id: int | None, purpose: str | None) -> Any:
         SCOPE_VAR.reset(token)
 
 
-def default_scope(profile: ModelProfile) -> dict[str, Any]:
+def default_scope(profile: ModelProfile | HarnessChannel) -> dict[str, Any]:
     """当前调用的作用域；第 1 阶段 pipeline 还未设置 course/purpose，一律按无状态处理。"""
     scope = SCOPE_VAR.get()
     return {
@@ -295,7 +296,7 @@ class HarnessBrokerClient:
 
     def complete(
         self,
-        profile: ModelProfile,
+        profile: ModelProfile | HarnessChannel,
         parts: Any,
         *,
         system: str | None,
@@ -305,6 +306,7 @@ class HarnessBrokerClient:
         scope: dict[str, Any] | None = None,
     ) -> tuple[str, Usage]:
         payload = {
+            "target_type": "harness" if isinstance(profile, HarnessChannel) else "model",
             "profile": profile.model_dump(exclude={"fallback_profile"}),
             "schema_qualname": _schema_qualname(schema) if schema is not None else None,
             "parts": _parts_payload(parts),
@@ -436,6 +438,11 @@ class HarnessBrokerClient:
         data = self._post_session_action("/v1/sessions/reset_course", {"course_id": course_id})
         return int(data.get("cleaned") or 0)
 
+    def reset_channel(self, channel_name: str) -> int:
+        """删除渠道：按 channel_name 清理在途 turn、进程、映射与登记过的原生会话；返回清理了几个会话。"""
+        data = self._post_session_action("/v1/sessions/reset-channel", {"channel_name": channel_name})
+        return int(data.get("cleaned") or 0)
+
     def courseware_sent(self, course_id: int, purpose: str, lecture_id: int) -> bool:
         query = urllib.parse.urlencode({"course_id": course_id, "purpose": purpose,
                                          "lecture_id": lecture_id})
@@ -519,6 +526,9 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             return
         if self.path == "/v1/sessions/reset_course":
             self._handle_reset_course()
+            return
+        if self.path == "/v1/sessions/reset-channel":
+            self._handle_reset_channel()
             return
         if self.path == "/v1/sessions/courseware":
             self._handle_courseware_mark()
@@ -644,6 +654,20 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         cleaned = self.broker.reset_course(course_id)
         self._send_json(200, {"ok": True, "cleaned": cleaned})
 
+    def _handle_reset_channel(self) -> None:
+        if not self._authenticated():
+            self._send_json(401, {"ok": False, "error": "令牌无效"})
+            return
+        payload = self._read_json_body()
+        if payload is None:
+            return
+        channel_name = payload.get("channel_name")
+        if not isinstance(channel_name, str) or not channel_name:
+            self._send_json(400, {"ok": False, "error": "参数不完整"})
+            return
+        cleaned = self.broker.reset_channel(channel_name)
+        self._send_json(200, {"ok": True, "cleaned": cleaned})
+
     def _handle_courseware_get(self) -> None:
         if not self._authenticated():
             self._send_json(401, {"ok": False, "error": "令牌无效"})
@@ -760,11 +784,11 @@ class HarnessBrokerServer:
 
     # ---- 处理请求 ----
 
-    def workspace_for(self, profile: ModelProfile, scope: dict[str, Any]) -> Any:
+    def workspace_for(self, profile: ModelProfile | HarnessChannel, scope: dict[str, Any]) -> Any:
         """为单题问答持久会话（purpose='qa:*'）准备只读课程工作区；extract 等非问答步骤或未启用时返回 None。
 
-        默认 Claude Code 开启、Antigravity 关闭（agy 文件读写不经权限回调且不受 cwd 限制）；
-        用户显式 workspace_access = true 时允许 agy 使用，风险由设置页/配置注释说明。
+        默认 Claude Code 开启、其余渠道关闭（agy 等 ACP 的文件读写不经权限回调且不受 cwd 限制）；
+        用户显式 workspace_access = true 时允许，风险由设置页/配置注释说明。
         """
         purpose = str(scope.get("purpose") or "")
         if not purpose.startswith("qa:"):
@@ -789,8 +813,12 @@ class HarnessBrokerServer:
         profile_data = payload.get("profile")
         if not isinstance(profile_data, dict):
             return {"ok": False, "error": {"type": "LLMError", "message": "请求缺少 profile"}}
+        if payload.get("target_type") != "harness":
+            # 类型纯化后 Broker 只服务 HarnessChannel；ModelProfile 误传入直接给显式错误，不再兜底走 ModelProfile
+            return {"ok": False, "error": {"type": "LLMError",
+                                            "message": "本机 Harness Broker 只接受 HarnessChannel 渠道；ModelProfile 请使用 API 适配器"}}
         try:
-            profile = ModelProfile.model_validate(profile_data)
+            profile = HarnessChannel.model_validate(profile_data)
             provider = HarnessProvider(profile)
             schema = _resolve_schema(payload.get("schema_qualname"))
             parts = _parts_from_payload(payload.get("parts"))
@@ -804,12 +832,7 @@ class HarnessBrokerServer:
                 effort=payload.get("effort"),
                 max_tokens=max_tokens,
             )
-            use_persistent = (
-                bool(scope.get("purpose"))
-                and profile.is_harness
-                and profile.harness_kind in ("claude-code", "antigravity")
-                and str(profile.options.get("session_mode", "persistent")) == "persistent"
-            )
+            use_persistent = bool(scope.get("purpose")) and profile.uses_persistent_session
             if use_persistent:
                 workspace_dir = self.workspace_for(profile, scope)
                 job_id = payload.get("job_id")
@@ -871,6 +894,10 @@ class HarnessBrokerServer:
 
         remove_course_workspace(self.data_dir, course_id)
         return cleaned
+
+    def reset_channel(self, channel_name: str) -> int:
+        """删除渠道：按 channel_name 清运行态（在途 turn、池进程、映射与登记过的原生会话）。"""
+        return self._pool.reset_channel(channel_name)
 
 
 # ---------- 宿主入口辅助 ----------
@@ -995,10 +1022,7 @@ def _reset_course_local(data_dir: Path, course_id: int) -> int:
             store.delete(course_id, purpose)
         if isinstance(session_id, str) and session_id:
             try:
-                if kind == "claude-code":
-                    cleanup.delete_claude_session(session_id)
-                elif kind == "antigravity":
-                    cleanup.clean_agy_session(session_id)
+                cleanup.clean_native_session(kind, session_id)
             except Exception:  # noqa: BLE001
                 _LOG.debug("本地作废清理原生会话 %s 失败", session_id, exc_info=True)
     from .workspace import remove_course_workspace
@@ -1021,10 +1045,7 @@ def _reset_scope_local(data_dir: Path, course_id: int | None, purpose: str) -> i
     session_id = record.get("native_session_id")
     if isinstance(session_id, str) and session_id:
         try:
-            if kind == "claude-code":
-                cleanup.delete_claude_session(session_id)
-            elif kind == "antigravity":
-                cleanup.clean_agy_session(session_id)
+            cleanup.clean_native_session(kind, session_id)
         except Exception:  # noqa: BLE001
             _LOG.debug("本地作废清理原生会话 %s 失败", session_id, exc_info=True)
     return 1
@@ -1130,4 +1151,39 @@ def reset_course_harness(data_dir: Path, course_id: int) -> int:
         lambda client: client.reset_course(course_id),
         lambda: _reset_course_local(data_dir, course_id),
         f"课程 {course_id} 的 Harness 上下文",
+    )
+
+
+def _reset_channel_local(data_dir: Path, channel_name: str) -> int:
+    """没有可用 Broker 时的本地按渠道清理：删映射并清理登记过的原生会话。"""
+    store = SessionStore(harness_cache_root(data_dir))
+    cleaned = 0
+    from . import cleanup
+
+    for record in list(store.all()):
+        if str(record.get("profile_name") or "") != channel_name:
+            continue
+        course_id = record.get("course_id")
+        purpose = record.get("purpose")
+        session_id = record.get("native_session_id")
+        kind = record.get("harness_kind")
+        if isinstance(course_id, int) and isinstance(purpose, str):
+            store.delete(course_id, purpose)
+        if isinstance(session_id, str) and session_id:
+            try:
+                cleanup.clean_native_session(kind, session_id)
+            except Exception:  # noqa: BLE001
+                _LOG.debug("本地按渠道清理原生会话 %s 失败", session_id, exc_info=True)
+        cleaned += 1
+    return cleaned
+
+
+def reset_channel_harness(data_dir: Path, channel_name: str) -> int:
+    """删除本机 Harness 渠道时清理运行态：优先本地 Broker，其次共享 Broker HTTP；仍失败回退本地清文件。"""
+    return _reset_via_broker(
+        data_dir,
+        lambda broker: broker.reset_channel(channel_name),
+        lambda client: client.reset_channel(channel_name),
+        lambda: _reset_channel_local(data_dir, channel_name),
+        f"渠道 {channel_name} 的 Harness 上下文",
     )

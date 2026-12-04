@@ -16,9 +16,10 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-AdapterType = Literal["anthropic", "gemini", "openai_compat", "harness"]
+AdapterType = Literal["anthropic", "gemini", "openai_compat"]
+HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -85,8 +86,8 @@ class ModelProfile(BaseModel):
     timeout_s: float = 600.0
     options: dict[str, Any] = {}  # 适配器专属选项
     # 主模型拒答时自动改用这个档案重跑同一次请求（config.toml 里写 options.fallback = "档案名"）；
-    # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py
-    fallback_profile: ModelProfile | None = None
+    # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py；跨体系可回落到本机 Harness 渠道
+    fallback_profile: ModelProfile | HarnessChannel | None = None
 
     @property
     def is_configured(self) -> bool:
@@ -208,91 +209,37 @@ class ModelProfile(BaseModel):
 
     @property
     def is_harness(self) -> bool:
-        """是否通过本机已登录的 Harness CLI 直连（不经 API 密钥与接口地址）。"""
-        return self.adapter == "harness"
-
-    @property
-    def harness_kind(self) -> str:
-        return str(self.options.get("harness") or "").strip().lower()
+        """轻量类型判别：ModelProfile 永远是纯 API 档案；本机 Harness 渠道一律用 HarnessChannel 表达。"""
+        return False
 
     @property
     def supports_audio_transport(self) -> bool:
         """底层适配器是否支持发送音频（不代表当前型号一定支持听音频）。"""
-        if self.adapter in ("gemini", "openai_compat"):
-            return True
-        return self.is_harness and self.harness_kind == "antigravity"
-
-    @property
-    def is_antigravity_gemini(self) -> bool:
-        """是否为本机 Antigravity Harness 的 Gemini 档案（非 Claude 型号，可经 read_file 听音频）。"""
-        if not (self.is_harness and self.harness_kind == "antigravity"):
-            return False
-        model = self.model.strip().lower()
-        return bool(model) and "claude" not in model
+        return self.adapter in ("gemini", "openai_compat")
 
     @property
     def can_transcribe_audio(self) -> bool:
-        """是否可用于大模型转写：显式声明 audio = true，或为 Antigravity Gemini 档案（兼容旧配置）。"""
-        return bool(self.audio) or self.is_antigravity_gemini
-
-    @property
-    def harness_command(self) -> str:
-        return str(self.options.get("command") or "").strip()
+        """是否可用于大模型转写：显式声明 audio = true。"""
+        return bool(self.audio)
 
     @property
     def fallback_on_quota(self) -> bool:
-        """遇到订阅额度用尽（QuotaExhaustedError）时是否回落备用档案；仅本机 Harness 默认开启。"""
-        if "fallback_on_quota" in self.options:
-            return bool(self.options["fallback_on_quota"])
-        return self.is_harness
-
-    def harness_resolved(self) -> Any:
-        """离线查找本机 Harness 可执行文件（带进程内缓存）；非 harness 档案返回 None。"""
-        if not self.is_harness or self.harness_command.lower().endswith(".ps1"):
-            return None
-        from .harness.discovery import resolve_harness_command
-
-        return resolve_harness_command(self.harness_kind, self.harness_command)
+        """遇到订阅额度用尽（QuotaExhaustedError）时是否回落备用档案；API 档案默认关闭。"""
+        return bool(self.options.get("fallback_on_quota", False))
 
     def auth_issue(self) -> str | None:
         """就绪检查未通过时的简短说明；就绪时返回 None。"""
-        if self.is_harness:
-            from .harness.discovery import get_harness_spec
-
-            kind = self.harness_kind
-            if not kind:
-                return "未填写 options.harness"
-            spec = get_harness_spec(kind)
-            if spec is None:
-                return f"未知的 Harness：{kind}"
-            if self.harness_command.lower().endswith(".ps1"):
-                return "options.command 不支持 .ps1，请改填 .exe 或 .cmd"
-            if self.harness_resolved() is None:
-                return f"未找到本机 CLI（{spec.display_name}）"
-            return None
         if bool(self.api_key()) or self.allows_empty_api_key:
             return None
         return f"缺少密钥 {self.api_key_env}" if self.api_key_env else "缺少密钥"
 
     @property
     def has_usable_auth(self) -> bool:
-        """界面与命令行判断「就绪」时用的统一口径：有真实密钥、允许空密钥，或本机 Harness CLI 可用。"""
-        if self.is_harness:
-            return self.auth_issue() is None
+        """界面与命令行判断「就绪」时用的统一口径：有真实密钥或允许空密钥。"""
         return bool(self.api_key()) or self.allows_empty_api_key
 
     def endpoint_label(self) -> str:
         """面向界面的接口地址说明（如实反映实际请求去向，避免把 openai_compat 留空误标为「官方」）。"""
-        if self.is_harness:
-            from .harness.discovery import get_harness_spec
-
-            spec = get_harness_spec(self.harness_kind)
-            if spec is None:
-                return f"本机 Harness（未配置：{self.harness_kind or '空'}）"
-            resolved = self.harness_resolved()
-            if resolved is None:
-                return f"本机 Harness：{spec.display_name}（未找到 CLI）"
-            return f"本机 Harness：{spec.display_name}（{resolved.filename}）"
         url = self.resolved_base_url()
         if url:
             return url
@@ -311,8 +258,6 @@ class ModelProfile(BaseModel):
 
     def base_url_hint(self) -> str:
         """设置页接口地址输入框的占位提示，按适配器如实说明留空行为。"""
-        if self.is_harness:
-            return "本机 Harness 复用本地登录，不需要接口地址"
         if self.adapter == "anthropic":
             return "留空直连 Anthropic 官方；走中转站时填站点根地址"
         if self.adapter == "gemini":
@@ -337,6 +282,205 @@ class ModelProfile(BaseModel):
         ) / 1_000_000
 
 
+class HarnessChannel(BaseModel):
+    """本机 Harness 渠道：来自 config.toml 的 [harnesses.<名称>]，字段扁平化，不复用 [models] 的密钥/地址体系。
+
+    与 ModelProfile 的对齐接口（name / model / vision / audio / structured / supports_effort /
+    max_context / max_output / tokens_per_char / is_configured / estimate_cost 等）保证流水线、
+    计费与 FallbackProvider 可以统一处理两类目标；本机行为（发现 CLI、登录提示、工作区）只在这里实现。
+    """
+
+    name: str = ""
+    harness: str = ""  # claude-code / antigravity / deepseek-harness / codex / custom-acp / acp
+    model: str = ""
+    command: str = ""  # 显式可执行文件（发现不到 CLI 时覆盖）
+    args: list[str] = []  # custom-acp 等追加的启动参数
+    vision: bool = False
+    audio: bool = False
+    structured: StructuredMode = "prompt"
+    supports_effort: bool = False
+    max_context: int = 128_000
+    max_output: int = 16_000
+    tokens_per_char: float = 1.0
+    timeout_s: float = 600.0
+    session_mode: str = "persistent"  # persistent / stateless
+    workspace_access: bool = False  # 仅作用于单题问答（qa:*）；非 claude-code 默认关闭
+    fallback: str = ""  # 拒答/额度用尽时回落的 API 档案或 Harness 渠道
+    fallback_on_quota: bool = True
+    pool_max_processes: int = 4
+    idle_timeout_s: float = 600.0
+    extract_session: str = "lecture"  # extract 按讲（lecture）或整门课（course）共享会话
+    cleanup_conversation: bool = True
+    env: dict[str, str] = {}
+    max_concurrency: int = 2
+    max_retries: int | None = None
+    ignore_user_config: bool = False  # 仅 codex：屏蔽 ~/.codex/config.toml
+    stream_idle_override: float | None = Field(default=None, alias="stream_idle_s")
+    extra_options: dict[str, Any] = {}  # 兼容旧 options 里未能扁平化的其余项
+    fallback_profile: ModelProfile | HarnessChannel | None = None
+
+    @property
+    def adapter(self) -> str:
+        """兼容外围展示：本机渠道的接入方式统称 harness。"""
+        return "harness"
+
+    @property
+    def is_harness(self) -> bool:
+        return True
+
+    @property
+    def harness_kind(self) -> str:
+        return self.harness.strip().lower()
+
+    @property
+    def uses_persistent_session(self) -> bool:
+        """是否走常驻持久会话（Broker、问答流水线、问答页共用同一口径）。
+
+        claude-code 与各 ACP 渠道（规格表里登记过的）支持持久会话，按 session_mode 决定；
+        codex 等无状态驱动一律不走持久会话。
+        """
+        if self.session_mode != "persistent":
+            return False
+        from .harness.acp import get_acp_spec
+
+        return self.harness_kind == "claude-code" or get_acp_spec(self.harness_kind) is not None
+
+    @property
+    def harness_command(self) -> str:
+        return self.command.strip()
+
+    @property
+    def api_key_env(self) -> str:
+        return ""
+
+    @property
+    def base_url_env(self) -> str:
+        return ""
+
+    @property
+    def model_env(self) -> str:
+        return ""
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.model.strip())
+
+    @property
+    def stream_idle_s(self) -> float:
+        if self.stream_idle_override is not None:
+            return float(self.stream_idle_override)
+        return float(min(self.timeout_s, STREAM_IDLE_SECONDS))
+
+    @property
+    def missing_base_url(self) -> bool:
+        return False
+
+    @property
+    def requires_explicit_base_url(self) -> bool:
+        return False
+
+    @property
+    def is_local_endpoint(self) -> bool:
+        return False
+
+    @property
+    def allows_empty_api_key(self) -> bool:
+        return False
+
+    @property
+    def options(self) -> dict[str, Any]:
+        """旧驱动与配置编辑代码经 options.* 读取的兼容视图，值全部来自本表的扁平字段。"""
+        return {
+            "harness": self.harness,
+            "command": self.command,
+            "args": self.args,
+            "session_mode": self.session_mode,
+            "workspace_access": self.workspace_access,
+            "fallback": self.fallback,
+            "fallback_on_quota": self.fallback_on_quota,
+            "pool_max_processes": self.pool_max_processes,
+            "idle_timeout_s": self.idle_timeout_s,
+            "extract_session": self.extract_session,
+            "cleanup_conversation": self.cleanup_conversation,
+            "env": self.env,
+            "max_concurrency": self.max_concurrency,
+            "max_retries": self.max_retries,
+            "ignore_user_config": self.ignore_user_config,
+            "stream_idle_s": self.stream_idle_override,
+            **self.extra_options,
+        }
+
+    def request_url(self) -> str:
+        return ""
+
+    def harness_resolved(self) -> Any:
+        """离线查找本机 Harness 可执行文件（带进程内缓存）；命令指向 .ps1 时返回 None。"""
+        if not self.harness_kind or self.harness_command.lower().endswith(".ps1"):
+            return None
+        from .harness.discovery import resolve_harness_command
+
+        return resolve_harness_command(self.harness_kind, self.harness_command)
+
+    def auth_issue(self) -> str | None:
+        """就绪检查未通过时的简短说明；就绪时返回 None。"""
+        from .harness.discovery import get_harness_spec
+
+        if not self.harness_kind:
+            return "未填写 harness"
+        spec = get_harness_spec(self.harness_kind)
+        if spec is None:
+            return f"未知的 Harness：{self.harness_kind}"
+        if self.harness_command.lower().endswith(".ps1"):
+            return "command 不支持 .ps1，请改填 .exe 或 .cmd"
+        if self.harness_resolved() is None:
+            return f"未找到本机 CLI（{spec.display_name}）"
+        return None
+
+    @property
+    def has_usable_auth(self) -> bool:
+        return self.auth_issue() is None
+
+    def endpoint_label(self) -> str:
+        """面向界面的去向说明（不含用户主目录与用户名）。"""
+        from .harness.discovery import get_harness_spec
+
+        spec = get_harness_spec(self.harness_kind)
+        if spec is None:
+            return f"本机 Harness（未配置：{self.harness_kind or '空'}）"
+        resolved = self.harness_resolved()
+        if resolved is None:
+            return f"本机 Harness：{spec.display_name}（未找到 CLI）"
+        return f"本机 Harness：{spec.display_name}（{resolved.filename}）"
+
+    def base_url_hint(self) -> str:
+        return "本机 Harness 复用本地登录，不需要接口地址"
+
+    @property
+    def supports_audio_transport(self) -> bool:
+        """底层驱动是否支持发送音频（Antigravity 经 read_file 听音频）。"""
+        return self.harness_kind == "antigravity"
+
+    @property
+    def is_antigravity_gemini(self) -> bool:
+        """是否为本机 Antigravity 的 Gemini 渠道（非 Claude 型号，可经 read_file 听音频）。"""
+        if self.harness_kind != "antigravity":
+            return False
+        model = self.model.strip().lower()
+        return bool(model) and "claude" not in model
+
+    @property
+    def can_transcribe_audio(self) -> bool:
+        """是否可用于大模型转写：显式声明 audio = true，或为 Antigravity Gemini 渠道（兼容旧配置）。"""
+        return bool(self.audio) or self.is_antigravity_gemini
+
+    def estimate_cost(self, usage: Usage) -> float | None:
+        """本机订阅额度没有单价，费用统计返回 None（界面显示「未填单价」）。"""
+        return None
+
+
+Target = ModelProfile | HarnessChannel
+
+
 OutT = TypeVar("OutT")
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
@@ -347,20 +491,20 @@ class LLMResult(Generic[OutT]):
     usage: Usage
     model: str
     # 实际作答的档案：主模型拒答或额度用尽、由备用档案接手时是备用档案，正常情况就是主档案本身
-    used_profile: ModelProfile | None = None
+    used_profile: ModelProfile | HarnessChannel | None = None
     fallback_used: bool = False  # 这份结果是备用档案给的（主模型拒答或额度用尽）
     fallback_reason: str = ""  # "quota" / "refusal"
     fallback_reset_at: str = ""  # QuotaExhaustedError 携带的预计恢复时间（若有）
 
 
-def billed_profile(result: LLMResult[Any], intended: ModelProfile) -> ModelProfile:
+def billed_profile(result: LLMResult[Any], intended: ModelProfile | HarnessChannel) -> ModelProfile | HarnessChannel:
     """记账和展示用的档案：正常是本来指定的档案，换过模型时是实际作答的备用档案。"""
     if result.fallback_used and result.used_profile is not None:
         return result.used_profile
     return intended
 
 
-def fallback_metadata(result: LLMResult[Any], intended: ModelProfile) -> dict[str, str] | None:
+def fallback_metadata(result: LLMResult[Any], intended: ModelProfile | HarnessChannel) -> dict[str, str] | None:
     """若结果由备用档案接手，返回界面和任务摘要用的结构化回落信息。"""
     if not result.fallback_used:
         return None
@@ -618,9 +762,11 @@ def _repair_hint(error: Exception) -> str:
 class LLMProvider(ABC):
     """所有模型适配器的基类。子类只需实现 `_complete`，校验与重试在这里统一处理。"""
 
-    def __init__(self, profile: ModelProfile) -> None:
+    def __init__(self, profile: ModelProfile | HarnessChannel) -> None:
         if not profile.is_configured:
             raise LLMError(f"模型档案「{profile.name}」没有填写 model")
+        # target 是统一的新称呼；profile 保留为只读别名，兼容外围计费/能力读取代码（API 适配器零修改）
+        self.target = profile
         self.profile = profile
 
     @abstractmethod

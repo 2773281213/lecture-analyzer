@@ -575,16 +575,29 @@ def _api_profile(name: str = "ans", *, priced: bool = True):
 
 
 def _harness_profile(name: str = "local") -> object:
-    from lecture_analyzer.config import ModelProfile
+    from lecture_analyzer.llm import HarnessChannel
 
-    return ModelProfile(name=name, adapter="harness", model="opus",
-                        options={"harness": "claude-code", "max_concurrency": 3})
+    return HarnessChannel(name=name, harness="claude-code", model="opus", max_concurrency=3)
 
 
 def _cfg_steps(m1_env, retrieve, answer):
+    """按两套体系放置检索/作答目标：本机 Harness 进 [harnesses] 并写 harness:<键>，API 档案进 [models]。"""
+    from lecture_analyzer.llm import HarnessChannel
+
+    models: dict = {}
+    harnesses: dict = {}
+    refs: dict[str, str] = {}
+    for key, target in (("ret", retrieve), ("ans", answer)):
+        if isinstance(target, HarnessChannel):
+            harnesses[key] = target
+            refs[key] = f"harness:{key}"
+        else:
+            models[key] = target
+            refs[key] = key
     return m1_env.cfg.model_copy(update={
-        "models": {"ret": retrieve, "ans": answer},
-        "steps": {**m1_env.cfg.steps, "qa_retrieve": "ret", "qa": "ans"},
+        "models": models,
+        "harnesses": harnesses,
+        "steps": {**m1_env.cfg.steps, "qa_retrieve": refs["ret"], "qa": refs["ans"]},
     })
 
 

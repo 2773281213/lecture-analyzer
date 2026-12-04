@@ -20,7 +20,7 @@ from .asr import language_problem
 from .config import AppConfig, ConfigError
 from .course import CourseSettings, build_settings
 from .library import SLIDES_LABELS, Course, Library, LibraryError
-from .llm import LLMError, ModelProfile, create_provider
+from .llm import HarnessChannel, LLMError, ModelProfile, create_provider
 from .timecode import format_ms
 
 app = typer.Typer(help="课程录音分析与考点预测工具", no_args_is_help=True, add_completion=False)
@@ -62,6 +62,12 @@ def models(
             status = _ping(profile)
         endpoint = escape(profile.endpoint_label())
         table.add_row(name, profile.adapter, profile.model or "-", _capabilities(profile), endpoint, status)
+    for name, channel in cfg.harnesses.items():
+        status = _profile_status(channel)
+        if ping and status == "就绪":
+            status = _ping(channel)
+        endpoint = escape(channel.endpoint_label())
+        table.add_row(name, "harness", channel.model or "-", _capabilities(channel), endpoint, status)
     console.print(table)
 
     steps = Table(title="步骤分配")
@@ -76,7 +82,7 @@ def models(
         console.print(f"[yellow]注意：{escape(problem)}[/yellow]")
 
 
-def _profile_status(profile: ModelProfile) -> str:
+def _profile_status(profile: ModelProfile | HarnessChannel) -> str:
     if not profile.is_configured:
         return "未配置（model 为空）"
     if profile.missing_base_url:
@@ -86,7 +92,7 @@ def _profile_status(profile: ModelProfile) -> str:
     return "就绪"
 
 
-def _capabilities(profile: ModelProfile) -> str:
+def _capabilities(profile: ModelProfile | HarnessChannel) -> str:
     caps = [profile.structured]
     if profile.vision:
         caps.append("看图")
@@ -97,7 +103,7 @@ def _capabilities(profile: ModelProfile) -> str:
     return "、".join(caps)
 
 
-def _ping(profile: ModelProfile) -> str:
+def _ping(profile: ModelProfile | HarnessChannel) -> str:
     from .llm.probe import ping
 
     ok, text = ping(profile)
@@ -108,7 +114,7 @@ def _print_remote_models(cfg: AppConfig, name: str) -> None:
     from .llm.probe import list_remote_models
 
     try:
-        names = list_remote_models(cfg.profile(name))
+        names = list_remote_models(cfg.resolve_target(name))
     except (ConfigError, LLMError, NotImplementedError) as exc:
         console.print(f"[red]{escape(str(exc))}[/red]")
         raise typer.Exit(1) from exc

@@ -21,6 +21,7 @@ from .forms import (
     LONG_FORM_BYTES, Form, enqueue, flash, gate_url, int_field, library_of, numbers, path_list, read_form, redirect,
     run_params, submit_job, text_field,
 )
+from .model_select import profile_option_groups
 from .views import spine_color
 
 router = APIRouter()
@@ -37,13 +38,49 @@ LOCAL_ASR = {
 
 
 def asr_choices(cfg: AppConfig) -> dict[str, str]:
-    """课程可选的转写方案：空表示用设置页的默认方案。"""
+    """课程可选的转写方案：空表示用设置页的默认方案。API 档案写 llm:<name>，Harness 渠道写 llm:harness:<name>。
+
+    同时保留旧课程记录里的 llm:<name>（legacy harness 或 API 档案），保证编辑课程页保存时不会报 400。
+    """
     choices = {"": f"默认（设置页的方案：{ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend)}）",
                "auto": ASR_BACKENDS["auto"]}
     choices.update({f"llm:{name}": f"大模型转写：{name}（{profile.model or '未填型号'}）"
                     for name, profile in cfg.models.items() if profile.can_transcribe_audio})
+    choices.update({f"llm:harness:{name}": f"大模型转写：{name}（{channel.model or '未填型号'}）"
+                    for name, channel in cfg.harnesses.items()
+                    if channel.can_transcribe_audio})
     choices.update(LOCAL_ASR)
     return choices
+
+
+def _canonical_course_asr(cfg: AppConfig, spec: str) -> str:
+    """课程转写引用规范化：旧写法 llm:agy_gemini 若能解析成 Harness 渠道，规范成 llm:harness:agy_gemini。
+
+    只影响编辑页的选中回显；不落库、不写盘，只打开不保存的课程不会被改写成新值。
+    """
+    text = (spec or "").strip()
+    if text.startswith("llm:"):
+        arg = text.split(":", 1)[1]
+        from .model_select import canonical_profile_ref
+
+        canonical = canonical_profile_ref(cfg, arg)
+        if canonical is not None:
+            return f"llm:{canonical}"
+    return text
+
+
+def asr_choices_grouped(cfg: AppConfig, current: str = "") -> dict[str, Any]:
+    """课程页「转写方案」分组下拉：默认/自动、大模型转写（API / 本机 Harness 两组）、本地语音识别。"""
+    groups = profile_option_groups(cfg, current, value_prefix="llm:", label_prefix="大模型转写：",
+                                   audio_only=True)
+    return {
+        "default_label": f"默认（设置页的方案：{ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend)}）",
+        "auto_label": ASR_BACKENDS["auto"],
+        "api": groups.api,
+        "harness": groups.harness,
+        "missing": groups.missing,
+        "local": LOCAL_ASR,
+    }
 
 
 def _form_context(request: Request, course: Course | None, **extra: Any) -> dict[str, Any]:
@@ -51,10 +88,12 @@ def _form_context(request: Request, course: Course | None, **extra: Any) -> dict
 
     cfg = sync_cfg_from_disk(request.app)
     settings = course.settings if course else CourseSettings()
-    return {"course": course, "asr_choices": asr_choices(cfg), "LANGUAGE_NAMES": LANGUAGE_NAMES,
+    current_asr = _canonical_course_asr(cfg, course.asr or "") if course else ""
+    return {"course": course, "asr_choices": asr_choices(cfg), "asr_groups": asr_choices_grouped(cfg, current_asr),
+            "LANGUAGE_NAMES": LANGUAGE_NAMES,
             "COMMON_LANGUAGES": COMMON_LANGUAGES, "defaults": settings,
             "teaching_other": ",".join(code for code in settings.languages if code not in COMMON_LANGUAGES),
-            "current_asr": (course.asr or "") if course else "",
+            "current_asr": current_asr,
             "spine": spine_color(course) if course else "var(--accent)", **extra}
 
 

@@ -9,8 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .config import AppConfig
-from .llm import ModelProfile
+from .config import AppConfig, ConfigError
+from .llm import HarnessChannel, ModelProfile
 from .llm.base import LOCAL_HOSTS
 
 # 各步骤会发送的内容（简短中文，供设置页直接展示）
@@ -67,12 +67,12 @@ class DataFlowRow:
     fallbacks: tuple[DataFlowFallback, ...] = ()
 
 
-def request_url(profile: ModelProfile) -> str:
+def request_url(profile: ModelProfile | HarnessChannel) -> str:
     """档案实际请求的接口地址（含各 SDK 会读取的 base_url 环境变量）。"""
     return profile.request_url()
 
 
-def endpoint_host(profile: ModelProfile) -> str:
+def endpoint_host(profile: ModelProfile | HarnessChannel) -> str:
     """档案实际请求的主机名；没有填地址时按适配器给出官方主机名。
 
     本机 Harness 档案的数据由本机 CLI 直接发给官方服务（不经中转站），这里显示官方主机名并注明本机直连。
@@ -99,12 +99,12 @@ def endpoint_host(profile: ModelProfile) -> str:
     return "api.openai.com"
 
 
-def is_local(profile: ModelProfile) -> bool:
+def is_local(profile: ModelProfile | HarnessChannel) -> bool:
     """档案是否指向本机服务地址（例如 Ollama / LM Studio；本机转发网关也可能继续外发）。"""
     return profile.is_local_endpoint
 
 
-def is_relay(profile: ModelProfile) -> bool:
+def is_relay(profile: ModelProfile | HarnessChannel) -> bool:
     """档案是否使用第三方中转服务：填了接口地址且主机名不在已知官方地址里。"""
     if not request_url(profile) or is_local(profile):
         return False
@@ -112,12 +112,12 @@ def is_relay(profile: ModelProfile) -> bool:
     return host not in OFFICIAL_HOSTS
 
 
-def relay_host(profile: ModelProfile) -> str:
+def relay_host(profile: ModelProfile | HarnessChannel) -> str:
     """中转站主机名；官方直连时返回空串。"""
     return endpoint_host(profile) if is_relay(profile) else ""
 
 
-def profile_fallbacks(profile: ModelProfile) -> tuple[DataFlowFallback, ...]:
+def profile_fallbacks(profile: ModelProfile | HarnessChannel) -> tuple[DataFlowFallback, ...]:
     """拒答时依次改用的备用档案（options.fallback 链）；防止档案互相指向时死循环。"""
     result: list[DataFlowFallback] = []
     seen = {profile.name}
@@ -142,13 +142,30 @@ def step_labels() -> dict[str, str]:
     return {step: STEP_LABELS.get(step, step).split("（")[0] for step in STEP_ORDER}
 
 
+def _resolve_profile(cfg: AppConfig, ref: str) -> ModelProfile | HarnessChannel | None:
+    text = (ref or "").strip()
+    if not text:
+        return None
+    try:
+        return cfg.resolve_target(text)
+    except ConfigError:
+        return None
+
+
+def _profile_label(ref: str, profile: ModelProfile | HarnessChannel) -> str:
+    """「模型档案」列的友好展示：Harness 渠道显示 agy_gemini（本机 Harness），API 档案保持原引用串。"""
+    if isinstance(profile, HarnessChannel):
+        return f"{profile.name}（本机 Harness）"
+    return ref
+
+
 def data_flow_rows(cfg: AppConfig) -> list[DataFlowRow]:
     """按当前 [steps] 配置生成数据去向列表；指向不存在档案的步骤也列出来，标明「未配置」。"""
     labels = step_labels()
     rows: list[DataFlowRow] = []
     for step in STEP_ORDER:
         name = cfg.steps.get(step, "")
-        profile = cfg.models.get(name) if name else None
+        profile = _resolve_profile(cfg, name)
         if profile is None:
             rows.append(DataFlowRow(step, labels[step], STEP_CONTENT[step],
                                     name or "未配置", "未配置", False))
@@ -159,8 +176,8 @@ def data_flow_rows(cfg: AppConfig) -> list[DataFlowRow]:
             endpoint, relay = "未填写接口地址", False
         else:
             endpoint, relay = endpoint_host(profile), is_relay(profile)
-        rows.append(DataFlowRow(step, labels[step], STEP_CONTENT[step], name, endpoint, relay, is_local(profile),
-                                profile_fallbacks(profile)))
+        rows.append(DataFlowRow(step, labels[step], STEP_CONTENT[step], _profile_label(name, profile),
+                                endpoint, relay, is_local(profile), profile_fallbacks(profile)))
     return rows
 
 
@@ -170,17 +187,17 @@ def _asr_row_for(cfg: AppConfig, spec: str, label: str) -> DataFlowRow | None:
     if kind != "llm":
         return None
     name = (arg or cfg.asr.llm_profile).strip()
-    profile = cfg.models.get(name)
+    profile = _resolve_profile(cfg, name)
     if profile is None:
         return DataFlowRow("asr", label, "录音切片（MP3）", name or "未配置", "未配置", False)
     if not profile.is_configured:
-        return DataFlowRow("asr", label, "录音切片（MP3）", name, "未配置（没填型号）", False,
-                           False, profile_fallbacks(profile))
+        return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile),
+                           "未配置（没填型号）", False, False, profile_fallbacks(profile))
     if profile.missing_base_url:
-        return DataFlowRow("asr", label, "录音切片（MP3）", name, "未填写接口地址", False,
-                           False, profile_fallbacks(profile))
-    return DataFlowRow("asr", label, "录音切片（MP3）", name, endpoint_host(profile), is_relay(profile),
-                       is_local(profile), profile_fallbacks(profile))
+        return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile),
+                           "未填写接口地址", False, False, profile_fallbacks(profile))
+    return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile), endpoint_host(profile),
+                       is_relay(profile), is_local(profile), profile_fallbacks(profile))
 
 
 def asr_row(cfg: AppConfig) -> DataFlowRow | None:
@@ -213,7 +230,7 @@ def qa_hosts(cfg: AppConfig) -> list[str]:
     hosts: list[str] = []
     for step in ("qa_retrieve", "qa"):
         name = cfg.steps.get(step, "")
-        profile = cfg.models.get(name) if name else None
+        profile = _resolve_profile(cfg, name)
         if profile is None or not profile.is_configured or profile.missing_base_url:
             continue
         host = endpoint_host(profile)

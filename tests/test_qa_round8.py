@@ -11,14 +11,13 @@ from xml.etree import ElementTree as ET
 import pytest
 
 from lecture_analyzer.asr.base import Segment
-from lecture_analyzer.config import ModelProfile
 from lecture_analyzer.conversations import QAStore, QATurn
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, PlanRule
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
 from lecture_analyzer.library import Library
-from lecture_analyzer.llm import LLMError, Usage
+from lecture_analyzer.llm import HarnessChannel, LLMError, Usage
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.qa import (
     WORKSPACE_HINT,
@@ -201,9 +200,9 @@ def test_r8_multi_reuses_review_types_and_strips_phantom_other(m1_env, monkeypat
 
 def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
     """单讲 Harness 收紧工作区目录、预览标注 Harness 并发上限、100 题摘要不被中途截半。"""
-    harness_qa = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
-        options={"harness": "claude-code", "workspace_access": True, "max_concurrency": 3},
+    harness_qa = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        workspace_access=True, max_concurrency=3,
     )
     scoped_sys = qa_system_with_workspace("BASE", harness_qa, True, lecture_seq=4)
     assert "lectures/04_*/" in scoped_sys and "严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/`" in scoped_sys
@@ -219,8 +218,8 @@ def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
         )
         att = save_attachment(m1_env.cfg.data_dir, cid, "30c.txt", hw.encode("utf-8"))
     cfg_h = m1_env.cfg.model_copy(update={
-        "models": {**m1_env.cfg.models, "claude_local": harness_qa},
-        "steps": {**m1_env.cfg.steps, "qa": "claude_local"},
+        "harnesses": {**m1_env.cfg.harnesses, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "harness:claude_local"},
     })
     prev = preview_homework(cfg_h, [att])
     assert prev["answer_is_harness"] is True and prev["answer_concurrency"] == 3

@@ -25,7 +25,18 @@ from ..conversations import QATurn
 from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_type, plan_block, strip_phantom_other_types
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import ImagePart, LLMError, ModelProfile, Part, TextPart, Usage, billed_profile, create_provider, fallback_metadata
+from ..llm import (
+    HarnessChannel,
+    ImagePart,
+    LLMError,
+    ModelProfile,
+    Part,
+    TextPart,
+    Usage,
+    billed_profile,
+    create_provider,
+    fallback_metadata,
+)
 from ..llm.harness import DEFAULT_MAX_CONCURRENCY, HarnessCancelled
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
@@ -151,13 +162,9 @@ def qa_system_with_workspace(
     return system
 
 
-def _uses_persistent_qa_harness(profile: ModelProfile, has_thread: bool) -> bool:
-    return (
-        has_thread
-        and profile.is_harness
-        and profile.harness_kind in ("claude-code", "antigravity")
-        and str(profile.options.get("session_mode", "persistent")) == "persistent"
-    )
+def _uses_persistent_qa_harness(profile: ModelProfile | HarnessChannel, has_thread: bool) -> bool:
+    """问答是否走持久 Harness 会话：与 Broker 同一口径（HarnessChannel.uses_persistent_session）。"""
+    return has_thread and isinstance(profile, HarnessChannel) and profile.uses_persistent_session
 
 
 def _qa_turn_rules(tutor: bool, course_only: bool, answer_style: str) -> str:

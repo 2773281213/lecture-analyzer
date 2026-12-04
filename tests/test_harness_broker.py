@@ -24,7 +24,15 @@ from pydantic import BaseModel
 
 from lecture_analyzer.apphome import harness_cache_root
 from lecture_analyzer.asr.base import Segment
-from lecture_analyzer.llm import LLMError, ModelProfile, QuotaExhaustedError, RefusalError, TextPart, Usage
+from lecture_analyzer.llm import (
+    HarnessChannel,
+    LLMError,
+    ModelProfile,
+    QuotaExhaustedError,
+    RefusalError,
+    TextPart,
+    Usage,
+)
 from lecture_analyzer.llm.base import LLMResult
 from lecture_analyzer.llm.harness import HarnessCancelled, HarnessRequest, HarnessResponse, broker, is_session_uuid, job
 from lecture_analyzer.llm.harness.broker import (
@@ -204,15 +212,15 @@ def _clean_broker_env():
     broker.clear_broker_env()
 
 
-def _claude_profile(stub_mode: str = "text", extra_env: dict[str, str] | None = None) -> ModelProfile:
-    return ModelProfile(
+def _claude_profile(stub_mode: str = "text", extra_env: dict[str, str] | None = None) -> HarnessChannel:
+    return HarnessChannel(
         name="claude_local",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_MODE": stub_mode, **(extra_env or {})}},
+        env={"STUB_MODE": stub_mode, **(extra_env or {})},
     )
 
 
@@ -318,15 +326,15 @@ def test_provider_falls_back_to_direct_driver_when_broker_unreachable(tmp_path: 
 # ---------- 5. 持久会话（Claude Code）多轮 + 恢复 ----------
 
 
-def _claude_persistent_profile(stub_state_dir: Path) -> ModelProfile:
-    return ModelProfile(
+def _claude_persistent_profile(stub_state_dir: Path) -> HarnessChannel:
+    return HarnessChannel(
         name="claude_local",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(stub_state_dir)}},
+        env={"STUB_STATE_DIR": str(stub_state_dir)},
     )
 
 
@@ -379,15 +387,15 @@ def test_claude_persistent_ack_advances_last_seen(tmp_path: Path, monkeypatch):
         assert client.session_last_seen(7, "qa:1") == 11
 
 
-def _agy_persistent_profile(stub_state_dir: Path) -> ModelProfile:
-    return ModelProfile(
+def _agy_persistent_profile(stub_state_dir: Path) -> HarnessChannel:
+    return HarnessChannel(
         name="agy_claude",
-        adapter="harness",
+        harness="antigravity",
         model="gemini-4-neon",
         vision=True,
         structured="prompt",
         supports_effort=True,
-        options={"harness": "antigravity", "env": {"STUB_STATE_DIR": str(stub_state_dir)}},
+        env={"STUB_STATE_DIR": str(stub_state_dir)},
     )
 
 
@@ -436,18 +444,15 @@ def test_claude_persistent_workspace_uses_readonly_tools(m1_env, tmp_path, monke
     _patch_claude_multi_stub(tmp_path, monkeypatch)
     root = sync_course_workspace(m1_env.cfg.data_dir, m1_env.course_id)
     dump = tmp_path / "args.json"
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="claude_local",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options={
-            "harness": "claude-code",
-            "workspace_access": True,
-            "env": {"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)},
-        },
+        workspace_access=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)},
     )
     with start_temp_broker(m1_env.cfg.data_dir):
         provider = HarnessProvider(profile)
@@ -504,8 +509,7 @@ def test_client_timeout_raises_llm_error_but_connection_failure_falls_back(monke
 
     from lecture_analyzer.llm.harness import broker as broker_mod
 
-    profile = ModelProfile(name="claude_local", adapter="harness", model="opus", timeout_s=10,
-                           options={"harness": "claude-code"})
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", timeout_s=10)
 
     # 已连上 Broker 后的读超时：报 LLMError（业务超时），绝不误判为不可达回退
     captured: dict[str, float] = {}
@@ -531,10 +535,10 @@ def test_client_timeout_raises_llm_error_but_connection_failure_falls_back(monke
 
 def test_agy_workspace_access_default_off_explicit_on(m1_env):
     server = HarnessBrokerServer(m1_env.cfg.data_dir, write_global=False)
-    agy = ModelProfile(name="agy", adapter="harness", model="gemini-4-neon", vision=True,
-                       structured="prompt", options={"harness": "antigravity"})
+    agy = HarnessChannel(name="agy", harness="antigravity", model="gemini-4-neon", vision=True,
+                         structured="prompt")
     assert server.workspace_for(agy, {"course_id": m1_env.course_id, "purpose": "qa:1"}) is None
-    agy_on = agy.model_copy(update={"options": {**agy.options, "workspace_access": True}})
+    agy_on = agy.model_copy(update={"workspace_access": True})
     root = server.workspace_for(agy_on, {"course_id": m1_env.course_id, "purpose": "qa:1"})
     assert root is not None and (root / "INDEX.md").is_file()
     assert server.workspace_for(agy_on, {"course_id": m1_env.course_id, "purpose": "extract:1"}) is None
@@ -542,11 +546,11 @@ def test_agy_workspace_access_default_off_explicit_on(m1_env):
 
 def test_pool_lru_eviction_no_deadlock(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "pool_max_processes": 1,
-                 "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        pool_max_processes=1,
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -564,11 +568,11 @@ def test_pool_lru_eviction_no_deadlock(tmp_path: Path, monkeypatch):
 def test_pool_idle_timeout_closes_and_resumes(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
     dump = tmp_path / "args.json"
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "idle_timeout_s": 10,
-                 "env": {"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)}},
+        idle_timeout_s=10,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -585,10 +589,10 @@ def test_pool_idle_timeout_closes_and_resumes(tmp_path: Path, monkeypatch):
 
 def test_claude_persistent_stderr_cleared_between_turns(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -606,10 +610,10 @@ def test_claude_persistent_stderr_cleared_between_turns(tmp_path: Path, monkeypa
 
 def test_claude_resume_failure_invalidates_and_recreates(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -646,9 +650,9 @@ sys.exit(1)
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
         lambda kind, explicit="": resolved if kind == "claude-code" else None,
     )
-    profile = ModelProfile(name="claude_local", adapter="harness", model="opus",
-                           options={"harness": "claude-code", "max_retries": 1,
-                                    "env": {"STUB_COUNT": str(counter)}})
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus",
+                             max_retries=1,
+                             env={"STUB_COUNT": str(counter)})
     with start_temp_broker(tmp_path / "data"):
         with pytest.raises(LLMError, match="重试 1 次仍失败"):
             HarnessProvider(profile).generate_text([TextPart("hi")])
@@ -690,11 +694,10 @@ for line in sys.stdin:
         lambda kind, explicit="": resolved if kind == "claude-code" else None,
     )
     dump = tmp_path / "args.json"
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="prompt", supports_effort=True, stream_idle_s=5,
-        options={"harness": "claude-code",
-                 "env": {"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump)},
     )
     with start_temp_broker(tmp_path / "data"):
         provider = HarnessProvider(profile)
@@ -733,9 +736,8 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
             notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
             return LLMResult(notes, Usage(), "fake", self.profile)
 
-    profile = ModelProfile(name="claude_local", adapter="harness", model="opus", vision=True,
-                           structured="json_schema", supports_effort=True,
-                           options={"harness": "claude-code"})
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", vision=True,
+                             structured="json_schema", supports_effort=True)
     provider = FakeProvider(profile)
     client = FakeCoursewareClient()
     tracker = (client, 7, "extract:1", 1)
@@ -794,12 +796,11 @@ def test_agy_persistent_timeout_and_crash_close_proc(tmp_path: Path, monkeypatch
 
     def run_mode(mode: str, match: str) -> Path:
         pid_file = tmp_path / f"{mode}.pid"
-        profile = ModelProfile(
-            name="agy", adapter="harness", model="gemini-4-neon", vision=True,
+        profile = HarnessChannel(
+            name="agy", harness="antigravity", model="gemini-4-neon", vision=True,
             structured="prompt", supports_effort=True, timeout_s=1.0,
-            options={"harness": "antigravity",
-                     "env": {"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": mode,
-                             "STUB_PID_FILE": str(pid_file)}},
+            env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": mode,
+                 "STUB_PID_FILE": str(pid_file)},
         )
         with start_temp_broker(tmp_path / "data"):
             provider = HarnessProvider(profile)
@@ -909,12 +910,11 @@ def test_cancel_interrupts_inflight_turn_and_keeps_session(tmp_path: Path, monke
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
         lambda kind, explicit="": resolved if kind == "claude-code" else None,
     )
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True, stream_idle_s=10,
-        options={"harness": "claude-code",
-                 "env": {"STUB_STATE_DIR": str(tmp_path / "states"),
-                         "STUB_LOG": str(tmp_path / "stub.log")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states"),
+             "STUB_LOG": str(tmp_path / "stub.log")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -957,10 +957,10 @@ def test_cancel_interrupts_inflight_turn_and_keeps_session(tmp_path: Path, monke
 def test_reset_scope_clears_mapping_and_native_session(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-cfg"))
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -1010,10 +1010,10 @@ def test_delete_claude_session_validates_and_removes_sibling_dir(tmp_path: Path,
 
 def test_pool_invalid_native_session_id_rebuilds(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         # 预置一条被篡改的映射：native_session_id 不是 UUID
@@ -1089,10 +1089,10 @@ def test_reset_scope_epoch_blocks_stale_writeback(tmp_path: Path, monkeypatch):
 
 def test_pool_reset_course_sessions_drops_unpersisted(tmp_path: Path, monkeypatch):
     _patch_claude_multi_stub(tmp_path, monkeypatch)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "env": {"STUB_STATE_DIR": str(tmp_path / "states")}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states")},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -1127,12 +1127,11 @@ def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
         lambda kind, explicit="": resolved if kind == "antigravity" else None,
     )
     pid_file = tmp_path / "agy-cancel.pid"
-    profile = ModelProfile(
-        name="agy", adapter="harness", model="gemini-4-neon", vision=True,
+    profile = HarnessChannel(
+        name="agy", harness="antigravity", model="gemini-4-neon", vision=True,
         structured="prompt", supports_effort=True, timeout_s=30,
-        options={"harness": "antigravity",
-                 "env": {"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": "hang",
-                         "STUB_PID_FILE": str(pid_file)}},
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": "hang",
+             "STUB_PID_FILE": str(pid_file)},
     )
     with start_temp_broker(tmp_path / "data") as server:
         provider = HarnessProvider(profile)
@@ -1202,13 +1201,12 @@ def _make_claude_session() -> Any:
     from lecture_analyzer.llm.harness.discovery import ResolvedCommand
 
     resolved = ResolvedCommand(Path(sys.executable), (sys.executable,), is_batch=False)
-    profile = ModelProfile(name="claude_local", adapter="harness", model="opus", vision=True,
-                           structured="json_schema", supports_effort=True, stream_idle_s=5,
-                           options={"harness": "claude-code"})
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", vision=True,
+                             structured="json_schema", supports_effort=True, stream_idle_s=5)
     return ClaudePersistentSession(resolved, profile, {}, None, "", "550e8400-e29b-41d4-a716-446655440000")
 
 
-def _claude_request(profile: ModelProfile) -> HarnessRequest:
+def _claude_request(profile: HarnessChannel) -> HarnessRequest:
     return HarnessRequest(profile=profile, parts=[TextPart("hi")], system=None, schema=None,
                           effort=None, max_tokens=100)
 
@@ -1373,18 +1371,19 @@ def test_qa_persistent_harness_switches_mutable_rules_per_turn(m1_env, monkeypat
             return LLMResult(output=out, usage=Usage(input_tokens=10, output_tokens=5), model="opus")
 
     monkeypatch.setattr(qa_module, "create_provider", lambda _profile: RecordingProvider())
-    harness_qa = ModelProfile(
+    harness_qa = HarnessChannel(
         name="claude_local",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options={"harness": "claude-code", "session_mode": "persistent", "workspace_access": False},
+        session_mode="persistent",
+        workspace_access=False,
     )
     cfg = m1_env.cfg.model_copy(update={
-        "models": {**m1_env.cfg.models, "claude_local": harness_qa},
-        "steps": {**m1_env.cfg.steps, "qa": "claude_local"},
+        "harnesses": {**m1_env.cfg.harnesses, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "harness:claude_local"},
     })
     with Library(cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
@@ -1504,9 +1503,9 @@ for line in sys.stdin:
 
     store = SessionStore(tmp_path / "cache")
     pool = HarnessPool(store)
-    profile = ModelProfile(
-        name="agy_gemini", adapter="harness", model="gemini-4-neon", vision=True, structured="prompt",
-        supports_effort=True, options={"harness": "antigravity", "cleanup_conversation": True},
+    profile = HarnessChannel(
+        name="agy_gemini", harness="antigravity", model="gemini-4-neon", vision=True, structured="prompt",
+        supports_effort=True, cleanup_conversation=True,
     )
 
     class FakeProvider:
@@ -1589,7 +1588,7 @@ def test_reset_course_sessions_epoch_and_secondary_broker_reconnect(tmp_path: Pa
             pass
 
     monkeypatch.setattr(pool_mod, "ClaudePersistentSession", BlockingSession)
-    prof = ModelProfile(name="claude_local", adapter="harness", model="opus", options={"harness": "claude-code"})
+    prof = HarnessChannel(name="claude_local", harness="claude-code", model="opus")
 
     class Provider:
         profile = prof
@@ -1678,10 +1677,10 @@ def test_workspace_only_mounted_for_qa_not_extract(m1_env, tmp_path: Path, monke
     monkeypatch.setattr(ws_mod, "sync_course_workspace", spy_sync)
 
     server = HarnessBrokerServer(m1_env.cfg.data_dir, write_global=False)
-    claude_ws = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    claude_ws = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "workspace_access": True},
+        workspace_access=True,
     )
     assert server.workspace_for(claude_ws, {"course_id": m1_env.course_id, "purpose": "extract:1"}) is None
     assert server.workspace_for(claude_ws, {"course_id": m1_env.course_id, "purpose": ""}) is None
@@ -1704,17 +1703,14 @@ def test_workspace_only_mounted_for_qa_not_extract(m1_env, tmp_path: Path, monke
         "signals": [],
     }, ensure_ascii=False)
     with start_temp_broker(m1_env.cfg.data_dir):
-        extract_prof = ModelProfile(
-            name="claude_extract", adapter="harness", model="opus", vision=True,
+        extract_prof = HarnessChannel(
+            name="claude_extract", harness="claude-code", model="opus", vision=True,
             structured="json_schema", supports_effort=True,
-            options={
-                "harness": "claude-code",
-                "workspace_access": True,
-                "env": {
-                    "STUB_STATE_DIR": str(tmp_path / "states_ex"),
-                    "STUB_DUMP": str(extract_dump),
-                    "STUB_STRUCTURED_JSON": notes_json,
-                },
+            workspace_access=True,
+            env={
+                "STUB_STATE_DIR": str(tmp_path / "states_ex"),
+                "STUB_DUMP": str(extract_dump),
+                "STUB_STRUCTURED_JSON": notes_json,
             },
         )
         with broker.harness_scope(m1_env.course_id, f"extract:{m1_env.lecture_id}"):
@@ -1731,16 +1727,13 @@ def test_workspace_only_mounted_for_qa_not_extract(m1_env, tmp_path: Path, monke
         assert ex_args[ex_tools_idx + 1] == ""
         assert "--restricted" not in ex_args and "Read,Glob,Grep" not in ex_args
 
-        qa_prof = ModelProfile(
-            name="claude_qa", adapter="harness", model="opus", vision=True,
+        qa_prof = HarnessChannel(
+            name="claude_qa", harness="claude-code", model="opus", vision=True,
             structured="json_schema", supports_effort=True,
-            options={
-                "harness": "claude-code",
-                "workspace_access": True,
-                "env": {
-                    "STUB_STATE_DIR": str(tmp_path / "states_qa"),
-                    "STUB_DUMP": str(qa_dump),
-                },
+            workspace_access=True,
+            env={
+                "STUB_STATE_DIR": str(tmp_path / "states_qa"),
+                "STUB_DUMP": str(qa_dump),
             },
         )
         with broker.harness_scope(m1_env.course_id, "qa:1"):

@@ -15,7 +15,7 @@ from lecture_analyzer.conversations import QATurn
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
 from lecture_analyzer.library import Library, PageRef
-from lecture_analyzer.llm import LLMError, Usage
+from lecture_analyzer.llm import HarnessChannel, LLMError, Usage
 from lecture_analyzer.materials import MaterialStore
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline import report_input as report_input_module
@@ -1562,7 +1562,7 @@ def test_missed_history_items_compacts_long_multi_question_turn():
 
 
 def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_env, monkeypatch):
-    from lecture_analyzer.llm.base import LLMResult, ModelProfile
+    from lecture_analyzer.llm.base import LLMResult
 
     calls: list[dict] = []
 
@@ -1581,18 +1581,19 @@ def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_
         lec2 = next(x for x in library.lectures(course) if x.seq == 2)
         library.replace_segments(lec1.id, [Segment(0, 1000, "老师口头补充了罕见指标XYZ的具体阈值。")])
 
-    harness_qa = ModelProfile(
+    harness_qa = HarnessChannel(
         name="claude_local",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options={"harness": "claude-code", "session_mode": "persistent", "workspace_access": True},
+        session_mode="persistent",
+        workspace_access=True,
     )
     cfg = m1_env.cfg.model_copy(update={
-        "models": {**m1_env.cfg.models, "claude_local": harness_qa},
-        "steps": {**m1_env.cfg.steps, "qa": "claude_local"},
+        "harnesses": {**m1_env.cfg.harnesses, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "harness:claude_local"},
     })
     tok = qa_module._QA_THREAD.set(1)
     try:

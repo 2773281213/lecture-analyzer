@@ -1171,7 +1171,7 @@
     const quickSelect = quickForm && quickForm.querySelector('select[name="profile"]');
     if (!quickForm || !quickSelect) return;
     const syncQuickConfirm = function () {
-      const opt = quickSelect.options[quickSelect.selectedIndex];
+      const opt = quickSelect.selectedOptions && quickSelect.selectedOptions[0];
       const count = opt && opt.dataset.steps;
       quickForm.dataset.confirm = count
         ? "将把 " + count + " 个步骤改为「" + quickSelect.value + "」，原来的分步骤设置会被覆盖，确定继续？"

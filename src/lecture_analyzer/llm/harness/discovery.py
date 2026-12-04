@@ -123,6 +123,24 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
         windows_roots=("<windowsapps:OpenAI.Codex_>", *_NODE_WINDOWS_ROOTS, "~/.local/bin"),
         shim_rewriter=_rewrite_codex_shim,
     ),
+    "deepseek-harness": HarnessSpec(
+        kind="deepseek-harness",
+        display_name="DeepSeek Harness",
+        command_name="dsh",
+        login_hint="dsh",
+        official_host="deepseek.com（本机 DeepSeek Harness 直连）",
+        windows_roots=("~/.dsh/bin", *_NODE_WINDOWS_ROOTS),
+        posix_roots=("~/.dsh/bin", "~/.local/bin", "/opt/homebrew/bin", "/usr/local/bin"),
+    ),
+    "custom-acp": HarnessSpec(
+        kind="custom-acp",
+        display_name="自定义 ACP",
+        command_name="acp",
+        login_hint="自定义命令（请先在终端完成该工具登录）",
+        official_host="自定义 ACP 服务",
+        windows_roots=(),
+        posix_roots=(),
+    ),
 }
 
 _CACHE_LOCK = threading.Lock()
@@ -270,12 +288,27 @@ def _expand_root(template: str, env: dict[str, str]) -> Path | None:
     return Path(text)
 
 
+def _is_copilot_shim(path: Path) -> bool:
+    """VS Code 的 copilot-shim\\copilot.exe 只是未装 CLI 时的安装引导桩，不是真正的 Copilot ACP，发现时必须过滤。
+
+    两个特征都过滤：路径里带 copilot-shim 目录；或者位于 VS Code 安装目录下的 copilot.exe（路径含 vs code 字样）。
+    注意 path.parts 里的元素是完整文件名 "copilot.exe"，精确匹配 "copilot" 永远不命中，这里按文件名判断。
+    """
+    parts = [part.casefold() for part in path.parts]
+    if "copilot-shim" in parts:
+        return True
+    lowered = str(path).casefold()
+    return path.name.casefold() == "copilot.exe" and "vs code" in lowered
+
+
 def _to_resolved(path: Path, spec: HarnessSpec) -> ResolvedCommand | None:
-    """将命中的路径转为可运行命令：拒绝裸 .ps1，优先将 npm .cmd 改写为原生 .exe。"""
+    """将命中的路径转为可运行命令：拒绝裸 .ps1 与 Copilot 引导桩，优先将 npm .cmd 改写为原生 .exe。"""
     if not _is_file(path):
         return None
     suffix = path.suffix.lower()
     if suffix == ".ps1":
+        return None
+    if _is_copilot_shim(path):
         return None
     if os.name == "nt" and spec.shim_rewriter is not None and suffix in (".cmd", ".bat"):
         rewritten = spec.shim_rewriter(path)
@@ -325,6 +358,9 @@ def resolve_harness_command(kind: str, explicit_command: str = "", *, use_cache:
 def _discover_uncached(spec: HarnessSpec, explicit_command: str) -> ResolvedCommand | None:
     if explicit_command:
         return _resolve_explicit(explicit_command, spec)
+    # custom-acp 没有内置命令名：没填 command 时不做任何 PATH / 目录搜索，交给 check() 提示用户填写
+    if spec.kind == "custom-acp":
+        return None
 
     found = shutil.which(spec.command_name)
     if found:

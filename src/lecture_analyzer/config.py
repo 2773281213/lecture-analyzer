@@ -1,17 +1,26 @@
-"""配置加载：config.toml（路径、转写、步骤分配、模型档案）+ .env（密钥）。"""
+"""配置加载：config.toml（路径、转写、步骤分配、模型档案、本机 Harness 渠道）+ .env（密钥）。
+
+两套体系：
+- [models.<name>] 只放 API / 中转站档案（ModelProfile）；
+- [harnesses.<name>] 放本机 Harness 工具（HarnessChannel）。
+引用统一经 resolve_target 解析：支持 harness:<name>、model:<name> 与裸名；两套不得重名。
+旧 v0.5.x 的 [models.x] adapter="harness" 只读兼容：内存里提升为 HarnessChannel（不写盘），
+设置页提供显式一键迁移（见 config_edit.migrate_legacy_harnesses）。
+"""
 
 from __future__ import annotations
 
 import os
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from .credentials import is_valid_name
-from .llm.base import Effort, ModelProfile
+from .llm.base import Effort, HarnessChannel, ModelProfile
 
 CONFIG_ENV = "LEC_CONFIG"
 DEFAULT_CONFIG_NAME = "config.toml"
@@ -112,6 +121,8 @@ class AppConfig(BaseModel):
     report: ReportConfig = ReportConfig()
     exam_plan: ExamPlanConfig = ExamPlanConfig()
     models: dict[str, ModelProfile] = {}
+    harnesses: dict[str, HarnessChannel] = {}
+    legacy_harness_models: set[str] = Field(default_factory=set)  # 从旧 [models.x] adapter="harness" 提升而来
     steps: dict[str, str] = {}
     effort: dict[str, Effort] = {}
 
@@ -128,21 +139,63 @@ class AppConfig(BaseModel):
         return path if path.is_absolute() else (self.root / path).resolve()
 
     def profile(self, name: str) -> ModelProfile:
+        """取 API / 中转站档案（[models]）；本机 Harness 渠道请用 channel() 或 resolve_target()。"""
         try:
             return self.models[name]
         except KeyError:
+            if name in self.harnesses:
+                raise ConfigError(
+                    f"「{name}」是本机 Harness 渠道，请引用为 harness:{name}"
+                ) from None
             raise ConfigError(f"config.toml 里没有名为「{name}」的模型档案") from None
 
-    def profile_for_step(self, step: str, override: str | None = None) -> ModelProfile:
-        """取某一步要用的模型档案（命令行 --model 优先），并检查能力是否满足。"""
+    def channel(self, name: str) -> HarnessChannel:
+        """取本机 Harness 渠道（[harnesses]）。"""
+        try:
+            return self.harnesses[name]
+        except KeyError:
+            raise ConfigError(f"config.toml 里没有名为「{name}」的 Harness 渠道") from None
+
+    def resolve_target(self, ref: str) -> ModelProfile | HarnessChannel:
+        """把引用解析成模型档案或 Harness 渠道：支持 harness:<name>、model:<name> 与裸名。"""
+        text = (ref or "").strip()
+        if not text:
+            raise ConfigError("没有指定模型档案或 Harness 渠道")
+        target = _find_target(text, self.models, self.harnesses)
+        if target is not None:
+            return target
+        if text.startswith("harness:"):
+            raise ConfigError(f"config.toml 里没有名为「{text[len('harness:'):]}」的 Harness 渠道")
+        if text.startswith("model:"):
+            raise ConfigError(f"config.toml 里没有名为「{text[len('model:'):]}」的模型档案")
+        if text in self.models and text in self.harnesses:
+            raise ConfigError(
+                f"「{text}」在 [models] 与 [harnesses] 里重名，请改写为 harness:{text} 或 model:{text}"
+            )
+        raise ConfigError(f"config.toml 里没有名为「{text}」的模型档案或 Harness 渠道")
+
+    def _resolve_optional_target(self, ref: str) -> ModelProfile | HarnessChannel | None:
+        text = (ref or "").strip()
+        if not text:
+            return None
+        try:
+            return self.resolve_target(text)
+        except ConfigError:
+            return None
+
+    def profile_for_step(self, step: str, override: str | None = None) -> ModelProfile | HarnessChannel:
+        """取某一步要用的目标（命令行 --model 优先），并检查能力是否满足；兼容旧调用名。"""
+        return self.target_for_step(step, override)
+
+    def target_for_step(self, step: str, override: str | None = None) -> ModelProfile | HarnessChannel:
         name = override or self.steps.get(step)
         if not name:
             raise ConfigError(f"[steps] 没有为「{step}」指定模型档案")
-        profile = self.profile(name)
-        missing = _missing_capabilities(step, profile)
+        target = self.resolve_target(name)
+        missing = _missing_capabilities(step, target)
         if missing:
             raise ConfigError(f"步骤「{step}」需要模型能力 {', '.join(missing)}，档案「{name}」不具备")
-        return profile
+        return target
 
     def effort_for_step(self, step: str) -> Effort | None:
         return self.effort.get(step)
@@ -150,26 +203,31 @@ class AppConfig(BaseModel):
     def check(self) -> list[str]:
         """不发请求，只检查配置本身的问题。"""
         problems: list[str] = []
+        for name in sorted(set(self.models) & set(self.harnesses)):
+            problems.append(
+                f"「{name}」同时出现在 [models] 和 [harnesses]，请改写为 harness:{name} 或 model:{name}"
+            )
         for step, name in self.steps.items():
-            profile = self.models.get(name)
-            if profile is None:
-                problems.append(f"步骤「{step}」指向的档案「{name}」不存在")
+            try:
+                target = self.resolve_target(name)
+            except ConfigError as exc:
+                problems.append(str(exc))
                 continue
-            if not profile.is_configured:
+            if not target.is_configured:
                 problems.append(f"步骤「{step}」使用的档案「{name}」还没有填写 model")
-            elif profile.missing_base_url:
+            elif isinstance(target, ModelProfile) and target.missing_base_url:
                 problems.append(f"步骤「{step}」使用的档案「{name}」是 OpenAI 兼容接口但还没有填写接口地址（/v1）")
-            missing = _missing_capabilities(step, profile)
+            missing = _missing_capabilities(step, target)
             if missing:
                 problems.append(f"步骤「{step}」需要 {', '.join(missing)}，档案「{name}」不具备")
         if self.asr.backend == "llm":
-            profile = self.models.get(self.asr.llm_profile)
-            if profile is None:
+            target = self._resolve_optional_target(self.asr.llm_profile)
+            if target is None:
                 problems.append(f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在")
-            elif not profile.can_transcribe_audio:
-                problems.append(f"[asr] llm_profile 档案「{profile.name}」不支持音频输入（audio = false）")
-            elif profile.missing_base_url:
-                problems.append(f"[asr] llm_profile 档案「{profile.name}」还没有填写接口地址（/v1）")
+            elif not target.can_transcribe_audio:
+                problems.append(f"[asr] llm_profile 档案「{target.name}」不支持音频输入（audio = false）")
+            elif isinstance(target, ModelProfile) and target.missing_base_url:
+                problems.append(f"[asr] llm_profile 档案「{target.name}」还没有填写接口地址（/v1）")
         for name, profile in self.models.items():
             for field_name in ("api_key_env", "model_env", "base_url_env"):
                 env_name = getattr(profile, field_name)
@@ -177,34 +235,66 @@ class AppConfig(BaseModel):
                     problems.append(
                         f"档案「{name}」的 {field_name}（{env_name}）格式不合法：只能用大写字母、数字和下划线"
                     )
-            if profile.is_harness:
-                from .llm.harness.discovery import get_harness_spec, supported_harnesses
+        for name, channel in self.harnesses.items():
+            from .llm.harness.discovery import get_harness_spec, supported_harnesses
 
-                if not profile.harness_kind or get_harness_spec(profile.harness_kind) is None:
-                    problems.append(
-                        f"档案「{name}」的 options.harness 无效（可选：{' / '.join(supported_harnesses())}）"
-                    )
-                if profile.harness_command.lower().endswith(".ps1"):
-                    problems.append(f"档案「{name}」的 options.command 不支持 .ps1，请改填 .exe 或 .cmd")
-                if "max_concurrency" in profile.options:
-                    try:
-                        if int(profile.options["max_concurrency"]) < 1:
-                            raise ValueError
-                    except (TypeError, ValueError):
-                        problems.append(f"档案「{name}」的 options.max_concurrency 必须是正整数")
+            if not channel.harness_kind or get_harness_spec(channel.harness_kind) is None:
+                problems.append(
+                    f"渠道「{name}」的 harness 无效（可选：{' / '.join(supported_harnesses())}）"
+                )
+            if channel.harness_command.lower().endswith(".ps1"):
+                problems.append(f"渠道「{name}」的 command 不支持 .ps1，请改填 .exe 或 .cmd")
+            if channel.harness_kind == "custom-acp" and not channel.harness_command:
+                problems.append(f"渠道「{name}」的自定义 ACP 需要填写 command")
+            if channel.max_concurrency < 1:
+                problems.append(f"渠道「{name}」的 max_concurrency 必须是正整数")
+        for name, profile in self.models.items():
             wanted = str(profile.options.get("fallback") or "").strip()
             if not wanted:
                 continue
-            target = self.models.get(wanted)
+            target = self._resolve_optional_target(wanted)
             if target is None:
                 problems.append(f"档案「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）")
             elif not target.is_configured:
                 problems.append(f"档案「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）")
+        for name, channel in self.harnesses.items():
+            wanted = (channel.fallback or "").strip()
+            if not wanted:
+                continue
+            target = self._resolve_optional_target(wanted)
+            if target is None:
+                problems.append(f"渠道「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）")
+            elif not target.is_configured:
+                problems.append(f"渠道「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）")
         return problems
 
 
-def _missing_capabilities(step: str, profile: ModelProfile) -> list[str]:
-    return [cap for cap in STEP_REQUIREMENTS.get(step, ()) if not getattr(profile, cap)]
+def _missing_capabilities(step: str, target: ModelProfile | HarnessChannel) -> list[str]:
+    return [cap for cap in STEP_REQUIREMENTS.get(step, ()) if not getattr(target, cap)]
+
+
+def _find_target(
+    ref: str,
+    models: dict[str, ModelProfile],
+    harnesses: dict[str, HarnessChannel],
+) -> ModelProfile | HarnessChannel | None:
+    """按 resolve_target 的规则查找目标；找不到或两套重名时返回 None（提示由调用方给出）。"""
+    text = (ref or "").strip()
+    if not text:
+        return None
+    if text.startswith("harness:"):
+        return harnesses.get(text[len("harness:"):])
+    if text.startswith("model:"):
+        return models.get(text[len("model:"):])
+    in_models = text in models
+    in_harnesses = text in harnesses
+    if in_harnesses and in_models:
+        return None  # 重名：裸名歧义，必须写 harness: / model: 前缀（check() 会报出）
+    if in_harnesses:
+        return harnesses[text]
+    if in_models:
+        return models[text]
+    return None
 
 
 def find_config_path(explicit: Path | None = None) -> Path:
@@ -249,21 +339,79 @@ MAX_FALLBACK_DEPTH = 3  # 拒答自动轮换最多往下几层（防止档案互
 
 
 def _with_fallback(
-    profile: ModelProfile, models: dict[str, ModelProfile], seen: frozenset[str], depth: int
-) -> ModelProfile:
-    """把 options.fallback 里的档案名解析成档案对象，供 FallbackProvider 使用。
+    target: ModelProfile | HarnessChannel,
+    resolver: Callable[[str], ModelProfile | HarnessChannel | None],
+    seen: frozenset[int],
+    depth: int,
+) -> ModelProfile | HarnessChannel:
+    """把 options.fallback（或渠道的 fallback 字段）解析成目标对象，供 FallbackProvider 使用。
 
-    名字写错、指向自己没有填型号的档案、或者几个档案互相指向时，就当没有备用档案（不报错，照常能跑）。
+    引用写法与 resolve_target 一致（裸名 / harness:x / model:x）；名字写错、指向自己没有填型号的档案、
+    或者几个档案互相指向时，就当没有备用档案（不报错，照常能跑）。seen 记的是目标对象 id，
+    因此「x 指向 harness:x」这类不同写法指向同一个对象时同样能被识别为自指/环。
     """
-    wanted = str(profile.options.get("fallback") or "").strip()
-    if not wanted or depth >= MAX_FALLBACK_DEPTH or wanted in seen or wanted == profile.name:
-        return profile
-    target = models.get(wanted)
-    if target is None or not target.is_configured:
-        return profile
-    chained = _with_fallback(target, models, seen | {profile.name}, depth + 1)
-    return profile.model_copy(update={"fallback_profile": chained})
+    wanted = str((target.options or {}).get("fallback") or "").strip()
+    if not wanted or depth >= MAX_FALLBACK_DEPTH:
+        return target
+    next_target = resolver(wanted)
+    if next_target is None or not next_target.is_configured:
+        return target
+    if id(next_target) == id(target) or id(next_target) in seen:
+        return target
+    chained = _with_fallback(next_target, resolver, seen | {id(target)}, depth + 1)
+    return target.model_copy(update={"fallback_profile": chained})
 
+
+def _normalize_harness_values(values: dict) -> dict:
+    """把 [harnesses.<name>] 的原始字段转成 HarnessChannel 构造参数（扁平字段，其余归入 extra_options）。
+
+    没写 workspace_access 时按安全默认值：只有 claude-code（唯一具备工具级只读沙箱）默认开启。
+    """
+    known = {
+        "harness", "model", "command", "args", "vision", "audio", "structured", "supports_effort",
+        "max_context", "max_output", "tokens_per_char", "timeout_s", "session_mode", "workspace_access",
+        "fallback", "fallback_on_quota", "pool_max_processes", "idle_timeout_s", "extract_session",
+        "cleanup_conversation", "env", "max_concurrency", "max_retries", "ignore_user_config", "stream_idle_s",
+    }
+    result = {key: value for key, value in values.items() if key in known}
+    if "workspace_access" not in result:
+        result["workspace_access"] = str(result.get("harness") or "").strip().lower() == "claude-code"
+    extra = {key: value for key, value in values.items() if key not in known}
+    if extra:
+        result["extra_options"] = extra
+    return result
+
+
+def _promote_legacy_harness(name: str, values: dict) -> HarnessChannel:
+    """旧 [models.x] adapter="harness" 档案在内存里提升为 HarnessChannel（不写盘）。
+
+    旧格式不再实例化为 ModelProfile（ModelProfile 已是纯 API 类型），直接把能力字段与 options
+    拍平成一个 dict，丢掉 API 字段后交给 _normalize_harness_values，与 [harnesses.*] 的解析
+    共用同一份字段表，避免两处维护。
+    """
+    options = dict(values.get("options") or {})
+    flat: dict[str, Any] = dict(options)
+    flat["harness"] = str(options.get("harness") or "").strip().lower()
+    flat.update({
+        "model": values.get("model", ""),
+        "vision": values.get("vision", False),
+        "audio": values.get("audio", False),
+        "structured": values.get("structured", "prompt"),
+        "supports_effort": values.get("supports_effort", False),
+        "max_context": values.get("max_context", 128_000),
+        "max_output": values.get("max_output", 16_000),
+        "tokens_per_char": values.get("tokens_per_char", 1.0),
+        "timeout_s": values.get("timeout_s", 600.0),
+    })
+    for api_field in (
+        "adapter", "api_key_env", "base_url_env", "model_env", "base_url",
+        "price_in", "price_out", "price_cache_read",
+    ):
+        flat.pop(api_field, None)
+    env = flat.get("env")
+    if env is not None and not isinstance(env, dict):
+        flat["env"] = {}
+    return HarnessChannel(name=name, **_normalize_harness_values(flat))
 
 
 def load_config(path: Path | None = None) -> AppConfig:
@@ -272,21 +420,45 @@ def load_config(path: Path | None = None) -> AppConfig:
     try:
         with config_path.open("rb") as f:
             raw = tomllib.load(f)
-        models = {
-            name: _apply_model_env(ModelProfile(name=name, **values)) for name, values in raw.get("models", {}).items()
+        models: dict[str, ModelProfile] = {}
+        harnesses = {
+            name: HarnessChannel(name=name, **_normalize_harness_values(values))
+            for name, values in raw.get("harnesses", {}).items()
         }
-        # 登记所有档案声明过的变量名（仅变量名，不含值），供本机 Harness 子进程清洗环境时剥离中转配置
-        env_names = [
-            getattr(profile, field_name)
-            for profile in models.values()
+        legacy: set[str] = set()
+        for name, values in raw.get("models", {}).items():
+            if str(values.get("adapter") or "") == "harness":
+                # 旧格式不再滞留 cfg.models：直接提升为 HarnessChannel（不写盘）
+                harnesses.setdefault(name, _promote_legacy_harness(name, values))
+                legacy.add(name)
+                continue
+            models[name] = _apply_model_env(ModelProfile(name=name, **values))
+        # 登记所有档案声明过的变量名（仅变量名，不含值），供本机 Harness 子进程清洗环境时剥离中转配置。
+        # 旧 [models.x] adapter="harness" 上的 model_env/base_url_env/api_key_env 也一并登记（虽然 API 字段被丢掉）。
+        env_names = list(dict.fromkeys(
+            str(values.get(field_name) or "")
+            for values in raw.get("models", {}).values()
             for field_name in ("api_key_env", "base_url_env", "model_env")
-            if getattr(profile, field_name)
-        ]
+            if str(values.get(field_name) or "")
+        ))
         if env_names:
             from .llm.harness.process import register_configured_env_vars
 
             register_configured_env_vars(env_names)
-        models = {name: _with_fallback(profile, models, frozenset(), 0) for name, profile in models.items()}
+
+        # 解析 fallback 全程只用提升后的原始对象，避免第一个字典推导重绑定 models 后，
+        # 第二个推导解析到已经带 fallback_profile 的副本，导致环链多绕一层
+        models_original = models
+        harnesses_original = harnesses
+
+        def resolve_ref(text: str) -> ModelProfile | HarnessChannel | None:
+            return _find_target(text, models_original, harnesses_original)
+
+        models = {name: _with_fallback(profile, resolve_ref, frozenset(), 0) for name, profile in models_original.items()}
+        harnesses = {
+            name: _with_fallback(channel, resolve_ref, frozenset(), 0)
+            for name, channel in harnesses_original.items()
+        }
         steps = {**DEFAULT_STEPS, **raw.get("steps", {})}
         steps.setdefault("match", steps.get("page_digest", "gemini"))
         steps.setdefault("qa_retrieve", steps["match"])
@@ -303,6 +475,8 @@ def load_config(path: Path | None = None) -> AppConfig:
             report=raw.get("report", {}),
             exam_plan=raw.get("exam_plan", {}),
             models=models,
+            harnesses=harnesses,
+            legacy_harness_models=legacy,
             steps=steps,
             effort={**DEFAULT_EFFORT, **raw.get("effort", {})},
         )
