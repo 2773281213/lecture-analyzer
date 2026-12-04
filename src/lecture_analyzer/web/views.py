@@ -279,13 +279,13 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         type_groups = [current] if (current is not None and current.entries) else []
         recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
         all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
-        has_stored_type_review = bool(
-            ready_type_count or stale_types or book.classified > 0
-            or (library is not None and (
-                bool(CourseMemory(library).type_reviews(course.id))
-                or CourseMemory(library).type_map(course.id) is not None
-            ))
+        # 分成两个字段：库里已有按题型讲义（含当前页签看不到的残留旧记录）与只有自动归类缓存，
+        # 影响范围不同，按钮文案和确认语要分开说（同一个请求里各查一次库）
+        memory = CourseMemory(library) if library is not None else None
+        has_stored_type_reviews = bool(
+            ready_type_count or stale_types or (memory is not None and bool(memory.type_reviews(course.id)))
         )
+        has_type_map = bool(book.classified > 0 or (memory is not None and memory.type_map(course.id) is not None))
         review_estimate, classify_estimate, selected_type_estimate = _type_estimates(
             cfg, course, material, assign_plan, planned, chosen_name, active_type_count,
             book.unclassified_pending, all_ready,
@@ -296,7 +296,8 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             **course_progress(library, course),
             "chapters": [], "chapter_numbers": {}, "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
-            "has_stored_review": False, "has_stored_type_review": has_stored_type_review,
+            "has_stored_review": False, "has_stored_type_reviews": has_stored_type_reviews,
+            "has_type_map": has_type_map,
             "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
@@ -330,7 +331,8 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "chapters": chapters, "chapter_numbers": chapter_numbers, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
-        "has_stored_review": has_stored_review, "has_stored_type_review": False,
+        "has_stored_review": has_stored_review,
+        "has_stored_type_reviews": False, "has_type_map": False,
         "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
         "active_type_count": 0, "recall_label": "",
         "missing_types": [], "stale_types": [],

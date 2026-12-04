@@ -287,7 +287,8 @@ def remove_review(
             (mode in ("points", "both") and (folder / "总复习.md").exists())
             or (mode in ("types", "both") and (folder / "总复习-按题型.md").exists())
         )
-        if result.deleted or stale_md:
+        # 导出文件里没有自动归类缓存：只清了缓存、又没删到任何章节/题型讲义、也没有残留的导出文件时不用整课重导
+        if result.chapters or result.types or stale_md:
             export_course(library, data_dir, course)
     return result
 

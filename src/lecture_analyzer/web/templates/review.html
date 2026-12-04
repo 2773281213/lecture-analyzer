@@ -71,10 +71,15 @@
       {% endif %}
       {% if type_book.classified > 0 %}<p class="meta">其中 {{ type_book.classified }} 个知识点由模型自动归类。</p>{% endif %}
       {% if not active_type_count and not type_book.unclassified_pending %}
-      {% if has_stored_type_review %}
+      {% if has_stored_type_reviews %}
       <div class="notice form-actions no-print">
-        <span>还有残留的旧按题型复习讲义或归类缓存。</span>
+        <span>还有残留的旧按题型复习讲义。</span>
         <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课残留的按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
+      </div>
+      {% elif has_type_map %}
+      <div class="notice form-actions no-print">
+        <span>还留着本课题型的自动归类缓存。</span>
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。">清除自动归类</button>
       </div>
       {% endif %}
       {% elif ready_type_count == 0 and not stale_types %}
@@ -86,7 +91,9 @@
         {% if classify_estimate %}
         <button class="button button-quiet" name="classify_only" value="1">仅自动归类（{{ classify_estimate.classify_brief() }}）</button>
         {% endif %}
-        {% if has_stored_type_review %}
+        {% if has_stored_type_reviews %}
+        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课残留的按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
+        {% elif has_type_map %}
         <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。">清除自动归类</button>
         {% endif %}
       </form>
@@ -107,7 +114,7 @@
         <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
       </form>
       {% endif %}
-      {% if has_stored_type_review %}
+      {% if has_stored_type_reviews or has_type_map %}
       <form id="del-review-types" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">

@@ -546,6 +546,15 @@ def review(
         if regenerate_all:
             console.print("[red]--delete 不能与 --all 同时使用[/red]")
             raise typer.Exit(1)
+        # 空串 / 全空白按参数错误处理：否则会拿空名称去删 0 行并显示成功
+        chapter = chapter.strip() if chapter is not None else None
+        if chapter is not None and not chapter:
+            console.print("[red]--chapter 不能为空[/red]")
+            raise typer.Exit(1)
+        question_type = question_type.strip() if question_type is not None else None
+        if question_type is not None and not question_type:
+            console.print("[red]--type 不能为空[/red]")
+            raise typer.Exit(1)
         if chapter and question_type:
             console.print("[red]--chapter 和 --type 不能同时指定[/red]")
             raise typer.Exit(1)

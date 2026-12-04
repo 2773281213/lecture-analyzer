@@ -591,3 +591,129 @@ def test_review_delete_routes_and_buttons(m1_env):
     assert chapter_name  # sanity check
 
 
+
+
+# ---------- 第四轮：删除按钮 / 确认语边界 ----------
+
+
+def _prepare_lecture(env) -> None:
+    """跑通一讲的整合流程（之后可以在自己的书库连接里读课程记忆）。"""
+    from lecture_analyzer.pipeline.run import LectureRunner
+
+    with Library(env.cfg.data_dir / "lecture.db") as library:
+        LectureRunner(env.cfg, library, library.lecture_by_id(env.lecture_id), report=lambda _: None).run()
+
+
+def _save_type_map(library, course) -> None:
+    """只写入题型自动归类缓存，不生成任何按题型讲义。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial
+    from lecture_analyzer.pipeline.review_types import StoredTypeAssignments, build_assignment_plan
+    from .conftest import make_profile
+
+    assign_plan = build_assignment_plan(library, course, CourseMaterial(library, course))
+    CourseMemory(library).save_type_map(
+        course.id, assign_plan.classify_fp,
+        StoredTypeAssignments(assignments={1: ["名词解释"]}).model_dump_json(), make_profile(),
+    )
+
+
+def test_types_page_shows_orphan_stored_review_as_delete(m1_env):
+    """活跃题型全部未生成、没有归类缓存、库里却有残留按题型讲义时：显示删除按钮，不出现只清缓存的确认语。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review_types import StoredTypeGroup
+    from .conftest import make_profile
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        _prepare_lecture(m1_env)
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        # 旧版自定义题型的残留讲义：不属于当前考试方案里的活跃题型，也没有自动归类缓存
+        memory.save_type_review(course.id, "旧版题型", "term", "旧指纹",
+                                StoredTypeGroup(strategy_md="旧策略", entries=[]).model_dump_json(), make_profile())
+        assert memory.type_map(course.id) is None
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{m1_env.course_id}/review?mode=types").text
+    assert "清除本课的题型自动归类缓存？" not in page
+    assert "删除按题型复习" in page and "清除自动归类" not in page
+    assert ("data-confirm=\"删除本课残留的按题型总复习讲义和自动归类缓存？"
+            "导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。\"") in page
+    assert 'id="del-review-types"' in page
+
+
+def test_types_page_clears_only_type_map_when_no_stored_review(m1_env):
+    """只有自动归类缓存、没有残留讲义时：仍然只说清缓存，按钮是「清除自动归类」。"""
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        _prepare_lecture(m1_env)
+        course = library.course_by_id(m1_env.course_id)
+        _save_type_map(library, course)
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{m1_env.course_id}/review?mode=types").text
+    assert "清除自动归类" in page and "删除按题型复习" not in page
+    assert 'data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。"' in page
+    assert 'id="del-review-types"' in page
+
+
+def test_course_page_confirm_only_clears_type_map(m1_env):
+    """只剩自动归类缓存时，课程页确认语只说清缓存，不再声称会删除 总复习-按题型.md。"""
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        _prepare_lecture(m1_env)
+        course = library.course_by_id(m1_env.course_id)
+        _save_type_map(library, course)
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "清除自动归类" in page
+    assert 'data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。"' in page
+    assert "删除本课已生成的全部按题型总复习讲义和自动归类缓存？" not in page
+    assert "总复习-按题型.md" not in page
+
+
+def test_residual_review_delete_without_chapters_redirects_to_existing_anchor(m1_env):
+    """无章节状态（没有课程记忆）时的残留总复习删除表单：回跳到页面上确实存在的锚点。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import StoredChapter
+    from .conftest import make_profile
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        CourseMemory(library).save_review(
+            course.id, "旧章节", "旧指纹", StoredChapter(overview_md="旧概览", entries=[]).model_dump_json(),
+            make_profile(),
+        )
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "删除残留总复习" in page
+    assert 'id="analysis"' in page and 'id="review-modes"' not in page
+    assert '<input type="hidden" name="back" value="analysis">' in page
+    csrf = re.search(r'name="csrf"\s+value="([^"]+)"', page).group(1)
+
+    response = client.post(f"/courses/{m1_env.course_id}/review/delete",
+                           data={"csrf": csrf, "mode": "both", "back": "analysis"})
+    assert response.status_code == 303
+    assert response.headers["location"] == f"/courses/{m1_env.course_id}#analysis"
+    assert 'id="analysis"' in client.get(response.headers["location"]).text
+
+
+def test_remove_review_only_clearing_type_map_skips_export(m1_env, monkeypatch):
+    """只清掉自动归类缓存、没删到讲义也没有残留导出文件时，不再整课重导。"""
+    from lecture_analyzer import books
+    from lecture_analyzer.knowledge import CourseMemory
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        _prepare_lecture(m1_env)
+        course = library.course_by_id(m1_env.course_id)
+        _save_type_map(library, course)
+        folder = m1_env.cfg.data_dir / "books" / "药理学"
+        assert not (folder / "总复习-按题型.md").exists()
+
+        calls: list[tuple] = []
+        monkeypatch.setattr(books, "export_course", lambda *args, **kwargs: calls.append(args))
+        result = books.remove_review(library, m1_env.cfg.data_dir, course, mode="types")
+
+        assert result.chapters == 0 and result.types == 0 and result.cleared_type_map
+        assert calls == []
+        assert CourseMemory(library).type_map(course.id) is None
