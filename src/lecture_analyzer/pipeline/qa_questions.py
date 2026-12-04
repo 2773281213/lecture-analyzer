@@ -57,6 +57,16 @@ _QUESTION_TYPE_STEM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 _JUDGE_STEM_HINT = re.compile(r"判断|是非|正误")
 _CASE_SHARED_HINT = re.compile(r"患者|病例|男[，,\s]*\d+\s*岁|女[，,\s]*\d+\s*岁")
 IMAGE_PLACEHOLDER = "（题目为图片，见附件）"
+# 超星 PDF 常见的断行：括号跨行「(\n)」与孤立选项字母行「A\n选项文本」
+_PAREN_OPEN_TAIL = re.compile(r"[（(]\s*$")
+_PAREN_CLOSE_ONLY = re.compile(r"^[）)][。.;；?？:：]?$")
+_STANDALONE_OPTION = re.compile(r"^[A-H]$")
+_OPTION_HEAD = re.compile(r"^[A-H](?:\s*[、.．：:)]|\s*$)")
+# 同一行或两列排布的选项（无节标题的作业）：A. xx  B. yy，也认「（A）潜伏期 （B）隐蔽期」这种括号写法。
+# 标点后必须跟着真正的选项正文：不能紧接着另一个「字母 + 选项标点」，也不能以列举分隔符开头，
+# 否则「A、B、C、D、E五型肝炎病毒…」「甲型（A）、乙型（B）…」这类字母列举会被误判成选择题。
+_INLINE_OPTION = re.compile(
+    r"(?<![A-Za-z0-9])([A-H])\s*[.．、)）]\s*(?![A-H]\s*[.．、)）])(?![、，,；;。])\S")
 
 
 @dataclass(frozen=True)
@@ -251,6 +261,54 @@ def _option_lines(text: str) -> int:
     return sum(1 for line in text.splitlines() if _OPTION.match(line))
 
 
+def _normalize_question_body(lines: list[str]) -> list[str]:
+    """清理超星 PDF 的断行：括号跨行「(\\n)」合回「（ ）」、孤立选项字母行与下一行合并成「A. 选项」。
+
+    只动题干正文的分行方式，不改题号、label、index 和题目顺序。
+    """
+    merged: list[str] = []
+    for line in lines:
+        text = line.strip()
+        if not text:
+            continue
+        if merged and _PAREN_OPEN_TAIL.search(merged[-1]) and _PAREN_CLOSE_ONLY.match(text):
+            merged[-1] = _PAREN_OPEN_TAIL.sub("（ ）", merged[-1]) + text[1:]
+            continue
+        merged.append(text)
+    if sum(1 for line in merged if _STANDALONE_OPTION.match(line)) < 2:
+        return merged
+    result: list[str] = []
+    position = 0
+    while position < len(merged):
+        current = merged[position]
+        letter = _STANDALONE_OPTION.match(current)
+        following = merged[position + 1] if position + 1 < len(merged) else None
+        if letter is not None and following is not None and not _OPTION_HEAD.match(following):
+            result.append(f"{letter.group(0)}. {following}")
+            position += 2
+            continue
+        result.append(current)
+        position += 1
+    return result
+
+
+def _has_inline_options(text: str) -> bool:
+    """选项排在同一行或两列排布（无「一、选择题」节标题的作业也算客观题）。
+
+    只认「带选项标点 + 真实选项正文」的 A–H：排除「维生素B1」「A型血」这类没有标点的写法，
+    也排除「A、B、C、D、E五型肝炎病毒…」这种字母列举（标点后紧跟下一个字母标记，没有正文）。
+    """
+    rows = 0
+    for line in text.splitlines():
+        stripped = line.strip()
+        letters = {match.group(1) for match in _INLINE_OPTION.finditer(stripped)}
+        if len(letters) >= 3 and {"A", "B"} <= letters:
+            return True
+        if _INLINE_OPTION.match(stripped):
+            rows += 1
+    return rows >= 2
+
+
 def _infer_question_type(section_title: str, body: str, is_choice: bool, shared: str) -> str:
     """识别题型代码（优先用节标题，其次看高确定性的题干线索，不确定留空）。"""
     if section_title:
@@ -258,9 +316,9 @@ def _infer_question_type(section_title: str, body: str, is_choice: bool, shared:
         if code != "other":
             return code
     if is_choice:
-        # 有 2 行以上 A–H 选项、或题干写明单选/多选/选择题时是选择题；
+        # 有 2 行以上 A–H 选项、同行/两列排布的选项、或题干写明单选/多选/选择题时是选择题；
         # 只有选项不足 2 行且没有这些字样时，才按「判断/是非/正误」当判断题
-        if _option_lines(body) >= 2 or _CHOICE_WORD_HINT.search(body):
+        if _option_lines(body) >= 2 or _has_inline_options(body) or _CHOICE_WORD_HINT.search(body):
             return "choice"
         return "judge" if _JUDGE_STEM_HINT.search(body) else "choice"
     for code, pattern in _QUESTION_TYPE_STEM_PATTERNS:
@@ -272,7 +330,7 @@ def _infer_question_type(section_title: str, body: str, is_choice: bool, shared:
 
 
 def _to_question(block: _Block, index: int, shared: str, restarted: bool) -> Question:
-    body = "\n".join(part for part in block.body if part).strip()
+    body = "\n".join(_normalize_question_body(block.body)).strip()
     if not body:
         body = IMAGE_PLACEHOLDER
     label = _section_label(block.section, block.number) if restarted else str(block.number)
@@ -293,7 +351,7 @@ def _to_question(block: _Block, index: int, shared: str, restarted: bool) -> Que
 
 
 def _looks_like_choice(text: str) -> bool:
-    return bool(_CHOICE_HINT.search(text)) or _option_lines(text) >= 2
+    return bool(_CHOICE_HINT.search(text)) or _option_lines(text) >= 2 or _has_inline_options(text)
 
 
 class _Parser:

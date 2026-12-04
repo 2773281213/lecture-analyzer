@@ -341,7 +341,8 @@ def test_r4_clean_citations_strip_only_removes_k_ids(m1_env, monkeypatch):
         set(),
         strip_only={"N2", "K3", "K7"},
     )
-    assert cleaned == "受体脱敏见 ；另见  和 ；[H1] 受体；[M1]。"
+    # 第九轮 R9-2 / 复核修复：整组引用被删干净时连同前面的空格一起去掉，两侧都有空格时只留一个
+    assert cleaned == "受体脱敏见；另见 和；[H1] 受体；[M1]。"
 
     _run(m1_env)
     routes = {

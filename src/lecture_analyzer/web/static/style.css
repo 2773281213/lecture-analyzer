@@ -807,6 +807,9 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-note { margin: 4px 0 8px; }
 .qa-quick-key { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-alt); }
 .qa-quick-key summary { cursor: pointer; color: var(--soft); font-weight: 600; }
+.qa-quick-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.qa-quick-head .pill { font-weight: 400; }
+.qa-q-snippet { font-weight: 400; }
 .qa-quick-grid { display: flex; flex-wrap: wrap; gap: 5px 6px; margin-top: 8px; }
 .qa-quick-chip { display: inline-block; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; font-size: 0.85714rem; color: var(--ink); background: var(--card-bg); text-decoration: none; }
 .qa-quick-chip:hover { border-color: var(--ac); color: var(--ac-text); }
