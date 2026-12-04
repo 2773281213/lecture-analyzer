@@ -489,5 +489,44 @@ def test_balanced_chunks_and_calibrated_output_ratios(course_env, m1_env):  # no
     assert est.cost_usd == round_estimate_cost(profile.estimate_cost(Usage(in_tokens, out_tokens)), est.calls)
 
 
+def test_generate_review_switches_to_backup_profile_on_refusal(course_env):  # noqa: F811
+    """主档案在总复习里被拒答（中转站透传的 claude refusal (bio)）时，由备用档案接手写完整章并落库。
+
+    走的是完整的生成链路（generate_review）：断言讲义落库用的是实际作答的备用档案，llm_call 也记在它名下。
+    """
+    from dataclasses import replace
+
+    from lecture_analyzer.llm import FallbackProvider, RefusalError, Usage
+
+    library, course, _ids = _integrated(course_env)
+    planned = [replace(item, needed=item.input.chapter == "命名") for item in plan_review(library, course)]
+    assert [item.input.chapter for item in planned if item.needed] == ["命名"]
+
+    refusal = RefusalError("模型档案「claude」的模型以安全原因拒答（category=bio）", Usage(100, 0), "bio")
+    primary = RoutingProvider({"ReviewChapter": [refusal]}, make_profile(name="claude", model="claude-x"))
+    backup = RoutingProvider({"ReviewChapter": [_chapter("命名一章", [("K1", "按宿主命名", ["L1N1"], [])])]},
+                             make_profile(name="gpt", model="gpt-x"))
+    notes = generate_review(ReviewContext(library, FallbackProvider(primary, backup)), course, planned)
+    assert notes == ["命名：1 个知识点"]  # 整章生成成功，没有把拒答抛出去
+
+    # 换备用档案重跑的是同一次请求：输入与系统提示词都一样
+    assert len(primary.calls) == 1 and len(backup.calls) == 1
+    assert backup.calls[0]["parts"] == primary.calls[0]["parts"]
+    assert backup.calls[0]["system"] == primary.calls[0]["system"]
+
+    chapters = {chapter.chapter: chapter for chapter in review_book(library, course)}
+    assert chapters["命名"].state == "ready" and chapters["命名"].entries[0].summary_md == "按宿主命名"
+
+    # 落库记录的是实际作答的备用档案
+    row = library.conn.execute("SELECT model_profile, model FROM review_chapter WHERE course_id = ? AND chapter = ?",
+                               (course.id, "命名")).fetchone()
+    assert (row["model_profile"], row["model"]) == ("gpt", "gpt-x")
+
+    # 账单按 used_profile 记在备用档案上，被拒答那次已消耗的 100 输入也计入
+    [review_cost] = [row for row in library.cost_summary(course) if row["step"] == "review"]
+    assert (review_cost["model"], review_cost["calls"], review_cost["input_tokens"], review_cost["output_tokens"]) == (
+        "gpt-x", 1, 110, 5)
+
+
 
 

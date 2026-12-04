@@ -194,6 +194,9 @@ async def delete_review(request: Request, course_id: int) -> RedirectResponse:
     flash(request, _review_delete_message(mode, chapter, question_type, outcome))
     if form.get("back") == "course":
         return redirect(f"/courses/{course_id}#review-modes")
+    if form.get("back") == "analysis":
+        # 课程页没有章节时没有「总复习」区域（#review-modes），回到页面上确实存在的考前分析
+        return redirect(f"/courses/{course_id}#analysis")
     params: list[tuple[str, str]] = []
     if mode == "types":
         params.append(("mode", "types"))

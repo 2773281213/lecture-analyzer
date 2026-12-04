@@ -124,6 +124,7 @@
           {% if thread %}
           <span class="qa-turn-export small">
             仅导出本轮：<a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}">Word</a> ·
+            <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}&clean=1">纯净 Word</a> ·
             <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.md?turn={{ turn.id }}">Markdown</a>
           </span>
           {% endif %}
@@ -131,16 +132,16 @@
         {% set quick = choice_quick_by_turn.get(turn.id, []) %}
         {% if quick %}
         <details class="qa-quick-key" open>
-          <summary class="small">答案速查（{{ quick | length }} 题，点击跳到对应题卡）</summary>
+          <summary class="small qa-quick-head">答案速查（{{ quick | length }} 题，点击跳到对应题卡）<button type="button" class="pill small no-print" data-qa-copy-key title="按每 10 题一行复制，方便填进作业系统">复制全部答案</button></summary>
           <div class="qa-quick-grid">
             {% for entry in quick %}
-            <a class="qa-quick-chip qa-basis-{{ entry.basis }}" href="#qa-t{{ turn.id }}-q{{ entry.index }}">{{ entry.label }}：{{ entry.answer }}</a>
+            <a class="qa-quick-chip qa-basis-{{ entry.basis }}" href="#qa-t{{ turn.id }}-q{{ entry.index }}" data-qa-key-item="{{ entry.label }}.{{ entry.answer }}">{{ entry.label }}：{{ entry.answer }}</a>
             {% endfor %}
           </div>
         </details>
         {% endif %}
       </div>
-      {% if thread and has_memory and lectures %}
+      {% if thread and has_memory and lectures and turn.id in current_homework_turn_ids %}
       <template data-qa-hint-tpl>
         <div class="qa-hint-lectures small">
           <span class="muted">提示讲次（最多 3 讲）：</span>
@@ -157,24 +158,25 @@
           {% elif q.basis == "error" %}<span class="chip state-failed">回答失败</span>
           {% else %}<span class="chip">课程中没有找到依据</span>{% endif %}
         </p>
-        <details class="qa-item-question"><summary>查看题目</summary><div class="prose">{{ q.question | md }}</div></details>
+        <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
-        <div class="prose">{{ q.answer_md | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(q.answer_md, 3) | md | cite(r.evidence) }}</div>
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
           <p class="field-label">推断（不是老师讲的，不要直接背）</p>
           {% if q.inferred_choice %}<p>推断选项：{{ q.inferred_choice }}</p>{% endif %}
-          {% if q.inferred_md %}<div class="prose">{{ q.inferred_md | md }}</div>{% endif %}
-          {% if q.supplement_md %}<div class="prose">{{ q.supplement_md | md }}</div>{% endif %}
+          {% if q.inferred_md %}<div class="prose">{{ strip_inference_prefix(q.inferred_md) | md }}</div>{% endif %}
+          {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md }}</div>{% endif %}
         </div>
         {% endif %}
         {% if q.kps %}<p class="muted small">相关知识点：{% for kp in q.kps %}<a href="{{ kp_url(course.id, kp.key) }}">K{{ kp.key }} {{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}</p>{% endif %}
-        {% if thread and has_memory %}
+        {% if thread and has_memory and turn.id in current_homework_turn_ids %}
         <details class="qa-reask no-print">
           <summary class="small">重答 / 补充提示</summary>
           <form method="post" action="/courses/{{ course.id }}/qa/reask" class="qa-reask-form">
             {{ csrf_field() }}
             <input type="hidden" name="thread" value="{{ thread }}">
+            <input type="hidden" name="reask_index" value="{{ q.index }}">
             <input type="hidden" name="reask_label" value="{{ q.get('label') or q.index }}">
             {% if lectures %}
             <div class="qa-hint-slot" data-qa-hint-slot></div>
@@ -195,7 +197,7 @@
       </article>
       {% endfor %}
       {% else %}
-      <div class="prose">{{ r.answer_md | md | cite(r.evidence) }}</div>
+      <div class="prose">{{ demote_headings(r.answer_md, 3) | md | cite(r.evidence) }}</div>
       {% endif %}
       {% if r.get("citation_ok") is sameas false %}
       <p class="notice">{% if r.get("multi") %}有题目没有引用课程证据，请逐题核对后再使用。{% else %}这条回答没有引用任何课程证据，请结合课程内容核对后再使用。{% endif %}</p>
@@ -203,13 +205,13 @@
       {% if r.get("final_answer_md") %}
       <details class="qa-final-answer">
         <summary>完整答案</summary>
-        <div class="prose">{{ r.final_answer_md | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(r.final_answer_md, 3) | md | cite(r.evidence) }}</div>
       </details>
       {% endif %}
       {% if r.supplement_md and not r.get("questions") %}
       <div class="supplement">
         <p class="field-label">课程内容之外的补充（不是老师讲的）</p>
-        <div class="prose">{{ r.supplement_md | md }}</div>
+        <div class="prose">{{ strip_inference_prefix(r.supplement_md) | md }}</div>
       </div>
       {% endif %}
       {% if r.evidence %}
@@ -242,7 +244,7 @@
 
     {% for job in failed %}
     <article class="card qa-turn is-failed">
-      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}{% if job.params.get("tutor") %}<span class="chip">引导思考</span>{% endif %}{% if job.params.get("course_only") %}<span class="chip">只用课程内容</span>{% endif %}{% if job.params.get("answer_style") in ANSWER_STYLE_LABELS %}<span class="chip">{{ ANSWER_STYLE_LABELS[job.params.get("answer_style")] }}</span>{% endif %}</p>
+      <p class="qa-question"><span class="role">问</span>{{ job.params.question }}{% if job.params.get("tutor") %}<span class="chip">引导思考</span>{% endif %}{% if job.params.get("course_only") %}<span class="chip">只用课程内容</span>{% endif %}{% if job.params.get("answer_style") in ANSWER_STYLE_LABELS %}<span class="chip">{{ ANSWER_STYLE_LABELS[job.params.get("answer_style")] }}</span>{% endif %}{% if job.params.get("question_range") %}<span class="chip">题号：{{ job.params.get("question_range") }}</span>{% endif %}{% if job.params.get("ocr_multi") %}<span class="chip">图片识别逐题</span>{% endif %}</p>
       {{ saved_files(job.params.get("attachments", []), course.id) }}
       <p class="muted small"><span class="chip state-failed">没有答成（{{ JOB_STATES.get(job.state, job.state) }}）</span> {{ job.error | truncate(300, true) }}</p>
       <form method="post" action="/courses/{{ course.id }}/qa" class="form-actions">
@@ -256,6 +258,7 @@
         {% if job.params.get("question_range") %}<input type="hidden" name="question_range" value="{{ job.params.get('question_range') }}">{% endif %}
         {% if job.params.get("ocr_multi") %}<input type="hidden" name="ocr_multi" value="1">{% endif %}
         {% for f in job.params.get("attachments", []) %}<input type="hidden" name="attachment" value="{{ f.id }}">{% endfor %}
+        {% for idx in job.params.get("reask_indices", []) %}<input type="hidden" name="reask_index" value="{{ idx }}">{% endfor %}
         <button class="button button-quiet">重新提问</button>
         <a class="muted small" href="/jobs/{{ job.id }}">任务详情</a>
       </form>

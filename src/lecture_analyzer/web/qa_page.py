@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import secrets
+from collections.abc import Sequence
 from contextlib import suppress
 
 from fastapi import APIRouter, HTTPException, Request
@@ -21,7 +22,10 @@ from ..pipeline.qa import (
     ANSWER_STYLE_LABELS, ANSWER_STYLES, DEFAULT_ATTACHMENT_QUESTION, MAX_QUESTION_CHARS,
     current_homework_items, has_choice_prefix, label_base, preview_homework,
 )
-from ..pipeline.qa_export import choice_quick_entries, merge_thread_questions, render_qa_docx, render_qa_markdown
+from ..pipeline.qa_export import (
+    choice_quick_entries, demote_headings, merge_thread_questions, render_qa_docx, render_qa_markdown,
+    strip_inference_prefix,
+)
 from ..qa_attachments import (
     MAX_FILE_BYTES, MAX_FILES, AttachmentError, discard_attachment, discard_saved, get_attachment, human_size,
     mark_used, resolve_attachments, save_attachment,
@@ -160,11 +164,15 @@ async def preview_attachments(request: Request, course_id: int) -> Response:
     if not isinstance(tokens, list):
         return JSONResponse({"error": "附件列表格式不正确"}, status_code=400)
     question_range = str(payload.get("question_range") or "").strip()[:200]
+    answer_style = str(payload.get("answer_style") or "").strip()
+    if answer_style not in ANSWER_STYLES:
+        answer_style = "default"
     if not tokens:
         return JSONResponse({"preview": {"mode": "single", "question_count": 0}})
     try:
         attachments = resolve_attachments(request.app.state.cfg.data_dir, course_id, [str(t) for t in tokens])
-        summary = preview_homework(request.app.state.cfg, attachments, question_range=question_range)
+        summary = preview_homework(
+            request.app.state.cfg, attachments, question_range=question_range, answer_style=answer_style)
     except (AttachmentError, LibraryError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return JSONResponse({"preview": summary})
@@ -230,9 +238,12 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "course_only_default": last_course_only, "answer_style_default": last_style,
             "ANSWER_STYLE_LABELS": ANSWER_STYLE_LABELS, "has_multi_turns": has_multi_turns,
             "latest_multi_turn_id": latest_multi_turn_id,
+            "current_homework_turn_ids": _current_homework_turn_ids(turns),
             "current_unsolved_count": len(current_unsolved),
             "choice_quick_by_turn": choice_quick_by_turn,
             "has_choice_prefix": has_choice_prefix,
+            "strip_inference_prefix": strip_inference_prefix,
+            "demote_headings": demote_headings,
             "max_bulk_reask": MAX_BULK_REASK,
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
@@ -240,6 +251,29 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "harness_context": _qa_harness_context(request.app.state.cfg, course_id, thread),
         }
     return request.app.state.templates.TemplateResponse(request, "qa.html", context)
+
+
+def _validated_reask_indices(
+    library: Library, course: Course, thread: int, attachments: Sequence[object], raw_values: Sequence[str],
+) -> list[int]:
+    """失败任务重试时保留原来的重答序号：必须指向当前作业里真实存在的题，且不能再带新附件。"""
+    values = [value.strip() for value in raw_values if value.strip()]
+    if not values:
+        return []
+    if attachments:
+        raise HTTPException(400, "重试重答时不能再添加附件")
+    if len(values) > MAX_BULK_REASK:
+        raise HTTPException(400, f"一次最多重答 {MAX_BULK_REASK} 题")
+    if any(not value.isdigit() or int(value) < 1 for value in values):
+        raise HTTPException(400, "重答的题目序号必须是正整数")
+    if not thread:
+        raise HTTPException(400, "重答需要指定对话")
+    items = _thread_homework_items(QAStore(library).thread(course, thread))
+    valid = {int(item["index"]) for item in items}
+    indices = list(dict.fromkeys(int(value) for value in values))
+    if any(index not in valid for index in indices):
+        raise HTTPException(400, "要重答的这道题不在当前对话的作业记录里")
+    return indices
 
 
 @router.post("/courses/{course_id}/qa")
@@ -266,11 +300,16 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
             if not attachments:
                 raise HTTPException(400, "请输入问题")
             question = DEFAULT_ATTACHMENT_QUESTION
-        thread = int_field(form, "thread", "对话编号", required=False) or _new_thread(library, course)
+        thread = int_field(form, "thread", "对话编号", required=False)
+        reask_indices = _validated_reask_indices(
+            library, course, thread or 0, attachments, form.getlist("reask_index"))
+        thread = thread or _new_thread(library, course)
         params: dict[str, object] = {
             "thread": thread, "question": question, "lecture_id": lecture_id,
             "attachments": [attachment.summary() for attachment in attachments],
         }
+        if reask_indices:
+            params["reask_indices"] = reask_indices
         if form.get("tutor") == "1":  # 引导思考按这一轮提问保存；对话里的下一问沿用上一轮的选择
             params["tutor"] = True
         if form.get("course_only") == "1":  # 只用课程内容按这一轮保存；追问时沿用上一轮的选择
@@ -290,6 +329,32 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
 def _thread_homework_items(turns: list[QATurn]) -> list[dict[str, object]]:
     """收集当前作业的合法题目（与按题号追问共用同一套止步规则）。"""
     return current_homework_items(turn.result for turn in turns)
+
+
+def _current_homework_turn_ids(turns: Sequence[QATurn]) -> set[int]:
+    """当前作业包含的轮次：倒序看到最近一条「非追问的多题轮」为止（与 current_homework_items 同一边界）。
+
+    只有这些轮次才渲染「重答 / 补充提示」：同对话里上传新作业后，旧作业的卡片不能再去重答新作业的同号题。
+    """
+    ids: set[int] = set()
+    for turn in reversed(turns):
+        saved = turn.result.get("questions")
+        if not isinstance(saved, list) or not saved:
+            continue
+        ids.add(turn.id)
+        if not turn.result.get("reask"):
+            break
+    return ids
+
+
+def _current_homework_lecture_id(turns: Sequence[QATurn]) -> int | None:
+    """当前作业原定的讲次范围：整门课作业为 None，限定单讲作业返回那一讲。"""
+    for turn in reversed(turns):
+        if not turn.result.get("questions"):
+            continue
+        if not turn.result.get("reask"):
+            return turn.lecture_id
+    return None
 
 
 def _unsolved_current_items(turns: list[QATurn]) -> list[dict[str, object]]:
@@ -360,6 +425,7 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
         if not turns:
             raise HTTPException(404, "这段对话里还没有可重答的题目")
         ready = _ready_lectures(library, course)
+        hint_seqs: list[int] = []
         if mode == "unsolved":
             turn_id = int_field(form, "reask_turn", "问答轮次", required=False)
             if turn_id:
@@ -376,12 +442,19 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
             indices = [int(item["index"]) for item in unsolved]  # type: ignore[arg-type]
         else:
             raw_label = form.get("reask_label", "").strip()
+            raw_index = form.get("reask_index", "").strip()
             items = _thread_homework_items(turns)
-            matched = next(
-                (item for item in items
-                 if raw_label and raw_label in (str(item.get("label") or ""), str(item.get("index") or ""))),
-                None,
-            )
+            matched = None
+            if raw_index:  # 卡片重答优先用结构化序号定位：多附件重号时 label 无法唯一定位
+                if not raw_index.isdigit() or int(raw_index) < 1:
+                    raise HTTPException(400, "重答的题目序号必须是正整数")
+                matched = next((item for item in items if int(item["index"]) == int(raw_index)), None)
+            if matched is None:
+                matched = next(
+                    (item for item in items
+                     if raw_label and raw_label in (str(item.get("label") or ""), str(item.get("index") or ""))),
+                    None,
+                )
             if matched is None:
                 raise HTTPException(400, "这道题不在当前对话的作业记录里")
             hint_seqs = _validated_hint_seqs(library, course, form.getlist("hint_lecture"), ready)
@@ -391,8 +464,10 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
             parts.append(note or "请再仔细查找课程笔记和课件后重新作答")
             question = "，".join(parts)
             indices = [int(matched["index"])]
+        # 没勾提示讲次时沿用原作业的讲次范围：限定单讲作业不会因为重答被悄悄放宽成整门课
+        reask_lecture = None if mode == "single" and hint_seqs else _current_homework_lecture_id(turns)
         params: dict[str, object] = {
-            "thread": thread, "question": question, "lecture_id": None, "attachments": [],
+            "thread": thread, "question": question, "lecture_id": reask_lecture, "attachments": [],
             # 重答的题目用结构化序号传下去：多附件重号时自然语言无法唯一定位
             "reask_indices": indices,
         }

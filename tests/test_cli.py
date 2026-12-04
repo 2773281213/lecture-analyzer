@@ -267,3 +267,21 @@ def test_cli_review_delete(m1_env):
 
     again = CliRunner().invoke(cli.app, ["review", "药理学", "--delete", "--mode", "both", *args])
     assert again.exit_code == 0 and "没有可删除的总复习讲义" in again.output
+
+
+def test_cli_review_delete_rejects_blank_chapter_and_type(m1_env):
+    """--delete 的 --chapter / --type 传空串或全空白时按参数错误报错并以非零退出码结束（不静默删 0 行后显示成功）。"""
+    from .test_pipeline_run import _run
+
+    _run(m1_env)
+    args = ["--config", str(m1_env.cfg.root / "config.toml")]
+
+    blank_chapter = CliRunner().invoke(cli.app, ["review", "药理学", "--delete", "--chapter", "", *args])
+    assert blank_chapter.exit_code == 1
+    assert "--chapter 不能为空" in blank_chapter.output
+
+    blank_type = CliRunner().invoke(
+        cli.app, ["review", "药理学", "--delete", "--mode", "types", "--type", "  ", *args],
+    )
+    assert blank_type.exit_code == 1
+    assert "--type 不能为空" in blank_type.output

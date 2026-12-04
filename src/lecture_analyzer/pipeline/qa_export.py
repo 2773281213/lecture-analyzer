@@ -16,6 +16,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..conversations import QATurn
+from ..textnorm import split_code
 from .qa import clean_citations, has_choice_prefix
 from .report_render import evidence_text
 
@@ -25,7 +26,16 @@ _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 _ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 _CITE_ID = re.compile(r"\[([QMPENTF]\d+)\]")
 _BOLD_PART = re.compile(r"(\*\*[^*\n]+?\*\*)")
+_INLINE_CODE = re.compile(r"`([^`\n]*)`")
 _DOCX_TEXT_WIDTH = 9360  # A4 纵向、左右各 2.54cm 页边距时的正文宽度（twips）
+# 回答正文里常见的 Markdown 行（导出与网页渲染共用同一套识别）
+_HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+_TABLE_SEP_LINE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
+_HRULE_LINE = re.compile(r"^\s*[-*_]{3,}\s*$")
+_QUOTE_LINE = re.compile(r"^>\s?(.*)$")
+_BULLET_LINE = re.compile(r"^[-*•]\s+")
+# 中文标点前不该有的悬空空格（纯净版导出统一去掉，含历史记录里已存在的）
+_STRAY_PUNCT_SPACE = re.compile(r"[ \t]+(?=[，。；：、！？）》」】])")
 
 _BASIS_LABELS = {
     "course": "课程有依据",
@@ -82,6 +92,45 @@ _STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 def _xml_safe(text: str) -> str:
     """去掉 XML 1.0 非法控制字符，避免生成的 .docx 被 Word 报损坏。"""
     return _ILLEGAL_XML.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+# 模型在推断区里重复写的「以下为通用知识，不是老师讲的：」声明；外层已有提示框时只保留外层。
+_REDUNDANT_INFERENCE_PREFIX = re.compile(r"^以下(?:为|是)?[^：\n]{0,20}(?:不是|非)老师[^：\n]{0,8}[：:]\s*")
+
+
+def strip_inference_prefix(text: str) -> str:
+    """去掉重复的「以下为通用知识，不是老师讲的：」开头声明；不含「不是/非老师」字样的句子不动。"""
+    result = str(text or "").lstrip()
+    for _ in range(2):  # 最多剥两层，避免模型叠了两句
+        stripped = _REDUNDANT_INFERENCE_PREFIX.sub("", result, count=1)
+        if stripped == result:
+            break
+        result = stripped.lstrip()
+    return result
+
+
+def demote_headings(md_text: str, min_level: int = 3) -> str:
+    """把回答正文里的 Markdown 标题压到至少 min_level 级，避免与「第 N 题」抢同级大纲；代码块原样保护。"""
+    if not md_text or "#" not in md_text:
+        return md_text
+    pieces: list[str] = []
+    for part, is_code in split_code(md_text):
+        if is_code:
+            pieces.append(part)
+            continue
+        lines: list[str] = []
+        for line in part.splitlines(keepends=True):
+            body = line
+            tail = ""
+            while body.endswith(("\n", "\r")):
+                tail = body[-1] + tail
+                body = body[:-1]
+            match = _HEADING_LINE.match(body.strip())
+            if match is not None and len(match.group(1)) < min_level:
+                body = " " * (len(body) - len(body.lstrip())) + "#" * min_level + " " + match.group(2)
+            lines.append(body + tail)
+        pieces.append("".join(lines))
+    return "".join(pieces)
 
 
 def _next_evidence_id(prefix: str, evidence: dict[str, dict[str, Any]]) -> str:
@@ -190,7 +239,10 @@ def _strip_citations(text: str, evidence: dict[str, Any]) -> str:
     if not text:
         return ""
     valid_ids = set(evidence)
-    return clean_citations(text, set(), strip_only=valid_ids)[0].strip() if valid_ids else text.strip()
+    if not valid_ids:
+        return text.strip()
+    cleaned = clean_citations(text, set(), strip_only=valid_ids)[0].strip()
+    return _STRAY_PUNCT_SPACE.sub("", cleaned)
 
 
 def _item_title(item: dict[str, Any]) -> str:
@@ -217,6 +269,9 @@ def choice_quick_entries(questions: Sequence[dict[str, Any]]) -> list[dict[str, 
             state = "course"
         elif item.get("inferred_choice"):
             ans = f"{item['inferred_choice']}（推断）"
+            state = "inference"
+        elif raw_basis == "inference":
+            ans = "推断"
             state = "inference"
         elif raw_basis == "error":
             ans = "失败"
@@ -276,14 +331,14 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
             lines += ["", "## 共用材料", "", shared]
         status = _BASIS_LABELS.get(str(item.get("basis") or "none"), "课程中没有找到依据")
         lines += ["", f"## {_item_title(item)}（{status}）", "", f"**题目**：{item.get('question', '')}"]
-        body = _answer_body(item, evidence, clean=clean)
+        body = demote_headings(_answer_body(item, evidence, clean=clean), 3)
         if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(body, str(item["choice"])):
             lines += ["", f"**答案**：{item['choice']}"]
         if body:
             lines += ["", body]
         extra = _inference_text(item)
         if extra:
-            lines += ["", f"> 推断（不是老师讲的，不要直接背）：{extra}"]
+            lines += ["", f"> 推断（不是老师讲的，不要直接背）：{demote_headings(extra, 3)}"]
         if not clean and item.get("kps"):
             kp_names = "、".join(f"K{kp['key']} {kp['name']}" for kp in item["kps"])
             lines += ["", f"*相关知识点：{kp_names}*"]
@@ -302,14 +357,16 @@ def _render_single_markdown(
     answer = str(data.get("answer_md") or "").strip()
     if clean:
         answer = _strip_citations(answer, evidence)
+    answer = demote_headings(answer, 3)
     if answer:
         lines += ["", answer]
     final = str(data.get("final_answer_md") or "").strip()
     if final:
-        lines += ["", "## 完整答案", "", _strip_citations(final, evidence) if clean else final]
-    supplement = str(data.get("supplement_md") or "").strip()
+        lines += ["", "## 完整答案", "",
+                  demote_headings(_strip_citations(final, evidence) if clean else final, 3)]
+    supplement = strip_inference_prefix(str(data.get("supplement_md") or "").strip())
     if supplement:
-        lines += ["", "## 课程内容之外的补充（不是老师讲的）", "", supplement]
+        lines += ["", "## 课程内容之外的补充（不是老师讲的）", "", demote_headings(supplement, 3)]
     if not clean and evidence:
         lines += ["", "## 参考出处", ""]
         for eid, view in evidence.items():
@@ -336,9 +393,9 @@ def _inference_text(item: dict[str, Any]) -> str:
     if item.get("inferred_choice"):
         parts.append(f"推断选项：{item['inferred_choice']}")
     if item.get("inferred_md"):
-        parts.append(str(item["inferred_md"]).strip())
+        parts.append(strip_inference_prefix(str(item["inferred_md"]).strip()))
     if item.get("supplement_md"):
-        parts.append(str(item["supplement_md"]).strip())
+        parts.append(strip_inference_prefix(str(item["supplement_md"]).strip()))
     return "\n".join(part for part in parts if part)
 
 
@@ -362,43 +419,49 @@ def _docx_run(parent: ET.Element, text: str, *, bold: bool = False) -> None:
         node.text = line
 
 
-def _docx_paragraph(body: ET.Element, text: str = "", *, style: str = "", bold_prefix: str = "") -> ET.Element:
+def _docx_text_runs(parent: ET.Element, text: str) -> None:
+    """写一行文字：**加粗** 转成加粗 run，行内代码去掉反引号只保留内容。"""
+    plain = _INLINE_CODE.sub(r"\1", text)
+    for part in _BOLD_PART.split(plain):
+        if not part:
+            continue
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            _docx_run(parent, part[2:-2], bold=True)
+        else:
+            _docx_run(parent, part, bold=False)
+
+
+def _docx_paragraph(
+    body: ET.Element, text: str = "", *, style: str = "", bold_prefix: str = "", indent: int = 0,
+) -> ET.Element:
     p = ET.SubElement(body, f"{_W}p")
-    if style:
+    if style or indent:
         ppr = ET.SubElement(p, f"{_W}pPr")
-        ET.SubElement(ppr, f"{_W}pStyle", {f"{_W}val": style})
+        if style:
+            ET.SubElement(ppr, f"{_W}pStyle", {f"{_W}val": style})
+        if indent:
+            ET.SubElement(ppr, f"{_W}ind", {f"{_W}left": str(indent)})
     if bold_prefix:
         _docx_run(p, bold_prefix, bold=True)
     if text:
-        for part in _BOLD_PART.split(text):
-            if not part:
-                continue
-            if part.startswith("**") and part.endswith("**") and len(part) > 4:
-                _docx_run(p, part[2:-2], bold=True)
-            else:
-                _docx_run(p, part, bold=False)
+        _docx_text_runs(p, text)
     return p
 
 
-def _docx_markdown_blocks(body: ET.Element, md_text: str) -> None:
-    """把常见 Markdown 行（标题、列表、加粗段落）写成 Word 段落；公式保留可读文本。"""
-    for raw_line in _xml_safe(md_text).splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.startswith("### "):
-            _docx_paragraph(body, line[4:].strip(), style="Heading3")
-        elif line.startswith("## "):
-            _docx_paragraph(body, line[3:].strip(), style="Heading2")
-        elif line.startswith(("- ", "* ", "• ")):
-            _docx_paragraph(body, "• " + line[2:].strip())
-        else:
-            _docx_paragraph(body, line)
+def _table_cells(line: str) -> list[str]:
+    """把一行 Markdown 表格按 | 切成单元格（去掉首尾竖线）。"""
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in text.split("|")]
 
 
-def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_row: int = 5) -> None:
-    cols = min(per_row, len(rows))
-    cell_width = _DOCX_TEXT_WIDTH // (2 * cols)  # A4 正文宽度按「题号 | 答案」均分
+def _docx_table(body: ET.Element, headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
+    """写一张标准 OOXML 表格：表头加粗、单元格支持 **加粗**，列宽均分正文宽度。"""
+    cols = max(len(headers), 1)
+    cell_width = _DOCX_TEXT_WIDTH // cols
     tbl = ET.SubElement(body, f"{_W}tbl")
     tbl_pr = ET.SubElement(tbl, f"{_W}tblPr")
     borders = ET.SubElement(tbl_pr, f"{_W}tblBorders")
@@ -407,7 +470,7 @@ def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_ro
                       {f"{_W}val": "single", f"{_W}sz": "4", f"{_W}space": "0", f"{_W}color": "CCCCCC"})
     # ECMA-376 的 CT_Tbl 要求 tblPr 之后必须有 tblGrid，每列一个 gridCol
     grid = ET.SubElement(tbl, f"{_W}tblGrid")
-    for _ in range(2 * cols):
+    for _ in range(cols):
         ET.SubElement(grid, f"{_W}gridCol", {f"{_W}w": str(cell_width)})
 
     def add_row(cells: Sequence[str], *, header: bool = False) -> None:
@@ -415,15 +478,76 @@ def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_ro
         for cell_text in cells:
             tc = ET.SubElement(tr, f"{_W}tc")
             p = ET.SubElement(tc, f"{_W}p")
-            _docx_run(p, cell_text, bold=header)
+            if header:
+                _docx_run(p, cell_text, bold=True)
+            else:
+                _docx_text_runs(p, cell_text)
 
-    add_row(["题号", "答案"] * cols, header=True)
+    add_row(list(headers)[:cols], header=True)
+    for row in rows:
+        add_row([*(list(row) + [""] * cols)[:cols]])
+
+
+def _docx_markdown_blocks(body: ET.Element, md_text: str, *, base_heading: int = 3) -> None:
+    """把常见 Markdown（标题、列表、引用、表格、分隔线、加粗、行内代码）写成 Word 段落与表格；公式保留可读文本。"""
+    lines = _xml_safe(md_text).splitlines()
+    i = 0
+    while i < len(lines):
+        raw_line = lines[i]
+        line = raw_line.strip()
+        if not line:
+            i += 1
+            continue
+        # 表格：本行含 |，下一行是 | --- | 分隔行
+        if "|" in line and i + 1 < len(lines) and _TABLE_SEP_LINE.match(lines[i + 1].strip()):
+            headers = _table_cells(line)
+            i += 2
+            rows: list[list[str]] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append(_table_cells(lines[i]))
+                i += 1
+            if headers:
+                _docx_table(body, headers, rows)
+            continue
+        if _HRULE_LINE.match(line):
+            i += 1
+            continue
+        heading = _HEADING_LINE.match(line)
+        if heading is not None:
+            level = max(len(heading.group(1)), base_heading)
+            title = heading.group(2).strip()
+            if level <= 2:
+                _docx_paragraph(body, title, style="Heading2")
+            elif level == 3:
+                _docx_paragraph(body, title, style="Heading3")
+            else:  # 四级及以下没有定义 Heading4：整段加粗，不当纯文本漏出 ####
+                _docx_paragraph(body, "", bold_prefix=title)
+            i += 1
+            continue
+        quote = _QUOTE_LINE.match(line)
+        if quote is not None:
+            _docx_paragraph(body, quote.group(1).strip(), indent=360)
+            i += 1
+            continue
+        leading = len(raw_line) - len(raw_line.lstrip(" \t"))
+        indent = 360 if leading >= 2 else 0
+        bullet = _BULLET_LINE.match(line)
+        if bullet is not None:
+            _docx_paragraph(body, "• " + line[bullet.end():].strip(), indent=indent)
+        else:
+            _docx_paragraph(body, line, indent=indent)
+        i += 1
+
+
+def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_row: int = 5) -> None:
+    cols = min(per_row, len(rows))
+    flat_rows: list[list[str]] = []
     for start in range(0, len(rows), cols):
         chunk = list(rows[start:start + cols])
         while len(chunk) < cols:
             chunk.append(("", ""))
-        flat = [val for pair in chunk for val in pair]
-        add_row(flat)
+        flat_rows.append([val for pair in chunk for val in pair])
+    _docx_table(body, ["题号", "答案"] * cols, flat_rows)
 
 
 def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = False) -> bytes:
@@ -437,14 +561,17 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = Fals
         _docx_paragraph(body, f"{course_name} · 问答记录", style="Heading1")
         _docx_paragraph(body, str(data.get("question") or ""), bold_prefix="问题：")
         answer = str(data.get("answer_md") or "").strip()
-        _docx_markdown_blocks(body, _strip_citations(answer, evidence) if clean else answer)
+        _docx_markdown_blocks(body, demote_headings(_strip_citations(answer, evidence) if clean else answer, 3),
+                              base_heading=3)
         if data.get("final_answer_md"):
             _docx_paragraph(body, "完整答案", style="Heading2")
             final = str(data["final_answer_md"]).strip()
-            _docx_markdown_blocks(body, _strip_citations(final, evidence) if clean else final)
+            _docx_markdown_blocks(body, demote_headings(_strip_citations(final, evidence) if clean else final, 3),
+                                  base_heading=3)
         if data.get("supplement_md"):
             _docx_paragraph(body, "课程内容之外的补充（不是老师讲的）", style="Heading2")
-            _docx_markdown_blocks(body, str(data["supplement_md"]))
+            _docx_markdown_blocks(body, demote_headings(strip_inference_prefix(str(data["supplement_md"])), 3),
+                                  base_heading=3)
     else:
         _docx_paragraph(body, f"{course_name} · 逐题作答", style="Heading1")
         _docx_paragraph(body, _coverage_line(data))
@@ -462,7 +589,7 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = Fals
             status = _BASIS_LABELS.get(str(item.get("basis") or "none"), "课程中没有找到依据")
             _docx_paragraph(body, f"{_item_title(item)}（{status}）", style="Heading2")
             _docx_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
-            text = _answer_body(item, evidence, clean=clean)
+            text = demote_headings(_answer_body(item, evidence, clean=clean), 3)
             if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(text, str(item["choice"])):
                 _docx_paragraph(body, str(item["choice"]), bold_prefix="答案：")
             _docx_markdown_blocks(body, text)

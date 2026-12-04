@@ -21,7 +21,7 @@ from ..locks import is_free, lecture_lock, material_lock
 from ..materials import ITEM_KINDS, PAGE_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
 from ..pipeline.integrate import match_signal_note
-from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
+from ..pipeline.materials import ITEM_TYPES, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
     REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, kp_priority,
@@ -188,16 +188,25 @@ def review_status(library: Library, course: Course, chapters: list[tuple[str, li
     }
 
 
+@dataclass
+class KPState:
+    """一个知识点的复习状态与重要程度：不含转写时间戳，课程页与进度统计共用。"""
+
+    priority: int  # 重要程度，见 review.kp_priority
+    reviewed: bool
+    review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
+
+
 def course_progress(library: Library, course: Course) -> dict[str, int]:
-    """计算一门课当前的知识点复习进度（供页面与无刷新勾选接口复用）。"""
-    chapters = _kp_chapters(library, course)
-    return progress([row for _, rows in chapters for row in rows])
+    """计算一门课当前的知识点复习进度（供页面与无刷新勾选接口复用；不读转写片段算时间戳）。"""
+    return progress([state for _, _, state in _kp_states(library, course)])
 
 
-def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow]]]:
-    """按章节分组的知识点体系。"""
+def _kp_states(
+    library: Library, course: Course,
+) -> list[tuple[KnowledgePoint, dict[str, Any], KPState]]:
+    """逐个知识点算考点信号统计、复习状态与重要程度（不读转写片段，进度统计与课程页共用）。"""
     memory = CourseMemory(library)
-    cache = LectureCache(library)
     history = memory.history_signals(course)
     by_key: dict[int, list[HistorySignal]] = {}
     for signal in history:  # 先按知识点编号分组，避免每个知识点都遍历全课信号
@@ -206,27 +215,34 @@ def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
     hits = material_hits(library, course)
+    states: list[tuple[KnowledgePoint, dict[str, Any], KPState]] = []
+    for kp in memory.tree(course):
+        signals = by_key.get(kp.key, [])
+        priority = kp_priority(signals, len({a.seq for a in kp.appearances}), hits.get(kp.key, []))
+        reviewed_state, days, _ = review_state(kp, reviewed, reviewed_times)
+        states.append((kp, stats.get(kp.key, {}), KPState(priority, reviewed_state, days)))
+    return states
+
+
+def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow]]]:
+    """按章节分组的知识点体系。"""
+    cache = LectureCache(library)
+    states = _kp_states(library, course)
+    rows = {kp.key: _kp_row(kp, stats, state, cache) for kp, stats, state in states}
     return [
-        (chapter, [_kp_row(kp, stats.get(kp.key, {}), by_key.get(kp.key, ()), reviewed, reviewed_times, cache,
-                           hits.get(kp.key, []))
-                   for kp in points])
-        for chapter, points in group_by_chapter(memory.tree(course))
+        (chapter, [rows[kp.key] for kp in points])
+        for chapter, points in group_by_chapter([kp for kp, _, _ in states])
     ]
 
 
-def _kp_row(
-    kp: KnowledgePoint, stats: dict[str, Any], history: Sequence[HistorySignal], reviewed: set[str],
-    reviewed_times: dict[str, str], data: LectureCache, hits: Sequence[MaterialHit] = (),
-) -> KPRow:
+def _kp_row(kp: KnowledgePoint, stats: dict[str, Any], state: KPState, data: LectureCache) -> KPRow:
     appearances = [
         {"seq": a.seq, "role": ROLE_LABELS.get(a.role, a.role), "lecture_id": a.lecture_id,
          "t": data.kp_time(a.lecture_id, a.note_index), "minutes": a.minutes}
         for a in kp.appearances
     ]
     signals = [(SIGNAL_LABELS.get(t, t), v["count"]) for t, v in stats.items()]
-    priority = kp_priority(history, len({a.seq for a in kp.appearances}), hits)
-    reviewed_state, days, _ = review_state(kp, reviewed, reviewed_times)
-    return KPRow(kp, normalize_zh(kp.name), appearances, signals, reviewed_state, priority, days)
+    return KPRow(kp, normalize_zh(kp.name), appearances, signals, state.reviewed, state.priority, state.review_days)
 
 
 # ---------- 总复习页 ----------
@@ -280,13 +296,13 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         type_groups = [current] if (current is not None and current.entries) else []
         recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
         all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
-        has_stored_type_review = bool(
-            ready_type_count or stale_types or book.classified > 0
-            or (library is not None and (
-                bool(CourseMemory(library).type_reviews(course.id))
-                or CourseMemory(library).type_map(course.id) is not None
-            ))
+        # 分成两个字段：库里已有按题型讲义（含当前页签看不到的残留旧记录）与只有自动归类缓存，
+        # 影响范围不同，按钮文案和确认语要分开说（同一个请求里各查一次库）
+        memory = CourseMemory(library) if library is not None else None
+        has_stored_type_reviews = bool(
+            ready_type_count or stale_types or (memory is not None and bool(memory.type_reviews(course.id)))
         )
+        has_type_map = bool(book.classified > 0 or (memory is not None and memory.type_map(course.id) is not None))
         review_estimate, classify_estimate, selected_type_estimate = _type_estimates(
             cfg, course, material, assign_plan, planned, chosen_name, active_type_count,
             book.unclassified_pending, all_ready,
@@ -297,7 +313,8 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             **course_progress(library, course),
             "chapters": [], "chapter_numbers": {}, "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
-            "has_stored_review": False, "has_stored_type_review": has_stored_type_review,
+            "has_stored_review": False, "has_stored_type_reviews": has_stored_type_reviews,
+            "has_type_map": has_type_map,
             "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
@@ -331,7 +348,8 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "chapters": chapters, "chapter_numbers": chapter_numbers, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
-        "has_stored_review": has_stored_review, "has_stored_type_review": False,
+        "has_stored_review": has_stored_review,
+        "has_stored_type_reviews": False, "has_type_map": False,
         "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
         "active_type_count": 0, "recall_label": "",
         "missing_types": [], "stale_types": [],

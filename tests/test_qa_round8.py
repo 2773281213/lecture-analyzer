@@ -21,6 +21,7 @@ from lecture_analyzer.llm import HarnessChannel, LLMError, Usage
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.qa import (
     WORKSPACE_HINT,
+    QA_TYPE_FORMAT_GUIDES,
     _answer_batches,
     _question_refs_in,
     _summarize_multi_turn,
@@ -29,7 +30,6 @@ from lecture_analyzer.pipeline.qa import (
     qa_system_with_workspace,
 )
 from lecture_analyzer.pipeline.qa_questions import split_homework_questions
-from lecture_analyzer.pipeline.review_types import TYPE_FORMAT_GUIDES
 from lecture_analyzer.qa_attachments import StoredAttachment, _W_NS, _DocxNumberTracker, read_attachments, save_attachment
 from lecture_analyzer.schemas import KnowledgePointNote, LectureNotes
 from lecture_analyzer.web import create_app
@@ -192,7 +192,7 @@ def test_r8_multi_reuses_review_types_and_strips_phantom_other(m1_env, monkeypat
     user_text = answer_calls[0]["text"]
     assert "- 其他（" not in sys_prompt
     assert "本批题型作答要求" in user_text
-    assert TYPE_FORMAT_GUIDES["calculation"] in user_text
+    assert QA_TYPE_FORMAT_GUIDES["calculation"] in user_text
     assert "写出公式并保留两位小数" in user_text
     assert "对应考试方案：名解" in user_text
     assert "必须给出英文全称及1个代表药" in user_text

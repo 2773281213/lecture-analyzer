@@ -359,8 +359,48 @@
     openedForPrint = [];
   });
 
+  // 复制纯文本：优先异步剪贴板 API，权限被拒或浏览器不支持时退回临时 textarea
+  function copyPlainText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).catch(function () { legacyCopy(text); });
+      return;
+    }
+    legacyCopy(text);
+  }
+
+  function legacyCopy(text) {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    document.body.appendChild(area);
+    area.select();
+    try {
+      document.execCommand("copy");
+    } catch (error) {
+      // 复制失败不影响页面其余功能
+    }
+    document.body.removeChild(area);
+  }
+
   // 问答多题卡片按依据状态筛选（全部 / 有依据 / 推断 / 未找到 / 失败）
   document.addEventListener("click", function (event) {
+    const copyBtn = event.target.closest("[data-qa-copy-key]");
+    if (copyBtn) {
+      event.preventDefault();  // 按钮在 <summary> 里：不要顺带折叠速查条
+      const turn = copyBtn.closest(".qa-turn") || document;
+      const items = Array.from(turn.querySelectorAll("[data-qa-key-item]"))
+        .map(function (el) { return el.getAttribute("data-qa-key-item") || ""; })
+        .filter(function (text) { return text; });
+      const rows = [];
+      for (let i = 0; i < items.length; i += 10) rows.push(items.slice(i, i + 10).join(" "));
+      copyPlainText(rows.join("\n"));
+      const label = copyBtn.textContent;
+      copyBtn.textContent = "已复制";
+      setTimeout(function () { copyBtn.textContent = label; }, 1500);
+      return;
+    }
     const chip = event.target.closest(".qa-quick-chip");
     if (chip) {
       const targetId = (chip.getAttribute("href") || "").replace(/^#/, "");
@@ -738,6 +778,7 @@
   const ocrWrap = form.querySelector("[data-qa-ocr-wrap]");
   const ocrBox = form.querySelector("[data-qa-ocr]");
   const ocrLabel = form.querySelector("[data-qa-ocr-label]");
+  const styleSelect = form.querySelector('select[name="answer_style"]');
   const submit = form.querySelector("[data-ask-submit]");
   const csrf = form.querySelector('input[name="csrf"]').value;
   const uploadUrl = form.dataset.uploadUrl;
@@ -774,16 +815,24 @@
       let text = countText + (kinds.length ? "（" + kinds.join("、") + "）" : "") +
         " · 将进入逐题作答：预计 " + p.retrieve_calls + " 次检索" + rModel +
         " + " + p.answer_calls + " 次回答" + aModel;
-      if (p.cost_low_usd !== null && p.cost_high_usd !== null) {
-        text += "，约 $" + Number(p.cost_low_usd).toFixed(2) + "–$" + Number(p.cost_high_usd).toFixed(2);
+      const priced = p.cost_low_usd !== null && p.cost_low_usd !== undefined;
+      const scope = p.cost_scope || "";
+      if (priced && p.cost_high_usd !== null && p.cost_high_usd !== undefined) {
+        const amount = "约 $" + Number(p.cost_low_usd).toFixed(2) + "–$" + Number(p.cost_high_usd).toFixed(2);
+        // 检索走本机 Harness、回答走付费 API 时，金额只算 API 那一步，必须写明
+        text += (scope === "api_only" ? "，API 步骤" + amount + "（另一环节使用本机 Harness 订阅额度）" : "，" + amount);
+      } else if (scope === "unpriced") {
+        text += (p.answer_is_harness || p.retrieve_is_harness)
+          ? " · 本机 Harness + API（API 档案未填单价，无法估算费用）"
+          : "（未填模型单价，无法估算费用）";
       } else if (p.answer_is_harness || p.retrieve_is_harness) {
         text += " · 使用本机 Harness 订阅额度（不按 API 美元计费）";
-        if (p.answer_is_harness && p.answer_concurrency) {
-          text += "，问答并发上限 " + p.answer_concurrency + " 批";
-          if (p.answer_calls > p.answer_concurrency) text += "（批数较多时耗时偏长）";
-        }
       } else {
         text += "（未填模型单价，无法估算费用）";
+      }
+      if (p.answer_is_harness && p.answer_concurrency) {
+        text += "，问答并发上限 " + p.answer_concurrency + " 批";
+        if (p.answer_calls > p.answer_concurrency) text += "（批数较多时耗时偏长）";
       }
       if (p.truncated) text += " · 附件较长，仅展开前面一部分";
       if (p.range_error) text += " · " + p.range_error;
@@ -836,6 +885,7 @@
         body: JSON.stringify({
           attachments: ids,
           question_range: rangeInput ? rangeInput.value.trim() : "",
+          answer_style: styleSelect ? styleSelect.value : "default",
         }),
       });
       if (seq !== previewSeq) return;
@@ -1061,6 +1111,15 @@
     rangeInput.addEventListener("input", function () {
       clearTimeout(previewTimer);
       previewTimer = setTimeout(refreshPreview, 250);
+    });
+  }
+
+  // 切换回答风格时重新估算：详细讲解的输出 token 明显更多，预览要跟着变
+  if (styleSelect) {
+    styleSelect.addEventListener("change", function () {
+      if (!attachmentIds().length) return;
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshPreview, 0);
     });
   }
 

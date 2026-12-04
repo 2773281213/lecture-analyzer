@@ -229,7 +229,7 @@
     <p class="muted">课程记忆还没有建立：处理完至少一讲后才能分析。</p>
     {% if review_chapters_stored or review_types_done or review_has_type_map %}
     <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课残留的总复习讲义和自动归类缓存？各讲笔记和「已复习」进度不会受影响。">
-      {{ csrf_field() }}<input type="hidden" name="mode" value="both"><input type="hidden" name="back" value="course">
+      {{ csrf_field() }}<input type="hidden" name="mode" value="both"><input type="hidden" name="back" value="analysis">
       <button class="button button-quiet small">删除残留总复习</button>
     </form>
     {% endif %}
@@ -268,7 +268,7 @@
         <li>按题型复习：{% if review_types_done %}已生成 {{ review_types_done }} 种题型{% else %}未生成{% endif %}
           <a class="button button-quiet small" href="/courses/{{ course.id }}/review?mode=types">打开按题型复习</a>
           {% if review_types_done or review_has_type_map %}
-          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">
+          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="{{ '删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。' if review_types_done else '清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。' }}">
             {{ csrf_field() }}<input type="hidden" name="mode" value="types"><input type="hidden" name="back" value="course">
             <button class="button button-quiet small">{{ "删除按题型复习" if review_types_done else "清除自动归类" }}</button>
           </form>
