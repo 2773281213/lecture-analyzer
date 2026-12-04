@@ -717,3 +717,50 @@ def test_remove_review_only_clearing_type_map_skips_export(m1_env, monkeypatch):
         assert result.chapters == 0 and result.types == 0 and result.cleared_type_map
         assert calls == []
         assert CourseMemory(library).type_map(course.id) is None
+
+
+def test_progress_skips_transcript_segments_on_types_page_and_reviewed_toggle(m1_env, monkeypatch):
+    """按题型页与「已复习」勾选不再为进度统计读全课转写片段（不调用 kp_time），进度数字与旧口径一致。"""
+    from lecture_analyzer.knowledge import CourseMemory, LectureCache
+
+    _prepare_lecture(m1_env)
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        # 旧口径（带转写时间戳的 _kp_chapters）统计一次作为期望值
+        expected = views.progress([row for _, rows in views._kp_chapters(library, course) for row in rows])
+        kp_name = CourseMemory(library).tree(course)[0].name
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    csrf = re.search(r'name="csrf"\s+value="([^"]+)"', client.get(f"/courses/{m1_env.course_id}").text).group(1)
+
+    calls: list[tuple[int, int | None]] = []
+    real_kp_time = LectureCache.kp_time
+
+    def counted_kp_time(self, lecture_id, note_index):
+        calls.append((lecture_id, note_index))
+        return real_kp_time(self, lecture_id, note_index)
+
+    monkeypatch.setattr(LectureCache, "kp_time", counted_kp_time)
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        assert views.course_progress(library, course) == expected
+    assert calls == []
+
+    assert client.get(f"/courses/{m1_env.course_id}/review?mode=types").status_code == 200
+    assert calls == []
+
+    toggled = client.post(
+        f"/courses/{m1_env.course_id}/reviewed",
+        data={"csrf": csrf, "name": kp_name, "key": "1", "reviewed": "1"},
+        headers={"accept": "application/json"},
+    )
+    assert toggled.status_code == 200 and toggled.json()["ok"] is True
+    assert calls == []
+
+    # 勾选后接口返回的进度仍与旧口径一致（只在最后一步按旧口径算期望值，所以上面先断言没有读转写片段）
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        after = views.progress([row for _, rows in views._kp_chapters(library, course) for row in rows])
+    assert after["kp_reviewed"] == expected["kp_reviewed"] + 1
+    assert {field: toggled.json()[field] for field in after} == after

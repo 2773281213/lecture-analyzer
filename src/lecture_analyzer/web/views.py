@@ -20,7 +20,7 @@ from ..locks import is_free, lecture_lock, material_lock
 from ..materials import ITEM_KINDS, PAGE_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
 from ..pipeline.integrate import match_signal_note
-from ..pipeline.materials import ITEM_TYPES, MaterialHit, material_hits, stale_materials
+from ..pipeline.materials import ITEM_TYPES, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
     REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, kp_priority,
@@ -187,16 +187,25 @@ def review_status(library: Library, course: Course, chapters: list[tuple[str, li
     }
 
 
+@dataclass
+class KPState:
+    """一个知识点的复习状态与重要程度：不含转写时间戳，课程页与进度统计共用。"""
+
+    priority: int  # 重要程度，见 review.kp_priority
+    reviewed: bool
+    review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
+
+
 def course_progress(library: Library, course: Course) -> dict[str, int]:
-    """计算一门课当前的知识点复习进度（供页面与无刷新勾选接口复用）。"""
-    chapters = _kp_chapters(library, course)
-    return progress([row for _, rows in chapters for row in rows])
+    """计算一门课当前的知识点复习进度（供页面与无刷新勾选接口复用；不读转写片段算时间戳）。"""
+    return progress([state for _, _, state in _kp_states(library, course)])
 
 
-def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow]]]:
-    """按章节分组的知识点体系。"""
+def _kp_states(
+    library: Library, course: Course,
+) -> list[tuple[KnowledgePoint, dict[str, Any], KPState]]:
+    """逐个知识点算考点信号统计、复习状态与重要程度（不读转写片段，进度统计与课程页共用）。"""
     memory = CourseMemory(library)
-    cache = LectureCache(library)
     history = memory.history_signals(course)
     by_key: dict[int, list[HistorySignal]] = {}
     for signal in history:  # 先按知识点编号分组，避免每个知识点都遍历全课信号
@@ -205,27 +214,34 @@ def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
     hits = material_hits(library, course)
+    states: list[tuple[KnowledgePoint, dict[str, Any], KPState]] = []
+    for kp in memory.tree(course):
+        signals = by_key.get(kp.key, [])
+        priority = kp_priority(signals, len({a.seq for a in kp.appearances}), hits.get(kp.key, []))
+        reviewed_state, days, _ = review_state(kp, reviewed, reviewed_times)
+        states.append((kp, stats.get(kp.key, {}), KPState(priority, reviewed_state, days)))
+    return states
+
+
+def _kp_chapters(library: Library, course: Course) -> list[tuple[str, list[KPRow]]]:
+    """按章节分组的知识点体系。"""
+    cache = LectureCache(library)
+    states = _kp_states(library, course)
+    rows = {kp.key: _kp_row(kp, stats, state, cache) for kp, stats, state in states}
     return [
-        (chapter, [_kp_row(kp, stats.get(kp.key, {}), by_key.get(kp.key, ()), reviewed, reviewed_times, cache,
-                           hits.get(kp.key, []))
-                   for kp in points])
-        for chapter, points in group_by_chapter(memory.tree(course))
+        (chapter, [rows[kp.key] for kp in points])
+        for chapter, points in group_by_chapter([kp for kp, _, _ in states])
     ]
 
 
-def _kp_row(
-    kp: KnowledgePoint, stats: dict[str, Any], history: Sequence[HistorySignal], reviewed: set[str],
-    reviewed_times: dict[str, str], data: LectureCache, hits: Sequence[MaterialHit] = (),
-) -> KPRow:
+def _kp_row(kp: KnowledgePoint, stats: dict[str, Any], state: KPState, data: LectureCache) -> KPRow:
     appearances = [
         {"seq": a.seq, "role": ROLE_LABELS.get(a.role, a.role), "lecture_id": a.lecture_id,
          "t": data.kp_time(a.lecture_id, a.note_index), "minutes": a.minutes}
         for a in kp.appearances
     ]
     signals = [(SIGNAL_LABELS.get(t, t), v["count"]) for t, v in stats.items()]
-    priority = kp_priority(history, len({a.seq for a in kp.appearances}), hits)
-    reviewed_state, days, _ = review_state(kp, reviewed, reviewed_times)
-    return KPRow(kp, normalize_zh(kp.name), appearances, signals, reviewed_state, priority, days)
+    return KPRow(kp, normalize_zh(kp.name), appearances, signals, state.reviewed, state.priority, state.review_days)
 
 
 # ---------- 总复习页 ----------
