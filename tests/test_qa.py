@@ -207,7 +207,8 @@ def test_follow_up_uses_tutor_final_answer_and_keeps_more_than_200_chars(m1_env,
 
 def test_clean_citations_and_excerpt():
     text, cited = clean_citations("见 [n1]、[T2，Q3] 和 [K4] [M 5][x]", {"N1", "T2", "M5"})
-    assert text == "见 [N1]、[T2] 和  [M5][x]" and cited == ["N1", "T2", "M5"]
+    # 第九轮复核：整组引用删净后，两侧原有的空格压成一个（不再留「和  [M5]」这样的双空格）
+    assert text == "见 [N1]、[T2] 和 [M5][x]" and cited == ["N1", "T2", "M5"]
     segments = [Segment(i * 1000, i * 1000 + 900, f"第{i}句话。") for i in range(10)]
     excerpt, start = transcript_excerpt(segments, 5, limit=12)
     assert excerpt == "第3句话。 第4句话。" and start == 3000  # 从前一句开始，到字数上限为止

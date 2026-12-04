@@ -41,7 +41,7 @@ from .qa_questions import IMAGE_PLACEHOLDER, Question, _section_prefix, detect_h
 from .report import normalize_id
 from .report_input import Evidence, build_evidence, build_multi_evidence, evidence_items, evidence_sections
 from .review import kp_priority
-from .review_types import TYPE_FORMAT_GUIDES, resolve_target_types
+from .review_types import resolve_target_types
 from .scoring import KPScore, Scope, Scoring, score_course
 
 Report = Callable[[str], None]
@@ -97,13 +97,37 @@ STYLE_INSTRUCTIONS: dict[str, str] = {
         "选择题除说明正确项依据外，对课程里提过的干扰项简述排除理由。"
     ),
 }
+# 逐题作答的题型格式说明：与总复习（review_types.TYPE_FORMAT_GUIDES 是「整理复习要点」）分开维护，
+# 因为学生要的是「回答这一道具体的题」，不是按题型整理整章复习材料（第八轮曾直接复用，导致选择题每题输出表格与多级小标题）。
+QA_TYPE_FORMAT_GUIDES: dict[str, str] = {
+    "choice": "首行写「**答案：X**」（多选写全部正确字母），紧跟 1–2 句紧扣本题课程证据的核心依据；"
+              "不画表格、不写多级小标题、不逐项展开未问到的干扰项或延伸考点。",
+    "judge": "首行写「**答案：对**」或「**答案：错**」，紧跟 1–2 句课程依据（判错时点明错在哪），不画表格。",
+    "fill": "直接按空序给出准确填空内容（**加粗**填空词），后附 1 句课程依据。",
+    "term": "用 1–2 句给完整标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词；"
+            "有老师强调的扣分点或易混区别时补 1 句，不写成多点简答清单。",
+    "short": "紧扣题干各小问编号分点（一般 3–6 点），每点先写**加粗**踩分关键词再用 1 句话说明；"
+             "只答题目问到的内容，不堆砌未问到的延伸章节。",
+    "essay": "按「**总述** → **分述**（按题干维度分点） → **小结**」组织，层次清楚、紧扣课程机制与老师强调点。",
+    "calculation": "先写核心公式（LaTeX）与已知量代入，再按步骤算出结果并标明单位；有老师强调的易错点时补 1 句。",
+    "case": "按「判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项」分点作答。",
+    "other": "紧扣题干问题分点给出课程依据与核心要点，不展开题干未问的无关内容。",
+}
+# 只有用户主动选「详细讲解」时才展开干扰项排除与易混对比
+QA_TYPE_FORMAT_GUIDES_DETAILED: dict[str, str] = {
+    "choice": "首行写「**答案：X**」，先给 1–2 句核心课程依据，再对课程里提过的易混概念或关键干扰项用 2–3 条短要点排除，无需强行画表。",
+    "judge": "首行写「**答案：对**」或「**答案：错**」，给出课程依据，并补 1 句常见混淆点或易错提醒。",
+}
 DEFAULT_ATTACHMENT_QUESTION = "请依据课程内容回答附件中的问题"
 MAX_OCR_PAGES = 12
 OCR_BATCH_PAGES = 6
 _COURSE_ONLY_PATTERN = re.compile(
-    r"不得联网|不要联网|只用课程内容|仅用课程内容|必须从课程记忆|所有内容必须从课程|严格依照老师讲过的"
+    r"不得联网|不要联网|只用课程内容|仅用课程内容|必须从课程记忆|所有内容必须从课程|严格依照老师讲过的|"
+    r"严格按(?:老师讲的|课件|课程)|只按(?:老师讲的|课件|课程)"
 )
-_CONCISE_STYLE_PATTERN = re.compile(r"简练|简洁的标准答案|标准答案|要点版|背诵版|直接给答案")
+_CONCISE_STYLE_PATTERN = re.compile(
+    r"简练|简洁的标准答案|标准答案|要点版|背诵版|直接给答案|简洁一点|简洁版|简明一点|简明扼要|只要要点"
+)
 _DETAILED_STYLE_PATTERN = re.compile(r"详细一点|详细讲解|详细说明|详细回答|展开讲|讲详细")
 _SUBSET_ASK_PATTERN = re.compile(r"(?:只|仅|先)(?:需要)?(?:答|回答|做|看|检查|重答)")
 _TUTOR_MARKER = re.compile(r"^\s*(?:\*\*)?[-—]{2,}\s*完整答案\s*[-—]{2,}(?:\*\*)?[:：]?\s*$",
@@ -155,6 +179,11 @@ def _qa_turn_rules(tutor: bool, course_only: bool, answer_style: str) -> str:
 # 只匹配本系统使用的证据与知识点编号前缀（Q/M/P/E/N/T/F/K），避免误删 [H1]、[B12] 等学科术语
 _CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENTFKqmpentfk]\s*\d+)*)\s*\]")
 _SEPARATORS = re.compile(r"[,，、]")
+# 私用区哨兵：标出「整组引用被删掉」的位置，随后据此清掉它前面的多余空格（避免纯净版满篇「 。」「 ：」）
+_STRIP_MARK = "\uE002"
+_STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=[，。；：、！？）》」】\n]|$)")
+# 哨兵两侧原来都有空格时只保留一个空格（「另见 [K4] 和」→「另见 和」而不是「另见  和」）
+_STRIP_MARK_GAP = re.compile(r"([ \t]*)\uE002+([ \t]*)")
 
 
 @dataclass
@@ -745,24 +774,38 @@ def _profile_safe(cfg: AppConfig, step: str) -> ModelProfile | None:
 
 def _estimate_multi_cost(
     retrieve_profile: ModelProfile | None, answer_profile: ModelProfile | None,
-    retrieve_calls: int, batches: Sequence[Sequence[Question]],
-) -> tuple[float | None, float | None]:
-    """按经验 token 区间估算多题费用（美元）；任一档案未填单价时返回 (None, None)。"""
+    retrieve_calls: int, batches: Sequence[Sequence[Question]], *, answer_style: str = "default",
+) -> tuple[float | None, float | None, str]:
+    """按经验 token 区间估算多题费用（美元），并说明这一步钱花在哪里。
+
+    cost_scope 取值：harness_only（检索与回答都走本机订阅额度）、all（两步都是已填单价的 API）、
+    api_only（一步 Harness + 一步已填单价的 API，只算 API 那一步）、unpriced（有 API 档案没填单价）。
+    输出 token 按 R9-1 收紧后的选择题规模估算，并随回答风格缩放。
+    """
     if retrieve_profile is None or answer_profile is None:
-        return None, None
-    r_low = retrieve_profile.estimate_cost(Usage(12_000 * retrieve_calls, 500 * retrieve_calls))
-    r_high = retrieve_profile.estimate_cost(Usage(18_000 * retrieve_calls, 1_200 * retrieve_calls))
+        return None, None, "unpriced"
     choice_batches = sum(1 for batch in batches if batch and batch[0].is_choice)
     free_batches = len(batches) - choice_batches
-    a_low = answer_profile.estimate_cost(
-        Usage(10_000 * choice_batches + 12_000 * free_batches,
-              1_500 * choice_batches + 2_500 * free_batches))
-    a_high = answer_profile.estimate_cost(
-        Usage(16_000 * choice_batches + 18_000 * free_batches,
-              2_500 * choice_batches + 4_000 * free_batches))
-    if None in (r_low, r_high, a_low, a_high):
-        return None, None
-    return round(r_low + a_low, 2), round(r_high + a_high, 2)  # type: ignore[operator]
+    scale = 0.7 if answer_style == "concise" else (1.5 if answer_style == "detailed" else 1.0)
+    a_low = answer_profile.estimate_cost(Usage(
+        10_000 * choice_batches + 12_000 * free_batches,
+        int((800 * choice_batches + 2_200 * free_batches) * scale)))
+    a_high = answer_profile.estimate_cost(Usage(
+        16_000 * choice_batches + 18_000 * free_batches,
+        int((1_600 * choice_batches + 3_600 * free_batches) * scale)))
+    r_low = retrieve_profile.estimate_cost(Usage(12_000 * retrieve_calls, 500 * retrieve_calls))
+    r_high = retrieve_profile.estimate_cost(Usage(18_000 * retrieve_calls, 1_200 * retrieve_calls))
+    retrieve_harness = retrieve_profile.is_harness
+    answer_harness = answer_profile.is_harness
+    api_low = [value for value, harness in ((r_low, retrieve_harness), (a_low, answer_harness)) if not harness]
+    api_high = [value for value, harness in ((r_high, retrieve_harness), (a_high, answer_harness)) if not harness]
+    if any(value is None for value in [*api_low, *api_high]):
+        return None, None, "unpriced"
+    low = round(sum(value for value in api_low if value is not None), 2)
+    high = round(sum(value for value in api_high if value is not None), 2)
+    if retrieve_harness and answer_harness:
+        return None, None, "harness_only"
+    return low, high, "api_only" if (retrieve_harness or answer_harness) else "all"
 
 
 def _harness_conc(profile: ModelProfile | None) -> int | None:
@@ -777,6 +820,7 @@ def _harness_conc(profile: ModelProfile | None) -> int | None:
 
 def preview_homework(
     cfg: AppConfig, attachments: Sequence[StoredAttachment], question_range: str = "",
+    answer_style: str = "default",
 ) -> dict[str, Any]:
     """提交前只读预览：本机拆题、计算预计调用批次数与粗略费用，不调用任何模型。"""
     if not attachments:
@@ -801,7 +845,8 @@ def preview_homework(
         batches = _answer_batches(selected)
         retrieve_calls = math.ceil(len(selected) / RETRIEVE_BATCH)
         choice_count = sum(1 for question in selected if question.is_choice)
-        low_usd, high_usd = _estimate_multi_cost(retrieve_profile, answer_profile, retrieve_calls, batches)
+        low_usd, high_usd, cost_scope = _estimate_multi_cost(
+            retrieve_profile, answer_profile, retrieve_calls, batches, answer_style=answer_style)
         return {
             "mode": "multi",
             "question_count": len(detected),
@@ -817,6 +862,7 @@ def preview_homework(
             "answer_concurrency": answer_concurrency,
             "cost_low_usd": low_usd,
             "cost_high_usd": high_usd,
+            "cost_scope": cost_scope,
             "truncated": truncated,
             "range_error": range_error,
         }
@@ -951,6 +997,9 @@ def clean_citations(
     """只保留存在的证据编号，统一写成 [N2][T1] 的形式；代码段原样保护。返回（处理后的文字，引用过的编号）。
 
     strip_only 不为空时，仅删除落在该集合里的编号（用于补充说明，避免误删 [M1]/[T1] 等学科术语）。
+
+    整组引用被删干净时先写入私用区哨兵，随后连同它前面的空格一起清掉：
+    「即气道肌张力的问题 [N1][T1]。」→「即气道肌张力的问题。」；行尾引用则连行尾空格一起去掉。
     """
     cited: list[str] = []
 
@@ -961,12 +1010,22 @@ def clean_citations(
             if not any(eid in strip_only for eid in normalized):
                 return match.group(0)
             kept = [part.strip() for part, eid in zip(raw_parts, normalized) if eid not in strip_only]
-            return f"[{', '.join(kept)}]" if kept else ""
+            return f"[{', '.join(kept)}]" if kept else _STRIP_MARK
         kept_ids = [eid for eid in normalized if eid in valid]
         cited.extend(kept_ids)
-        return "".join(f"[{eid}]" for eid in kept_ids)
+        return "".join(f"[{eid}]" for eid in kept_ids) if kept_ids else _STRIP_MARK
 
-    pieces = [part if is_code else _CITATION.sub(replace, part) for part, is_code in split_code(text)]
+    pieces: list[str] = []
+    for part, is_code in split_code(text):
+        if is_code:
+            pieces.append(part)
+            continue
+        cleaned = _CITATION.sub(replace, part)
+        if _STRIP_MARK in cleaned:
+            cleaned = _STRAY_SPACE.sub("", cleaned)
+            # 剩下的哨兵：左侧原本有空格就压成一个空格，否则直接去掉（不凭空造空格）
+            cleaned = _STRIP_MARK_GAP.sub(lambda match: " " if match.group(1) else "", cleaned)
+        pieces.append(cleaned)
     return "".join(pieces), list(dict.fromkeys(cited))
 
 
@@ -1638,7 +1697,7 @@ def _answer_multi(
             course_only=ctx.course_only, attachments=batch_files(batch),
             attachment_numbers=_attachment_numbers(ctx, batch_files(batch)),
             outlines=answer_outlines, exam_plan_block=answer_exam_plan,
-            type_guidance=_batch_type_guidance(active_plan, batch),
+            type_guidance=_batch_type_guidance(active_plan, batch, ctx.answer_style),
         )
         for batch in batches
     ]
@@ -1861,6 +1920,28 @@ def _prepare_answer(
 
 
 _JUDGE_WORD = re.compile(r"判断")
+# 「课程中没有找到依据」的固定说法：无依据题的 answer_md 统一成这一句，其余说明移入推断区
+_NOT_FOUND_TEXT = "课程中没有找到依据"
+# 回答开头的 Markdown 标记（空白、** / > / # / 列表符号、1. 之类编号），剥掉后才判断是不是「没有找到依据」开头
+_MD_LEADING = re.compile(r"^(?:[\s>*#_`~+\-•·]+|\d{1,3}[.、)）]\s*)*")
+
+
+def _leading_not_found(text: str) -> str | None:
+    """回答是否以「课程中没有找到依据」开头：是则返回这句话之后的说明，否则返回 None。
+
+    只认开头（前面允许有空白与 Markdown 标记）；正文中间出现这句话时不动，避免把真实回答内容删掉。
+    句号后面的闭合 `**` 等标记要一起剥掉，否则推断区会留下孤立的 `**`。
+    """
+    stripped = _MD_LEADING.sub("", str(text or "")).lstrip()
+    if not stripped.startswith(_NOT_FOUND_TEXT):
+        return None
+    remainder = stripped[len(_NOT_FOUND_TEXT):]
+    for _ in range(4):  # 交替剥标点与 Markdown 标记，直到不再变化
+        cleaned = _MD_LEADING.sub("", remainder).lstrip("。：:，,；;").strip()
+        if cleaned == remainder:
+            break
+        remainder = cleaned
+    return remainder
 
 
 def _normalize_choice(raw: str, question: Question) -> str:
@@ -1878,7 +1959,7 @@ def _normalize_choice(raw: str, question: Question) -> str:
 
 
 def has_choice_prefix(text: str, choice: str) -> bool:
-    """判断回答正文首行是否已写出同一选项答案（如「**答案：B**」「答案：B」），避免导出/网页重复题头。"""
+    """判断回答正文首行是否已写出同一选项答案（如「**答案：B**」「### 答案：C」「**答案：A（隐蔽期）**」），避免导出/网页重复题头。"""
     clean = str(choice or "").strip()
     if not text or not clean:
         return False
@@ -1886,7 +1967,8 @@ def has_choice_prefix(text: str, choice: str) -> bool:
     if not lines:
         return False
     return bool(re.match(
-        rf"^(?:\*{{1,2}})?(?:标准)?答案(?:\*{{1,2}})?\s*[:：]\s*(?:\*{{1,2}})?{re.escape(clean)}(?:\*{{1,2}})?(?:[\s，。,.;；]|$)",
+        rf"^(?:#{{1,6}}\s*)?(?:\*{{1,2}})?(?:标准|正确|参考)?答案(?:\*{{1,2}})?\s*[:：]\s*(?:\*{{1,2}})?"
+        rf"{re.escape(clean)}(?:\*{{1,2}})?(?:[\s，。,.;；、:：（(\-—]|$)",
         lines[0].strip(),
         re.IGNORECASE,
     ))
@@ -1917,9 +1999,22 @@ def _validate_item(
         degraded = True
     if basis == "inference" and ctx.course_only:
         basis = "none"
+    # 模型写成「课程中没有找到依据。材料只讲了…」却标成 inference 时归回 none：
+    # 同一个课程里同样没依据的题不能一道标「推断」一道标「未找到」（真实产物 Q8 就是这样）。
+    # 只有这句话就在开头（允许前面有空白或 ** / > / 编号等标记）才算，正文中间的这句话不动，
+    # 否则会把真实回答内容整段替换掉。
+    moved_md = ""
+    if basis == "inference":
+        remainder = _leading_not_found(answer_text)
+        if remainder is not None:
+            basis = "none"
+            moved_md = clean_citations(remainder, set(), strip_only=all_ids)[0].strip() if remainder else ""
+            answer_text = "课程中没有找到依据。"
     if basis == "none":
         cleaned = clean_citations(answer_text, set(), strip_only=all_ids)[0].strip()
-        if cleaned and "课程中没有找到依据" not in cleaned:
+        if moved_md:
+            inferred_md = moved_md
+        elif cleaned and _NOT_FOUND_TEXT not in cleaned:
             inferred_md = cleaned
         answer_text = "课程中没有找到依据。"
         inferred_choice = choice
@@ -2024,6 +2119,8 @@ def _merge_multi(
         elif item["basis"] == "inference":
             lines.append("【推断，不是老师讲的】")
             lines.append(item["answer_md"])
+            if item.get("inferred_choice"):
+                lines.append(f"**推断选项：{item['inferred_choice']}**")
             if item["supplement_md"]:
                 lines.append(item["supplement_md"])
                 supplement_parts.append(f"{_item_heading(item)}\n{item['answer_md']}\n{item['supplement_md']}")
@@ -2031,10 +2128,16 @@ def _merge_multi(
             lines.append(item["answer_md"])
         else:
             lines.append("课程中没有找到依据。")
+        # 推断区：无依据题的推断选项与说明统一放进「推断，不是老师讲的」汇总
+        infer_chunks: list[str] = []
+        if item["basis"] == "none" and item.get("inferred_choice"):
+            infer_chunks.append(f"推断选项：{item['inferred_choice']}")
         if item.get("inferred_md"):
-            supplement_parts.append(f"{_item_heading(item)}（推断，不是老师讲的）\n{item['inferred_md']}")
-        elif item["basis"] == "none" and item["supplement_md"]:
-            supplement_parts.append(f"{_item_heading(item)}（推断，不是老师讲的）\n{item['supplement_md']}")
+            infer_chunks.append(item["inferred_md"])
+        elif item["basis"] == "none" and item.get("supplement_md"):
+            infer_chunks.append(item["supplement_md"])
+        if infer_chunks:
+            supplement_parts.append(f"{_item_heading(item)}（推断，不是老师讲的）\n" + "\n".join(infer_chunks))
     cited = list(dict.fromkeys(eid for item in ordered for eid in item["evidence"]))
     result: dict[str, Any] = {
         "question": ctx.question,
@@ -2447,8 +2550,10 @@ def _active_qa_plan(ctx: QAContext) -> ExamPlan | None:
     return cleaned
 
 
-def _batch_type_guidance(plan: ExamPlan | None, questions: Sequence[Question]) -> str:
-    """复用 review_types 的格式指导与已解析方案规则，仅为本批实际出现的题型生成作答要求。"""
+def _batch_type_guidance(
+    plan: ExamPlan | None, questions: Sequence[Question], answer_style: str = "default",
+) -> str:
+    """按本批实际出现的题型生成作答要求：方案名与方案规则复用 review_types，格式说明用逐题专用版本。"""
     codes = list(dict.fromkeys(q.question_type for q in questions if q.question_type))
     if not codes:
         return ""
@@ -2457,10 +2562,14 @@ def _batch_type_guidance(plan: ExamPlan | None, questions: Sequence[Question]) -
     by_key: dict[str, list[Any]] = {}
     for target in targets:
         by_key.setdefault(target.key, []).append(target)
+    detailed = answer_style == "detailed"
     lines: list[str] = []
     for code in codes:
         label = QUESTION_TYPES.get(code, code)
-        guide = TYPE_FORMAT_GUIDES.get(code, "")
+        if detailed:
+            guide = QA_TYPE_FORMAT_GUIDES_DETAILED.get(code, QA_TYPE_FORMAT_GUIDES.get(code, ""))
+        else:
+            guide = QA_TYPE_FORMAT_GUIDES.get(code, "")
         matched = by_key.get(code, [])
         scheme_names = list(dict.fromkeys(t.name for t in matched if t.name != label))
         rules = list(dict.fromkeys(r for t in matched for r in t.rules))
