@@ -882,6 +882,36 @@ def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_
     assert cls_est.cost_usd == round_estimate_cost(profile.estimate_cost(Usage(in_tok, out_tok)), 1)
 
 
+def test_generate_type_review_switches_to_backup_profile_mid_batches(tmp_path):
+    """按题型生成时某一批被拒答：备用档案续完这一批，讲义完整落库，两批各按实际接手的档案记账。"""
+    from lecture_analyzer.llm import FallbackProvider, RefusalError, Usage
+
+    library, course = _many_kp_course(tmp_path, 25)
+    refusal = RefusalError("模型档案「claude」的模型以安全原因拒答（category=bio）", Usage(100, 0), "bio")
+    primary = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(1, 14), "第1批思路"), refusal]},
+                              make_profile(name="claude", model="claude-x"))
+    backup = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(14, 26), "")]},
+                             make_profile(name="gpt", model="gpt-x"))
+    notes = generate_type_review(ReviewContext(library, FallbackProvider(primary, backup)), course)
+    assert notes == ["简答题：25 个知识点"]
+    assert len(primary.calls) == 2 and len(backup.calls) == 1  # 只有被拒答的第 2 批换了模型
+
+    memory = CourseMemory(library)
+    stored = StoredTypeGroup.model_validate_json(memory.type_reviews(course.id)["简答题"].result_json)
+    assert stored.strategy_md == "第1批思路"
+    assert [entry.key for entry in stored.entries] == list(range(1, 26))
+    assert all(entry.generated for entry in stored.entries)
+    # 合并落库沿用现有口径：记第 1 批（正常完成的那批）的档案
+    row = library.conn.execute("SELECT model_profile, model FROM review_by_type WHERE course_id = ?",
+                               (course.id,)).fetchone()
+    assert (row["model_profile"], row["model"]) == ("claude", "claude-x")
+
+    # 两批分别记在实际接手的档案上；第 2 批含被拒答那次已消耗的 100 输入
+    review_cost = {row["model"]: row for row in library.cost_summary(course) if row["step"] == "review"}
+    assert (review_cost["claude-x"]["calls"], review_cost["claude-x"]["input_tokens"]) == (1, 10)
+    assert (review_cost["gpt-x"]["calls"], review_cost["gpt-x"]["input_tokens"]) == (1, 110)
+
+
 
 
 
