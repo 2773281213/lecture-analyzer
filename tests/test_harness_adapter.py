@@ -27,6 +27,7 @@ from lecture_analyzer.llm import (
     ContentBlockedError,
     EmptyResponseError,
     FallbackProvider,
+    HarnessChannel,
     ImagePart,
     LLMError,
     ModelProfile,
@@ -226,8 +227,8 @@ def test_complete_entry_clears_stale_ack(tmp_path: Path, monkeypatch):
 def test_qa_workspace_hint_only_when_workspace_enabled():
     from lecture_analyzer.pipeline.qa import WORKSPACE_HINT, qa_system_with_workspace
 
-    claude = ModelProfile(name="c", adapter="harness", model="opus", options={"harness": "claude-code"})
-    agy = ModelProfile(name="a", adapter="harness", model="gemini-4-neon", options={"harness": "antigravity"})
+    claude = HarnessChannel(name="c", harness="claude-code", model="opus", workspace_access=True)
+    agy = HarnessChannel(name="a", harness="antigravity", model="gemini-4-neon")
     api = make_profile(name="api", adapter="anthropic", model="x")
     base = "SYS"
     expected = base + "\n\n" + WORKSPACE_HINT
@@ -235,7 +236,7 @@ def test_qa_workspace_hint_only_when_workspace_enabled():
     assert qa_system_with_workspace(base, claude, False) == base  # 无 thread（无持久会话）不追加
     assert qa_system_with_workspace(base, agy, True) == base  # agy 默认关闭
     assert qa_system_with_workspace(base, api, True) == base  # 非 harness 档案
-    agy_on = agy.model_copy(update={"options": {**agy.options, "workspace_access": True}})
+    agy_on = agy.model_copy(update={"workspace_access": True})
     assert qa_system_with_workspace(base, agy_on, True) == expected  # 用户显式开启 agy 工作区
 
 
@@ -371,16 +372,15 @@ def _claude_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "text", ex
     opts = {"harness": "claude-code", "env": {"STUB_MODE": stub_mode, **(extra_env or {})}}
     if "options" in overrides:
         opts.update(overrides.pop("options"))
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="claude_local",
-        adapter="harness",
         model="opus",
         vision=True,
         audio=False,
         structured="json_schema",
         supports_effort=True,
         max_output=4096,
-        options=opts,
+        **opts,
         **overrides,
     )
     return HarnessProvider(profile)
@@ -611,15 +611,16 @@ def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_a
     env_map = {"STUB_MODE": stub_mode, **(extra_env or {})}
     if log_path is not None:
         env_map["STUB_LOG"] = str(log_path)
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="agy_claude",
-        adapter="harness",
+        harness="antigravity",
         model=model,
         vision=True,
         structured="prompt",
         supports_effort=True,
         timeout_s=timeout_s,
-        options={"harness": "antigravity", "cleanup_conversation": cleanup, "env": env_map},
+        cleanup_conversation=cleanup,
+        env=env_map,
     )
     return HarnessProvider(profile)
 
@@ -827,14 +828,13 @@ def _codex_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "ok", extra
         lambda kind, explicit="": resolved if kind == "codex" else None,
     )
     opts = {"harness": "codex", "env": {"STUB_MODE": stub_mode, **(extra_env or {})}, **(extra_opts or {})}
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="codex_local",
-        adapter="harness",
         model="gpt-6.2-sol",
         vision=True,
         structured="json_schema",
         supports_effort=True,
-        options=opts,
+        **opts,
     )
     return HarnessProvider(profile)
 
@@ -892,23 +892,29 @@ time.sleep(60)
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
         lambda kind, explicit="": resolved,
     )
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="hang",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
         timeout_s=1.0,
-        options={"harness": "claude-code", "max_retries": 0},
+        max_retries=0,
     )
     with pytest.raises(LLMError, match="超时"):
         HarnessProvider(profile).generate_text([TextPart("hi")])
 
     assert pid_file.is_file()
     grandchild_pid = int(pid_file.read_text("utf-8").strip())
-    # 给 Windows 进程对象回收留一点时间，确认孙进程已终止
-    time.sleep(0.3)
+    # Windows 上 taskkill /T 结束孙进程是异步的，负载高时 0.3 秒不一定够：轮询最多 5 秒确认孙进程已终止
     if os.name == "nt":
         import subprocess
-        out = subprocess.run(["tasklist", "/FI", f"PID eq {grandchild_pid}"], capture_output=True, text=True).stdout
+        deadline = time.monotonic() + 5.0
+        while True:
+            out = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {grandchild_pid}"], capture_output=True, text=True
+            ).stdout
+            if str(grandchild_pid) not in out or time.monotonic() >= deadline:
+                break
+            time.sleep(0.2)
         assert str(grandchild_pid) not in out
 
 
@@ -929,11 +935,11 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "s
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
         lambda kind, explicit="": resolved,
     )
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="conc_test",
-        adapter="harness",
+        harness="claude-code",
         model="opus",
-        options={"harness": "claude-code", "max_concurrency": 2},
+        max_concurrency=2,
     )
     with ThreadPoolExecutor(max_workers=4) as pool:
         results = list(pool.map(lambda i: HarnessProvider(profile).generate_text([TextPart(f"q{i}")]), range(4)))
@@ -959,10 +965,8 @@ def test_fallback_on_quota_for_harness_vs_non_harness():
     # FakeProvider 每次成功调用固定记 Usage(10, 5)
     backup = FakeProvider(["备用正文"], profile=make_profile(name="api_backup", adapter="anthropic", model="claude-backup"))
 
-    # Harness 档案默认开启 fallback_on_quota：遇到 QuotaExhaustedError 自动切到备用档案并合并用量
-    harness_profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", options={"harness": "claude-code"}
-    )
+    # Harness 渠道默认开启 fallback_on_quota：遇到 QuotaExhaustedError 自动切到备用档案并合并用量
+    harness_profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus")
     assert harness_profile.fallback_on_quota is True
     primary_harness = FakeProvider([QuotaExhaustedError("额度用尽", Usage(5, 0), "2026-12-02 05:00")], profile=harness_profile)
     result = FallbackProvider(primary_harness, backup).generate_text([TextPart("hi")])
@@ -970,8 +974,8 @@ def test_fallback_on_quota_for_harness_vs_non_harness():
     assert result.used_profile is backup.profile
     assert result.usage == Usage(15, 5)
 
-    # Harness 档案显式关闭 fallback_on_quota：额度用尽直接报给用户
-    off_profile = harness_profile.model_copy(update={"options": {"harness": "claude-code", "fallback_on_quota": False}})
+    # Harness 渠道显式关闭 fallback_on_quota：额度用尽直接报给用户
+    off_profile = harness_profile.model_copy(update={"fallback_on_quota": False})
     primary_off = FakeProvider([QuotaExhaustedError("额度用尽")], profile=off_profile)
     with pytest.raises(QuotaExhaustedError):
         FallbackProvider(primary_off, backup).generate_text([TextPart("hi")])
@@ -995,18 +999,20 @@ def test_fallback_on_quota_for_harness_vs_non_harness():
 
 def test_config_example_uncommented_harness_profiles_load_cleanly(tmp_path: Path):
     example = (REPO_ROOT / "config.example.toml").read_text(encoding="utf-8")
-    assert "[models.claude_local]" in example and "[models.agy_gemini]" in example and "[models.codex_local]" in example
+    assert ("[harnesses.claude_local]" in example and "[harnesses.agy_gemini]" in example
+            and "[harnesses.codex_local]" in example and "[harnesses.dsh_deepseek]" in example)
     # 去掉 Harness 段落的注释并试读，确认范例语法和字段校验完全有效
-    marker = "# [models.claude_local]"
+    marker = "# [harnesses.claude_local]"
     head, tail = example.split(marker, 1)
     uncommented = "\n".join(line[2:] if line.startswith("# ") else ("" if line == "#" else line)
                             for line in (marker + tail).splitlines())
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(head + uncommented + "\n", encoding="utf-8")
     cfg = load_config(cfg_path)
-    assert cfg.profile("claude_local").is_harness and cfg.profile("claude_local").harness_kind == "claude-code"
-    assert cfg.profile("agy_gemini").harness_kind == "antigravity"
-    assert cfg.profile("codex_local").harness_kind == "codex"
+    assert cfg.channel("claude_local").harness_kind == "claude-code"
+    assert cfg.channel("agy_gemini").harness_kind == "antigravity"
+    assert cfg.channel("codex_local").harness_kind == "codex"
+    assert cfg.channel("dsh_deepseek").harness_kind == "deepseek-harness"
     # 范例本身的 API 档案没填型号（原有提示），新增档案只允许多出「备用模型还没填型号」这类提示，不能有 harness 字段错误
     base_path = tmp_path / "base.toml"
     base_path.write_text(example, encoding="utf-8")
@@ -1055,10 +1061,10 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     )
 
     cfg = load_config(cfg_path)
-    p_claude = cfg.profile("claude_local")
-    p_agy = cfg.profile("agy_gemini")
+    p_claude = cfg.channel("claude_local")
+    p_agy = cfg.channel("agy_gemini")
 
-    # 1. ModelProfile 与 endpoint_label 不含路径或用户名
+    # 1. HarnessChannel 与 endpoint_label 不含路径或用户名
     assert p_claude.has_usable_auth is True
     assert p_claude.endpoint_label() == "本机 Harness：Claude Code（claude.exe）"
     assert str(tmp_path) not in p_claude.endpoint_label()
@@ -1084,7 +1090,7 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     zip_data = doctor.bundle_bytes(report)
     assert len(zip_data) > 200
 
-    # 5. 设置页：隐藏地址与密钥输入框、不显示 Gemini API 切换器、支持直接保存型号
+    # 5. 设置页：Harness 卡片隐藏地址与密钥输入框、不显示 Gemini API 切换器、支持直接保存型号
     client = TestClient(create_app(cfg), base_url=BASE)
     page = client.get("/settings")
     assert page.status_code == 200
@@ -1093,18 +1099,19 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     assert "claude.exe" in html
     assert "claude auth login" in html
     assert "未找到本机 CLI（Antigravity）" in html
-    assert 'name="base_url"' not in html
-    assert 'name="key"' not in html
-    assert "/settings/models/agy_gemini/access" not in html  # harness 档案不显示中转/官方切换
+    harness_section = html.split('id="harnesses"', 1)[1].split('id="steps"', 1)[0]
+    assert 'name="base_url"' not in harness_section
+    assert 'name="key"' not in harness_section
+    assert "/settings/models/agy_gemini/access" not in html  # harness 渠道不显示中转/官方切换
 
     csrf = client.app.state.csrf_token
     saved = client.post(
-        "/settings/models/claude_local",
+        "/settings/harnesses/claude_local",
         data={"csrf": csrf, "model": "sonnet"},
         follow_redirects=False,
     )
     assert saved.status_code == 303
-    assert load_config(cfg_path).profile("claude_local").model == "sonnet"
+    assert load_config(cfg_path).channel("claude_local").model == "sonnet"
 
 
 def test_discovery_finds_fnm_volta_and_nvm_for_claude_and_antigravity(tmp_path: Path, monkeypatch):
@@ -1244,7 +1251,7 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     page = client.get("/settings")
     assert page.status_code == 200
     assert 'id="add-harness-form"' in page.text
-    assert "添加本机 Harness 档案" in page.text
+    assert "添加本机 Harness 渠道" in page.text
     assert "claude.exe" in page.text and "agy.cmd" in page.text
 
     # 缺少 CSRF 返回 403
@@ -1260,10 +1267,10 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     )
     assert res1.status_code == 303
     updated = load_config(example_config)
-    p1 = updated.profile("claude_local")
+    p1 = updated.channel("claude_local")
     assert p1.adapter == "harness" and p1.harness_kind == "claude-code" and p1.model == "sonnet"
-    assert p1.options["workspace_access"] is True and p1.options["fallback"] == "claude"
-    assert updated.steps["extract"] == "claude_local" and updated.steps["qa"] == "claude_local"
+    assert p1.workspace_access is True and p1.fallback == "claude"
+    assert updated.steps["extract"] == "harness:claude_local" and updated.steps["qa"] == "harness:claude_local"
     assert "# " in example_config.read_text(encoding="utf-8")
 
     # 同类型再添加时自动加序号 _2
@@ -1274,7 +1281,7 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     )
     assert res2.status_code == 303
     updated2 = load_config(example_config)
-    assert updated2.profile("claude_local_2").model == "opus"
+    assert updated2.channel("claude_local_2").model == "opus"
 
     # 添加 Antigravity：强制关闭 workspace_access，开启 cleanup_conversation，未勾应用则不动 steps
     res3 = client.post(
@@ -1284,11 +1291,11 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     )
     assert res3.status_code == 303
     updated3 = load_config(example_config)
-    p_agy = updated3.profile("agy_gemini")
+    p_agy = updated3.channel("agy_gemini")
     assert p_agy.harness_kind == "antigravity"
-    assert p_agy.options["workspace_access"] is False
-    assert p_agy.options["cleanup_conversation"] is True
-    assert updated3.steps["qa"] == "claude_local"
+    assert p_agy.workspace_access is False
+    assert p_agy.cleanup_conversation is True
+    assert updated3.steps["qa"] == "harness:claude_local"
 
 
 def test_qa_and_settings_observability_and_slow_step_warning(tmp_path: Path):
@@ -1371,7 +1378,7 @@ session_mode = "persistent"
         finally:
             hb._pool._sessions.clear()
             hb._pool._busy.clear()
-        assert "当前池：活跃 1 / 空闲 1" in settings_html
+        assert "当前 Claude Code 进程池：活跃 1 / 空闲 1" in settings_html
         assert "slow-harness-steps-warning" in settings_html and "2–5 秒/次" in settings_html
         assert "上下文：4 轮 · 最近输入 2890 token" in qa_live_html
         assert hb.token not in settings_html and hb.token not in qa_live_html
@@ -1398,10 +1405,10 @@ def test_cli_unknown_option_gives_version_upgrade_hint_and_redacts_doctor(tmp_pa
     sys.exit(1)
     """
     _, resolved = _write_py_stub(tmp_path, "fake_claude_ver.py", stub_body)
-    profile = ModelProfile(
-        name="claude_local", adapter="harness", model="opus", vision=True,
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
         structured="json_schema", supports_effort=True,
-        options={"harness": "claude-code", "workspace_access": True, "command": str(resolved.executable)},
+        workspace_access=True, command=str(resolved.executable),
     )
     monkeypatch.setattr(
         "lecture_analyzer.llm.harness.resolve_harness_command",
@@ -1493,16 +1500,16 @@ def test_agy_audio_input_broker_roundtrip_and_cleanup(tmp_path: Path, monkeypatc
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
         lambda kind, explicit="": resolved if kind == "antigravity" else None,
     )
-    profile = ModelProfile(
+    profile = HarnessChannel(
         name="agy_gemini",
-        adapter="harness",
+        harness="antigravity",
         model="gemini-4-neon",
         vision=True,
         audio=True,
         structured="prompt",
         supports_effort=True,
-        options={"harness": "antigravity", "cleanup_conversation": False,
-                 "env": {"STUB_MODE": "audio_check", "STUB_LOG": str(log_path)}},
+        cleanup_conversation=False,
+        env={"STUB_MODE": "audio_check", "STUB_LOG": str(log_path)},
     )
     provider = HarnessProvider(profile)
     res = provider.generate_structured([AudioPart(b"RIFF1234WAVE", "audio/wav"), TextPart("请转写")], _SampleSchema)
@@ -1552,23 +1559,25 @@ cleanup_conversation = true
 """
     example_config.write_text(raw, encoding="utf-8")
     cfg = load_config(example_config)
-    assert cfg.profile("agy_gemini").can_transcribe_audio is True
+    # 类型纯化：旧格式 agy_gemini 只提升进 cfg.harnesses，不再滞留 cfg.models
+    assert "agy_gemini" not in cfg.models and "agy_gemini" in cfg.harnesses
+    assert cfg.channel("agy_gemini").can_transcribe_audio is True
     client = TestClient(create_app(cfg), base_url=BASE)
     csrf = client.app.state.csrf_token
 
     # 1) 设置页与新建课程页均应同时列出 gemini 与 agy_gemini（多选可用）
     settings_html = client.get("/settings").text
-    assert 'value="gemini"' in settings_html and 'value="agy_gemini"' in settings_html
+    assert 'value="gemini"' in settings_html and 'value="harness:agy_gemini"' in settings_html
     course_html = client.get("/courses/new").text
-    assert 'value="llm:gemini"' in course_html and 'value="llm:agy_gemini"' in course_html
+    assert 'value="llm:gemini"' in course_html and 'value="llm:harness:agy_gemini"' in course_html
 
     # 2) 在设置页把大模型转写切到 agy_gemini，自动升级 config.toml 里的 audio = true
     res = client.post("/settings/asr", data={"csrf": csrf, "backend": "llm", "llm_profile": "agy_gemini"},
                       follow_redirects=False)
     assert res.status_code == 303
     reloaded = load_config(example_config)
-    assert reloaded.asr.llm_profile == "agy_gemini"
-    assert reloaded.profile("agy_gemini").audio is True
+    assert reloaded.asr.llm_profile == "harness:agy_gemini"
+    assert reloaded.channel("agy_gemini").audio is True
     assert not any("[asr]" in problem for problem in reloaded.check())
 
     # 3) 通过网页勾选 gpt 的「支持听音频」，保存后 gpt 也出现在大模型转写选项中；deepseek 未勾选仍被拒绝
@@ -1593,18 +1602,19 @@ cleanup_conversation = true
                                  follow_redirects=False)
     assert res_add_claude.status_code == 303
     after_add = load_config(example_config)
-    assert after_add.profile("agy_gemini_2").audio is True
-    assert after_add.profile("agy_gemini_3").audio is False
-    assert after_add.profile("agy_gemini_3").can_transcribe_audio is False
+    assert after_add.channel("agy_gemini_2").audio is True
+    assert after_add.channel("agy_gemini_3").audio is False
+    assert after_add.channel("agy_gemini_3").can_transcribe_audio is False
 
     # 5) 外部直接修改 config.toml 后，刷新设置页能自动同步磁盘上的新配置
     ext_text = example_config.read_text(encoding="utf-8").replace(
-        'llm_profile = "agy_gemini"', 'llm_profile = "agy_gemini_2"'
+        'llm_profile = "harness:agy_gemini"', 'llm_profile = "harness:agy_gemini_2"'
     )
     example_config.write_text(ext_text, encoding="utf-8")
-    page_after_ext = client.get("/settings").text
-    assert client.app.state.cfg.asr.llm_profile == "agy_gemini_2"
-    assert 'value="agy_gemini_2" selected' in page_after_ext
+    client.get("/settings")
+    assert client.app.state.cfg.asr.llm_profile == "harness:agy_gemini_2"
+    settings_html3 = client.get("/settings").text
+    assert 'value="harness:agy_gemini_2" selected' in settings_html3
 
     # 6) create_backend 与 check_capabilities 兼容旧配置（audio=False 的 agy_gemini 仍可创建转写器并探测音频）
     monkeypatch.setattr(
@@ -1613,8 +1623,8 @@ cleanup_conversation = true
         if kind == "antigravity" else None,
     )
     legacy_cfg = load_config(example_config)
-    legacy_profile = legacy_cfg.profile("agy_gemini").model_copy(update={"audio": False})
-    legacy_cfg = legacy_cfg.model_copy(update={"models": {**legacy_cfg.models, "agy_gemini": legacy_profile}})
+    legacy_profile = legacy_cfg.channel("agy_gemini").model_copy(update={"audio": False})
+    legacy_cfg = legacy_cfg.model_copy(update={"harnesses": {**legacy_cfg.harnesses, "agy_gemini": legacy_profile}})
     backend = create_backend(legacy_cfg, "llm:agy_gemini", work_dir=example_config.parent / "asr_work")
     assert backend.name == "llm:agy_gemini" and backend.provider.profile.audio is True
 

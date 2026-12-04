@@ -175,13 +175,13 @@ def _qa_harness_context(cfg: object, course_id: int, thread: int) -> dict[str, i
     if thread <= 0:
         return None
     try:
-        profile = cfg.profile_for_step("qa")  # type: ignore[attr-defined]
+        target = cfg.target_for_step("qa")  # type: ignore[attr-defined]
     except ValueError:
         return None
     if (
-        not profile.is_harness
-        or profile.harness_kind not in ("claude-code", "antigravity")
-        or str(profile.options.get("session_mode", "persistent")) != "persistent"
+        not target.is_harness
+        or target.harness_kind == "codex"
+        or str(target.options.get("session_mode", "persistent")) != "persistent"
     ):
         return None
     from ..llm.harness.broker import read_session_status

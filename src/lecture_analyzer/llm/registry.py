@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import importlib
 
-from .base import LLMError, LLMProvider, ModelProfile
+from .base import HarnessChannel, LLMError, LLMProvider, ModelProfile
 
 # 延迟导入：只有真正用到某家模型时才加载它的 SDK
 _ADAPTERS: dict[str, str] = {
     "anthropic": "lecture_analyzer.llm.anthropic_adapter:AnthropicProvider",
     "gemini": "lecture_analyzer.llm.gemini_adapter:GeminiProvider",
     "openai_compat": "lecture_analyzer.llm.openai_compat:OpenAICompatProvider",
-    "harness": "lecture_analyzer.llm.harness_adapter:HarnessProvider",
 }
 
 
@@ -24,9 +23,9 @@ def adapter_types() -> list[str]:
     return list(_ADAPTERS)
 
 
-def create_provider(profile: ModelProfile) -> LLMProvider:
-    provider = _build(profile)
-    fallback = profile.fallback_profile
+def create_provider(target: ModelProfile | HarnessChannel) -> LLMProvider:
+    provider = _build(target)
+    fallback = target.fallback_profile
     if fallback is None:
         return provider
     from .fallback import FallbackProvider  # 延迟导入：多数档案没有备用
@@ -34,10 +33,14 @@ def create_provider(profile: ModelProfile) -> LLMProvider:
     return FallbackProvider(provider, lambda: create_provider(fallback))
 
 
-def _build(profile: ModelProfile) -> LLMProvider:
-    target = _ADAPTERS.get(profile.adapter)
-    if target is None:
-        raise LLMError(f"未知的适配器类型：{profile.adapter}（可选：{', '.join(_ADAPTERS)}）")
-    module_name, class_name = target.split(":")
+def _build(target: ModelProfile | HarnessChannel) -> LLMProvider:
+    if isinstance(target, HarnessChannel):
+        from .harness_adapter import HarnessProvider
+
+        return HarnessProvider(target)
+    adapter = _ADAPTERS.get(target.adapter)
+    if adapter is None:
+        raise LLMError(f"未知的适配器类型：{target.adapter}（可选：{', '.join(_ADAPTERS)}）")
+    module_name, class_name = adapter.split(":")
     provider_cls = getattr(importlib.import_module(module_name), class_name)
-    return provider_cls(profile)
+    return provider_cls(target)

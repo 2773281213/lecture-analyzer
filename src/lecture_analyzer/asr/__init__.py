@@ -83,11 +83,11 @@ def create_backend(
             hub=cfg.asr.model_hub,
         )
     if kind == "llm":
-        from ..llm import create_provider
+        from ..llm import HarnessChannel, create_provider
         from .llm_backend import LLMTranscriber
 
-        profile = cfg.profile(arg or cfg.asr.llm_profile)
-        if profile.is_antigravity_gemini and not profile.audio:
+        profile = cfg.resolve_target(arg or cfg.asr.llm_profile)
+        if isinstance(profile, HarnessChannel) and profile.is_antigravity_gemini and not profile.audio:
             profile = profile.model_copy(update={"audio": True})
         alternate_profiles = [
             profile.model_copy(update={"model": model})

@@ -10,7 +10,7 @@ qwen3_size = "1.7b"            # Qwen3-ASR 型号：1.7b（更准）或 0.6b（�
 model_hub = "modelscope"       # 本地模型从哪里下载：modelscope（国内更稳定）或 huggingface
 device = "auto"                # auto：有 NVIDIA 显卡就用，否则用 CPU（很慢）；也可写死 "cuda:0" 或 "cpu"
 model_dir = ""                 # 本地模型的下载位置（相对本文件所在目录）；留空用 ModelScope 默认的缓存目录
-llm_profile = "gemini"         # backend = "llm" 时使用的模型档案（需要 audio = true）
+llm_profile = "gemini"         # backend = "llm" 时使用的模型档案（需要 audio = true）；引用本机 Harness 渠道推荐写 "harness:<名称>"（如 "harness:claude_local"），裸名在不重名时也兼容
 chunk_minutes = 10             # 交给模型转写时，每段音频的时长（分钟）
 llm_workers = 3                # 大模型转写时同时转写几片（默认 3，16 讲约省一半以上时间）；设成 1 就恢复串行，
                                # 中转站严格限流时调小。已转好的切片有缓存，暂停或崩溃后续跑不会重做
@@ -19,7 +19,8 @@ llm_workers = 3                # 大模型转写时同时转写几片（默认 3
 llm_alternates = []
 fallback = "auto"              # 换型号、对半切之后仍被拦截的片段用本地模型补转：auto（只有中文时 Paraformer，其他语言 Qwen3）/ none / 具体方案
 
-# 每一步用哪个模型档案；命令行可用 --model 临时指定
+# 每一步用哪个模型档案；命令行可用 --model 临时指定。引用本机 Harness 渠道推荐写 "harness:<名称>"
+# （例如 "harness:claude_local"），裸名在不重名时也兼容。
 [steps]
 page_digest = "gemini"         # 课件/资料页面识别，需要能看图的模型
 match = "gemini"               # 把课件页匹配到各讲（不写时与 page_digest 相同）
@@ -79,8 +80,8 @@ top_n = 15                     # 每个模型排出前几个考点（有考试�
 # past_exam = 6                #   复习提纲 review_outline 4、考试通知 notice 3、习题 exercise 2、其他 other 1
 
 # ---------------------------------------------------------------------------
-# 模型档案：每个 [models.<名称>] 是一个可调用的模型
-#   adapter      接入方式：anthropic / gemini / openai_compat / harness（本机 CLI 直连）
+# 模型档案：每个 [models.<名称>] 只放一个 API / 中转站档案（本机 Harness 工具请写到 [harnesses.*]）
+#   adapter      接入方式：anthropic / gemini / openai_compat
 #   model        型号；留空表示尚未配置，可用 `lec models --remote <名称>` 查询服务端可用型号
 #   model_env    从 .env 的这个变量读取型号，填了就优先于 model（中转站共用一个地址时，靠型号区分模型）
 #   base_url     接口地址；不填则直连官方
@@ -208,12 +209,17 @@ max_output = 8000
 # extra_body = { options = { num_ctx = 32768 }, keep_alive = "1m" }
 
 # ---------- 本机 Harness 直连（复用本机 CLI 登录/订阅，不经中转站，按需取消注释） ----------
-# 不需要填写接口地址和密钥；首次使用前请先在终端登录对应 CLI（claude auth login / agy / codex login）。
+# [harnesses.<名称>] 存放本机 Harness 渠道；不需要填写接口地址和密钥，字段全部平铺、没有 .options 子表。
+# [steps] / [asr] 引用渠道时推荐写 "harness:<名称>"（例如 "harness:claude_local"），裸名在不重名时也兼容。
+# 首次使用前请先在终端登录对应 CLI（claude auth login / agy / codex login / dsh）。
 # 注：Google 已停止对个人账号开放 Gemini CLI 登录，个人 Google 订阅请改用下方的 Antigravity（agy）。
-# 录音转写（audio = true）可使用本地语音识别、上方 API 档案，或 Antigravity 的 Gemini 档案（agy_gemini）。
+# 录音转写（audio = true）可使用本地语音识别、上方 API 档案，或 Antigravity 的 Gemini 渠道（agy_gemini）。
+# 工作区安全：只有 claude-code 默认 workspace_access = true（它有 --restricted 只读工具沙箱）；
+# 其余渠道（antigravity / deepseek-harness / custom-acp）默认 false：开启工作区后文件读取可能不经权限回调、
+# 或不受目录限制，开启前请确认课程资料可信。
 #
-# [models.claude_local]
-# adapter = "harness"
+# [harnesses.claude_local]
+# harness = "claude-code"
 # model = "opus"                 # 支持别名 opus / sonnet / haiku 或完整型号名
 # vision = true
 # audio = false
@@ -222,21 +228,18 @@ max_output = 8000
 # max_context = 1000000
 # max_output = 64000
 # tokens_per_char = 1.2
-#
-# [models.claude_local.options]
-# harness = "claude-code"
+# workspace_access = true        # 仅作用于单题问答：给会话只读课程工作区（Read/Glob/Grep）。只有 claude-code 默认开启
 # # command = ""                 # 留空自动查找；找不到时可填 claude.exe 完整路径
 # max_concurrency = 2            # 限制同一进程内同时运行的 CLI 数量；逐题作答批次数较多时可适当调高或把 qa_retrieve 留给 API 档案
 # fallback = "claude"            # 拒答或订阅额度用尽时自动回落到 API 档案（按需填写）
 # fallback_on_quota = true
 # session_mode = "persistent"    # qa/extract 走常驻持久会话（多轮记忆）；改为 "stateless" 关闭
-# workspace_access = true        # 仅作用于单题问答：给会话只读课程工作区（Read/Glob/Grep），默认 Claude 开启
 # pool_max_processes = 4         # 每个 harness 最多保留的常驻会话进程数，满员按 LRU 回收空闲进程
 # idle_timeout_s = 600           # 常驻进程空闲多少秒后关闭，下一轮按 --resume 拉起
 # extract_session = "lecture"    # extract 按讲共享会话；改为 "course" 整门课共享一个会话
 #
-# [models.agy_gemini]
-# adapter = "harness"
+# [harnesses.agy_gemini]
+# harness = "antigravity"
 # model = "gemini-4-neon"        # 可用 `lec models --remote agy_gemini` 查询可用型号
 # vision = true
 # audio = true
@@ -245,19 +248,16 @@ max_output = 8000
 # max_context = 1000000
 # max_output = 32768
 # tokens_per_char = 0.85
-#
-# [models.agy_gemini.options]
-# harness = "antigravity"
+# workspace_access = false       # 默认关闭（仅作用于单题问答）。注意：agy 的文件读写不经权限回调、不受工作区目录限制，
+#                                # 只能靠空目录与提示词约束，开启前请评估风险
 # max_concurrency = 2            # 逐题作答批次数较多时可适当调高，或把 qa_retrieve 留给快速 API 档案
 # cleanup_conversation = true    # 每次调用后自动清理 agy 生成的临时会话记录
 # fallback = "gemini"
 # fallback_on_quota = true
 # session_mode = "persistent"    # qa/extract 走常驻持久会话；改为 "stateless" 关闭
-# # workspace_access = true       # 默认关闭（仅作用于单题问答）。注意：agy 的文件读写不经权限回调、不受工作区目录限制，
-#                                # 只能靠空目录与提示词约束，开启前请评估风险
 #
-# [models.agy_claude]
-# adapter = "harness"
+# [harnesses.agy_claude]
+# harness = "antigravity"
 # model = "claude-opus-5-5"      # Antigravity 同时支持 Claude 5.5（low/medium/high）
 # vision = true
 # audio = false
@@ -266,16 +266,14 @@ max_output = 8000
 # max_context = 1000000
 # max_output = 32768
 # tokens_per_char = 1.2
-#
-# [models.agy_claude.options]
-# harness = "antigravity"
+# workspace_access = false       # 默认关闭（仅作用于单题问答）；agy 没有工具级只读沙箱
 # max_concurrency = 2
 # cleanup_conversation = true
 # fallback = "claude"
 # fallback_on_quota = true
 #
-# [models.codex_local]
-# adapter = "harness"
+# [harnesses.codex_local]
+# harness = "codex"
 # model = "gpt-6.2-sol"          # 可用 `lec models --remote codex_local` 查询可用型号
 # vision = true
 # audio = false
@@ -283,10 +281,43 @@ max_output = 8000
 # supports_effort = true
 # max_context = 256000
 # max_output = 32000
-#
-# [models.codex_local.options]
-# harness = "codex"
+# session_mode = "stateless"     # codex exec 无状态只读（实验性）
+# workspace_access = false       # 默认关闭
 # max_concurrency = 2
 # ignore_user_config = false     # 纯 ChatGPT OAuth 登录时可设为 true 以屏蔽 ~/.codex/config.toml
 # fallback = "gpt"
+# fallback_on_quota = true
+#
+# [harnesses.dsh_deepseek]
+# harness = "deepseek-harness"
+# model = "deepseek-flash"       # 也可写 "deepseek-official/deepseek-flash" 用「分组/型号」指定 DeepSeek 账户分组
+# vision = false
+# audio = false
+# structured = "prompt"
+# supports_effort = true
+# max_context = 128000
+# max_output = 16000
+# tokens_per_char = 1.0
+# session_mode = "persistent"    # qa/extract 走常驻持久会话；改为 "stateless" 关闭
+# workspace_access = false       # 默认关闭；客户端拒绝所有 session/request_permission 权限请求
+# max_concurrency = 2
+# fallback = "deepseek"          # 拒答或余额不足时回落到 API 档案（按需填写）
+# fallback_on_quota = true
+#
+# [harnesses.custom_acp]
+# harness = "custom-acp"
+# command = "gemini"             # 必填：可执行文件或命令（.exe / .cmd，不支持 .ps1）；请先在终端验证可直接启动并已登录
+# args = ["--acp"]               # 选填：启动参数列表（含空格时加引号，如 ["--acp", "--foo", "bar baz"]）
+# model = "gemini-..."           # 必填：默认型号名或具体型号
+# vision = false
+# audio = false
+# structured = "prompt"
+# supports_effort = false
+# max_context = 128000
+# max_output = 16000
+# tokens_per_char = 1.0
+# session_mode = "persistent"
+# workspace_access = false       # 默认关闭；自定义 ACP 默认拒绝全部权限请求
+# max_concurrency = 2
+# fallback = "gemini"            # 可选：拒答或额度用尽时回落的档案/渠道
 # fallback_on_quota = true

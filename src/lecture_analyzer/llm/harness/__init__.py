@@ -14,6 +14,7 @@ from pydantic import BaseModel
 from ..base import (
     ContentBlockedError,
     Effort,
+    HarnessChannel,
     LLMError,
     ModelProfile,
     Part,
@@ -55,7 +56,7 @@ def is_session_uuid(value: Any) -> bool:
 
 @dataclass(frozen=True)
 class HarnessRequest:
-    profile: ModelProfile
+    profile: ModelProfile | HarnessChannel
     parts: Sequence[Part]
     system: str | None
     schema: type[BaseModel] | None
@@ -117,7 +118,8 @@ _AUTH_PATTERNS = re.compile(
 _QUOTA_PATTERNS = re.compile(
     r"hit your (?:usage |)limit|usage[_ ]?limit[_ ]?reached|quota(?: has been)? (?:exceeded|reached)"
     r"|weekly limit|five[- ]?hour limit|out of (?:credits|quota|usage)"
-    r"|insufficient[_ ]?quota|plan limit|subscription limit|exhausted.*quota",
+    r"|insufficient[_ ]?(?:quota|balance)|plan limit|subscription limit|exhausted.*quota"
+    r"|额度(已用尽|不足)|余额不足",
     re.IGNORECASE,
 )
 
@@ -159,7 +161,12 @@ def extract_reset_hint(text: str) -> str:
     return match.group(0).strip() if match else ""
 
 
-def quota_error(profile: ModelProfile, detail: str, usage: Usage | None = None, reset_at: str = "") -> QuotaExhaustedError:
+def quota_error(
+    profile: ModelProfile | HarnessChannel,
+    detail: str,
+    usage: Usage | None = None,
+    reset_at: str = "",
+) -> QuotaExhaustedError:
     """构造统一的订阅额度用尽异常；未配备用档案时提示如何配置 fallback。"""
     spec = get_harness_spec(profile.harness_kind)
     label = spec.display_name if spec else (profile.harness_kind or profile.name)
@@ -177,7 +184,7 @@ def quota_error(profile: ModelProfile, detail: str, usage: Usage | None = None, 
 
 
 def classify_cli_error(
-    profile: ModelProfile,
+    profile: ModelProfile | HarnessChannel,
     detail: str,
     *,
     usage: Usage | None = None,

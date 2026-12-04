@@ -1,6 +1,7 @@
 """设置页（改配置保留注释、密钥存进凭据管理器的测试替身、测试连接、下载模型）、问答页和出处链接。"""
 
 import json
+import os
 
 import pytest
 from markupsafe import Markup
@@ -26,9 +27,16 @@ ENV_NAMES = ("CLAUDE_MODEL", "GEMINI_MODEL", "GEMINI_BASE_URL", "GEMINI_API_KEY"
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """设置页会改当前进程的环境变量：测试前记下，测试后恢复。"""
+    """设置页会改当前进程的环境变量：测试前记下，测试后恢复。
+
+    config_edit.set_env 是直接写 os.environ 的生产行为，monkeypatch.delenv 不会在 teardown 撤销
+    测试里随后写入的值，所以这里显式兜底清掉，避免污染同进程里后跑的测试。
+    """
     for name in ENV_NAMES:
         monkeypatch.delenv(name, raising=False)
+    yield
+    for name in ENV_NAMES:
+        os.environ.pop(name, None)
 
 
 def test_settings_page_edits_keep_comments_and_never_show_keys(m1_env, clean_env, memory_keyring, monkeypatch):

@@ -13,7 +13,15 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from .base import Effort, LLMError, LLMProvider, ModelProfile, Part, Usage, retry_transient
+from .base import (
+    Effort,
+    HarnessChannel,
+    LLMError,
+    LLMProvider,
+    Part,
+    Usage,
+    retry_transient,
+)
 from .harness import (
     DEFAULT_MAX_CONCURRENCY,
     HarnessDriver,
@@ -21,7 +29,7 @@ from .harness import (
     HarnessTransientError,
     harness_slot,
 )
-from .harness.antigravity import AntigravityDriver
+from .harness.acp import AcpDriver, get_acp_spec
 from .harness.claude_code import ClaudeCodeDriver
 from .harness.codex import CodexDriver
 from .harness.discovery import ResolvedCommand, get_harness_spec, resolve_harness_command, supported_harnesses
@@ -31,23 +39,34 @@ _LOG = logging.getLogger(__name__)
 
 _DRIVERS: dict[str, HarnessDriver] = {
     "claude-code": ClaudeCodeDriver(),
-    "antigravity": AntigravityDriver(),
     "codex": CodexDriver(),
 }
+
+
+def _driver_for(kind: str) -> HarnessDriver:
+    if kind in _DRIVERS:
+        return _DRIVERS[kind]
+    spec = get_acp_spec(kind)
+    if spec is not None:
+        return AcpDriver(spec)
+    raise LLMError(
+        f"模型档案的 harness 无效：{kind or '（未填写）'}（可选：{' / '.join(supported_harnesses())}）"
+    )
 
 
 class HarnessProvider(LLMProvider):
     """统一封装本机 Harness 驱动：可执行文件解析、环境清洗、并发限流与瞬时重试。"""
 
-    def __init__(self, profile: ModelProfile) -> None:
+    def __init__(self, profile: HarnessChannel) -> None:
         super().__init__(profile)
         kind = profile.harness_kind
-        if kind not in _DRIVERS:
-            supported = " / ".join(supported_harnesses())
+        try:
+            self._driver = _driver_for(kind)
+        except LLMError as exc:
             raise LLMError(
-                f"模型档案「{profile.name}」的 options.harness 无效：{kind or '（未填写）'}（可选：{supported}）"
-            )
-        self._driver = _DRIVERS[kind]
+                f"模型档案「{profile.name}」的 harness 无效：{kind or '（未填写）'}"
+                f"（可选：{' / '.join(supported_harnesses())}）"
+            ) from exc
         self._resolved = self._resolve_command()
 
     def _resolve_command(self) -> ResolvedCommand:

@@ -50,7 +50,12 @@
     <p class="muted small">笔记、课程记忆、总复习、考前报告和问答一律用中文。老师讲韩语、有人现场翻译成中文时：授课语言勾「韩语」，现场翻译选「中文」。</p>
     <label class="field"><span class="field-label">转写方案</span>
       <select name="asr">
-        {% for value, label in asr_choices.items() %}<option value="{{ value }}"{{ " selected" if value == current_asr }}>{{ label }}</option>{% endfor %}
+        <option value=""{{ " selected" if current_asr == "" }}>{{ asr_groups.default_label }}</option>
+        <option value="auto"{{ " selected" if current_asr == "auto" }}>{{ asr_groups.auto_label }}</option>
+        {% if asr_groups.api %}<optgroup label="大模型转写 · API / 中转站">{% for opt in asr_groups.api %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+        {% if asr_groups.harness %}<optgroup label="大模型转写 · 本机 Harness">{% for opt in asr_groups.harness %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+        <optgroup label="本地语音识别">{% for value, label in asr_groups.local.items() %}<option value="{{ value }}"{{ " selected" if value == current_asr }}>{{ label }}</option>{% endfor %}</optgroup>
+        {% if asr_groups.missing %}<option value="{{ asr_groups.missing.value }}" selected>{{ asr_groups.missing.label }}</option>{% endif %}
       </select></label>
     {% if not course %}
     <fieldset class="field">

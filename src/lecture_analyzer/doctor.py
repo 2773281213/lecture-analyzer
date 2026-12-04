@@ -20,7 +20,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from importlib import util as importlib_util
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
@@ -160,12 +160,16 @@ def _config_check(cfg: AppConfig | None, error: str) -> Check:
 def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
     if cfg is None:
         return Check("profiles", "模型档案", STATUS_NOTE, "配置文件读不到，跳过模型档案检查")
-    if not cfg.models:
-        return Check("profiles", "模型档案", STATUS_PROBLEM, "config.toml 里没有模型档案")
+    entries: list[tuple[str, Any]] = [
+        *[(name, profile) for name, profile in cfg.models.items()],
+        *[(f"harness:{name}", channel) for name, channel in cfg.harnesses.items()],
+    ]
+    if not entries:
+        return Check("profiles", "模型档案", STATUS_PROBLEM, "config.toml 里没有模型档案或本机 Harness 渠道")
     lines: list[str] = []
     bad = 0
     ready: list = []
-    for name, profile in cfg.models.items():
+    for name, profile in entries:
         if not profile.is_configured:
             lines.append(f"{name}：没有填写型号")
             bad += 1
@@ -210,7 +214,7 @@ def _profile_check(cfg: AppConfig | None, *, online: bool) -> Check:
             if failed:
                 bad += 1
                 lines.append(f"{profile.name} 能力：{'；'.join(f'{r.label} {r.detail}' for r in failed)}")
-    status = STATUS_PROBLEM if bad and bad >= len(cfg.models) else STATUS_NOTE if bad else STATUS_OK
+    status = STATUS_PROBLEM if bad and bad >= len(entries) else STATUS_NOTE if bad else STATUS_OK
     return Check("profiles", "模型档案", status, "；".join(lines))
 
 
@@ -321,7 +325,7 @@ def _harness_check(cfg: AppConfig | None) -> Check:
     from .llm.harness.sessions import SessionStore
 
     root = apphome.harness_cache_root(cfg.data_dir)
-    has_harness = any(profile.is_harness for profile in cfg.models.values())
+    has_harness = bool(cfg.harnesses)
     if has_harness or root.exists():
         unwritable = _writable(root)
     else:
@@ -744,15 +748,13 @@ def _harness_cli_versions(cfg: AppConfig | None) -> list[str]:
         ver = probe_harness_version(resolved)
         entries.append((spec.display_name, resolved.filename, ver))
     if cfg is not None:
-        for profile in cfg.models.values():
-            if not profile.is_harness:
+        for name, channel in cfg.harnesses.items():
+            resolved = channel.harness_resolved()
+            if resolved is None or (channel.harness_kind, resolved.executable) in seen:
                 continue
-            resolved = profile.harness_resolved()
-            if resolved is None or (profile.harness_kind, resolved.executable) in seen:
-                continue
-            seen.add((profile.harness_kind, resolved.executable))
-            spec = get_harness_spec(profile.harness_kind)
-            label = spec.display_name if spec else (profile.harness_kind or profile.name)
+            seen.add((channel.harness_kind, resolved.executable))
+            spec = get_harness_spec(channel.harness_kind)
+            label = spec.display_name if spec else (channel.harness_kind or channel.name)
             entries.append((label, resolved.filename, probe_harness_version(resolved)))
     if not entries:
         return []

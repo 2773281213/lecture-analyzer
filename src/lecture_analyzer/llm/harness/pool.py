@@ -16,8 +16,9 @@ import time
 import uuid
 from typing import Any
 
-from ..base import LLMError, ModelProfile
+from ..base import HarnessChannel, LLMError
 from . import HarnessRequest, HarnessResponse, HarnessSessionLost, harness_slot, is_session_uuid
+from .acp_persistent import AcpPersistentSession
 from .antigravity_persistent import AntigravityPersistentSession
 from .claude_persistent import ClaudePersistentSession
 from .sessions import SessionStore
@@ -54,7 +55,7 @@ class HarnessPool:
 
     # ---- 键与会话对象 ----
 
-    def key_for(self, course_id: int | None, purpose: str, profile: ModelProfile, schema: Any) -> tuple[Any, ...]:
+    def key_for(self, course_id: int | None, purpose: str, profile: HarnessChannel, schema: Any) -> tuple[Any, ...]:
         return (
             course_id, purpose, profile.harness_kind, profile.name, profile.model, _schema_name(schema),
         )
@@ -80,7 +81,7 @@ class HarnessPool:
         if session is not None:
             self._close_session(session)
 
-    def drop(self, course_id: int | None, purpose: str, profile: ModelProfile, schema: Any) -> None:
+    def drop(self, course_id: int | None, purpose: str, profile: HarnessChannel, schema: Any) -> None:
         with self._lock:
             self._drop_locked(self.key_for(course_id, purpose, profile, schema))
 
@@ -201,10 +202,7 @@ class HarnessPool:
         from . import cleanup
 
         try:
-            if kind == "claude-code":
-                cleanup.delete_claude_session(str(session_id))
-            elif kind == "antigravity":
-                cleanup.clean_agy_session(str(session_id))
+            cleanup.clean_native_session(kind, str(session_id))
         except Exception:  # noqa: BLE001 —— 清理只是收尾，绝不能让重置失败
             _LOG.debug("作废清理原生会话 %s（%s）失败", session_id, kind, exc_info=True)
 
@@ -244,6 +242,49 @@ class HarnessPool:
             self._cleanup_record(record)
             return 1
         return 0
+
+    def reset_channel(self, channel_name: str) -> int:
+        """删除渠道时按配置名清运行态：取消在途 turn、关闭池中进程、删映射与登记过的原生会话。"""
+        with self._inflight_lock:
+            request_ids = {
+                request_id for request_id, session in self._inflight_sessions.items()
+                if str(getattr(getattr(session, "_profile", None), "name", "") or "") == channel_name
+            }
+        self._cancel_requests(request_ids)
+        with self._lock:
+            keys = [key for key in self._sessions if key[3] == channel_name]
+            sessions = []
+            for key in keys:
+                # 同步推进纪元：被摘除作用域的在途首轮收尾时不得回写僵尸映射（与 reset_scope 一致）
+                self._scope_epoch[(key[0], key[1])] = self._scope_epoch.get((key[0], key[1]), 0) + 1
+                session = self._sessions.pop(key, None)
+                self._last_used.pop(key, None)
+                self._busy.discard(key)
+                if session is not None:
+                    sessions.append(session)
+        for session in sessions:
+            try:
+                session.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                session.force_close()
+            except Exception:  # noqa: BLE001
+                pass
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        cleaned = 0
+        for record in list(self._store.all()):
+            if str(record.get("profile_name")) == channel_name:
+                course_id = record.get("course_id")
+                purpose = record.get("purpose")
+                if isinstance(course_id, int) and isinstance(purpose, str):
+                    self._store.delete(course_id, purpose)
+                self._cleanup_record(record)
+                cleaned += 1
+        return cleaned
 
     def reset_course_sessions(self, course_id: int) -> int:
         """摘除并关闭一门课尚未落盘的活动会话（重置课程/删课时调用）；返回摘除了几个会话。"""
@@ -289,7 +330,9 @@ class HarnessPool:
         purpose = scope.get("purpose")
         if not isinstance(course_id, int) or not purpose:
             raise LLMError("持久会话缺少 course_id 或 purpose")
-        if kind not in ("claude-code", "antigravity"):
+        from .acp import get_acp_spec
+
+        if kind not in ("claude-code", "antigravity") and get_acp_spec(kind) is None:
             raise LLMError(f"本机 Harness「{kind}」尚未支持持久会话")
 
         key = self.key_for(course_id, purpose, provider.profile, request.schema)
@@ -342,10 +385,15 @@ class HarnessPool:
                             request.schema, _schema_json(request.schema), native_session_id,
                             workspace_dir=workspace_dir,
                         )
-                    else:
+                    elif kind == "antigravity":
                         session = AntigravityPersistentSession(
                             provider._resolved, provider.profile, provider._clean_env(),
                             native_session_id, workspace_dir=workspace_dir,
+                        )
+                    else:
+                        session = AcpPersistentSession(
+                            get_acp_spec(kind), provider._resolved, provider.profile,
+                            provider._clean_env(), native_session_id, workspace_dir=workspace_dir,
                         )
                     session.ready = ready
                     self._sessions[key] = session

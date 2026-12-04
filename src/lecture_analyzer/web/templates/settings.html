@@ -3,6 +3,40 @@
 {% block title %}设置 · 课程书架{% endblock %}
 {% set nav = "settings" %}
 
+{% macro profile_optgroups(groups) %}
+  {% if groups.api %}<optgroup label="API / 中转站">{% for opt in groups.api %}<option value="{{ opt.value }}"{% if opt.data_steps is defined %} data-steps="{{ opt.data_steps }}"{% endif %}{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+  {% if groups.harness %}<optgroup label="本机 Harness">{% for opt in groups.harness %}<option value="{{ opt.value }}"{% if opt.data_steps is defined %} data-steps="{{ opt.data_steps }}"{% endif %}{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+  {% if groups.missing %}<option value="{{ groups.missing.value }}" selected>{{ groups.missing.label }}</option>{% endif %}
+{% endmacro %}
+
+{% macro delete_controls(p, action) %}
+  {% if not p.refs %}
+  <form method="post" action="{{ action }}" class="inline-form" data-confirm="确定删除「{{ p.name }}」吗？">
+    {{ csrf_field() }}<button class="button button-quiet">删除</button>
+  </form>
+  {% else %}
+  <form method="post" action="{{ action }}" class="inline-form" data-confirm="确定删除「{{ p.name }}」吗？">
+    {{ csrf_field() }}<button class="button button-quiet">删除</button>
+  </form>
+  <details class="inline-details">
+    <summary>改指替代者并删除</summary>
+    <p class="small muted">当前引用位置：</p>
+    <ul class="plain-list">{% for ref in p.refs %}<li>{{ ref }}</li>{% endfor %}</ul>
+    {% if p.replacements %}
+    <form method="post" action="{{ action }}" class="inline-form" data-confirm="把上述引用全部改指到所选替代者并删除「{{ p.name }}」？">
+      {{ csrf_field() }}
+      <select name="replacement" aria-label="{{ p.name }} 的替代者">
+        {{ profile_optgroups(p.replacement_groups) }}
+      </select>
+      <button class="button button-quiet">改指并删除</button>
+    </form>
+    {% else %}
+    <p class="muted small">暂无能力兼容的替代者</p>
+    {% endif %}
+  </details>
+  {% endif %}
+{% endmacro %}
+
 {% macro appearance_section() %}
   <section class="block" id="appearance">
     <h2>外观</h2>
@@ -41,7 +75,8 @@
 <nav class="side-nav" data-spy aria-label="设置">
   {% if not welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
   <a class="side-item" href="#dataflow"><svg class="i"><use href="#i-activity"/></svg><span>数据会发往哪里</span></a>
-  <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>模型和密钥</span><em>{{ profiles | length }}</em></a>
+  <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>API / 中转站模型</span><em>{{ profiles | length }}</em></a>
+  <a class="side-item" href="#harnesses"><svg class="i"><use href="#i-code"/></svg><span>本机 Harness 工具</span><em>{{ harness_profiles | length }}</em></a>
   <a class="side-item" href="#steps"><svg class="i"><use href="#i-list"/></svg><span>各步骤用的模型</span></a>
   <a class="side-item" href="#asr"><svg class="i"><use href="#i-mic"/></svg><span>转写</span></a>
   <a class="side-item" href="#general"><svg class="i"><use href="#i-sliders"/></svg><span>其他</span></a>
@@ -66,7 +101,7 @@
 
   {% if welcome %}
   <div class="notice" id="welcome-guide">
-    <p><strong>第一次使用：</strong>先在下面配置至少一个模型档案（填型号、接口地址和密钥），点「获取可用型号」可从服务端查询型号名，填好后点「测试连接」。如果只有一家 API，配置好后可在下方用「单模型快速配置」一键应用到全部步骤。</p>
+    <p><strong>第一次使用：</strong>先在下面配置至少一个模型档案（填型号、接口地址和密钥），点「获取可用型号」可从服务端查询型号名，填好后点「测试连接」；或者在下方添加本机已登录的 CLI 工具（Claude Code / Antigravity / DeepSeek Harness / Codex / 自定义 ACP）。如果只有一家 API，配置好后可在下方用「单模型快速配置」一键应用到全部步骤。</p>
     <p class="small muted">密钥保存在 Windows 凭据管理器里，只有当前 Windows 账号能读取；本页不会显示已保存的密钥。</p>
     <p><a class="button" href="/">设置好了，去书架</a></p>
   </div>
@@ -110,34 +145,7 @@
   </section>
 
   <section class="block" id="models">
-    <h2>模型和密钥</h2>
-    {% if detected_harnesses %}
-    <form method="post" action="/settings/models/add-harness" class="form-card" id="add-harness-form">
-      {{ csrf_field() }}
-      <p class="field-label">添加本机 Harness 档案 <span class="muted small">已检测到本机 CLI，复用本地登录（不经中转站）</span></p>
-      <div class="field-row">
-        <label class="field"><span class="field-label">工具</span>
-          <select name="harness" data-harness-select>
-            {% for h in detected_harnesses %}
-            <option value="{{ h.kind }}" data-default-model="{{ h.default_model }}">{{ h.display_name }}（{{ h.cli }}）</option>
-            {% endfor %}
-          </select></label>
-        <label class="field"><span class="field-label">型号</span>
-          <input name="model" value="{{ detected_harnesses[0].default_model }}" maxlength="200" data-harness-model></label>
-        <label class="field"><span class="field-label">备用档案（可选，额度用尽/拒答回落）</span>
-          <select name="fallback">
-            <option value="">不设置</option>
-            {% for name in api_profiles %}
-            <option value="{{ name }}">{{ name }}</option>
-            {% endfor %}
-          </select></label>
-      </div>
-      <div class="form-actions">
-        <label class="check-label small"><input type="checkbox" name="apply_steps" value="1"> 同时将「整理笔记」与「问答回答」切换到该档案</label>
-        <button class="button">添加本机 Harness 档案</button>
-      </div>
-    </form>
-    {% endif %}
+    <h2>API / 中转站模型</h2>
     {% if env_keys %}
     <form method="post" action="/settings/keys/move" class="notice form-actions" data-confirm="把 .env 里的这些密钥移到 Windows 凭据管理器，并清空 .env 里的值？">
       {{ csrf_field() }}
@@ -145,12 +153,48 @@
       <button class="button button-quiet">移到 Windows 凭据管理器</button>
     </form>
     {% endif %}
+    <details class="form-card" id="add-api-form">
+      <summary>添加 API / 中转站档案</summary>
+      <form method="post" action="/settings/models/add" class="form-card">
+        {{ csrf_field() }}
+        <div class="field-row">
+          <label class="field"><span class="field-label">名称 <span class="muted small">（如 openrouter、deepseek）</span></span>
+            <input name="name" maxlength="200" placeholder="字母、数字、下划线和连字符" required></label>
+          <label class="field"><span class="field-label">接入方式</span>
+            <select name="adapter">
+              <option value="openai_compat">OpenAI 兼容（中转站 /v1）</option>
+              <option value="anthropic">Anthropic 官方</option>
+              <option value="gemini">Gemini 官方</option>
+            </select></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span class="field-label">型号</span>
+            <input name="model" maxlength="200" placeholder="填写模型名，或保存后点「获取可用型号」" required></label>
+          <label class="field"><span class="field-label">接口地址 <span class="muted small">（OpenAI 兼容需填 /v1）</span></span>
+            <input name="base_url" maxlength="300" placeholder="如 https://api.example.com/v1"></label>
+          <label class="field"><span class="field-label">密钥变量名 <span class="muted small">（可留空）</span></span>
+            <input name="api_key_env" maxlength="100" placeholder="如 OPENROUTER_API_KEY"></label>
+          <label class="field"><span class="field-label">结构化输出</span>
+            <select name="structured">
+              <option value="json_object" selected>json_object</option>
+              <option value="json_schema">json_schema</option>
+              <option value="native">native（厂商原生）</option>
+              <option value="prompt">prompt（提示词约束）</option>
+            </select></label>
+        </div>
+        <p class="small">
+          <label class="check-label small"><input type="checkbox" name="vision" value="1"> 支持看图</label>
+          <label class="check-label small"><input type="checkbox" name="audio" value="1"> 支持听音频</label>
+        </p>
+        <p class="form-actions"><button class="button">添加档案</button></p>
+      </form>
+    </details>
     {% for p in profiles %}
     <article class="card" id="model-{{ p.name }}" data-profile-card="{{ p.name }}">
       <header class="card-head">
         <h3>{{ p.name }} <span class="muted small">{{ p.adapter }}</span></h3>
         <span class="card-meta">
-          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.is_harness and p.auth_issue %}<span class="chip state-failed">{{ p.auth_issue }}</span>{% elif p.missing_base_url %}<span class="chip state-failed">缺少接口地址</span>{% elif p.key_invalid %}<span class="chip state-failed">密钥变量名不合法</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
+          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.missing_base_url %}<span class="chip state-failed">缺少接口地址</span>{% elif p.key_invalid %}<span class="chip state-failed">密钥变量名不合法</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
@@ -162,23 +206,13 @@
         <div class="field-row">
           <label class="field"><span class="field-label">型号 <span class="muted small">（保存在 {{ p.model_place }}）</span></span>
             <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写模型名，或点下方「获取可用型号」"></label>
-          {% if not p.is_harness %}
           <label class="field"><span class="field-label">接口地址 <span class="muted small">（保存在 {{ p.url_place }}）</span></span>
             <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="{{ p.url_placeholder }}"></label>
           {% if p.key_env %}
           <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">{% if p.key_set %}（已设置（{{ p.key_source }}））{% elif p.key_invalid %}（{{ p.key_source }}）{% elif p.key_optional %}{{ p.key_source }}{% else %}（未设置）{% endif %}</span></span>
             <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥"></label>
           {% endif %}
-          {% endif %}
         </div>
-        {% if p.is_harness %}
-        <p class="small muted">本机 Harness（复用本地登录）{% if p.harness_cli %} · 已检测到 CLI：<code>{{ p.harness_cli }}</code>{% endif %}{% if p.harness_login_hint %} · 如未登录，请先在终端运行 <code>{{ p.harness_login_hint }}</code>{% endif %}。</p>
-        <p class="small muted">会话模式：{{ "常驻持久会话（qa/extract 多轮记忆）" if p.session_mode == "persistent" else "无状态一次性调用" }}；工作区只读访问（仅用于单题问答）：{{ "开启" if p.workspace_access else "关闭" }}{% if p.harness_name == "Antigravity" and p.workspace_access %}（注意：agy 的文件读写不经权限回调且不受工作区目录限制，仅靠提示词约束）{% endif %}。</p>
-        {% if p.has_pool_stats %}
-        <p class="small muted" data-pool-stats>当前池：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
-        {% endif %}
-        <p class="small muted">提示：逐题作答较多时，可将「问答：查找相关知识点」保留为 API 档案，或在 <code>config.toml</code> 中适当调大 <code>options.max_concurrency</code>。</p>
-        {% endif %}
         {% if p.missing_base_url %}
         <p class="small muted">此档案采用 OpenAI 兼容格式，留空不会自动连该厂商官方接口，请填写中转站或服务商的 <code>/v1</code> 地址。</p>
         {% endif %}
@@ -215,7 +249,149 @@
           {{ csrf_field() }}<button class="button button-quiet">删除密钥</button>
         </form>
         {% endif %}
-        <span class="muted small" data-probe-status>{{ '当前方式：' if p.is_harness else '当前地址：' }}{{ p.endpoint_label }}</span>
+        {{ delete_controls(p, '/settings/models/' ~ p.name ~ '/delete') }}
+        <span class="muted small" data-probe-status>当前地址：{{ p.endpoint_label }}</span>
+      </div>
+      <div class="remote-models-box" data-remote-box hidden></div>
+      <div class="capability-results" data-capability-box hidden aria-live="polite"></div>
+    </article>
+    {% endfor %}
+  </section>
+
+  <section class="block" id="harnesses">
+    <h2>本机 Harness 工具</h2>
+    <p class="muted small">复用本机已登录的 CLI（Claude Code / Antigravity / DeepSeek Harness / Codex / 自定义 ACP）直连模型，不经 API 密钥与中转站。</p>
+    {% if legacy_harness_models %}
+    <form method="post" action="/settings/harnesses/migrate" class="notice form-actions"
+          data-confirm="将上述旧格式 Harness 迁移到 [harnesses.*]？会保留注释并原子替换 config.toml。">
+      {{ csrf_field() }}
+      <span>检测到旧版配置格式的本机 Harness 档案（{{ legacy_harness_models | join("、") }}，仍在 [models.*] 下）。建议迁移到独立的 [harnesses.*] 格式，旧有设置与注释都会保留。</span>
+      <button class="button">一键迁移到新配置格式</button>
+    </form>
+    {% endif %}
+    {% if detected_harnesses %}
+    <form method="post" action="/settings/harnesses/add" class="form-card" id="add-harness-form">
+      {{ csrf_field() }}
+      <p class="field-label">检测到的本机 CLI 一键添加 <span class="muted small">已检测到本机 CLI，复用本地登录</span></p>
+      <div class="field-row">
+        <label class="field"><span class="field-label">工具</span>
+          <select name="harness" data-harness-select>
+            {% for h in detected_harnesses %}
+            <option value="{{ h.kind }}" data-default-model="{{ h.default_model }}">{{ h.display_name }}（{{ h.cli }}）</option>
+            {% endfor %}
+          </select></label>
+        <label class="field"><span class="field-label">型号</span>
+          <input name="model" value="{{ detected_harnesses[0].default_model }}" maxlength="200" data-harness-model>
+          <span class="muted small">DeepSeek Harness 支持写 <code>分组/型号</code>，如 <code>deepseek-official/deepseek-flash</code> 或直接写型号。</span></label>
+        <label class="field"><span class="field-label">备用档案（可选，额度用尽/拒答回落）</span>
+          <select name="fallback">
+            <option value="">不设置</option>
+            {{ profile_optgroups(fallback_groups) }}
+          </select></label>
+      </div>
+      <div class="form-actions">
+        <label class="check-label small"><input type="checkbox" name="apply_steps" value="1"> 同时将「整理笔记」与「问答回答」切换到该渠道</label>
+        <button class="button">添加本机 Harness 渠道</button>
+      </div>
+    </form>
+    {% endif %}
+    <details class="form-card" id="add-custom-acp-form">
+      <summary>添加自定义 ACP 工具</summary>
+      <form method="post" action="/settings/harnesses/add-custom" class="form-card">
+        {{ csrf_field() }}
+        <p class="small muted">仅兼容实现 ACP v1 的 CLI；默认关闭工作区并拒绝全部权限请求。请先在终端独立验证该命令可直接启动并已登录，勿填写 <code>.ps1</code> 脚本。</p>
+        <div class="field-row">
+          <label class="field"><span class="field-label">command <span class="muted small">（必填，如 gemini 或完整 .exe/.cmd 路径）</span></span>
+            <input name="command" maxlength="300" placeholder="gemini" required></label>
+          <label class="field"><span class="field-label">args <span class="muted small">（选填，空格分隔，含空格加引号）</span></span>
+            <input name="args" maxlength="300" placeholder="--acp --foo &quot;bar baz&quot;"></label>
+          <label class="field"><span class="field-label">型号 <span class="muted small">（必填或填默认型号名）</span></span>
+            <input name="model" maxlength="200" placeholder="默认型号名" required></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span class="field-label">备用档案（可选）</span>
+            <select name="fallback">
+              <option value="">不设置</option>
+              {{ profile_optgroups(fallback_groups) }}
+            </select></label>
+        </div>
+        <div class="form-actions">
+          <label class="check-label small"><input type="checkbox" name="apply_steps" value="1"> 同时将「整理笔记」与「问答回答」切换到该渠道</label>
+          <button class="button">添加自定义 ACP 渠道</button>
+        </div>
+      </form>
+    </details>
+    {% for p in harness_profiles %}
+    <article class="card" id="harness-{{ p.name }}" data-profile-card="{{ p.name }}">
+      <header class="card-head">
+        <h3>{{ p.name }} <span class="muted small">{{ p.harness_name }}</span></h3>
+        <span class="card-meta">
+          {% if p.is_legacy %}<span class="chip state-pending">旧格式（待迁移）</span>{% endif %}
+          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.auth_issue %}<span class="chip state-failed">{{ p.auth_issue }}</span>{% else %}<span class="chip state-failed">未就绪</span>{% endif %}
+          {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
+        </span>
+      </header>
+      <form method="post" action="/settings/harnesses/{{ p.name }}" class="profile-form">
+        {{ csrf_field() }}
+        <div class="field-row">
+          <label class="field"><span class="field-label">型号{% if p.is_dsh %} <span class="muted small">（支持 <code>分组/型号</code>）</span>{% endif %}</span>
+            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写型号名"></label>
+          {% if p.is_custom_acp %}
+          <label class="field"><span class="field-label">command</span>
+            <input name="command" value="{{ p.command }}" maxlength="300" placeholder="gemini"></label>
+          <label class="field"><span class="field-label">args</span>
+            <input name="args" value="{{ p.args }}" maxlength="300" placeholder="--acp"></label>
+          {% endif %}
+          <label class="field"><span class="field-label">备用档案（可选）</span>
+            <select name="fallback">
+              <option value="">不设置</option>
+              {{ profile_optgroups(p.fallback_groups) }}
+            </select></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span class="field-label">会话模式</span>
+            {% if p.is_codex %}
+            <span class="muted small">无状态只读（实验性）</span>
+            <input type="hidden" name="session_mode" value="stateless">
+            {% else %}
+            <select name="session_mode">
+              <option value="persistent"{{ " selected" if p.session_mode == "persistent" }}>常驻持久会话（qa/extract 多轮记忆）</option>
+              <option value="stateless"{{ " selected" if p.session_mode == "stateless" }}>无状态一次性调用</option>
+            </select>
+            {% endif %}</label>
+          {% if not p.is_codex %}
+          <label class="field"><span class="field-label">工作区只读访问（仅单题问答）</span>
+            <span class="check-label small"><input type="hidden" name="workspace_access_present" value="1"><input type="checkbox" name="workspace_access" value="1"{{ " checked" if p.workspace_access }}> 开启</span></label>
+          {% endif %}
+          {% if p.supports_audio_transport %}
+          <label class="field"><span class="field-label">听音频</span>
+            <span class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1"{{ " checked" if p.audio }}> 支持听音频（可用于大模型转写）</span></label>
+          {% endif %}
+        </div>
+        {% if not p.is_codex and p.harness_kind != "claude-code" %}
+        <p class="notice small">安全提示：仅 Claude Code 具备 --restricted 工具沙箱；当前工具开启工作区后文件读取可能不经权限回调或不受目录限制，开启前请确认课程资料可信。</p>
+        {% endif %}
+        <p class="small muted">本机 Harness（复用本地登录）{% if p.harness_cli %} · 已检测到 CLI：<code>{{ p.harness_cli }}</code>{% endif %}{% if p.harness_login_hint %} · 如未登录，请先在终端运行 <code>{{ p.harness_login_hint }}</code>{% endif %}。</p>
+        {% if p.has_pool_stats %}
+        <p class="small muted" data-pool-stats>当前 {{ p.harness_name }} 进程池：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
+        {% endif %}
+        <p class="form-actions"><button class="button">保存</button></p>
+      </form>
+      <div class="form-actions profile-actions">
+        {% if p.is_antigravity or p.is_codex %}
+        <form method="post" action="/settings/harnesses/{{ p.name }}/remote" class="inline-form" data-fetch-remote="{{ p.name }}">
+          {{ csrf_field() }}
+          <button class="button button-quiet" data-busy="获取中…">获取可用型号</button>
+        </form>
+        {% endif %}
+        <form method="post" action="/settings/harnesses/{{ p.name }}/test" class="inline-form" data-test-profile="{{ p.name }}">
+          {{ csrf_field() }}<button class="button button-quiet" data-busy="测试中…">测试连接</button>
+        </form>
+        <form method="post" action="/settings/harnesses/{{ p.name }}/capabilities" class="inline-form" data-check-capabilities="{{ p.name }}">
+          {{ csrf_field() }}<button class="button button-quiet" data-busy="检测中…">检测能力</button>
+        </form>
+        {{ delete_controls(p, '/settings/harnesses/' ~ p.name ~ '/delete') }}
+        <span class="muted small" data-probe-status>当前方式：{{ p.endpoint_label }}</span>
       </div>
       <div class="remote-models-box" data-remote-box hidden></div>
       <div class="capability-results" data-capability-box hidden aria-live="polite"></div>
@@ -225,16 +401,14 @@
 
   <section class="block" id="steps">
     <h2>各步骤用的模型</h2>
-    {% set quick_default = ready_profiles[0] if ready_profiles else (profiles[0] if profiles else none) %}
+    {% set quick_default = ready_profiles[0] if ready_profiles else (all_profiles[0] if all_profiles else none) %}
     <form method="post" action="/settings/steps/quick" class="form-card" id="quick-single-model"
           data-confirm="将把 {{ quick_default.compatible_steps if quick_default else (steps | length) }} 个步骤改为所选档案，原来的分步骤设置会被覆盖，确定继续？">
       {{ csrf_field() }}
-      <p class="field-label">单模型快速配置 <span class="muted small">只有一家 API 时，一键把全部能力兼容的步骤切到同一档案</span></p>
+      <p class="field-label">单模型快速配置 <span class="muted small">只有一家 API 或主要使用一个本机渠道时，一键把全部能力兼容的步骤切到同一档案</span></p>
       <div class="form-actions">
         <select name="profile" aria-label="选择单模型档案">
-          {% for p in profiles %}
-          <option value="{{ p.name }}" data-steps="{{ p.compatible_steps }}"{{ " selected" if ready_profiles and p.name == ready_profiles[0].name }}>{{ p.name }}{% if p.ready %}（已就绪 · {{ p.model }}）{% elif p.model %}（{{ p.model }}）{% else %}（未填型号）{% endif %}</option>
-          {% endfor %}
+          {{ profile_optgroups(quick_groups) }}
         </select>
         <label class="check-label small"><input type="checkbox" name="use_for_asr" value="1"> 支持听音频时同时用于转写</label>
         <button class="button">一键套用到全部兼容步骤</button>
@@ -251,7 +425,7 @@
           <tr>
             <td>{{ label }}</td>
             <td><select name="{{ step }}" aria-label="{{ label }}">
-              {% for name in usable %}<option value="{{ name }}"{{ " selected" if name == current }}>{{ name }}</option>{% endfor %}
+              {{ profile_optgroups(step_groups[step]) }}
             </select></td>
           </tr>
           {% endfor %}
@@ -269,13 +443,13 @@
         <select name="backend">{% for key, label in ASR_BACKENDS.items() %}<option value="{{ key }}"{{ " selected" if key == asr.backend }}>{{ label }}</option>{% endfor %}</select></label>
       <div class="field-row">
         <label class="field"><span class="field-label">大模型转写用的档案</span>
-          <select name="llm_profile">{% for opt in audio_profile_options %}<option value="{{ opt.name }}"{{ " selected" if opt.name == asr.llm_profile }}>{{ opt.name }}{% if opt.model %}（{{ opt.model }}）{% endif %}</option>{% endfor %}</select></label>
+          <select name="llm_profile">{{ profile_optgroups(asr_llm_groups) }}</select></label>
         <label class="field"><span class="field-label">FunASR 预设</span>
           <select name="funasr_preset">{% for key in funasr_presets %}<option{{ " selected" if key == asr.funasr_preset }}>{{ key }}</option>{% endfor %}</select></label>
         <label class="field"><span class="field-label">Qwen3-ASR 型号</span>
           <select name="qwen3_size">{% for key in qwen3_sizes %}<option{{ " selected" if key == asr.qwen3_size }}>{{ key }}</option>{% endfor %}</select></label>
       </div>
-      <p class="muted small">支持听音频的档案（含本机 Antigravity Gemini 档案）均可在此选择；其他 OpenAI 兼容档案在上方「模型和密钥」勾选「支持听音频」并保存后也会出现在此列表。</p>
+      <p class="muted small">支持听音频的 API 档案均可在此选择；Antigravity 的 Gemini 渠道在「本机 Harness 工具」里勾选「听音频」后也会出现在此列表。</p>
       <div class="field-row">
         <label class="field"><span class="field-label">本地模型用的设备</span>
           <select name="device">{% for key, label in [("auto", "自动（有 NVIDIA 显卡就用）"), ("cuda:0", "显卡 cuda:0"), ("cpu", "CPU（很慢）")] %}<option value="{{ key }}"{{ " selected" if key == asr.device }}>{{ label }}</option>{% endfor %}</select></label>
