@@ -43,6 +43,14 @@ _LANGUAGE_NAMING = re.compile(r"^(?:英文|英语|韩文|韩语|原文|原词)[:
 _NON_LANGUAGE_NAMING = re.compile(r"^(?:又称|也称|简称|俗称|称为|称|即)[:：\s]*")
 # 引用输入编号的条目：「Q3」「见 Q6」「见例题 E2」「L2N3」，后面可以带句号
 _CITATION = re.compile(r"(?:参见|详见|见例题|见)?\s*([KQE]\s*\d+|L\s*\d+\s*N\s*\d+)\s*[。.]?")
+# 复合计量单位：无空格、由「/」或「·」连接的单位片段（mol/L、cfu/mL、μg/min、mg/kg）
+_UNIT_COMPOUND = re.compile(r"[A-Za-zμµ]+(?:[/·][A-Za-zμµ]+)+")
+# 常见的单个计量单位词（大小写不敏感）：括号里只有这些词时不是外语旁注，保留原括号
+_UNIT_WORDS = frozenset({
+    "min", "sec", "hr", "hrs", "rpm", "mol", "mmol", "umol", "μmol", "nmol", "cfu", "pfu",
+    "cells", "ppm", "ppb", "kda", "bp", "kb", "mb", "gb", "hz", "khz", "mhz", "lux", "bar",
+    "atm", "abs", "od",
+})
 
 
 def strip_foreign_asides(text: str) -> str:
@@ -195,7 +203,18 @@ def _foreign_item(text: str) -> bool:
     return _foreign_aside(_NAMING.sub("", text))
 
 
+def _is_measure_unit(inner: str) -> bool:
+    """括号里是计量单位（「mol/L」「min」）时保留：它是单位，不是外语旁注。
+    微符号 µ（U+00B5）与希腊字母 μ（U+03BC）按同一个词处理。"""
+    unit = inner.strip()
+    return bool(unit) and (
+        _UNIT_COMPOUND.fullmatch(unit) is not None or unit.lower().replace("µ", "μ") in _UNIT_WORDS
+    )
+
+
 def _foreign_aside(inner: str) -> bool:
+    if _is_measure_unit(inner):  # 「浓度（mol/L）」「时间（min）」这类单位括号要原样保留
+        return False
     if _HANGUL.search(inner):
         return not _HANZI.search(inner)
     if not _LATIN_ONLY.fullmatch(inner):
