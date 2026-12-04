@@ -809,13 +809,21 @@ def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_p
     target = TargetType("名词解释", "term", None, ("定义简洁准确",))
     prompt = build_type_system_prompt(course, target)
     assert "{{" not in prompt
-    assert "★★★/★★ 写完整、可直接作答的内容，★ 写紧凑精要" in prompt
+    assert "★★★/★★ 写完整、可直接作答的内容，★ 压缩为 2–4 句精要（保留公式与关键数值" in prompt
     assert "[M编号]" in prompt and "覆盖这些题目考查的设问角度和关键得分点" in prompt
     assert "不要写 K、L、Q、E、M 编号" in prompt
 
+    # 论述题小结去套话：新指引只出现在论述题的提示词里，其他题型不带
+    essay_prompt = build_type_system_prompt(course, TargetType("论述题", "essay", None, ()))
+    assert "不写「紧扣设问作答」之类考试要求套话" in essay_prompt and "无素材的维度不硬凑" in essay_prompt
+    for key in ("term", "choice", "fill", "judge", "short", "calculation", "case", "other"):
+        other = build_type_system_prompt(course, TargetType(f"题型-{key}", key, None, ()))
+        assert "紧扣设问作答" not in other and "无素材的维度不硬凑" not in other
+
 
 def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_path, m1_env):
-    """只收紧 term（名词解释）体例，其余 8 种题型指引逐字不变；23 条均衡切 12+11 且指纹/预估不变。"""
+    """只收紧 term（名词解释）体例与 essay（论述题）小结去套话，其余 7 种题型指引逐字不变；
+    23 条均衡切 12+11 且指纹/预估不变。"""
     import math
     from lecture_analyzer.llm import Usage
     from lecture_analyzer.pipeline.review import CLASSIFY_OUTPUT_RATIO, round_estimate_cost
@@ -832,7 +840,9 @@ def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_
         "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
         "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法。",
         "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释。",
-        "essay": "用「总—分—总」提纲：**总述**（概念、地位）→ **分述**（机制、分类对比、应用、影响因素，分点）→ **小结**。",
+        "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，"
+                 "按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，"
+                 "不重复上文清单、不写「紧扣设问作答」之类考试要求套话）。",
         "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路。",
         "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项。",
         "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点。",
@@ -880,6 +890,36 @@ def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_
     in_tok = math.ceil(cls_est.input_chars * profile.tokens_per_char)
     out_tok = math.ceil(in_tok * CLASSIFY_OUTPUT_RATIO)
     assert cls_est.cost_usd == round_estimate_cost(profile.estimate_cost(Usage(in_tok, out_tok)), 1)
+
+
+def test_generate_type_review_switches_to_backup_profile_mid_batches(tmp_path):
+    """按题型生成时某一批被拒答：备用档案续完这一批，讲义完整落库，两批各按实际接手的档案记账。"""
+    from lecture_analyzer.llm import FallbackProvider, RefusalError, Usage
+
+    library, course = _many_kp_course(tmp_path, 25)
+    refusal = RefusalError("模型档案「claude」的模型以安全原因拒答（category=bio）", Usage(100, 0), "bio")
+    primary = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(1, 14), "第1批思路"), refusal]},
+                              make_profile(name="claude", model="claude-x"))
+    backup = RoutingProvider({"TypeReviewGroup": [_type_group_response(range(14, 26), "")]},
+                             make_profile(name="gpt", model="gpt-x"))
+    notes = generate_type_review(ReviewContext(library, FallbackProvider(primary, backup)), course)
+    assert notes == ["简答题：25 个知识点"]
+    assert len(primary.calls) == 2 and len(backup.calls) == 1  # 只有被拒答的第 2 批换了模型
+
+    memory = CourseMemory(library)
+    stored = StoredTypeGroup.model_validate_json(memory.type_reviews(course.id)["简答题"].result_json)
+    assert stored.strategy_md == "第1批思路"
+    assert [entry.key for entry in stored.entries] == list(range(1, 26))
+    assert all(entry.generated for entry in stored.entries)
+    # 合并落库沿用现有口径：记第 1 批（正常完成的那批）的档案
+    row = library.conn.execute("SELECT model_profile, model FROM review_by_type WHERE course_id = ?",
+                               (course.id,)).fetchone()
+    assert (row["model_profile"], row["model"]) == ("claude", "claude-x")
+
+    # 两批分别记在实际接手的档案上；第 2 批含被拒答那次已消耗的 100 输入
+    review_cost = {row["model"]: row for row in library.cost_summary(course) if row["step"] == "review"}
+    assert (review_cost["claude-x"]["calls"], review_cost["claude-x"]["input_tokens"]) == (1, 10)
+    assert (review_cost["gpt-x"]["calls"], review_cost["gpt-x"]["input_tokens"]) == (1, 110)
 
 
 

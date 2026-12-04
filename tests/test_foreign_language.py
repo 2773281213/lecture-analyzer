@@ -4,6 +4,7 @@
 import json
 import sqlite3
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.course import CourseSettings
@@ -13,6 +14,7 @@ from lecture_analyzer.library_schema import MIGRATIONS
 from lecture_analyzer.pipeline import extract, integrate, qa, review
 from lecture_analyzer.pipeline.report_render import evidence_text
 from lecture_analyzer.knowledge import KnowledgePoint, KPAppearance
+from lecture_analyzer.pipeline.review import clean_review_text
 from lecture_analyzer.render import quote_html, zh_aliases
 from lecture_analyzer.schemas import ReviewChapter
 from lecture_analyzer.textnorm import strip_foreign_asides
@@ -82,6 +84,34 @@ def test_foreign_asides_are_stripped():
             r"平均浓度 $C_{ss}(avg)$ 与 $\sin(\theta)$", r"$$\ln(dose) = k$$ 和 `f(word)`", "见[链接](page)"]
     assert {text: strip_foreign_asides(text) for text in cases} == cases
     assert [strip_foreign_asides(text) for text in kept] == kept  # 缩写、选项、公式、代码、链接、中文括号不动
+
+
+# 第四轮 A1：括号里的计量单位不是外语旁注，不能被当成普通外语单词删掉
+@pytest.mark.parametrize("text", [
+    "浓度（mol/L）", "浓度（mmol/L）", "时间（min）", "转速（rpm）", "菌落数（cfu/mL）", "细胞（cells/mL）",
+    "分子量（kDa）", "剂量（mg/kg）", "浓度（g/L）", "速率（μg/min）",
+    # 一句话里混着几种单位，整句原样保留
+    "算例：浓度（mol/L）随时间（min）变化，转速（rpm）与剂量（mg/kg）都要换算。",
+])
+def test_measure_unit_asides_are_kept(text):
+    assert strip_foreign_asides(text) == text
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("机制（mechanism）", "机制"), ("不良反应（side effect）", "不良反应"),
+    ("（cell wall synthesis）", ""), ("（Receptor desensitization）", ""), ("（see figure）", ""),
+    # 英文斜杠旁注不是复合单位（片段太长），仍要删除
+    ("作用（agonist/antagonist）", "作用"), ("（input/output）", ""),
+])
+def test_plain_foreign_asides_are_still_stripped(text, expected):
+    # 放行计量单位不能顺带放行普通的外语释义
+    assert strip_foreign_asides(text) == expected
+
+
+def test_clean_review_text_keeps_measure_unit_asides():
+    """总复习保存前的清理（clean_review_text）也要保住算例里的单位括号，普通外语旁注照旧去掉。"""
+    text = "算例：浓度（mol/L）随时间（min）变化，剂量（mg/kg）按体重换算（mechanism）。"
+    assert clean_review_text(text, set()) == "算例：浓度（mol/L）随时间（min）变化，剂量（mg/kg）按体重换算。"
 
 
 def test_foreign_asides_keep_code_intact():
