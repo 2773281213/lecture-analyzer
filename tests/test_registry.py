@@ -32,7 +32,16 @@ def test_all_adapter_types_registered():
     assert set(adapter_types()) == {"anthropic", "gemini", "openai_compat"}
 
 
-def test_harness_channel_dispatches_to_harness_provider():
+def test_harness_channel_dispatches_to_harness_provider(monkeypatch):
+    from pathlib import Path
+
+    from lecture_analyzer.llm.harness.discovery import ResolvedCommand
+
+    # CI 环境没有安装本机 CLI：只验证分派，不依赖真实可执行文件
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": ResolvedCommand(Path("claude.exe"), ("claude.exe",)),
+    )
     channel = HarnessChannel(name="local", harness="claude-code", model="opus")
     assert isinstance(create_provider(channel), HarnessProvider)
 

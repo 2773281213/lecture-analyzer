@@ -220,8 +220,8 @@ def classify_cli_error(
         ver_info = f"（当前版本：{version}）" if version else ""
         return LLMError(
             f"本机 {label} CLI 版本可能不兼容{ver_info}：参数被拒绝（{snippet}）。"
-            "请升级本程序或检查 CLI 版本；若开启了只读工作区，可在 config.toml 暂时设置 "
-            "options.workspace_access = false 或改用 API 档案",
+            "请升级本程序或检查 CLI 版本；若开启了只读工作区，可在设置页关闭该渠道的工作区"
+            "（即 [harnesses.<名称>] 的 workspace_access = false），或改用 API 档案",
             usage,
         )
     if _TRANSIENT_PATTERNS.search(detail):

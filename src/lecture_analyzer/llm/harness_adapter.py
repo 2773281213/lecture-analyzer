@@ -73,7 +73,7 @@ class HarnessProvider(LLMProvider):
         explicit = str(self.profile.options.get("command") or "").strip()
         if explicit.lower().endswith(".ps1"):
             raise LLMError(
-                f"模型档案「{self.profile.name}」的 options.command 指向 .ps1 脚本，"
+                f"本机 Harness 渠道「{self.profile.name}」的 command 指向 .ps1 脚本，"
                 "Windows 下不支持直接执行，请改填对应的 .exe 或 .cmd 路径"
             )
         resolved = resolve_harness_command(self.profile.harness_kind, explicit)
@@ -82,10 +82,11 @@ class HarnessProvider(LLMProvider):
             label = spec.display_name if spec else self.profile.harness_kind
             if explicit:
                 raise LLMError(
-                    f"模型档案「{self.profile.name}」指定的本机 CLI 不存在或不可执行：{explicit}"
+                    f"本机 Harness 渠道「{self.profile.name}」指定的本机 CLI 不存在或不可执行：{explicit}"
                 )
             raise LLMError(
-                f"找不到本机 {label} CLI：请先安装并在终端完成登录，或在 config.toml 里设置 options.command"
+                f"找不到本机 {label} CLI：请先安装并在终端完成登录，"
+                f"或在 config.toml 的 [harnesses.{self.profile.name}] 里设置 command"
             )
         return resolved
 
@@ -94,7 +95,7 @@ class HarnessProvider(LLMProvider):
         extra_env: dict[str, str] | None = None
         if raw_extra is not None:
             if not isinstance(raw_extra, dict):
-                raise LLMError(f"模型档案「{self.profile.name}」的 options.env 必须是表（dict）")
+                raise LLMError(f"本机 Harness 渠道「{self.profile.name}」的 env 必须是表（dict）")
             extra_env = {str(k): str(v) for k, v in raw_extra.items()}
         strip_vars = (self.profile.api_key_env, self.profile.base_url_env, self.profile.model_env)
         return build_clean_env(
@@ -108,7 +109,7 @@ class HarnessProvider(LLMProvider):
         try:
             value = int(raw)
         except (TypeError, ValueError) as exc:
-            raise LLMError(f"模型档案「{self.profile.name}」的 options.max_concurrency 必须是正整数") from exc
+            raise LLMError(f"本机 Harness 渠道「{self.profile.name}」的 max_concurrency 必须是正整数") from exc
         return max(value, 1)
 
     def _complete(
