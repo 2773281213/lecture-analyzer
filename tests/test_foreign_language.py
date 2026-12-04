@@ -100,6 +100,8 @@ def test_measure_unit_asides_are_kept(text):
 @pytest.mark.parametrize(("text", "expected"), [
     ("机制（mechanism）", "机制"), ("不良反应（side effect）", "不良反应"),
     ("（cell wall synthesis）", ""), ("（Receptor desensitization）", ""), ("（see figure）", ""),
+    # 英文斜杠旁注不是复合单位（片段太长），仍要删除
+    ("作用（agonist/antagonist）", "作用"), ("（input/output）", ""),
 ])
 def test_plain_foreign_asides_are_still_stripped(text, expected):
     # 放行计量单位不能顺带放行普通的外语释义

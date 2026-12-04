@@ -43,8 +43,9 @@ _LANGUAGE_NAMING = re.compile(r"^(?:英文|英语|韩文|韩语|原文|原词)[:
 _NON_LANGUAGE_NAMING = re.compile(r"^(?:又称|也称|简称|俗称|称为|称|即)[:：\s]*")
 # 引用输入编号的条目：「Q3」「见 Q6」「见例题 E2」「L2N3」，后面可以带句号
 _CITATION = re.compile(r"(?:参见|详见|见例题|见)?\s*([KQE]\s*\d+|L\s*\d+\s*N\s*\d+)\s*[。.]?")
-# 复合计量单位：无空格、由「/」或「·」连接的单位片段（mol/L、cfu/mL、μg/min、mg/kg）
-_UNIT_COMPOUND = re.compile(r"[A-Za-zμµ]+(?:[/·][A-Za-zμµ]+)+")
+# 复合计量单位：无空格、由「/」或「·」连接的单位片段（mol/L、cfu/mL、μg/min、mg/kg）。
+# 片段限 1–5 个字母，避免把英文斜杠旁注（agonist/antagonist、input/output）也当成单位保留。
+_UNIT_COMPOUND = re.compile(r"[A-Za-zμµ]{1,5}(?:[/·][A-Za-zμµ]{1,5})+")
 # 常见的单个计量单位词（大小写不敏感）：括号里只有这些词时不是外语旁注，保留原括号
 _UNIT_WORDS = frozenset({
     "min", "sec", "hr", "hrs", "rpm", "mol", "mmol", "umol", "μmol", "nmol", "cfu", "pfu",
