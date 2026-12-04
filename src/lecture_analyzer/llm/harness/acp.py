@@ -50,6 +50,7 @@ from . import (
     HarnessRequest,
     HarnessResponse,
     classify_cli_error,
+    is_generic_cli_failure,
     is_session_uuid,
     short_detail,
 )
@@ -370,17 +371,42 @@ def _plain_model_value(value: Any) -> str:
     return text
 
 
-def _option_values(config_options: list[dict[str, Any]], config_id: str) -> tuple[str | None, list[str]]:
+def _flatten_option_items(items: Any) -> list[Any]:
+    """展开 configOptions 的可选值：既支持平铺的 {value}，也支持 dsh 那样按 {group, options: [...]} 嵌套分组。"""
+    values: list[Any] = []
+    for item in items or ():
+        if not isinstance(item, dict):
+            continue
+        if item.get("value") is not None:
+            values.append(item["value"])
+        elif isinstance(item.get("options"), list):
+            values.extend(_flatten_option_items(item["options"]))
+    return values
+
+
+def _raw_option_values(config_options: list[dict[str, Any]], config_id: str) -> tuple[Any, list[Any]]:
+    """取某个 configOption 的原始 currentValue 与（展开后的）原始可选值，不做任何规整。"""
     for opt in config_options:
         if opt.get("id") == config_id:
-            current = _plain_model_value(opt.get("currentValue"))
-            values = [
-                _plain_model_value(item.get("value"))
-                for item in opt.get("options") or ()
-                if isinstance(item, dict) and item.get("value") is not None
-            ]
-            return (current or None), [value for value in values if value]
+            return opt.get("currentValue"), _flatten_option_items(opt.get("options"))
     return None, []
+
+
+def _option_values(config_options: list[dict[str, Any]], config_id: str) -> tuple[str | None, list[str]]:
+    current_raw, raw_values = _raw_option_values(config_options, config_id)
+    current = _plain_model_value(current_raw)
+    values = [_plain_model_value(value) for value in raw_values]
+    return (current or None), [value for value in values if value]
+
+
+def _group_option_value(config_options: list[dict[str, Any]], config_id: str, wanted: list[str]) -> str:
+    """分组型号要发送的值：优先原样使用服务端给出的可选值字符串（避免空格等格式差异被判为未知选项），
+    找不到时退回紧凑 JSON（dsh 的格式是 ["分组","型号"]，逗号后没有空格）。"""
+    _, raw_values = _raw_option_values(config_options, config_id)
+    for value in raw_values:
+        if _group_value_list(value) == wanted:
+            return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(wanted, ensure_ascii=False, separators=(",", ":"))
 
 
 def _group_value_list(value: Any) -> list[str] | None:
@@ -427,11 +453,12 @@ def _set_session_model(
     spec: AcpSpec,
     *,
     model_group: tuple[str, ...] | None = None,
+    config_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """按规格设置会话模型；返回服务端回传的最新 configOptions（没有则返回空列表）。"""
     if spec.model_setter == "config_option_group":
         prefix = list(model_group or spec.model_group)
-        value: Any = json.dumps([*prefix, target_model], ensure_ascii=False)
+        value: Any = _group_option_value(config_options or [], spec.model_config_id, [*prefix, target_model])
         resp, _ = client.call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": spec.model_config_id, "value": value},
@@ -733,7 +760,10 @@ def _run_acp_turn(
         )
         if needs_switch:
             config_options = (
-                _set_session_model(client, profile, session_id, target_model, spec, model_group=model_group)
+                _set_session_model(
+                    client, profile, session_id, target_model, spec,
+                    model_group=model_group, config_options=config_options,
+                )
                 or config_options
             )
 
@@ -821,12 +851,19 @@ def _check_rpc_error(resp: dict[str, Any], profile: Any, stderr_text: str) -> No
     err = resp.get("error")
     if not err:
         return
+    code = None
     if isinstance(err, dict):
         message = str(err.get("message") or err)
         data = err.get("data")
         detail = f"{message} {data}".strip() if data else message
+        code = err.get("code")
     else:
         detail = str(err)
-    if stderr_text:
-        detail = f"{detail} | {stderr_text}"
-    raise classify_cli_error(profile, detail)
+    # RPC 自身的报错优先：先只按它归类（如 dsh 的「Insufficient Balance」必须归为额度用尽才能触发回落），
+    # 归不到具体类别时才结合 stderr 再归类一次（保留 agy 从 stderr 识别未登录的既有行为）。
+    # 方法不存在（-32601）/参数错误（-32602）是请求本身的问题，不看 stderr：避免与本次请求无关的噪音
+    # （例如 dsh 拉取其他账户型号列表的 HTTP 401）把它误判成「未登录」。
+    primary = classify_cli_error(profile, detail)
+    if not stderr_text or code in (-32601, -32602) or not is_generic_cli_failure(primary):
+        raise primary
+    raise classify_cli_error(profile, f"{detail} | {stderr_text}")

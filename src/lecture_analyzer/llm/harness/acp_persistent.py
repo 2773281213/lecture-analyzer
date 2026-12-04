@@ -199,7 +199,8 @@ class AcpPersistentSession:
         if needs_switch:
             config_options = (
                 _set_session_model(
-                    client, self._profile, self.session_id, target_model, self._spec, model_group=model_group
+                    client, self._profile, self.session_id, target_model, self._spec,
+                    model_group=model_group, config_options=config_options,
                 )
                 or config_options
             )

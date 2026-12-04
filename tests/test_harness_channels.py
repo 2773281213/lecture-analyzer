@@ -381,6 +381,42 @@ harness = "claude-code"
     assert cfg_path.read_bytes() == before
 
 
+def test_migrate_legacy_harness_split_by_other_table(tmp_path: Path):
+    """真实冒烟复现：同一个旧档案被 [steps] 拆成两段（[models.x] 在前、[models.x.options] 与 .env 在后），
+    迁移后必须是干净的扁平 [harnesses.x] + [harnesses.x.env]，不残留 adapter / options。"""
+    cfg_path = _write_config(tmp_path, """# v0.5.x 旧配置
+[paths]
+data_dir = "data"
+
+[models.agy_gemini]
+adapter = "harness"
+model = "gemini-4-hydrogen"  # 旧格式行尾注释
+audio = true
+
+[steps]
+qa = "agy_gemini"
+
+# 写在 [steps] 之后的旧格式表（不连续）
+[models.agy_gemini.options]
+harness = "antigravity"
+cleanup_conversation = true
+
+[models.agy_gemini.options.env]
+LEC_SMOKE_FLAG = "1"
+""")
+    migrated, moved = migrate_legacy_harnesses(load_config(cfg_path))
+    text = cfg_path.read_text(encoding="utf-8")
+    assert moved == ["agy_gemini"]
+    assert "adapter" not in text and "options" not in text and "[models." not in text
+    assert "[harnesses.agy_gemini]" in text and "[harnesses.agy_gemini.env]" in text
+    assert "# 旧格式行尾注释" in text
+    channel = migrated.channel("agy_gemini")
+    assert channel.harness == "antigravity" and channel.cleanup_conversation is True
+    assert channel.env == {"LEC_SMOKE_FLAG": "1"} and not channel.extra_options
+    assert migrated.legacy_harness_models == set() and migrated.steps["qa"] == "agy_gemini"
+    assert isinstance(migrated.resolve_target("agy_gemini"), HarnessChannel)
+
+
 def test_delete_blocked_lists_all_references(tmp_path: Path):
     cfg = load_config(_write_config(tmp_path, """
 [paths]
@@ -675,9 +711,8 @@ def test_dsh_model_group_value_default_and_explicit(tmp_path: Path, monkeypatch)
     # 分组/型号 + 档位后缀：显式分组 deepseek-official
     _RecordingClient.instances.clear()
     AcpDriver(DSH_SPEC).complete(resolved, _acp_request("deepseek-official/deepseek-flash-high"), {})
-    assert model_value(_RecordingClient.instances[0]) == json.dumps(
-        ["deepseek-official", "deepseek-flash"], ensure_ascii=False
-    )
+    # 服务端可选值里没有这一项时退回紧凑 JSON（dsh 的写法，逗号后没有空格）
+    assert model_value(_RecordingClient.instances[0]) == '["deepseek-official","deepseek-flash"]'
 
     # 解析辅助函数
     group, model, effort = _split_group_model_and_effort(
@@ -710,6 +745,80 @@ def test_dsh_group_model_effort_suffix_split():
         "deepseek-official/deepseek-flash-low", set(available), DSH_SPEC.model_group
     )
     assert group == ("deepseek-official",) and model == "deepseek-flash" and effort == "low"
+
+
+def test_dsh_real_nested_options_and_exact_value(monkeypatch):
+    """按真实 dsh 0.2.x 的 configOptions（{group, options:[...]} 嵌套、值为无空格的 JSON 串）解析与设值。"""
+    from lecture_analyzer.llm.harness.acp import _group_option_value, _set_session_model
+
+    real_options = [{
+        "id": "model", "type": "select",
+        "currentValue": '["deepseek-official","deepseek-v4-flash"]',
+        "options": [
+            {"group": "deepseek-official", "options": [
+                {"value": '["deepseek-official","deepseek-v4-flash"]', "name": "deepseek-v4-flash"},
+                {"value": '["deepseek-official","deepseek-flash"]', "name": "DeepSeek-V4.1-Flash"},
+            ]},
+            {"group": "deepseek-account", "options": [
+                {"value": '["deepseek-account","deepseek-flash"]', "name": "DeepSeek-V4.1-Flash"},
+            ]},
+            {"group": "workbuddy", "options": [
+                {"value": '["workbuddy","cn:deepseek-v4.1-flash"]', "name": "CNDeepseek-V4.1-Flash"},
+            ]},
+        ],
+    }]
+    current, available = _option_values(real_options, "model")
+    assert current == "deepseek-v4-flash"
+    assert available == ["deepseek-v4-flash", "deepseek-flash", "deepseek-flash", "cn:deepseek-v4.1-flash"]
+    # 原样取服务端字符串（无空格），而不是 json.dumps 默认带空格的写法
+    assert _group_option_value(real_options, "model", ["deepseek-account", "deepseek-flash"]) == (
+        '["deepseek-account","deepseek-flash"]'
+    )
+    assert _group_option_value(real_options, "model", ["workbuddy", "cn:deepseek-v4.1-flash"]) == (
+        '["workbuddy","cn:deepseek-v4.1-flash"]'
+    )
+    # 选项里没有时退回紧凑 JSON
+    assert _group_option_value(real_options, "model", ["x", "y"]) == '["x","y"]'
+    target, group, effort, needs = _plan_model_switch(DSH_SPEC, "workbuddy/cn:deepseek-v4.1-flash", real_options)
+    assert (target, group, effort, needs) == ("cn:deepseek-v4.1-flash", ("workbuddy",), None, True)
+
+    sent: list[dict[str, Any]] = []
+
+    class _Client:
+        stderr_text = ""
+
+        def call(self, method, params, **_kwargs):
+            sent.append(params)
+            return {"result": {}}, ""
+
+    _set_session_model(_Client(), SimpleNamespace(name="dsh"), "sid", "deepseek-flash", DSH_SPEC,
+                       model_group=("deepseek-account",), config_options=real_options)
+    assert sent[-1]["value"] == '["deepseek-account","deepseek-flash"]'
+
+
+def test_rpc_invalid_params_not_misclassified_as_login():
+    """-32602 参数错误只按 RPC 报错归类：stderr 里其他账户的 HTTP 401 噪音不能把它误判成「未登录」。"""
+    from lecture_analyzer.llm.harness.acp import _check_rpc_error
+
+    channel = HarnessChannel(name="dsh", harness="deepseek-harness", model="deepseek-flash")
+    noisy_stderr = "[llm-deepseek-api-key] model listing failed (https://api.deepseek.com/models answered HTTP 401)"
+    with pytest.raises(Exception) as info:
+        _check_rpc_error(
+            {"error": {"code": -32602, "message": "Invalid params: unknown model option: [\"a\", \"b\"]"}},
+            channel, noisy_stderr,
+        )
+    assert "未登录" not in str(info.value) and "unknown model option" in str(info.value)
+    # 其它错误码：RPC 报错本身归不到具体类别时，仍带上 stderr 一起归类（保持 agy 从 stderr 识别未登录的既有行为）
+    with pytest.raises(Exception) as info2:
+        _check_rpc_error({"error": {"code": -32603, "message": "Internal error"}}, channel, "HTTP 401 Unauthorized")
+    assert "未登录" in str(info2.value)
+    # 真实冒烟复现：dsh 余额不足（-32603）+ stderr 里其他账户的 401 噪音 → 必须归为额度用尽，才能触发回落
+    with pytest.raises(QuotaExhaustedError):
+        _check_rpc_error(
+            {"error": {"code": -32603,
+                       "message": "Internal error: turn failed: Insufficient Balance (request_id: 873737b0)"}},
+            channel, noisy_stderr,
+        )
 
 
 def test_dsh_switches_when_only_group_differs():

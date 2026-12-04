@@ -227,4 +227,11 @@ def classify_cli_error(
     if _TRANSIENT_PATTERNS.search(detail):
         return HarnessTransientError(f"{label} 暂时不可用：{snippet}")
     code_info = f"（退出码 {returncode}）" if returncode not in (None, 0) else ""
-    return LLMError(f"本机 {label} 调用失败{code_info}：{snippet or '无错误输出'}", usage)
+    generic = LLMError(f"本机 {label} 调用失败{code_info}：{snippet or '无错误输出'}", usage)
+    generic.generic_cli_failure = True  # 没能归到具体类别（登录/额度/拒答/拦截/截断/参数/瞬时）
+    return generic
+
+
+def is_generic_cli_failure(exc: Exception) -> bool:
+    """classify_cli_error 是否只给出了兜底的「调用失败」（调用方可据此再结合 stderr 归类一次）。"""
+    return bool(getattr(exc, "generic_cli_failure", False))

@@ -409,12 +409,14 @@ def _toml_subitem(container: Any, key: str) -> Any:
 
     [models.a] 与 [models.b] 之间隔着其它表时，doc.get("models") 是 OutOfOrderTableProxy，
     它的 .value 是普通 dict、没有 item()；此时退化为读出后拷贝进新建的 tomlkit.table()。
+    同一张表被拆成几段（例如 [models.x] 在 [steps] 前、[models.x.options] 在 [steps] 后）时，
+    取出来的子项本身也是 OutOfOrderTableProxy，同样要拷贝成真正的表，否则后续改动不会写回文档。
     """
     value = getattr(container, "value", None)
     if value is not None and hasattr(value, "item"):
         return value.item(key)
     raw = container[key]
-    if isinstance(raw, (tomlkit.items.Table, tomlkit.items.InlineTable)):
+    if isinstance(raw, (tomlkit.items.Table, tomlkit.items.InlineTable, tomlkit.container.OutOfOrderTableProxy)):
         copied = tomlkit.table()
         for sub_key in list(raw.keys()):
             copied[sub_key] = _toml_subitem(raw, sub_key)
