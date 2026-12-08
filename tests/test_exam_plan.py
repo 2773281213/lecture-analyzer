@@ -189,7 +189,8 @@ def test_gate_analyzes_then_stops_before_extract_and_confirmed_plan_drives_notes
     assert lecture.step_state("extract") == "done"
     system = _calls(m1_env, "LectureNotes")[-1]["system"]
     assert "本课程的考试方案" in system and "名词解释，5 题 × 4 分 = 20 分，占 20%" in system
-    assert "［简答题］简答题要写出作用机制和临床应用" in system and "question_types 填它适合出成的题型" in system
+    # 措辞收紧：整理笔记时每个知识点只选最核心的 1–2 种题型，按最可能出现的先后排列
+    assert "［简答题］简答题要写出作用机制和临床应用" in system and "question_types 只选最核心的 1–2 种题型" in system
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         scoring = score_course(library, course, ScoringConfig())
@@ -287,6 +288,11 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "已经按其他题型排进本次报告" in markdown
+    # 组内从 1 编号；与组名相同的题型不再重复写「可能题型」
+    assert "可能题型：" not in markdown and "另可能考：" not in markdown
+    # 没配考前速记的路由时优雅回退：正文用完整要点，warning 只留在 JSON 里，不进导出
+    assert "小于 75 mg 抗血凝" in markdown and "考前速记没能生成" in "；".join(result["warnings"])
+    assert "考前速记没能生成" not in markdown and "fake-model" not in markdown and "模型：" not in markdown
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
     assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
     assert page.index('id="g-2"') < page.index('id="p-1"')

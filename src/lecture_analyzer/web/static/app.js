@@ -558,6 +558,33 @@
     }
   }
 
+  // ---------- 显示依据（总复习、考前报告、问答共用；状态记在 Cookie lec_evidence，与 themes.ui_prefs 对应） ----------
+  // 关闭时老师原话、出处清单、模型名与生成信息都不显示（样式表按 html:not([data-show-evidence]) 隐藏）。
+  function syncEvidence() {
+    const on = root.hasAttribute("data-show-evidence");
+    document.querySelectorAll("[data-evidence-toggle]").forEach(function (button) {
+      button.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  syncEvidence();
+  document.addEventListener("click", function (event) {
+    const button = event.target.closest("[data-evidence-toggle]");
+    if (!button) return;
+    event.preventDefault();
+    const on = !root.hasAttribute("data-show-evidence");
+    root.toggleAttribute("data-show-evidence", on);
+    remember("lec_evidence", on ? "1" : "0");
+    syncEvidence();
+  });
+
+  // 「导出」下拉：点菜单外面就收起来（按 Esc 关闭在下面的 keydown 里）
+  document.addEventListener("click", function (event) {
+    document.querySelectorAll("details.export-menu[open]").forEach(function (box) {
+      if (!box.contains(event.target)) box.open = false;
+    });
+  });
+
   // ---------- 侧栏：宽窗口里显示 / 隐藏（记住），窄窗口里临时展开 ----------
   const app = document.getElementById("app");
   const narrow = window.matchMedia ? window.matchMedia("(max-width: 1080px)") : null;
@@ -689,6 +716,7 @@
         openMenu(false);
         if (menuButton) menuButton.focus();
       }
+      document.querySelectorAll("details.export-menu[open]").forEach(function (box) { box.open = false; });
       if (app) app.classList.remove("side-peek");
       return;
     }
@@ -719,6 +747,12 @@
   });
 
   // ---------- 侧栏目录跟随滚动：标出正在看的部分 ----------
+  // 目录按章 / 按题型折叠（details.toc-chapter）：高亮到某个知识点时把它所在的组自动展开
+  function revealTocChapter(link) {
+    const chapter = link.closest ? link.closest("details.toc-chapter") : null;
+    if (chapter && !chapter.open) chapter.open = true;
+  }
+
   function spy() {
     const main = document.getElementById("main");
     const links = Array.from(document.querySelectorAll('[data-spy] a[href^="#"]'));
@@ -739,7 +773,13 @@
           index = i;
         }
       });
-      if (index >= 0) links.forEach(function (link, i) { link.classList.toggle("is-on", i === index); });
+      if (index >= 0) {
+        links.forEach(function (link, i) {
+          const on = i === index;
+          link.classList.toggle("is-on", on);
+          if (on) revealTocChapter(link);
+        });
+      }
     }
     const observer = new IntersectionObserver(function (entries) {
       entries.forEach(function (entry) {

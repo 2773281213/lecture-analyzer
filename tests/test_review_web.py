@@ -274,7 +274,9 @@ def test_report_page_links_to_mode_types_only_when_grouped(m1_env):
 def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
     """真实课程数据渲染总复习双模式预估、单章/单题型试看按钮、仅自动归类按钮与按钮级确认文案。"""
     from lecture_analyzer.knowledge import CourseMemory
-    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, course_system_prompt, plan_review
+    from lecture_analyzer.pipeline.review import (
+        CURRENT_REVIEW_FORMAT_VERSION, CourseMaterial, StoredChapter, course_system_prompt, plan_review,
+    )
     from lecture_analyzer.pipeline.review_types import (
         StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
     )
@@ -310,8 +312,11 @@ def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
         course = library.course_by_id(m1_env.course_id)
         memory = CourseMemory(library)
         [chap] = plan_review(library, course)
+        # 写新格式（CURRENT_REVIEW_FORMAT_VERSION）的记录才是 ready 分支；旧格式会显示成 upgradable
         memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
-                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+                           StoredChapter(overview_md="概览", entries=[],
+                                         format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+                           make_profile())
 
         material = CourseMaterial(library, course)
         assign_plan = build_assignment_plan(library, course, material)
@@ -446,13 +451,62 @@ def test_focus_mode_preserves_original_chapter_anchors(m1_env, monkeypatch):
     assert 'id="gen-ch-3"' in page and 'form="gen-ch-3"' in page
 
 
+def test_upgradable_chapter_counts_as_generated_and_offers_rewrite(m1_env):
+    """旧格式记录（材料没变、只是 v0.6.0 的旧格式）：算已生成、不算待更新，页面顶部只提示一次、单章仍可重写。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import StoredChapter, plan_review
+    from lecture_analyzer.pipeline.run import LectureRunner
+    from .conftest import make_profile
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        LectureRunner(m1_env.cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
+        course = library.course_by_id(m1_env.course_id)
+        [chap] = plan_review(library, course)
+        # 不写 format_version：按 1 处理，指纹仍与当前材料一致 → upgradable
+        CourseMemory(library).save_review(
+            course.id, chap.input.chapter, chap.fingerprint,
+            StoredChapter(overview_md="旧格式概览", entries=[]).model_dump_json(), make_profile(),
+        )
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert "还没有生成复习讲义" not in page  # 不再当成「没生成」
+    assert "旧格式概览" in page  # 旧讲义照常显示
+    # 18 章逐章重复的提示改成页面顶部唯一一条（带 no-print），文案也说明「照常可用」
+    assert page.count("还是旧版讲义格式，照常可用") == 1
+    assert "有 1 章还是旧版讲义格式，照常可用" in page
+    assert "有新版精炼格式，可以按新格式重写本章" not in page
+    assert 'name="all" value="1"' in page  # 单章重写按钮带 all=1，后台才不会判成「已是最新」
+    assert "生成剩余 / 更新章节" not in page  # upgradable 不计入待更新
+    # 管理区不再自相矛盾：有 upgradable 时不写「已是最新」，改写「都已生成，其中 M 章可用新版精炼格式重写」
+    assert "全部 1 章都已生成，其中 1 章可用新版精炼格式重写（不影响现在使用）" in page
+    assert "全部 1 章复习讲义已是最新" not in page
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        context = views.review_view(library, course, focus=False)
+    assert context["generated"] is True and context["ready_count"] == 1
+    assert context["pending_count"] == 0 and context["stale"] == []
+    assert context["upgradable"] == [chap.input.chapter]
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        context = views.review_view(library, course, focus=False)
+    assert context["generated"] is True and context["ready_count"] == 1
+    assert context["pending_count"] == 0 and context["stale"] == []
+    assert context["upgradable"] == [chap.input.chapter]
+
+
 def _seed_reviews(env):
     """处理一讲并写入模式一、模式二（含归类缓存）和已复习进度，再导出全课文件。"""
     from lecture_analyzer.books import export_course
     from lecture_analyzer.knowledge import CourseMemory
-    from lecture_analyzer.pipeline.review import CourseMaterial, StoredChapter, plan_review
+    from lecture_analyzer.pipeline.review import (
+        CURRENT_REVIEW_FORMAT_VERSION, CourseMaterial, StoredChapter, plan_review,
+    )
     from lecture_analyzer.pipeline.review_types import (
-        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,
+        CURRENT_REVIEW_FORMAT_VERSION as TYPE_FORMAT_VERSION, StoredTypeAssignments, StoredTypeGroup,
+        build_assignment_plan, plan_type_review,
     )
     from lecture_analyzer.pipeline.run import LectureRunner
     from .conftest import make_profile
@@ -463,8 +517,11 @@ def _seed_reviews(env):
         library.set_reviewed(course.id, "阿司匹林", True)
         memory = CourseMemory(library)
         [chap] = plan_review(library, course)
+        # 新格式记录：章节与题型都是 ready（旧格式记录会显示成 upgradable，不影响删除按钮的行为）
         memory.save_review(course.id, chap.input.chapter, chap.fingerprint,
-                           StoredChapter(overview_md="概览", entries=[]).model_dump_json(), make_profile())
+                           StoredChapter(overview_md="概览", entries=[],
+                                         format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+                           make_profile())
 
         material = CourseMaterial(library, course)
         assign_plan = build_assignment_plan(library, course, material)
@@ -476,7 +533,8 @@ def _seed_reviews(env):
         for name, key in (("名词解释", "term"), ("简答题", "short")):
             memory.save_type_review(
                 course.id, name, key, type_planned[name].fingerprint,
-                StoredTypeGroup(strategy_md=f"{name}策略", entries=[]).model_dump_json(), make_profile(),
+                StoredTypeGroup(strategy_md=f"{name}策略", entries=[],
+                                format_version=TYPE_FORMAT_VERSION).model_dump_json(), make_profile(),
             )
         export_course(library, env.cfg.data_dir, course)
         return chap.input.chapter
@@ -565,7 +623,8 @@ def test_review_delete_routes_and_buttons(m1_env):
     assert r1.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}&focus=1"
     after_one = client.get(r1.headers["location"]).text
     assert "已删除「名词解释」的复习讲义" in after_one
-    assert "删除本题型" not in after_one
+    # 删除 / 重写按钮都收进「管理按题型复习」，列出全部题型：只能核对被删的那一种不再有删除入口
+    assert 'data-confirm="删除「名词解释」的复习讲义？各讲笔记和「已复习」进度不会受影响。"' not in after_one
 
     # 2) 从课程页删除全部重点知识点总复习：回跳到课程页 #review-modes，且删除 总复习.md
     r2 = client.post(

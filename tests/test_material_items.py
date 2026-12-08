@@ -82,7 +82,10 @@ def test_mock_exam_raises_review_stars(m1_env, monkeypatch):
         assert [(h.item.label, h.item.score) for h in hits[1]] == [("1", 10)]
         entry = review_book(library, course)[0].entries[0]
         assert entry.priority == 3 and entry.materials[0]["type"] == "简答题，10 分"
-        assert "资料：「模拟题（样例）」1（简答题，10 分）" in render_review_markdown(course, review_book(library, course))
+        # v0.7 起导出去掉「资料：「文件名」题号」出处标签，只留题型、分值与题干
+        exported = render_review_markdown(course, review_book(library, course))
+        assert "资料：「模拟题（样例）」" not in exported
+        assert "- 相关练习（简答题，10 分）" in exported and "阿司匹林小剂量的作用？" in exported
 
         # 课程记忆变了：对应关系过期，不再参与星级，直到重新对应
         store.set_step(mock.id, "kp_map", "done", fingerprint="old")

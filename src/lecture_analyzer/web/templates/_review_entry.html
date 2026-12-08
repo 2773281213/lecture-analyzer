@@ -1,8 +1,11 @@
 {# 总复习的一个知识点（需要 entry；调用处 set row = entry 供星级使用）。
    按题型模式由调用处给出 type_idx：同一知识点可能出现在多个题型下，卡片 id 改为 t-{type_idx}-k-{key}，
-   正文用本题型的答题内容，并链接回「重点知识点」里的原条目。 #}
+   正文用本题型的答题内容，并链接回「重点知识点」里的原条目。
+   卡片头顺序：勾选、名称、星级、题型标签；复习天数跟在名称后面，窄窗口下可以换行。
+   正文的 Markdown 标题降到 4 级（旧记录里手写的 #/##/### 也不与卡片标题抢级）；老师原话与资料题目都属于依据。 #}
 {% set row = entry %}
 {% set by_type = type_idx is defined %}
+{% set shown_aliases = display_aliases(entry.aliases, entry.name) %}
 <article id="{{ 't-' ~ type_idx ~ '-k-' ~ entry.key if by_type else 'k-' ~ entry.key }}" data-kp-key="{{ entry.key }}" class="card review-entry{{ ' is-reviewed' if entry.reviewed }}">
   <header class="card-head">
     <div class="entry-title">
@@ -12,14 +15,14 @@
               toggle_anchor = ('t-' ~ type_idx ~ '-k-' ~ entry.key) if by_type else ('k-' ~ entry.key) %}
       {% include "_review_toggle.html" %}
       {% endwith %}
+      <h3>{{ entry.name }}</h3>
+      {% include "_priority.html" %}
       {% if entry.review_days is not none %}
       <span class="review-age">
         {% if entry.review_stale and entry.priority == 3 %}<span class="chip state-stale" title="★★★ 重点，建议优先回顾">该回顾了</span>{% endif %}
         {{ "今天复习" if entry.review_days == 0 else entry.review_days ~ " 天前复习" }}{% if entry.review_stale and entry.priority != 3 %} · <span class="review-nudge">该回顾了</span>{% endif %}
       </span>
       {% endif %}
-      <h3>{{ entry.name }}</h3>
-      {% include "_priority.html" %}
       {% if not by_type and entry.question_types %}<span class="kp-types">{% for t in entry.question_types %}<span class="tag">{{ t }}</span>{% endfor %}</span>{% endif %}
     </div>
     <span class="card-meta">
@@ -27,11 +30,10 @@
       {% if by_type %}<a class="appear" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
     </span>
   </header>
-  {% set shown_aliases = entry.aliases | zh_aliases %}
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
-  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ (entry.answer_md if by_type else entry.summary_md) | md }}</div>
+  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ demote_headings(entry.answer_md if by_type else entry.summary_md, 4) | md }}</div>
   {% if entry.quotes %}
-  <ul class="quotes">
+  <ul class="quotes" data-evidence>
     {% for q in entry.quotes %}
     <li>
       <span class="sig sig-{{ q.type }}">{{ q.label }}</span>
@@ -44,26 +46,28 @@
   {% for ex in entry.examples %}
   <details class="solution">
     <summary>例题：{{ ex.title }}（第{{ ex.seq }}讲）</summary>
-    <div class="prose">{{ ex.problem_md | md }}</div>
+    <div class="prose">{{ demote_headings(ex.problem_md, 4) | md }}</div>
     {% if ex.solution_md %}
     <details class="solution-answer" data-recall>
       <summary>查看解答</summary>
-      <div class="prose"><strong>解答</strong>{{ ex.solution_md | md }}</div>
+      <div class="prose"><strong>解答</strong>{{ demote_headings(ex.solution_md, 4) | md }}</div>
     </details>
     {% endif %}
   </details>
   {% endfor %}
   {% for m in entry.materials %}
-  <details class="solution">
-    <summary>资料：「{{ m.title }}」{{ m.label }}（{{ m.type }}）</summary>
-    <div class="prose">{{ m.content_md | md }}</div>
+  {# 资料里的题目是练习内容，始终保留（默认折叠）；出处标签和资料链接属于依据，随「显示依据」开关显示。
+     考试通知类条目本身就是范围依据，整块随开关显示。 #}
+  <details class="solution"{% if m.material_kind == "notice" %} data-evidence{% endif %}>
+    <summary>相关练习（{{ m.type }}）<span class="muted" data-evidence> · 资料：「{{ m.title }}」{{ m.label }}</span></summary>
+    <div class="prose">{{ demote_headings(m.content_md, 4) | md }}</div>
     {% if m.answer_md %}
     <details class="solution-answer" data-recall>
       <summary>查看答案</summary>
-      <div class="prose"><strong>答案</strong>{{ m.answer_md | md }}</div>
+      <div class="prose"><strong>答案</strong>{{ demote_headings(m.answer_md, 4) | md }}</div>
     </details>
     {% endif %}
-    <p class="small"><a href="/materials/{{ m.material_id }}">查看这份资料</a></p>
+    <p class="small" data-evidence><a href="/materials/{{ m.material_id }}">查看这份资料</a></p>
   </details>
   {% endfor %}
 </article>

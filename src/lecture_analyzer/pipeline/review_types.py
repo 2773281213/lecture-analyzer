@@ -3,7 +3,8 @@
 模式二与模式一（按章节）共用同一份材料与评分：
 - 先按考试方案的题型给知识点归类：笔记里已按方案标注的题型直接用，没标注的交给模型轻量归类一次；
 - 再按题型收集候选知识点，按重要程度和评分排序，组装成与模式一同构的模型输入（K / L / Q / E / M 编号）；
-- 按题型并发调用模型生成答题内容、落库，并负责页面展示数据组装与 Markdown 渲染。
+- 按题型并发调用模型生成答题内容、落库，并负责页面展示数据组装与 Markdown 渲染；
+- 每种题型的存储指纹同样是材料指纹（不含内置提示词与题型格式指引），改提示词不会让全部题型一起变脏。
 """
 
 from __future__ import annotations
@@ -17,21 +18,23 @@ from typing import Any, Callable, Sequence
 from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type
+from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
 from ..prompts import load_prompt
-from ..render import zh_aliases
+from ..render import display_aliases
 from ..schemas import KPTypeClassification, TypeReviewGroup
-from ..textnorm import normalize_zh
+from ..textnorm import demote_headings, normalize_zh
 from .extract import instructions_block
 from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
 from .report_render import type_brief
 from .review import (
     CLASSIFY_OUTPUT_RATIO,
+    CURRENT_REVIEW_FORMAT_VERSION,
     REVIEW_OUTPUT_RATIO,
+    REVIEW_TITLE_LEVEL,
     BatchResult,
     CourseMaterial,
     ReviewContext,
@@ -42,6 +45,7 @@ from .review import (
     call_batches,
     chapter_state,
     clean_review_text,
+    course_material_text,
     entry_detail_lines,
     entry_sources,
     example_items,
@@ -72,20 +76,25 @@ _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term"
 TYPE_FORMAT_GUIDES = {
     "term": "只从输入中提取真正适合考名词解释的核心术语（若原知识点包含大段药物分类、临床应用、适应证/禁忌或多项药效/不良反应清单，一律舍弃，留给简答或选择题，不要搬进名词解释；★★★/★★ 也只需把所有适合考名词解释的术语定义写完整、不漏关键限定词）。"
             "每条术语固定按「**术语名**：1–2 句标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词。」排版，"
-            "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单。",
-    "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
-              "写出典型干扰项和易错点。",
-    "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
-    "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法。",
-    "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释。",
-    "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，不重复上文清单、不写「紧扣设问作答」之类考试要求套话）。",
-    "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路。",
-    "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项。",
-    "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点。",
+            "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单；"
+            "不要写成 Markdown 标题。",
+    "choice": "写 1–3 条高频结论与关键数值（剂量、比例、首选药物、界限值等），必要时附一个不超过 3 列的小对比表区分易混概念，"
+              "再写 1–2 条最常见的干扰项与易错点，合计约 120–200 字；"
+              "不要分成「高频考点结论」「易混对比」「典型干扰项」这样的三段式小标题，也不要写成 Markdown 标题。",
+    "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词，合计约 100–150 字；"
+            "不要写成 Markdown 标题。",
+    "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
+    "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释，合计约 150–250 字；不要写成 Markdown 标题。",
+    "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；全文约 300–450 字；不要写成 Markdown 标题。",
+    "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路；不要写成 Markdown 标题。",
+    "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项；不要写成 Markdown 标题。",
+    "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点；不要写成 Markdown 标题。",
 }
 
 MIN_TYPE_KPS = 10
 MAX_TYPE_BATCH = 20
+MAX_TYPE_PRIMARY = 30  # 每种题型最多送多少个主力候选：★★ 及以上按重要程度和评分取前 30，其余进 extra
+MAX_TYPE_ASSIGNMENTS = 2  # 每个知识点最多归入几种题型：按题型页与导出都只保留最主要的 1–2 种
 
 
 @dataclass(frozen=True)
@@ -125,6 +134,15 @@ class TypeGroupInput:
         text = system + "\n".join(item.full for section in self.sections for item in section.items)
         return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
+    def material_fingerprint(self, course: Course, exam_plan: str = "") -> str:
+        """材料指纹：课程设置口径、课程说明、考试方案与本题型材料，不含内置的提示词模板正文。
+
+        这样以后调整 prompts/review_by_type.md 或 TYPE_FORMAT_GUIDES 不会让全部题型一起变脏。
+        """
+        text = course_material_text(course, exam_plan) + "\n" + "\n".join(
+            item.full for section in self.sections for item in section.items)
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
     def labels(self) -> set[str]:
         """给模型的编号（K、L、Q、E、M）。"""
         return ({f"K{kp.key}" for kp in self.primary} | set(self.sources) | {f"Q{n}" for n in self.quotes}
@@ -147,8 +165,11 @@ class StoredTypeEntry(BaseModel):
 
 
 class StoredTypeGroup(BaseModel):
+    """一种题型的复习内容存储格式（内部库 JSON）：format_version 只有本模块用。"""
+
     strategy_md: str
     entries: list[StoredTypeEntry]
+    format_version: int = 1  # 旧记录反序列化得到 1；新生成写入 CURRENT_REVIEW_FORMAT_VERSION
 
 
 class StoredTypeAssignments(BaseModel):
@@ -184,9 +205,10 @@ class TypeGroupView:
     strategy_md: str
     entries: list[TypeEntryView]  # primary 候选条目
     extra_entries: list[TypeEntryView]  # extra 折叠条目（复用模式一要点）
-    state: str  # "ready" | "stale" | "missing"
+    state: str  # "ready" | "upgradable" | "stale" | "missing"
     generated_at: str
     model: str
+    global_rules: tuple[str, ...] = ()  # 考试方案里的全局答题要求：导出时只在文件开头写一次
 
 
 @dataclass
@@ -218,6 +240,15 @@ def _rules_for(plan: ExamPlan | None, name: str, type_key: str = "") -> tuple[st
                 or (type_key and type_key != "other" and normalize_type(question_type) == type_key)):
             rules.append(text)
     return tuple(dict.fromkeys(rules))
+
+
+def global_answer_rules(plan: ExamPlan | None) -> tuple[str, ...]:
+    """考试方案里没有指定题型的全局答题要求：导出时只在文件开头写一次，各题型下只写专属要求。"""
+    if plan is None:
+        return ()
+    return tuple(dict.fromkeys(
+        text for rule in plan.answer_rules if not rule.question_type.strip() and (text := rule.text.strip())
+    ))
 
 
 def _generic_targets(plan: ExamPlan | None) -> list[TargetType]:
@@ -320,7 +351,10 @@ def build_assignment_plan(library: Library, course: Course, material: CourseMate
 def cached_assignments(
     stored: StoredTypeMap | None, fingerprint: str, targets: Sequence[TargetType], *, allow_stale: bool = False,
 ) -> dict[int, list[str]] | None:
-    """解析归类缓存；默认要求指纹一致，allow_stale=True 时允许只读展示沿用旧归类，只保留仍在 targets 里的题型名。"""
+    """解析归类缓存；默认要求指纹一致，allow_stale=True 时允许只读展示沿用旧归类，只保留仍在 targets 里的题型名。
+
+    旧缓存里一个知识点写了 3 种题型时只取前 2 种（与新的归类上限一致），不报错。
+    """
     if stored is None or (not allow_stale and stored.fingerprint != fingerprint):
         return None
     try:
@@ -330,7 +364,8 @@ def cached_assignments(
     valid_names = {target.name for target in targets}
     result: dict[int, list[str]] = {}
     for key, types in data.assignments.items():
-        result[key] = list(dict.fromkeys(name for name in types if name in valid_names))
+        kept = list(dict.fromkeys(name for name in types if name in valid_names))
+        result[key] = kept[:MAX_TYPE_ASSIGNMENTS]
     return result
 
 
@@ -346,7 +381,10 @@ def typed_references(values: Sequence[str], prefix: str) -> list[str]:
 
 
 def _resolve_classification(output: KPTypeClassification, plan: TypeAssignmentPlan) -> dict[int, list[str]]:
-    """只保留未归类知识点的有效题型（每知识点前 3 个去重）；模型漏写的知识点记为没有适合题型。"""
+    """只保留未归类知识点的有效题型（每知识点前 2 个去重）；模型漏写的知识点记为没有适合题型。
+
+    旧缓存里写了 3 种题型的知识点照样能读出来，展示与导出只取前 2 种，不报错。
+    """
     unclassified = {kp.key for kp in plan.unclassified}
     valid_names = {target.name for target in plan.targets}
     result: dict[int, list[str]] = {}
@@ -359,7 +397,7 @@ def _resolve_classification(output: KPTypeClassification, plan: TypeAssignmentPl
             text = name.strip()
             if text in valid_names and text not in types:
                 types.append(text)
-            if len(types) >= 3:
+            if len(types) >= MAX_TYPE_ASSIGNMENTS:
                 break
         result[key] = types
     for key in unclassified:
@@ -389,7 +427,7 @@ def ensure_type_assignments(
 
     system = build_classify_system_prompt(course, plan.targets)
     items = [_classify_item(material, kp) for kp in plan.unclassified]
-    ask = "请为下面每个课程知识点选择最适合出成的 1–3 种题型。"
+    ask = "请为下面每个课程知识点选择最适合出成的 1–2 种题型。"
     profile = ctx.provider.profile
     assembled = assemble(
         [Section("课程知识点", items, trim_rank=1, trim_note="输入超出预算，已精简：{count} 个知识点")],
@@ -453,9 +491,12 @@ def plan_type_review(
 ) -> list[PlannedTypeGroup]:
     """按题型规划复习内容：归并笔记与缓存映射、打分、选重点候选并组装输入（不调模型）。
 
-    include_batches=False 用于只读页面展示：跳过 20 知识点子批的重复构造，仅算指纹与完整候选。
+    include_batches=False 用于只读页面展示：跳过 20 知识点子批的重复构造，仅算材料指纹与完整候选。
+    每种题型的主力候选最多 MAX_TYPE_PRIMARY 个（★★ 及以上按重要程度和评分取前 30），溢出的进 extra。
     """
     material = material or CourseMaterial(library, course)
+    active_plan = ExamPlanStore(library).active(course)
+    exam_plan = plan_block(active_plan, "review")
     if assignments is None:
         plan = build_assignment_plan(library, course, material)
         stored = CourseMemory(library).type_map(course.id)
@@ -463,7 +504,7 @@ def plan_type_review(
         assignments = {**plan.note_map, **(cached or {})}
         targets = plan.targets
     else:
-        targets, _ = resolve_target_types(ExamPlanStore(library).active(course))
+        targets, _ = resolve_target_types(active_plan)
 
     priority = {kp.key: kp_priority_of(material, kp) for kp in material.tree}
     scoring = score_course(library, course, ScoringConfig())
@@ -475,7 +516,7 @@ def plan_type_review(
                       if priority[kp.key] > 0 and target.name in assignments.get(kp.key, [])]
         ordered = sorted(candidates, key=lambda kp: (-priority[kp.key], -scores.get(kp.key, 0.0),
                                                      _first_seq(kp), kp.key))
-        high = [kp for kp in ordered if priority[kp.key] >= 2]
+        high = [kp for kp in ordered if priority[kp.key] >= 2][:MAX_TYPE_PRIMARY]
         primary = list(high)
         stars = [kp for kp in ordered if priority[kp.key] == 1]
         if len(primary) < MIN_TYPE_KPS:
@@ -487,10 +528,10 @@ def plan_type_review(
         if include_batches and len(primary) > MAX_TYPE_BATCH:
             data.batches = [_type_group_input(material, target, chunk)
                             for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
-        system = build_type_system_prompt(course, target)
-        fingerprint = data.fingerprint(system)
+        fingerprint = data.material_fingerprint(course, exam_plan)
         record = stored.get(target.name)
-        needed = bool(primary) and (regenerate_all or record is None or record.fingerprint != fingerprint)
+        state = chapter_state(record, fingerprint)
+        needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
         planned.append(PlannedTypeGroup(data, fingerprint, needed))
     return planned
 
@@ -683,8 +724,10 @@ def generate_type_review(
         target = item.input.target
         first, entries, used, trimmed = merge_batches(ctx, course, results, resolve_type_group,
                                                       [kp.key for kp in item.input.primary], _blank_type_entry)
+        group = StoredTypeGroup(strategy_md=first.strategy_md, entries=entries,
+                                format_version=CURRENT_REVIEW_FORMAT_VERSION)
         memory.save_type_review(course.id, target.name, target.key, item.fingerprint,
-                                StoredTypeGroup(strategy_md=first.strategy_md, entries=entries).model_dump_json(), used)
+                                group.model_dump_json(), used)
         notes[index] = batch_note(target.name, entries, trimmed)
         ctx.report(notes[index])
 
@@ -775,6 +818,7 @@ def type_review_book_with_plan(
     assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
 
     planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
+    global_rules = global_answer_rules(ExamPlanStore(library).active(course))
     points_by_key = _stored_mode1_summaries(memory, course.id)
     stored_reviews = memory.type_reviews(course.id)
     reviewed = library.reviewed_names(course.id)
@@ -802,6 +846,7 @@ def type_review_book_with_plan(
             question_type=target.name, type_key=target.key, plan_row=target.plan_row, rules=target.rules,
             strategy_md=data.strategy_md if data else "", entries=entries, extra_entries=extra_entries,
             state=state, generated_at=record.created_at if record else "", model=record.model if record else "",
+            global_rules=global_rules,
         ))
     book = TypeReviewBook(
         groups=groups, generic=assign_plan.generic, classified=classified,
@@ -818,31 +863,32 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
 
 
 def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
-    """总复习（按题型）.md：按题型列出答题思路、答题要求和各知识点的答题内容。"""
+    """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
+
+    导出里不写过程提示（待重新生成、由模型归类）也不贴老师原话：依据只在页面上可选展示。
+    """
     lines = [f"# {course.name} · 总复习（按题型）", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
-    elif book.classified:
-        lines += ["> 部分知识点的题型由模型按内容轻量归类。", ""]
+    global_rules = book.groups[0].global_rules if book.groups else ()
+    if global_rules:
+        lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
     for group in book.groups:
         brief = type_brief(group.plan_row) if group.plan_row else ""
         lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
-        if group.state == "stale":
-            lines.append("> 本题型内容有更新，复习内容待重新生成。")
-        elif group.state == "missing":
-            lines.append("> 本题型还没有生成复习内容，下面是各讲笔记原文。")
-        if group.rules:
-            lines += ["", "**答题要求**", ""] + [f"- {rule}" for rule in group.rules]
+        rules = [rule for rule in group.rules if rule not in global_rules]
+        if rules:
+            lines += ["", "**本题答题要求**", ""] + [f"- {rule}" for rule in rules]
         if group.strategy_md:
-            lines += ["", group.strategy_md]
+            lines += ["", demote_headings(group.strategy_md, REVIEW_TITLE_LEVEL)]
         for entry in group.entries:
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
-            shown = zh_aliases(entry.aliases)
+            shown = display_aliases(entry.aliases, entry.name)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
-                      entry.answer_md, *entry_detail_lines(entry)]
+                      demote_headings(entry.answer_md, REVIEW_TITLE_LEVEL),
+                      *entry_detail_lines(entry, include_examples=False)]
         if group.extra_entries:
-            lines += ["", "### 其余候选知识点"]
-            for entry in group.extra_entries:
-                stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
-                lines += ["", f"#### {entry.name} {stars}", "", entry.answer_md]
+            lines += ["", "#### 其余候选知识点", ""]
+            lines += [f"- {entry.name} {'（不考）' if entry.priority == 0 else '★' * entry.priority}"
+                      for entry in group.extra_entries]
     return "\n".join(lines) + "\n"

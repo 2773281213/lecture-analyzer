@@ -184,8 +184,10 @@ def test_report_gives_points_themselves(m1_env, monkeypatch):
     _prepare(m1_env, monkeypatch)
     ranking = {"ranking": [{"kp": "K1", "reason": "老师说期末一定会考，模拟题也出了", "question_types": ["简答题"],
                             "evidence": ["Q1", "M1"]}]}
+    brief = {"items": [{"kp": "K1", "brief_md": "- **小剂量**：抗血凝\n- **大剂量**：解热镇痛"}]}
     created = _fake_models(monkeypatch, {"KPRanking": [json.dumps(ranking, ensure_ascii=False)],
-                                         "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)]}, failing={"gemini"})
+                                         "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)],
+                                         "ReportBrief": [json.dumps(brief, ensure_ascii=False)]}, failing={"gemini"})
     messages: list[str] = []
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
@@ -199,13 +201,19 @@ def test_report_gives_points_themselves(m1_env, monkeypatch):
     assert result["version"] == 2 and set(result) == {
         "version", "course", "generated_at", "models", "scope", "points", "excluded", "warnings"}
     assert result["points"] == [{"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "chapter": "药理学总论", "priority": 3,
-                                 "types": ["简答题"], "summary_md": "小于 75 mg 抗血凝；大剂量解热镇痛", "lectures": [3]}]
+                                 "types": ["简答题"], "summary_md": "小于 75 mg 抗血凝；大剂量解热镇痛", "lectures": [3],
+                                 "brief_md": "- **小剂量**：抗血凝\n- **大剂量**：解热镇痛"}]
     assert any("gemini 没有给出排名" in w for w in result["warnings"])
     assert any("正在更新总复习里相关的 1 章" in m for m in messages)
     assert stored.models == ["claude", "gemini"] and path.name.startswith("考前报告-")
     markdown = path.read_text(encoding="utf-8")
     assert "## 1. 阿司匹林的剂量分段 ★★★" in markdown and "可能题型：简答题" in markdown
-    assert "小于 75 mg 抗血凝" in markdown and "这个期末一定会考" not in markdown and "理由" not in markdown
+    # 导出只写考前速记：完整要点留给页面展开
+    assert "**小剂量**：抗血凝" in markdown and "小于 75 mg 抗血凝；大剂量解热镇痛" not in markdown
+    assert "这个期末一定会考" not in markdown and "理由" not in markdown
+    # 导出不带依据与过程信息：没有模型档案名、warnings、星级图例
+    assert "fake-model" not in markdown and "模型：" not in markdown and "注意：" not in markdown
+    assert "星级与课程页、总复习相同" not in markdown
     book = json.loads((path.parent / "book.json").read_text(encoding="utf-8"))
     assert [r["file"] for r in book["reports"]] == [path.name]
 

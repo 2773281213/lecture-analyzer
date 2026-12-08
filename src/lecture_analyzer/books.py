@@ -221,6 +221,10 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
         (folder / "总复习-按题型.md").unlink(missing_ok=True)
     if stored is not None and stored.plan is not None:
         (folder / "考试方案.md").write_text(render_exam_plan_markdown(course, stored.plan), encoding="utf-8")
+    # 已有报告的 Markdown 按当前的渲染规则重写：导出格式（纯净版、压方案表、组内编号）升级后，
+    # 磁盘上的旧文件不会自动更新，只有点下载才会用上新版；文件名规则不变，book.json 结构也不变
+    for report in ReportStore(library).list(course):
+        export_report(data_dir, course, report)
     return folders
 
 

@@ -6,7 +6,7 @@ import os
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from ..books import lecture_media_type, media_type
 from ..config import AppConfig, ConfigError
@@ -24,19 +24,19 @@ from ..pipeline.integrate import match_signal_note
 from ..pipeline.materials import ITEM_TYPES, material_hits, stale_materials
 from ..pipeline.organize import next_free_seq
 from ..pipeline.review import (
-    REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, kp_priority,
-    review_book_with_plan, review_state, signal_priority,
+    REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, hit_view,
+    kp_priority, ordered_quotes, quote_view, review_book_with_plan, review_state, signal_priority,
 )
 from ..pipeline.review_types import (
     PlannedTypeGroup, TypeAssignmentPlan, estimate_classify, estimate_type_review, type_review_book_with_plan,
 )
 from ..pipeline.run import STEP_LABELS, STEPS
 from ..pipeline.slides import describe_pages
-from ..pipeline.report_render import PRIORITY_LEGEND
+from ..pipeline.report_render import plan_has_numbers, plan_rows, visible_groups
 from ..reports import ReportStore
-from ..render import RELATION_LABELS, ROLE_LABELS, SIGNAL_LABELS, first_time, group_by_chapter, signal_stats
+from ..render import RELATION_LABELS, ROLE_LABELS, SIGNAL_LABELS, display_aliases, first_time, group_by_chapter, signal_stats
 from ..schemas import LectureNotes, Signal
-from ..textnorm import normalize_zh
+from ..textnorm import demote_headings, normalize_zh
 from .exam_plan_page import plan_context
 
 # 书脊颜色：按课程编号轮换，和样式表里的配色一致
@@ -271,7 +271,9 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         active_type_count = len(active_groups)
         missing_types = [group.question_type for group in active_groups if group.state == "missing"]
         stale_types = [group.question_type for group in active_groups if group.state == "stale"]
-        ready_type_count = sum(group.state == "ready" for group in active_groups)
+        upgradable_types = [group.question_type for group in active_groups if group.state == "upgradable"]
+        # upgradable 是「材料没变、只是旧格式」：算已生成，不算待更新（旧题型没有旧版兼容，只会是 stale）
+        ready_type_count = sum(group.state in ("ready", "upgradable") for group in active_groups)
         pending_type_count = len(missing_types) + len(stale_types)
 
         filtered_groups = [
@@ -284,6 +286,9 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
              "total": len(group.entries), "state": group.state}
             for group, shown in zip(active_groups, filtered_groups)
         ]
+        # 题型名 → 页签序号（1 起）：页面上每个题型一套隐藏表单（gen-type-N / del-type-N），
+        # 正文标题旁的按钮与管理列表的按钮都按题型名查到序号再绑定，避免「点第 1 行却提交正在看的题型」
+        type_tab_index = {tab["name"]: index for index, tab in enumerate(type_tabs, start=1)}
         by_name = {group.question_type: group for group in filtered_groups}
         wanted = selected_type.strip()
         if wanted and wanted in by_name:
@@ -309,13 +314,16 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         )
         return {
             "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
-            "active_jobs": active_jobs,
+            "active_jobs": active_jobs, "demote_headings": demote_headings,
+            "display_aliases": display_aliases,
             **course_progress(library, course),
             "chapters": [], "chapter_numbers": {}, "generated": ready_type_count > 0, "stale": stale_types,
             "missing": [], "ready_count": 0, "pending_count": 0, "total_chapters": 0,
+            "upgradable": [], "upgradable_types": upgradable_types,
             "has_stored_review": False, "has_stored_type_reviews": has_stored_type_reviews,
             "has_type_map": has_type_map,
             "type_book": book, "type_groups": type_groups, "type_tabs": type_tabs,
+            "type_tab_index": type_tab_index,
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
             "missing_types": missing_types, "stale_types": stale_types,
@@ -327,8 +335,11 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
     chapter_numbers = {chapter.chapter: index for index, chapter in enumerate(chapters, start=1)}
     missing = [chapter.chapter for chapter in chapters if chapter.state == "missing"]
     stale = [chapter.chapter for chapter in chapters if chapter.state == "stale"]
-    ready_count = sum(chapter.state == "ready" for chapter in chapters)
+    upgradable = [chapter.chapter for chapter in chapters if chapter.state == "upgradable"]
+    # upgradable 的讲义材料没变，只是旧格式：照常显示成已生成，单独提示「可以用新格式重写」，不算待更新
+    ready_count = sum(chapter.state in ("ready", "upgradable") for chapter in chapters)
     pending_count = len(missing) + len(stale)
+
     total_chapters = len(chapters)
     all_ready = total_chapters > 0 and pending_count == 0
     has_stored_review = bool(
@@ -343,14 +354,17 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         chapters = [chapter for chapter in chapters if chapter.entries]
     return {
         "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
-        "active_jobs": active_jobs,
+        "active_jobs": active_jobs, "demote_headings": demote_headings,
+        "display_aliases": display_aliases,
         **summary,
         "chapters": chapters, "chapter_numbers": chapter_numbers, "generated": ready_count > 0, "stale": stale,
         "missing": missing, "ready_count": ready_count, "pending_count": pending_count,
         "total_chapters": total_chapters,
+        "upgradable": upgradable, "upgradable_types": [],
         "has_stored_review": has_stored_review,
         "has_stored_type_reviews": False, "has_type_map": False,
-        "type_book": None, "type_groups": [], "type_tabs": [], "selected_type": "",
+        "type_book": None, "type_groups": [], "type_tabs": [], "type_tab_index": {},
+        "selected_type": "",
         "active_type_count": 0, "recall_label": "",
         "missing_types": [], "stale_types": [],
         "ready_type_count": 0, "pending_type_count": 0,
@@ -605,6 +619,52 @@ def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list
 # ---------- 考前报告与后台任务 ----------
 
 
+# 报告 warnings 里学生需要知道的那几句：其余（模型失败、证据不足被降级等）只在「关于本报告」里给技术信息
+_STUDENT_WARNINGS: tuple[tuple[str, str], ...] = (
+    ("考前速记没能生成", "考前速记没能生成，已保留完整要点。"),
+    ("知识点要点没能整理成复习讲义", "知识点要点没能整理成复习讲义，暂用各讲笔记原文。"),
+    ("这些资料的题目还没对应到知识点", ""),  # 原句本身就是学生要知道的（哪些资料没参与分析）
+)
+
+
+def split_warnings(warnings: Sequence[str]) -> tuple[list[str], list[str]]:
+    """把报告的 warnings 拆成（学生需要看的，技术信息）：技术信息放进「关于本报告」的折叠区。"""
+    student: list[str] = []
+    technical: list[str] = []
+    for text in warnings:
+        message = next((fixed or text for prefix, fixed in _STUDENT_WARNINGS if text.startswith(prefix)), "")
+        if message:
+            student.append(message)
+        else:
+            technical.append(text)
+    return student, technical
+
+
+def point_evidence(
+    library: Library, course: Course, points: Sequence[dict[str, Any]],
+    point_kp: Callable[[dict[str, Any]], KnowledgePoint | None], material: CourseMaterial | None = None,
+) -> dict[Any, dict[str, Any]]:
+    """每个考点通过校验的老师原话与资料命中：从当前书库实时读取，不改报告里存的结果。
+
+    报告只存考点本身，原话和题目在页面打开时按知识点编号现查；查不到的考点不写进结果。
+    material 传进来时复用（页面已经读过一次课程材料）。"""
+    evidence: dict[Any, dict[str, Any]] = {}
+    if not points:
+        return evidence
+    data = material or CourseMaterial(library, course)
+    for point in points:
+        kp = point_kp(point)
+        key = point.get("key")
+        if kp is None or key is None:
+            continue
+        quotes = [quote_view(data, signal) for signal in ordered_quotes(data.signals.get(kp.key, []), ())]
+        hits = [view for view in (hit_view(hit) for hit in data.hits.get(kp.key, []))
+                if view.get("material_kind") != "notice"]
+        if quotes or hits:
+            evidence[key] = {"quotes": quotes, "materials": hits}
+    return evidence
+
+
 def report_view(library: Library, report_id: int) -> dict[str, Any]:
     report = ReportStore(library).get(report_id)
     course = library.course_by_id(report.course_id)
@@ -626,16 +686,30 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
 
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
+    points = report.result.get("points", [])
     statuses = [review_state(kp, reviewed, reviewed_times)
-                for point in report.result.get("points", []) if (kp := point_kp(point)) is not None]
+                for point in points if (kp := point_kp(point)) is not None]
     review_progress = {
         "reviewed": sum(1 for state, _, _ in statuses if state),
         "total": len(statuses),
         "stale": sum(1 for _, _, stale in statuses if stale),
     }
+    plan_table = plan_rows(report.result)
+    student_warnings, technical_warnings = split_warnings(report.result.get("warnings") or [])
+    groups = visible_groups(report.result)
     return {"course": course, "report": report, "result": report.result, "spine": spine_color(course),
-            "legacy": report.result.get("version", 1) < 2, "legend": PRIORITY_LEGEND,
-            "review_progress": review_progress}
+            "legacy": report.result.get("version", 1) < 2,
+            "review_progress": review_progress, "demote_headings": demote_headings,
+            # 页面展示用：旧报告里空白的「其他」行、空的「其他」组在这里就去掉，导出与页面口径一致
+            "display_plan_table": plan_table, "plan_has_numbers": plan_has_numbers(plan_table),
+            "display_groups": groups,
+            # 题型条与方案表的锚点按组名映射（g-1、g-2…），不能用方案表的行号：方案里的题型不一定都排进了报告
+            "group_anchor_map": {str(group["type"]): f"g-{index}"
+                                 for index, group in enumerate(groups, start=1)},
+            # 有考前速记（新版报告）时每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点
+            "has_briefs": any(str(point.get("brief_md") or "").strip() for point in points),
+            "point_evidence": point_evidence(library, course, points, point_kp),
+            "student_warnings": student_warnings, "technical_warnings": technical_warnings}
 
 
 MAX_JOB_LOG_BYTES = 64 * 1024  # 任务日志页面只读末尾 64 KB，避免大日志撑爆内存与页面

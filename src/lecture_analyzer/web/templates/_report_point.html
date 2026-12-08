@@ -1,12 +1,54 @@
-{# 考前报告的一个考点（需要 point） #}
+{# 考前报告的一个考点（需要 point；调用处可用 with display_no 给出组内编号，group_type 给出所在组名）。
+   正文优先显示考前速记（brief_md），完整要点折在「展开完整要点」里；旧报告只有 summary_md 时直接显示。
+   依据区（老师原话、资料命中）在页面打开时从书库现查，带 data-evidence：默认不显示、导出与打印里也没有。 #}
+{% set no = display_no if display_no is defined else point.rank %}
+{% set group_name = group_type if group_type is defined else "" %}
+{% set brief = point.get("brief_md") or "" %}
 <article class="card report-point" id="p-{{ point.key }}">
   <header class="card-head">
     <div class="entry-title">
-      <h3>{{ point.rank }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
+      <h3>{{ no }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
       {% with row = point %}{% include "_priority.html" %}{% endwith %}
     </div>
-    {% if point.types %}<span class="card-meta">可能题型：{{ point.types | join("、") }}</span>{% endif %}
+    {# 不分组时「其他」只会来自旧方案里的空白占位题型，没有信息量，不显示（与导出一致） #}
+    {% set other_types = (point.types or []) | reject("equalto", group_name) | list if group_name else (point.types or []) | reject("equalto", "其他") | list %}
+    {# 右侧两项合进同一个 .card-meta：space-between 的卡片头里只留「标题」「元信息」两个直接子元素，
+       中间不会悬着一块空白。分组模式下写「另可能考」，与导出口径一致；无分组报告仍写「可能题型」 #}
+    {% if other_types or group_name %}
+    <span class="card-meta">
+      {% if other_types %}<span>{{ "另可能考：" if group_name else "可能题型：" }}{{ other_types | join("、") }}</span>{% endif %}
+      {% if group_name %}<span>综合第 {{ point.rank }}</span>{% endif %}
+    </span>
+    {% endif %}
   </header>
-  <div class="prose" data-recall>{{ point.summary_md | md }}</div>
-  <p class="small no-print"><a class="appear" href="{{ kp_url(course.id, point.key) }}">查看知识点详细内容</a></p>
+  {% if brief %}
+  <div class="prose" data-recall>{{ demote_headings(brief, 4) | md }}</div>
+  <details class="report-full-summary no-print">
+    <summary>展开完整要点</summary>
+    <div class="prose">{{ demote_headings(point.summary_md, 4) | md }}</div>
+  </details>
+  {% else %}
+  <div class="prose" data-recall>{{ demote_headings(point.summary_md, 4) | md }}</div>
+  {% endif %}
+  {% set ev = point_evidence.get(point.key) if point_evidence else none %}
+  {% if ev %}
+  <div class="point-evidence" data-evidence>
+    <p class="field-label">依据：老师原话与资料命中</p>
+    {% if ev.quotes %}
+    <ul class="quotes">
+      {% for q in ev.quotes %}
+      <li><span class="sig sig-{{ q.type }}">{{ q.label }}</span>{{ quote_html(q.quote, q.meaning) }}
+        <a class="appear" href="/lectures/{{ q.lecture_id }}{% if q.t is not none %}?t={{ q.t }}{% endif %}">第{{ q.seq }}讲{% if q.t is not none %} {{ q.t | ts }}{% endif %}</a></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if ev.materials %}
+    <ul class="evidence-list">
+      {% for m in ev.materials %}
+      <li class="evidence"><a href="/materials/{{ m.material_id }}">「{{ m.title }}」{{ m.label }}</a><span class="muted">（{{ m.type }}）</span></li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+  </div>
+  {% endif %}
 </article>

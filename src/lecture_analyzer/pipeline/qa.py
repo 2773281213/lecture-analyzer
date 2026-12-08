@@ -88,10 +88,10 @@ TUTOR_INSTRUCTIONS = """这是一次「引导思考」练习：不要一上来�
 # 启用课程工作区时追加：模型可只读查阅工作区，但引用格式与证据编号约束不变
 WORKSPACE_HINT = """本会话可在课程工作区中按需查阅资料：工作区根目录的 INDEX.md 是导览，lectures/ 下每讲有 笔记.md 与 转写.txt（[S编号][时间]），materials/ 下有页面文字、拆出的题目与页面图片。可以用 Read / Glob / Grep 查阅这些文件。
 重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在工作区检索问题里的关键词或专有名词，把查到的原文写进 answer_md 并按下面格式注明出处；在检索之前不得回答「课程内容里没有提到」。只有确实检索不到时才说明「课程内容里没有提到」。
-从工作区自行查到的内容，请用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」文字注明，不要新造输入里没有的证据编号。
+从工作区自行查到的内容，在句末用「〔第 X 讲 HH:MM〕」或「〔《资料名》第 P 页〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格，也不要新造输入里没有的证据编号。
 """
 SCOPED_WORKSPACE_HINT = """本会话限定只用第 {seq} 讲，可在课程工作区中只读查阅这一讲的文件：只限 `lectures/{seq:02d}_*/` 下的 `笔记.md` 与 `转写.txt`（[S编号][时间]），可以用 Read / Glob / Grep 查阅该文件夹；**严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/` 资料目录**。
-重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在第 {seq} 讲工作区文件夹里检索关键词，把查到的原文写进 answer_md 并用「（第 {seq} 讲 HH:MM）」注明出处；在查阅第 {seq} 讲之前不得回答「课程内容里没有提到」。不要新造输入里没有的证据编号。
+重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在第 {seq} 讲工作区文件夹里检索关键词，把查到的原文写进 answer_md，并在句末用「〔第 {seq} 讲 HH:MM〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格；在查阅第 {seq} 讲之前不得回答「课程内容里没有提到」。不要新造输入里没有的证据编号。
 """
 COURSE_ONLY_INSTRUCTIONS = """【只用课程内容】学生要求所有内容必须来自课程记忆：不要使用通用知识或推断；supplement_md 必须为空；
 课程内容里没有依据时直接说明「课程中没有找到依据」，不要编造。"""
@@ -191,6 +191,13 @@ _STRIP_MARK = "\uE002"
 _STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=[，。；：、！？）》」】\n]|$)")
 # 哨兵两侧原来都有空格时只保留一个空格（「另见 [K4] 和」→「另见 和」而不是「另见  和」）
 _STRIP_MARK_GAP = re.compile(r"([ \t]*)\uE002+([ \t]*)")
+# 连排引用组：相邻的 [N1] 直接相接，或夹一个顿号/逗号或一段空格（「[N1][N1]」「[N1]、[N1]」「[N1] [N1]」都算同一组）
+_CITE_RUN = re.compile(
+    r"\[[QMPENTFK]\d+\](?:(?:[ \t]*[,，、][ \t]*|[ \t]+)?\[[QMPENTFK]\d+\])*"
+)
+# 组内逐片匹配：分隔符或一个引用编号（分隔符要保留，只删重复/超出上限的那个编号及其分隔符）
+_CITE_RUN_PIECE = re.compile(r"([ \t]*[,，、][ \t]*|[ \t]+)|\[([QMPENTFK]\d+)\]")
+MAX_CITE_RUN_IDS = 3  # 一组连排里最多保留的编号个数：真实产物最长连排 7 个，正文里挤成一团看不出重点
 
 
 @dataclass
@@ -998,6 +1005,28 @@ def _normalize_ref(text: str) -> str:
     return f"K{key}" if key is not None else ""
 
 
+def _merge_cite_run(match: re.Match[str]) -> str:
+    """合并一组连排引用里的重复编号，并只保留前 MAX_CITE_RUN_IDS 个。
+
+    「[N1][T1][N1]」→「[N1][T1]」；「[N1]、[N1]」与「[N1] [N1]」→「[N1]」（重复的那个编号连它前面的分隔符一起删）；
+    组里超过 3 个时后面的编号直接去掉（它们若在别处仍被引用，证据照样由别处保留）。
+    """
+    out: list[str] = []
+    kept: list[str] = []
+    separator = ""
+    for piece in _CITE_RUN_PIECE.finditer(match.group(0)):
+        if piece.group(1) is not None:  # 分隔符：先记下，等确定后面的编号要保留时才写出来
+            separator = piece.group(1)
+            continue
+        eid = piece.group(2)
+        if eid in kept or len(kept) >= MAX_CITE_RUN_IDS:
+            continue
+        out.append(f"{separator}[{eid}]")
+        kept.append(eid)
+        separator = ""
+    return "".join(out)
+
+
 def clean_citations(
     text: str, valid: set[str], *, strip_only: set[str] | None = None
 ) -> tuple[str, list[str]]:
@@ -1007,6 +1036,9 @@ def clean_citations(
 
     整组引用被删干净时先写入私用区哨兵，随后连同它前面的空格一起清掉：
     「即气道肌张力的问题 [N1][T1]。」→「即气道肌张力的问题。」；行尾引用则连行尾空格一起去掉。
+
+    清完之后再收一遍连排组：相邻的重复编号只留一个，一组里最多留 3 个（真实产物出现过 7 个编号连排）。
+    被去掉的编号仍计入返回的引用列表——只要模型标过，它引用的证据就不会因为展示层去重而丢失。
     """
     cited: list[str] = []
 
@@ -1032,7 +1064,7 @@ def clean_citations(
             cleaned = _STRAY_SPACE.sub("", cleaned)
             # 剩下的哨兵：左侧原本有空格就压成一个空格，否则直接去掉（不凭空造空格）
             cleaned = _STRIP_MARK_GAP.sub(lambda match: " " if match.group(1) else "", cleaned)
-        pieces.append(cleaned)
+        pieces.append(_CITE_RUN.sub(_merge_cite_run, cleaned))
     return "".join(pieces), list(dict.fromkeys(cited))
 
 
@@ -2113,8 +2145,8 @@ def _merge_multi(
     inferred = sum(1 for item in ordered if item["basis"] == "inference")
     missing = sum(1 for item in ordered if item["basis"] == "none")
     failed = sum(1 for item in ordered if item["basis"] == "error")
-    lines = [f"共 {len(questions)} 题：课程有依据 {grounded} 题，推断 {inferred} 题，未找到 {missing} 题"
-             + (f"，失败 {failed} 题" if failed else "")]
+    # 统计行（「共 N 题：课程有依据 x 题…」）不再拼进正文：页面卡片与导出都有 coverage 行，正文只留题目本身
+    lines: list[str] = []
     supplement_parts: list[str] = []
     for item in ordered:
         lines.append(f"\n{_item_heading(item)}")

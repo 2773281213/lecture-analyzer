@@ -417,8 +417,9 @@ def test_type_review_book_extra_uses_mode1_summary_and_renders_markdown(tmp_path
 
     markdown = render_type_review_markdown(course, book)
     assert markdown.startswith("# 药理学 · 总复习（按题型）")
-    assert "## 简答题" in markdown and "### 其余候选知识点" in markdown
-    assert "#### 知识点11 ★" in markdown and "模式一要点11" in markdown
+    assert "## 简答题" in markdown and "#### 其余候选知识点" in markdown
+    # v0.7 起 extra 只列名称（不再整段贴模式一要点），分组标题与知识点（###）不同级
+    assert "- 知识点11 ★" in markdown and "模式一要点11" not in markdown
     assert "�" not in markdown
 
 
@@ -473,7 +474,9 @@ def test_stale_type_map_still_displays_generated_groups_and_marks_stale(tmp_path
     assert group.question_type == "简答题" and group.state == "stale"
     assert len(group.entries) == 1 and group.entries[0].answer_md == "要点1"
     markdown = render_type_review_markdown(course, book)
-    assert "要点1" in markdown and "待重新生成" in markdown
+    # v0.7 起导出不写「待重新生成」这类过程提示，正文照常输出
+    assert "要点1" in markdown
+    assert "待重新生成" not in markdown and "还没有生成复习内容" not in markdown
 
 
 def test_mode2_filters_cross_kp_example_pollution_on_write_and_read(tmp_path):
@@ -821,9 +824,9 @@ def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_p
         assert "紧扣设问作答" not in other and "无素材的维度不硬凑" not in other
 
 
-def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_path, m1_env):
-    """只收紧 term（名词解释）体例与 essay（论述题）小结去套话，其余 7 种题型指引逐字不变；
-    23 条均衡切 12+11 且指纹/预估不变。"""
+def test_type_format_guides_tightened_and_23_balanced_batches(tmp_path, m1_env):
+    """v0.7 收紧全部 9 种题型的格式指引（逐字锁定）：每种都禁止写成 Markdown 标题，选择题去三段式小标题、
+    各题型带字数指引；23 条均衡切 12+11 且指纹/预估不变。"""
     import math
     from lecture_analyzer.llm import Usage
     from lecture_analyzer.pipeline.review import CLASSIFY_OUTPUT_RATIO, round_estimate_cost
@@ -835,19 +838,24 @@ def test_term_guide_tightened_other_eight_unchanged_and_23_balanced_batches(tmp_
     assert "不要自创「标准定义（可直接默写）」「要点补充」等小标题" in term_guide
 
     expected_other_guides = {
-        "choice": "列出高频考点结论和关键数值、比例、首选药物等；易混概念用 2–3 列简表或「A 与 B」对比；"
-                  "写出典型干扰项和易错点。",
-        "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词。",
-        "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法。",
-        "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释。",
+        "choice": "写 1–3 条高频结论与关键数值（剂量、比例、首选药物、界限值等），必要时附一个不超过 3 列的小对比表区分易混概念，"
+                  "再写 1–2 条最常见的干扰项与易错点，合计约 120–200 字；"
+                  "不要分成「高频考点结论」「易混对比」「典型干扰项」这样的三段式小标题，也不要写成 Markdown 标题。",
+        "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词，合计约 100–150 字；"
+                "不要写成 Markdown 标题。",
+        "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
+        "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释，合计约 150–250 字；不要写成 Markdown 标题。",
         "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，"
                  "按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，"
-                 "不重复上文清单、不写「紧扣设问作答」之类考试要求套话）。",
-        "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路。",
-        "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项。",
-        "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点。",
+                 "不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；全文约 300–450 字；不要写成 Markdown 标题。",
+        "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路；"
+                       "不要写成 Markdown 标题。",
+        "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项；不要写成 Markdown 标题。",
+        "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点；不要写成 Markdown 标题。",
     }
     assert set(TYPE_FORMAT_GUIDES) == {"term", *expected_other_guides}
+    # 全部题型（含 term）都要明确禁止写成 Markdown 标题
+    assert all("不要写成 Markdown 标题" in guide for guide in TYPE_FORMAT_GUIDES.values())
 
     sub_prompt = tmp_path / "prompt_check"
     sub_prompt.mkdir()

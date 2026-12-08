@@ -7,62 +7,109 @@
 {% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
 {% block side %}
 {% call course_side(course, active="analysis") %}
-{% if result.groups %}
+{% if display_groups %}
 <p class="side-group"><span>本报告的题型</span></p>
+{# 两级目录：题型 → 考点；题型折叠，默认只展开第一组 #}
 <ol class="side-toc" data-spy>
-  {% for group in result.groups %}<li><a href="#g-{{ loop.index }}">{{ group.type }}</a></li>{% endfor %}
+  {% for group in display_groups %}
+  <li class="toc-chapter-item">
+    <details class="toc-chapter"{{ " open" if loop.first }}>
+      <summary><a href="#g-{{ loop.index }}">{{ group.type }}</a></summary>
+      <ol>{% for point in result.points | selectattr("group", "equalto", group.type) | list %}<li><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}</ol>
+    </details>
+  </li>
+  {% endfor %}
 </ol>
 {% endif %}
 {% endcall %}
 {% endblock %}
+{% block toolbar %}
+<header class="page-toolbar">
+  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 考前报告</span><h1>{{ report.title }}</h1></div>
+  <span class="grow"></span>
+  {% include "_recall_toggle.html" %}
+  {% include "_evidence_toggle.html" %}
+  <details class="export-menu no-print">
+    <summary class="button button-quiet">导出</summary>
+    <div class="export-menu-panel">
+      <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
+      <a class="menu-item" href="/reports/{{ report.id }}/markdown">下载 Markdown</a>
+      <a class="menu-item" href="/courses/{{ course.id }}#analysis">返回课程</a>
+    </div>
+  </details>
+</header>
+{% endblock %}
 {% block body %}
-{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、要点），不显示理由、分数、模型名次和原话 #}
+{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、考前速记），不显示理由、分数、模型名次和原话；
+   模型名与技术提示收进「关于本报告」，老师原话和资料命中只放在「显示依据」打开后的依据区 #}
 <main class="course-page report" style="--spine: {{ spine_var(course.id) }}">
-  <header class="book-head">
-    <p class="eyebrow">{{ course.name }} · 考前报告</p>
-    <h1>{{ report.title }}</h1>
-    <p class="meta">
-      范围：{% if result.scope.lectures %}第 {{ result.scope.lectures | join("、") }} 讲{% else %}全部讲{% endif %}；{% if result.scope.materials %}{{ result.scope.materials | join("、") }}{% else %}全部资料{% endif %}
-      · 模型：{% for m in result.models %}{{ m.profile }}（{{ m.model or "失败" }}）{% if not loop.last %}、{% endif %}{% endfor %}
-    </p>
+  <header class="page-intro">
+    <p class="meta">范围：{% if result.scope.lectures %}第 {{ result.scope.lectures | join("、") }} 讲{% else %}全部讲{% endif %}；{% if result.scope.materials %}{{ result.scope.materials | join("、") }}{% else %}全部资料{% endif %}</p>
     {% if review_progress.total %}
-    <p class="meta">复习进度：已复习 {{ review_progress.reviewed }}/{{ review_progress.total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if result.groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}</p>
+    <p class="meta no-print">复习进度：已复习 {{ review_progress.reviewed }}/{{ review_progress.total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}</p>
     {% endif %}
-    <p class="head-actions no-print">
-      {% include "_recall_toggle.html" %}
-      <button class="button" type="button" onclick="window.print()">打印 / 另存为 PDF</button>
-      <a class="pill" href="/reports/{{ report.id }}/markdown">下载 Markdown</a>
-      <a class="pill" href="/courses/{{ course.id }}#analysis">返回课程</a>
-    </p>
-    <p class="muted small">{% if result.groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列，{% endif %}只展开 ★★★ 必考考点，其余折叠在后面。{{ legend }}</p>
+    <p class="meta no-print">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if has_briefs %}全部展开，正文是考前速记，完整要点可单独展开。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+    <details class="report-about no-print" data-evidence>
+      <summary>关于本报告</summary>
+      <dl class="info-list">
+        <dt>生成时间</dt><dd>{{ result.generated_at | replace("T", " ") }}</dd>
+        <dt>范围</dt><dd>{% if result.scope.lectures %}第 {{ result.scope.lectures | join("、") }} 讲{% else %}全部讲{% endif %}；{% if result.scope.materials %}{{ result.scope.materials | join("、") }}{% else %}全部资料{% endif %}</dd>
+        <dt>模型</dt><dd>{% for m in result.models %}{{ m.profile if m.profile is defined else m }}{% if m.model is defined %}{% if m.model %}（{{ m.model }}）{% else %}（失败）{% endif %}{% endif %}{% if not loop.last %}、{% endif %}{% else %}没有记录{% endfor %}</dd>
+        {% if result.version is defined %}<dt>报告格式</dt><dd>第 {{ result.version }} 版{% if result.plan_form %} · 考试方案：{{ result.plan_form }}{% endif %}</dd>{% endif %}
+      </dl>
+      {% if technical_warnings %}
+      <p class="field-label">技术信息</p>
+      <ul class="job-warnings">{% for warning in technical_warnings %}<li>{{ warning }}</li>{% endfor %}</ul>
+      {% endif %}
+      <p class="small muted">星级说明：★★★ 老师提示考试或明确划重点，或出现在往年真题、模拟题、复习提纲里；★★ 强调、易错或多次讲到；★ 一般。</p>
+    </details>
   </header>
 
-  {% for warning in result.warnings %}<p class="notice">注意：{{ warning }}</p>{% endfor %}
+  {% for warning in student_warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
 
   {% if legacy %}
   <p class="notice">这是旧版报告，只保留了考点名称；重新生成可得到知识点要点。</p>
   <ol>{% for row in result.priorities %}<li>{% if row.key %}<a class="kp-link" href="{{ kp_url(course.id, row.key) }}">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</li>{% endfor %}</ol>
-  {% elif result.groups %}
-  {# 有考试方案（version 3）：先列题型分值和答题要求，再按题型分组；每组里只展开 ★★★，其余折叠 #}
+  {% elif display_groups %}
+  {# 有考试方案（version 3）：先列题型分值和答题要求，再按题型分组。
+     锚点一律按组名映射（g-1、g-2…）：方案里的题型不一定都排进了报告，不能拿方案表的行号当锚点。 #}
+  {% if display_plan_table or result.answer_rules %}
   <section class="block plan-summary">
+    {% if display_plan_table %}
     <h2 class="report-section">题型与分值（考试方案）{% if result.plan_form %}<span class="muted small"> · {{ result.plan_form }}</span>{% endif %}</h2>
+    {% if plan_has_numbers %}
     <div class="table-wrap"><table class="signals">
       <thead><tr><th>题型</th><th>分值</th><th>说明</th></tr></thead>
-      <tbody>{% for row in result.plan_table %}<tr><td><a href="#g-{{ loop.index }}">{{ row.name }}</a></td><td>{{ type_brief(row) or "未提及" }}</td><td class="small">{{ row.note }}</td></tr>{% endfor %}</tbody>
+      <tbody>{% for row in display_plan_table %}{% set anchor = group_anchor_map.get(row.name) %}<tr><td>{% if anchor %}<a href="#{{ anchor }}">{{ row.name }}</a>{% else %}{{ row.name }}{% endif %}</td><td>{{ type_brief(row) or "未提及" }}</td><td class="small">{{ row.note }}</td></tr>{% endfor %}</tbody>
     </table></div>
+    {% else %}
+    {# 题数和分值都没写时不画全是「未提及」的表格，压成一行题型条 #}
+    <p class="plan-strip">题型：{% for row in display_plan_table %}{% set anchor = group_anchor_map.get(row.name) %}{% if anchor %}<a class="chip" href="#{{ anchor }}">{{ row.name }}</a>{% else %}<span class="chip">{{ row.name }}</span>{% endif %}{% endfor %}<span class="muted small">（分值未公布）</span></p>
+    {% endif %}
+    {% endif %}
     {% if result.answer_rules %}
-    <h3>答题要求</h3>
+    {% if display_plan_table %}<h3>答题要求</h3>{% else %}<h2 class="report-section">答题要求</h2>{% endif %}
     <ul>{% for r in result.answer_rules %}<li>{% if r.type %}<span class="tag">{{ r.type }}</span> {% endif %}{{ r.text }}</li>{% endfor %}</ul>
     {% endif %}
   </section>
-  {% for group in result.groups %}
-  {% set row = result.plan_table | selectattr("name", "equalto", group.type) | first %}
+  {% endif %}
+  {% for group in display_groups %}
+  {% set row = display_plan_table | selectattr("name", "equalto", group.type) | first %}
   {% set members = result.points | selectattr("group", "equalto", group.type) | list %}
-  {% set must = members | selectattr("priority", "equalto", 3) | list %}
-  {% set rest = members | rejectattr("priority", "equalto", 3) | list %}
+  {# 有考前速记的新报告每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点（★★★ 优先） #}
+  {% set stars3 = members | selectattr("priority", "equalto", 3) | list %}
+  {% if has_briefs %}
+  {% set must = members %}
+  {% set rest = [] %}
+  {% else %}
+  {% set ordered = stars3 + (members | rejectattr("priority", "equalto", 3) | list) %}
+  {% set must = ordered[:3] %}
+  {% set rest = ordered[3:] %}
+  {% endif %}
+  {% set number = namespace(i=0) %}
   <section class="block report-group" id="g-{{ loop.index }}">
     <h2 class="report-section">{{ group.type }}{% if row and type_brief(row) %}<span class="muted small">（{{ type_brief(row) }}）</span>{% endif %} · {{ members | length }} 个考点 <a class="appear no-print" href="/courses/{{ course.id }}/review?mode=types&type={{ group.type | urlencode }}">按题型复习</a></h2>
-    {% for point in must %}{% include "_report_point.html" %}{% endfor %}
+    {% for point in must %}{% set number.i = number.i + 1 %}{% with display_no = number.i, group_type = group.type %}{% include "_report_point.html" %}{% endwith %}{% endfor %}
     {% if not members %}
       {% if group.get("candidates") is not none and group.get("candidates") > 0 %}
       <p class="muted">有 {{ group.get("candidates") }} 个知识点适合这种题型，但没排进本次报告的前 {{ result.points | length }} 个，<a href="/courses/{{ course.id }}/review?mode=types&type={{ group.type | urlencode }}">可以在总复习里查看</a>。</p>
@@ -73,11 +120,11 @@
       {% else %}
       <p class="muted">这种题型没有排进前列的考点。</p>
       {% endif %}
-    {% elif not must %}<p class="muted small">这一组没有 ★★★ 必考考点，候选考点折叠在下面。</p>{% endif %}
+    {% elif not has_briefs and rest and not stars3 %}<p class="muted small no-print">这一组没有 ★★★ 必考考点，先按顺序列出前 {{ must | length }} 个，其余折叠在下面。</p>{% endif %}
     {% if rest %}
     <details class="rest-points">
-      <summary>本题型其余 {{ rest | length }} 个考点（★★ 及以下），点开查看</summary>
-      {% for point in rest %}{% include "_report_point.html" %}{% endfor %}
+      <summary>本题型其余 {{ rest | length }} 个考点（点开查看）</summary>
+      {% for point in rest %}{% set number.i = number.i + 1 %}{% with display_no = number.i, group_type = group.type %}{% include "_report_point.html" %}{% endwith %}{% endfor %}
     </details>
     {% endif %}
   </section>
@@ -92,9 +139,15 @@
   </details>
   {% endif %}
   {% else %}
+  {# 无题型分组的旧报告：有考前速记时全部展开，没有速记时保持「只展开 ★★★、其余折叠」的规则 #}
+  {% if has_briefs %}
+  {% set must = result.points %}
+  {% set rest = [] %}
+  {% else %}
   {% set must = result.points | selectattr("priority", "equalto", 3) | list %}
   {% set rest = result.points | rejectattr("priority", "equalto", 3) | list %}
-  <h2 class="report-section">必考（★★★，{{ must | length }} 个）</h2>
+  {% endif %}
+  <h2 class="report-section">{% if has_briefs %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
   {% for point in must %}{% include "_report_point.html" %}{% else %}
   <p class="muted">这次分析没有找到 ★★★ 必考考点（老师没有提示考试、划重点，资料里也没有对应的真题、提纲）。其余考点见下面。</p>
   {% endfor %}

@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 from .asr.base import Segment
 from .library import CheckedSignal, Course, Lecture
 from .schemas import LectureNotes, Signal
+from .textnorm import normalize_zh
 from .timecode import format_ms, format_srt_ms
 
 if TYPE_CHECKING:  # 只用于类型标注，避免与 knowledge 互相导入
@@ -195,6 +196,23 @@ def quote_html(quote: str, meaning: str = "") -> str:
 def zh_aliases(aliases: Sequence[str]) -> list[str]:
     """要显示的别名：只要中文的。外语原词只在后台用于匹配外语出的考题和问答检索，不显示（M4 修订）。"""
     return [alias for alias in aliases if _HANZI.search(alias) and not _HANGUL.search(alias)]
+
+
+def display_aliases(aliases: Sequence[str], name: str = "") -> list[str]:
+    """页面上要显示的别名：先按 zh_aliases 过滤，再剔除与知识点名称归一化后相同的项，最后按归一化去重并保持原顺序。
+
+    名称本身已经显示在标题里，别名再重复一遍（「阿司匹林（又称：阿司匹林）」）只会让导出更啰嗦。
+    """
+    wanted = normalize_zh(name) if name else ""
+    shown: list[str] = []
+    seen: set[str] = set()
+    for alias in zh_aliases(aliases):
+        key = normalize_zh(alias)
+        if not key or key in seen or key == wanted:
+            continue
+        seen.add(key)
+        shown.append(alias)
+    return shown
 
 
 def group_by_chapter(tree: Sequence[KnowledgePoint]) -> list[tuple[str, list[KnowledgePoint]]]:

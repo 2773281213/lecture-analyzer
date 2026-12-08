@@ -41,6 +41,29 @@ MAX_BULK_REASK = 30
 MAX_HINT_LECTURES = 3
 MAX_REASK_NOTE_CHARS = 300
 _DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+# 证据编号首字母对应的中文类型（与提示词里的证据分区、report_render 的标签一致）
+EVIDENCE_KINDS: tuple[tuple[str, str], ...] = (
+    ("N", "笔记"), ("T", "转写"), ("Q", "原话"), ("M", "资料题"),
+    ("P", "课件"), ("E", "例题"), ("F", "附件"),
+)
+_EVIDENCE_KIND_BY_CODE = dict(EVIDENCE_KINDS)
+
+
+def evidence_summary(evidence: dict) -> str:
+    """把一轮回答的证据按类型汇总成一行，如「出处（12）：笔记 5 · 原话 3 · 课件 4」（只列非零类型）。
+
+    页面正文里的编号默认隐藏，出处折叠块需要一个能一眼看懂的标题；没有证据时返回空串，模板据此不渲染该块。
+    """
+    counts: dict[str, int] = {}
+    for eid in (evidence or {}):
+        label = _EVIDENCE_KIND_BY_CODE.get(str(eid)[:1].upper())
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    total = sum(counts.values())
+    if not total:
+        return ""
+    parts = [f"{label} {counts[label]}" for _code, label in EVIDENCE_KINDS if counts.get(label)]
+    return f"出处（{total}）：" + " · ".join(parts)
 
 
 def _csrf_ok(request: Request) -> bool:
@@ -244,6 +267,7 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "has_choice_prefix": has_choice_prefix,
             "strip_inference_prefix": strip_inference_prefix,
             "demote_headings": demote_headings,
+            "evidence_summary": evidence_summary,
             "max_bulk_reask": MAX_BULK_REASK,
             "has_memory": bool(ready), "max_chars": MAX_QUESTION_CHARS,
             "max_files": MAX_FILES, "max_file_bytes": MAX_FILE_BYTES, "max_file_size": human_size(MAX_FILE_BYTES),
@@ -496,13 +520,15 @@ def _export_bundle(request: Request, course_id: int, thread: int, turn: int) -> 
 
 
 def _export_filename(course: Course, thread: int, turn: int, clean: bool, ext: str) -> str:
+    """默认导出纯净版，文件名不再加后缀；只有显式要带出处的旧链接才标「-带出处」。"""
     suffix = f"-第{turn}轮" if turn else ""
-    clean_tag = "-纯净版" if clean else ""
+    clean_tag = "" if clean else "-带出处"
     return f"{safe_name(course.name)}-问答-{thread}{suffix}{clean_tag}.{ext}"
 
 
 @router.get("/courses/{course_id}/qa/{thread}/export.md")
-def export_qa_markdown(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 0) -> Response:
+def export_qa_markdown(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 1) -> Response:
+    """默认导出纯净版；`?clean=0` 兼容旧的带出处版链接。"""
     course, data = _export_bundle(request, course_id, thread, turn)
     content = render_qa_markdown(course.name, data, clean=bool(clean))
     filename = _export_filename(course, thread, turn, bool(clean), "md")
@@ -510,7 +536,8 @@ def export_qa_markdown(request: Request, course_id: int, thread: int, turn: int 
 
 
 @router.get("/courses/{course_id}/qa/{thread}/export.docx")
-def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 0) -> Response:
+def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 1) -> Response:
+    """默认导出纯净版；`?clean=0` 兼容旧的带出处版链接。"""
     course, data = _export_bundle(request, course_id, thread, turn)
     payload = render_qa_docx(course.name, data, clean=bool(clean))
     filename = _export_filename(course, thread, turn, bool(clean), "docx")

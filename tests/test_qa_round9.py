@@ -673,7 +673,8 @@ def test_r9_8_web_stem_snippet_copy_key_and_turn_clean_docx(m1_env):
     assert "qa-q-snippet" in html and "单选题第1题" in html
     assert "data-qa-copy-key" in html and "复制全部答案" in html
     assert 'data-qa-key-item="1.A"' in html and 'data-qa-key-item="100.A"' in html
-    assert f"export.docx?turn={tid}&clean=1" in html
+    # 页面上的导出入口只剩纯净版：不再出现带 clean 参数的链接（默认就是干净的）
+    assert f"export.docx?turn={tid}" in html and "clean=1" not in html
 
     resp = client.get(f"/courses/{cid}/qa/1/export.docx?turn={tid}&clean=1")
     assert resp.status_code == 200

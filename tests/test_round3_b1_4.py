@@ -63,17 +63,23 @@ def _setup_two_lectures_same_chapter(tmp_path):
 
 
 def test_b1_4_review_fingerprint_unchanged_before_and_after(tmp_path):
-    """硬性约束：改动后同一份输入算出的总复习章节指纹必须与改动前基线完全一致，不让已生成章节变 stale。"""
+    """硬性约束：同一份输入 + 同一份提示词算出的章节指纹稳定；材料指纹与提示词文本解耦，改提示词不会变脏。"""
     library, course, _, _ = _setup_two_lectures_same_chapter(tmp_path)
     with library:
         ch = chapter_inputs(CourseMaterial(library, course))[0]
         fp = ch.fingerprint(course_system_prompt(library, course))
-        # v0.4.0 基线更新：模式一提示词升级 + 知识点行新增星级/资料命中标注，输入变了，指纹按新输入重新采集
-        assert fp == "ebc934fcb94d3c1c"
+        # v0.7.0 基线更新：prompts/review.md 精炼（星级字数上限、禁止标题与出处口径句），输入与提示词都变了
+        assert fp == "76ba85f91e233b05"
+        # 存库用的是材料指纹：不含内置提示词模板正文，所以上面的提示词升级不会把它标成待更新
+        material_fp = ch.material_fingerprint(course)
+        assert material_fp == "21e80ff23b11f020" and material_fp != fp
 
 
 def test_b1_4_review_no_lecture_zero_no_duplicate_refs_and_includes_example_body(tmp_path):
-    """D-10 / A-4 回归：总复习跨 KP 引用不出现第0讲、自动去重，且总复习.md 包含例题题干与解答正文、无空行粘连。"""
+    """D-10 / A-4 回归：总复习跨 KP 引用不出现第0讲、自动去重，且总复习.md 包含例题题干与解答正文、无空行粘连。
+
+    v0.7.0 起导出不带依据：老师原话不再出现在 .md 里（页面上仍可选展示），例题正文照旧保留。
+    """
     library, course, l1, l2 = _setup_two_lectures_same_chapter(tmp_path)
     with library:
         material = CourseMaterial(library, course)
@@ -89,19 +95,21 @@ def test_b1_4_review_no_lecture_zero_no_duplicate_refs_and_includes_example_body
             }],
         })
         stored = resolve_review(output, ch)
-        fp = ch.fingerprint(course_system_prompt(library, course))
+        fp = ch.material_fingerprint(course)
         CourseMemory(library).save_review(course.id, ch.chapter, fp, stored.model_dump_json(), make_profile())
 
         chapters = review_book(library, course)
         k1 = next(e for e in chapters[0].entries if e.key == 1)
         assert [s["seq"] for s in k1.sources] == [1, 2]
         assert len(k1.examples) == 1 and k1.examples[0]["seq"] == 2
+        assert [q["quote"] for q in k1.quotes] == ["重点一"]  # 原话仍在数据模型里，页面可选展示
 
         md = render_review_markdown(course, chapters)
         assert "第0讲" not in md
         assert "已知半衰期 4 小时，求给药间隔。" in md
         assert "按公式计算得 4 小时。" in md
-        assert "综合要点正文\n\n- 强调" in md
+        assert "#### 例题：剂量计算例题" in md and "（第2讲）" not in md  # 例题标题不再带讲次
+        assert "- 强调" not in md and "重点一" not in md  # 导出不含老师原话
 
 
 def test_b1_4_download_endpoints_rfc5987_and_404(m1_env):

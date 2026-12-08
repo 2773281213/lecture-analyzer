@@ -7,7 +7,8 @@ Cookie 只认主机不认端口：桌面程序每次启动端口不同，选择�
 - lec_autodark：系统是深色模式时自动换成「夜读」，默认开（和以前的版本一样跟随系统）；
 - lec_glass：极光主题的毛玻璃效果，默认开，核显电脑上可以关掉；
 - lec_shelf_view：书架首页用列表还是书脊卡片；
-- lec_side：是否显示左侧栏（窄窗口下默认收起）。
+- lec_side：是否显示左侧栏（窄窗口下默认收起）；
+- lec_evidence：总复习、考前报告、问答三页是否显示依据（老师原话、出处清单、生成信息），默认关。
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ def ui_prefs(request: Request) -> dict[str, Any]:
         "glass": cookies.get("lec_glass", "1") != "0",
         "shelf_view": "books" if cookies.get("lec_shelf_view") == "books" else "table",
         "side": cookies.get("lec_side", "1") != "0",
+        "evidence": cookies.get("lec_evidence") == "1",
     }
 
 

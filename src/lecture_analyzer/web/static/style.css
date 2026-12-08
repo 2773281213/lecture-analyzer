@@ -314,6 +314,16 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 .side-toc a:hover { background: color-mix(in srgb, var(--side-on-bg) 55%, transparent); }
 .side-toc a.is-on { background: var(--side-sub-on); color: var(--side-sub-on-fg); }
 .side-toc .toc-rest a { color: var(--side-muted); font-size: 0.85714rem; }
+/* 目录按章 / 按题型折叠：默认只展开第一组，其余只显示组名；滚动高亮到某一项时 app.js 自动展开它所在的组 */
+.side-toc .toc-chapter-item { margin: 0; }
+.side-toc .toc-chapter > summary { display: flex; align-items: center; gap: 4px; padding: 0; cursor: pointer; list-style: none; }
+.side-toc .toc-chapter > summary::-webkit-details-marker { display: none; }
+.side-toc .toc-chapter > summary::before { content: "▸"; flex: none; width: 10px; font-size: 0.71429rem; color: var(--side-muted); }
+.side-toc .toc-chapter[open] > summary::before { content: "▾"; }
+.side-toc .toc-chapter > summary > a {
+  flex: 1; min-width: 0; padding: 4px 6px; border-radius: var(--r-sm); font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .side-threads { list-style: none; margin: 0; padding: 0; }
 .side-threads li { display: flex; flex-direction: column; padding: 5px 8px; border-radius: var(--r-sm); }
 .side-threads li a { color: var(--side-on-fg); font-size: 0.92857rem; }
@@ -328,6 +338,10 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
   backdrop-filter: blur(10px);
 }
 .page-toolbar h1 { margin: 0; font: var(--title-w) 1.35714rem/1.3 var(--font-title); }
+/* 顶栏左侧标题区可以被压缩：窄窗口下 h1 单行省略号截断，顶栏不再折成两行 */
+.page-toolbar > div { min-width: 0; flex: 1 1 auto; }
+.page-toolbar > div > h1 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.page-toolbar > :not(div) { flex: none; }
 .page-toolbar .crumb { display: block; font-size: 0.85714rem; color: var(--muted); line-height: 1.4; }
 .page-toolbar .crumb a { color: inherit; }
 .page-toolbar .crumb a:hover { color: var(--ac-text); }
@@ -441,13 +455,17 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 .button svg.i { width: 14px; height: 14px; }
 .button-quiet { color: var(--ink); background: var(--btn-bg); border-color: var(--btn-line); font-weight: 500; }
 .button-quiet:hover { filter: none; color: var(--ac-text); border-color: color-mix(in srgb, var(--ac) 55%, var(--btn-line)); }
+/* 「显示依据」打开时按钮呈按下状态，一眼看出依据正在显示 */
+.evidence-toggle[aria-pressed="true"] { color: var(--ac-text); background: var(--ac-weak); border-color: color-mix(in srgb, var(--ac) 55%, var(--btn-line)); font-weight: 600; }
 .button-danger { color: #fff; background: var(--danger); border-color: var(--danger); }
 .button:disabled { opacity: .55; cursor: progress; }
-.pill {
-  display: inline-flex; align-items: center; gap: 5px; padding: 2px 12px; font: 0.92857rem/1.6 var(--font); color: var(--soft);
-  background: var(--btn-bg); border: 1px solid var(--btn-line); border-radius: 999px; white-space: nowrap; text-decoration: none;
+/* 可点击的细边胶囊：.pill / .appear 同一套样式，hover 时反白高亮 */
+.pill, .appear {
+  display: inline-flex; align-items: center; gap: 5px; padding: 0 10px; font: 0.89286rem/1.7 var(--font);
+  color: var(--ac-text); background: transparent; border: 1px solid color-mix(in srgb, var(--ac) 32%, transparent);
+  border-radius: 999px; white-space: nowrap; text-decoration: none;
 }
-.pill:hover { color: var(--ac-text); border-color: color-mix(in srgb, var(--ac) 55%, var(--btn-line)); }
+.pill:hover, .appear:hover { color: var(--ac-fg); background: var(--ac); border-color: var(--ac); }
 .pill.is-active { color: var(--chip-on-fg); background: var(--chip-on-bg); border-color: var(--chip-on-bg); }
 button.pill { cursor: pointer; }
 .icon-button {
@@ -464,9 +482,13 @@ button.pill { cursor: pointer; }
 }
 .seg svg.i { width: 13px; height: 13px; }
 .seg .is-active, .seg [aria-pressed="true"] { background: var(--btn-bg); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
-.chip {
-  display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; padding: 0 8px; font-size: 0.85714rem; line-height: 1.7; white-space: nowrap;
-  border-radius: 999px; border: 1px solid color-mix(in srgb, currentColor 30%, transparent); background: color-mix(in srgb, currentColor 9%, transparent);
+/* 静态标签统一成同一套轻量样式：.chip / .tag / .role / .sig 只靠语义颜色（currentColor）区分，
+   字号、行高、内边距、圆角完全一致；变体颜色（.state-* / .sig-* / .role）在下面各自覆盖颜色。 */
+.chip, .tag, .role, .sig {
+  display: inline-flex; align-items: center; gap: 4px; align-self: flex-start;
+  padding: 0 8px; font-size: 0.85714rem; line-height: 1.7; border-radius: 5px;
+  color: var(--soft); background: color-mix(in srgb, currentColor 9%, transparent);
+  border: 1px solid color-mix(in srgb, currentColor 30%, transparent); white-space: nowrap;
 }
 a.chip:hover { border-color: currentColor; }
 .state-done { color: var(--ok); }
@@ -475,7 +497,6 @@ a.chip:hover { border-color: currentColor; }
 .state-pending, .state-skipped { color: var(--muted); }
 .st { display: inline-flex; align-items: center; gap: 5px; font-size: 0.89286rem; white-space: nowrap; }
 .st::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
-.tag { display: inline-block; padding: 0 8px; font-size: 0.85714rem; line-height: 1.7; color: var(--soft); background: var(--card-alt); border: 1px solid var(--line); border-radius: 5px; }
 .dot-c { display: inline-block; width: 8px; height: 8px; border-radius: 2px; background: var(--c); }
 input, select, textarea {
   font: 0.96429rem/1.5 var(--font); color: var(--ink); background: var(--btn-bg);
@@ -618,8 +639,6 @@ table.signals .quote { font-size: 0.92857rem; color: var(--soft); max-width: 420
 .kp-main { flex: 1; min-width: 0; }
 .kp-name { font-weight: 600; }
 .kp-meta { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; font-size: 0.89286rem; }
-.appear { font-size: 0.85714rem; padding: 0 7px; border-radius: 5px; color: var(--ac-text); border: 1px solid color-mix(in srgb, var(--ac) 32%, transparent); white-space: nowrap; }
-.appear:hover { color: var(--ac-fg); background: var(--ac); border-color: var(--ac); }
 .review-toggle { margin: 0; }
 .check {
   display: grid; place-items: center; width: 22px; height: 22px; margin-top: 2px; padding: 0; cursor: pointer;
@@ -629,7 +648,6 @@ table.signals .quote { font-size: 0.92857rem; color: var(--soft); max-width: 420
 .check:hover { border-color: var(--ac); }
 .check[aria-pressed="true"] { background: var(--ok); border-color: var(--ok); }
 .check[aria-pressed="true"] svg { stroke: #fff; }
-.sig { white-space: nowrap; font-size: 0.85714rem; padding: 0 8px; border-radius: 999px; background: var(--card-alt); border: 1px solid var(--line); color: var(--soft); }
 .sig-exam_hint, .sig-scope_include { background: var(--danger-weak); border-color: transparent; color: var(--danger); }
 .sig-emphasis, .sig-common_mistake { background: var(--warn-weak); border-color: transparent; color: var(--warn); }
 .sig-scope_exclude { text-decoration: line-through; }
@@ -679,10 +697,10 @@ button.time:hover { color: var(--ac-fg); background: var(--ac); }
 .is-playing .now-tag { display: inline-block; }
 .references { list-style: none; margin: 0; padding: 0; }
 .references li { padding: 10px 0; border-bottom: 1px solid var(--line); }
-.relation { margin-right: 4px; padding: 1px 8px; font-size: 0.85714rem; font-weight: 600; color: #fff; background: var(--spine); border-radius: 5px; }
+.relation { margin-right: 4px; padding: 1px 8px; font-size: 0.85714rem; font-weight: 600; color: var(--ac-fg); background: var(--spine); border-radius: 5px; }
 .explanation { margin: 4px 0 0; color: var(--soft); font-size: 1rem; }
 .kp-memory { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 8px 0 0; font-size: 0.92857rem; }
-.role { padding: 0 7px; font-size: 0.85714rem; font-weight: 600; color: var(--spine); border: 1px solid var(--spine); border-radius: 5px; }
+.role { color: var(--spine); border-color: var(--spine); font-weight: 600; }
 .organize { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px 32px; }
 .field-label { margin: 0 0 6px; font-weight: 600; font-size: 0.96429rem; color: var(--soft); }
 .tag-editor { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
@@ -781,8 +799,10 @@ button.time:hover { color: var(--ac-fg); background: var(--ac); }
 .quotes li { padding: 4px 0; border-top: 1px dashed var(--line); }
 .review-age { font-size: 0.89286rem; color: var(--muted); white-space: nowrap; }
 .review-nudge { color: var(--warn); }
-.review-entry.is-reviewed { opacity: .72; }
-.review-entry.is-reviewed:target, .review-entry:target { opacity: 1; outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
+/* 已复习的卡片不再整块压暗（半透明时正文对比度会低于 AA）：只把左边框和标题调弱，正文保持不透明 */
+.review-entry.is-reviewed { border-left: 3px solid var(--ok); }
+.review-entry.is-reviewed .card-head h3 { color: var(--muted); }
+.review-entry.is-reviewed:target, .review-entry:target { outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
 .rest-points { margin: 14px 0 4px; }
 .rest-points > summary { padding: 8px 0; cursor: pointer; color: var(--ac-text); font-weight: 600; }
 .rest-points[open] > summary { margin-bottom: 8px; }
@@ -792,7 +812,7 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .reasons { margin: 8px 0 0; padding-left: 1.2em; font-size: 1rem; }
 .evidence-list { list-style: none; margin: 10px 0 0; padding: 0; font-size: 0.96429rem; color: var(--soft); }
 .evidence { padding: 5px 0; border-top: 1px dashed var(--line); }
-.evidence-id { margin-right: 6px; padding: 0 6px; font: 600 0.82143rem var(--font-mono); color: #fff; background: var(--spine); border-radius: 5px; }
+.evidence-id { margin-right: 6px; padding: 0 6px; font: 600 0.82143rem var(--font-mono); color: var(--ac-fg); background: var(--spine); border-radius: 5px; }
 .evidence-body { margin: 4px 0 0 2.6em; font-size: 0.92857rem; }
 .qa-question { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0 0 6px; font-weight: 600; }
 .qa-turn.is-pending { opacity: .85; border-style: dashed; }
@@ -802,7 +822,7 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-multi-summary { margin: 0 0 8px; }
 .qa-multi-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin-top: 6px; }
 .qa-filter-bar { display: flex; flex-wrap: wrap; gap: 6px; }
-.qa-filter-bar .pill.is-active { background: var(--ac); color: #fff; border-color: var(--ac); }
+.qa-filter-bar .pill.is-active { background: var(--ac); color: var(--ac-fg); border-color: var(--ac); }
 .qa-turn-export { color: var(--muted); }
 .qa-note { margin: 4px 0 8px; }
 .qa-quick-key { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-alt); }
@@ -1139,16 +1159,21 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000; }
   .app { display: block; height: auto; padding: 0; background: none !important; }
   .rail, .side, .insp, .status, .no-print, .theme-menu, .page-toolbar .head-actions, .solution summary::marker { display: none !important; }
+  /* 依据（老师原话、出处清单、生成信息）和完整要点一律不印 */
+  [data-evidence], .report-full-summary { display: none !important; }
   html.recall-pending [data-recall], .is-recall-hidden { visibility: visible !important; display: block !important; }
   .recall-cover { display: none !important; }
   .main { overflow: visible; border: 0 !important; box-shadow: none !important; background: #fff !important; }
   .page-toolbar { position: static; backdrop-filter: none; background: none; border: 0; padding: 0 0 8px; }
   .course-page, .doc { max-width: none; padding: 0; }
-  .card { box-shadow: none; break-inside: avoid; }
-  .block h2 { break-after: avoid; }
+  /* 长卡片可以跨页（否则一整章会被推到下一页），只让卡片标题不和正文分开 */
+  .card { box-shadow: none; break-inside: auto; }
+  .card-head, .card-head h3, .block h2, .report-section { break-after: avoid; }
+  .plan-summary { break-inside: auto; }
   a { color: inherit; }
   details { display: block; }
-  .rest-points > summary { display: none; }
+  /* 折叠区的说明在打印时当作普通分隔标题，读者才知道下面这一段是什么 */
+  .rest-points > summary { display: block; padding: 6px 0; font-weight: 700; color: inherit; }
   a.kp-name, a.kp-link { text-decoration: none; }
 }
 
@@ -1177,3 +1202,117 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 .type-tabs .tab-dot.state-pending { background: var(--muted); }
 .type-tabs .tab-dot.state-stale { background: var(--warn); }
 
+
+/* ================= 依据开关（总复习 / 考前报告 / 问答） ================= */
+/* 依据默认不显示：老师原话、资料题目、出处清单、模型名与生成信息都挂在 [data-evidence] 上，
+   Cookie lec_evidence 为 "1" 时 <html> 带 data-show-evidence 才显示（服务端直出，打开页面不会闪一下）。 */
+html:not([data-show-evidence]) [data-evidence] { display: none !important; }
+/* 自测模式：依据和答案一起遮、一起揭开（答案在正文里，依据是它后面的兄弟节点） */
+html.recall-pending [data-recall] ~ [data-evidence],
+[data-recall].is-recall-hidden ~ [data-evidence],
+html.recall-pending [data-recall] ~ .report-full-summary,
+[data-recall].is-recall-hidden ~ .report-full-summary { display: none !important; }
+
+/* 出处编号：轻量的小号上标，只有打开依据时才看得到 */
+.cite-group { white-space: nowrap; }
+a.cite {
+  margin: 0 1px; padding: 0; vertical-align: super; background: none;
+  font: 600 0.75em/1 var(--font-mono); color: var(--ac-text);
+}
+a.cite:hover { color: var(--ac-text); text-decoration: underline; }
+a.cite.page-link { font-size: 0.72em; }
+
+/* 正文里的标题：一律小于卡片标题（.card-head h3 是 1.17857rem），层级靠字号与颜色区分 */
+.prose h3 { margin: 14px 0 6px; font: 600 1.07143rem/1.45 var(--font-title); color: var(--ink); }
+.prose h4 { margin: 12px 0 5px; font: 600 1rem/1.45 var(--font-title); color: var(--ink); }
+.prose h5, .prose h6 { margin: 10px 0 4px; font: 600 0.96429rem/1.45 var(--font); color: var(--soft); }
+.prose p { margin: 6px 0; }
+.prose ul, .prose ol { margin: 6px 0; padding-left: 1.4em; }
+.prose li { margin: 2px 0; }
+.prose li > p { margin: 2px 0; }
+
+/* 宽表格横向滚动，表头用主题里的表头底色，行间细线 */
+.table-wrap { overflow-x: auto; max-width: 100%; margin: 8px 0; }
+.table-wrap > table { border-collapse: collapse; min-width: 100%; }
+.prose th { background: var(--th-bg); color: var(--muted); font-weight: 500; text-align: left; white-space: nowrap; }
+.prose td, .prose th { border-bottom: 1px solid var(--line-soft); }
+.prose tr:last-child td { border-bottom: 0; }
+
+/* 管理区：生成 / 重写 / 删除按钮收在这里，默认折叠。不做整行灰框，只留一行小字折叠标题，不占正文高度 */
+.review-manage { margin: 10px 0 4px; }
+.review-manage > summary { display: inline-block; padding: 2px 0; cursor: pointer; font-size: 0.89286rem; font-weight: 600; color: var(--ac-text); }
+.review-manage[open] > summary { margin-bottom: 4px; }
+.review-manage[open] > .meta { margin: 0 0 4px; }
+.review-manage .form-actions { margin: 6px 0 0; }
+.review-manage form { margin: 0; }
+.review-manage .manage-list { list-style: none; margin: 6px 0 0; padding: 0; }
+.review-manage .manage-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 0; border-top: 1px dashed var(--line); font-size: 0.92857rem; }
+.review-manage .manage-list .chip { align-self: center; }
+.review-manage .button.small { padding: 2px 10px; font-size: 0.89286rem; }
+/* 顶部那行「已复习 …」下面的星级说明：默认折叠的小字，打印时整块不印 */
+.meta-tip { margin: 2px 0 8px; }
+.meta-tip > summary { cursor: pointer; font-size: 0.85714rem; color: var(--muted); }
+.meta-tip .meta { margin: 4px 0 0; }
+.meta.hint { margin: 2px 0 8px; }
+
+/* 温和提示用的浅色标记（可用新格式重写）：不影响「待更新」的告警色 */
+.chip.state-hint { color: var(--ac-text); }
+.type-tabs .tab-dot.state-hint { background: var(--ac-text); opacity: .55; }
+
+/* 导出菜单：顶栏上的「导出」下拉，里面是打印 / 另存为 PDF 与下载 */
+.export-menu { position: relative; }
+.export-menu > summary { list-style: none; cursor: pointer; }
+.export-menu > summary::-webkit-details-marker { display: none; }
+.export-menu > summary::after { content: "▾"; margin-left: 4px; font-size: 0.85714rem; }
+.export-menu[open] > summary { color: var(--ac-text); }
+.export-menu-panel {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 12; min-width: 190px;
+  display: flex; flex-direction: column; padding: 6px; gap: 2px;
+  background: var(--menu-bg); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow-pop);
+}
+.export-menu-panel .menu-item {
+  display: block; width: 100%; padding: 7px 10px; text-align: left; white-space: nowrap;
+  border: 0; border-radius: var(--r-sm); background: none; color: var(--ink); cursor: pointer;
+  font: 0.92857rem/1.5 var(--font); text-decoration: none;
+}
+.export-menu-panel .menu-item:hover { background: var(--sel-bg); color: var(--ac-text); }
+
+/* 考前报告：不知道分值时的一行题型条、考点依据区、关于本报告 */
+.plan-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; }
+.report-about { margin: 10px 0 0; padding: 8px 12px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r-sm); }
+.report-about > summary { cursor: pointer; font-size: 0.92857rem; color: var(--ac-text); font-weight: 600; }
+.report-about .info-list { padding: 8px 0 0; font-size: 0.89286rem; }
+.point-evidence { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--line-strong); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: var(--card-alt); }
+.point-evidence .field-label { margin-bottom: 2px; font-size: 0.89286rem; }
+.report-full-summary { margin: 8px 0 0; }
+.report-full-summary > summary { cursor: pointer; font-size: 0.92857rem; color: var(--ac-text); }
+.qa-sources summary { font-weight: 500; }
+
+/* ================= 窄窗口 ================= */
+/* 宽屏 / 窄屏各用一份：窄屏把「全部 / 只看重点」挪到内容区第一行，顶栏保持单行 */
+.narrow-only { display: none; }
+@media (max-width: 768px) {
+  .page-toolbar { flex-wrap: nowrap; gap: 6px; padding: 8px 10px; }
+  .page-toolbar .crumb { display: none; }
+  .page-toolbar h1 { font-size: 1.07143rem; }
+  .page-toolbar .meta-inline { display: none; }
+  .page-toolbar > .grow { display: none; }
+  .page-toolbar .button { padding: 3px 9px; font-size: 0.89286rem; }
+  .page-toolbar .seg { padding: 1px; }
+  .page-toolbar .seg a, .page-toolbar .seg button { padding: 1px 7px; }
+  .wide-only { display: none; }
+  .narrow-only { display: inline-flex; }
+  .page-intro { margin-bottom: 2px; }
+  .page-intro > .seg { margin: 0 0 6px; }
+  .course-page, .library, .settings-page, .doc { padding: 12px 14px 56px; }
+  .block { margin: 18px 0; }
+  .card { padding: 10px 12px; margin: 10px 0; }
+  .card-head { gap: 4px 8px; }
+  .prose { font-size: 1rem; line-height: 1.7; }
+  .review-manage .manage-list li { align-items: flex-start; }
+  .export-menu-panel { right: auto; left: 0; }
+  .qa-item-card { padding: 8px 10px; }
+}
+
+/* 卡片头：勾选、名称、星级、复习天数、题型标签可以换行（窄窗口下不挤成一行） */
+.entry-title { flex-wrap: wrap; row-gap: 4px; }

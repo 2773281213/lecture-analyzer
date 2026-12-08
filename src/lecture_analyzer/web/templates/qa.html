@@ -38,29 +38,33 @@
 </ol>
 {% endcall %}
 {% endblock %}
+{% block toolbar %}
+<header class="page-toolbar">
+  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 提问</span><h1>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1></div>
+  <span class="grow"></span>
+  {% include "_evidence_toggle.html" %}
+  {% if thread and turns %}
+  <details class="export-menu no-print">
+    <summary class="button button-quiet">导出</summary>
+    <div class="export-menu-panel">
+      <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
+      <a class="menu-item" href="/courses/{{ course.id }}/qa/{{ thread }}/export.md">下载 Markdown</a>
+      <a class="menu-item" href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx">下载 Word</a>
+    </div>
+  </details>
+  {% endif %}
+</header>
+{% endblock %}
 {% block body %}
 <div style="--spine: {{ spine_var(course.id) }}">
   <main class="course-page qa-main">
-    <header class="book-head">
-      <p class="eyebrow">{{ course.name }} · 依据这门课的录音、笔记和资料回答，每处依据都附出处</p>
-      <h1>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1>
-      {% if harness_context %}
+    {# 顶栏已有面包屑与标题，这里不再重复一行 eyebrow；没有上下文信息时整块页头都不渲染 #}
+    {# 本机工具的会话轮数与输入 token 属于生成信息，和模型名一样随「显示依据」开关显示 #}
+    {% if harness_context %}
+    <header class="page-intro" data-evidence>
       <p class="muted small" data-harness-context>上下文：{{ harness_context.turn_count }} 轮 · 最近输入 {{ harness_context.last_context_tokens }} token</p>
-      {% endif %}
-      {% if thread and turns %}
-      <p class="head-actions no-print">
-        {% if has_multi_turns %}
-        <a class="pill" href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx" title="合并后续重答后的最新完整作业">下载 Word</a>
-        <a class="pill" href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?clean=1" title="去掉引用编号，方便直接整理交作业">下载纯净 Word</a>
-        <a class="pill" href="/courses/{{ course.id }}/qa/{{ thread }}/export.md">下载 Markdown</a>
-        {% else %}
-        <a class="pill" href="/courses/{{ course.id }}/qa/{{ thread }}/export.md">下载 Markdown</a>
-        <a class="pill" href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx">下载 Word</a>
-        {% endif %}
-        <button class="button button-quiet" type="button" onclick="window.print()">打印 / 另存为 PDF</button>
-      </p>
-      {% endif %}
     </header>
+    {% endif %}
 
     {% if not has_memory %}
     <p class="notice">这门课还没有课程记忆：先处理至少一讲，再来提问。</p>
@@ -96,10 +100,13 @@
       </p>
       {% endif %}
       {% if r.get("questions") %}
+      {# 本轮所有题目都有课程依据时，「课程有依据」胶囊与统计细分都挂 data-evidence：关掉依据和打印时不刷屏，
+         顶部统计只留「共 N 题」；推断 / 未找到 / 失败仍照常显示 #}
+      {% set all_grounded = r.coverage.inferred == 0 and r.coverage.missing == 0 and not r.coverage.failed %}
       {% if r.get("tutor_skipped") %}<p class="muted small qa-multi-hint">逐题作答暂不支持引导思考，已直接给出逐题答案。</p>{% endif %}
       {% if r.get("followup_note") %}<p class="muted small qa-followup-note">{{ r.followup_note }}</p>{% endif %}
       <div class="qa-multi-summary">
-        <p class="muted small">共 {{ r.coverage.total }} 题：课程有依据 {{ r.coverage.grounded }} 题，推断 {{ r.coverage.inferred }} 题，未找到 {{ r.coverage.missing }} 题{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} 题{% endif %}。</p>
+        <p class="muted small">共 {{ r.coverage.total }} 题{% if not all_grounded %}：课程有依据 {{ r.coverage.grounded }} 题，推断 {{ r.coverage.inferred }} 题，未找到 {{ r.coverage.missing }} 题{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} 题{% endif %}{% else %}<span data-evidence>（课程有依据 {{ r.coverage.grounded }} 题）</span>{% endif %}。</p>
         <div class="qa-multi-actions no-print">
           {% if r.questions | length >= 4 %}
           <div class="qa-filter-bar" data-qa-filters role="group" aria-label="按依据状态筛选">
@@ -124,7 +131,6 @@
           {% if thread %}
           <span class="qa-turn-export small">
             仅导出本轮：<a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}">Word</a> ·
-            <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}&clean=1">纯净 Word</a> ·
             <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.md?turn={{ turn.id }}">Markdown</a>
           </span>
           {% endif %}
@@ -135,7 +141,7 @@
           <summary class="small qa-quick-head">答案速查（{{ quick | length }} 题，点击跳到对应题卡）<button type="button" class="pill small no-print" data-qa-copy-key title="按每 10 题一行复制，方便填进作业系统">复制全部答案</button></summary>
           <div class="qa-quick-grid">
             {% for entry in quick %}
-            <a class="qa-quick-chip qa-basis-{{ entry.basis }}" href="#qa-t{{ turn.id }}-q{{ entry.index }}" data-qa-key-item="{{ entry.label }}.{{ entry.answer }}">{{ entry.label }}：{{ entry.answer }}</a>
+            <a class="qa-quick-chip qa-basis-{{ entry.basis }}" href="#qa-t{{ turn.id }}-q{{ entry.index }}" data-qa-key-item="{{ entry.label }}.{{ entry.answer | replace('（推断）', '') }}">{{ entry.label }}：{{ entry.answer }}</a>
             {% endfor %}
           </div>
         </details>
@@ -153,14 +159,14 @@
       <article class="qa-item-card qa-basis-{{ q.basis }}" id="qa-t{{ turn.id }}-q{{ q.index }}" data-qa-basis="{{ q.basis }}">
         <p class="qa-item-head">
           <span class="role">第 {{ q.index }} 题{% if q.get("label") and q.get("label") != (q.index|string) %}（{{ q.get("label") }}）{% endif %}</span>
-          {% if q.basis == "course" %}<span class="chip">课程有依据</span>
+          {% if q.basis == "course" %}<span class="chip"{% if all_grounded %} data-evidence{% endif %}>课程有依据</span>
           {% elif q.basis == "inference" %}<span class="chip">推断（不是老师讲的）</span>
           {% elif q.basis == "error" %}<span class="chip state-failed">回答失败</span>
           {% else %}<span class="chip">课程中没有找到依据</span>{% endif %}
         </p>
         <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
-        <div class="prose">{{ demote_headings(q.answer_md, 3) | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(q.answer_md, 4) | md | cite(r.evidence) }}</div>
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
           <p class="field-label">推断（不是老师讲的，不要直接背）</p>
@@ -169,7 +175,6 @@
           {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md }}</div>{% endif %}
         </div>
         {% endif %}
-        {% if q.kps %}<p class="muted small">相关知识点：{% for kp in q.kps %}<a href="{{ kp_url(course.id, kp.key) }}">K{{ kp.key }} {{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}</p>{% endif %}
         {% if thread and has_memory and turn.id in current_homework_turn_ids %}
         <details class="qa-reask no-print">
           <summary class="small">重答 / 补充提示</summary>
@@ -215,16 +220,23 @@
       </div>
       {% endif %}
       {% if r.evidence %}
-      <details class="qa-sources"{{ " open" if loop.last and (not r.get("questions") or (r.questions | length) <= 20) }}>
-        <summary>出处（{{ r.evidence | length }}）</summary>
+      {# 出处清单属于依据：默认收在折叠里、也不默认展开；关掉「显示依据」时整块不显示 #}
+      <details class="qa-sources" data-evidence>
+        <summary>{{ evidence_summary(r.evidence or {}) }}</summary>
         <ul class="evidence-list">{% for eid, view in r.evidence.items() %}{{ evidence_item(view) }}{% endfor %}</ul>
       </details>
       {% endif %}
       <p class="muted small">
-        {{ r.models.answer }}
-        {% if r.kps %} · 相关知识点：{% for kp in r.kps %}<a href="{{ kp_url(course.id, kp.key) }}">K{{ kp.key }} {{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}{% endif %}
-        · {{ turn.created_at | replace("T", " ") }}
+        {{ turn.created_at | replace("T", " ") }}
+        <span data-evidence>· {{ r.models.answer }}{% if r.kps %} · 相关知识点：{% for kp in r.kps %}<a href="{{ kp_url(course.id, kp.key) }}">{{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}{% endif %}</span>
       </p>
+      {# 单题对话也给出只导出这一轮的入口（多题对话的入口在逐题卡片区里） #}
+      {% if thread and not r.get("questions") %}
+      <p class="muted small qa-turn-export no-print">
+        仅导出本轮：<a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}">Word</a> ·
+        <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.md?turn={{ turn.id }}">Markdown</a>
+      </p>
+      {% endif %}
     </article>
     {% endfor %}
 

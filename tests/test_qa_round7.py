@@ -9,6 +9,7 @@ import re
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 import pymupdf
 import pytest
@@ -320,7 +321,7 @@ def test_r7_1_reask_validation_and_bulk_cap(m1_env):
     assert 'data-qa-filter="none"' in html
     assert "重答 / 补充提示" in html
     assert "重答当前仍失败/未找到的 30 题（共 35 题" in html
-    assert '<details class="qa-sources">' in html  # >20 题默认折叠
+    assert '<details class="qa-sources" data-evidence>' in html  # 出处清单默认收起（关掉依据时整块不显示）
 
     # 非法标签、跨课讲次、未整合讲次、超过 3 讲、无 CSRF 均拒绝
     assert client.post(f"/courses/{course.id}/qa/reask", data={"thread": 1, "reask_label": "二、1"}).status_code == 403
@@ -446,10 +447,16 @@ def test_r7_2_merge_export_markdown_and_docx_roundtrip(m1_env):
     assert "哮喘题 & <测试>" in read_back and "$C_{ss}$" in read_back
     assert "首选硝酸甘油 [N2]" in read_back and "参考出处" in read_back
 
-    # HTTP 下载路由（合并默认 / 单轮 / 纯净版 / 404）
+    # HTTP 下载路由（默认纯净 / 单轮 / 显式带出处 / 404）
     client = _client(m1_env)
     r_md = client.get(f"/courses/{course.id}/qa/1/export.md")
-    assert r_md.status_code == 200 and "首选硝酸甘油 [N2]" in r_md.text
+    # 默认就是纯净版（v0.7 起导出彻底不带依据），文件名也不再标注「-纯净版」
+    assert r_md.status_code == 200 and "首选硝酸甘油" in r_md.text
+    assert "[N2]" not in r_md.text and "## 参考出处" not in r_md.text
+    assert "-纯净版" not in unquote(r_md.headers["content-disposition"])
+    r_full = client.get(f"/courses/{course.id}/qa/1/export.md?clean=0")
+    assert r_full.status_code == 200 and "首选硝酸甘油 [N2]" in r_full.text
+    assert "## 参考出处" in r_full.text and "-带出处" in unquote(r_full.headers["content-disposition"])
     r_t1 = client.get(f"/courses/{course.id}/qa/1/export.md?turn={t1}")
     assert r_t1.status_code == 200 and "首选硝酸甘油" not in r_t1.text
     r_docx = client.get(f"/courses/{course.id}/qa/1/export.docx?clean=1")

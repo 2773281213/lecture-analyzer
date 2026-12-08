@@ -77,7 +77,9 @@ def test_generate_review_by_chapter_with_validated_references(course_env):  # no
     assert chapters["形态"].entries[0].quotes[0]["quote"] == "衣壳一定要记住"
 
     markdown = render_review_markdown(course, list(chapters.values()))
-    assert "### ICTV 分类 ★★" in markdown and "- 强调（第1讲 00:00）：「复制方式很重要」" in markdown
+    assert "### ICTV 分类 ★★" in markdown
+    # v0.7 起导出不带依据：老师原话只在页面上可选展示，导出的 .md 里不出现（数据模型仍保留，见上面的 quotes 断言）
+    assert "- 强调（第1讲 00:00）" not in markdown and "复制方式很重要" not in markdown
 
     # 材料没变：不需要重新生成；改了第 3 讲的笔记：只有「形态」一章待更新
     assert not any(p.needed for p in plan_review(library, course))
@@ -114,7 +116,7 @@ def test_review_text_has_no_citations_or_repeated_title():
         "- 正链（重点）与 mRNA 同向\n- 双向性（具体操作）；垂直传播（种子传毒也算）\n"
         "- 雌二醇（E2）、大肠杆菌（K12）、（见第 3 讲）、（L1N3 之外）照常保留",  # 没有这个编号的、不只是编号的保留
         "- 几乎都有包膜",
-        "### 1. 崩解\n\n片剂先崩解",  # 小节标题不是知识点名称，保留
+        "#### 1. 崩解\n\n片剂先崩解",  # 小节标题不是知识点名称：保留，但入库时压到 ####（不与页面卡片标题抢级）
         "**噬菌体药物（活菌药思路）**\n\n用噬菌体杀菌",  # 知识点的前半部分，也是小节标题
     ]
     system = build_system_prompt(Course(id=1, name="病毒学", settings=CourseSettings(subject="病毒学"), asr=None))

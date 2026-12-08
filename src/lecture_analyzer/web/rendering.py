@@ -10,7 +10,7 @@ from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 
 from ..pipeline.report_render import evidence_text
-from ..textnorm import MATH, split_code
+from ..textnorm import MATH, TEXT_SOURCE, split_code
 
 _MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table")
 _OPEN, _CLOSE = chr(0xE000), chr(0xE001)  # 私用区字符
@@ -21,6 +21,19 @@ _PLACEHOLDER = re.compile(_OPEN + r"([0-9a-f]{8})(\d+)" + _CLOSE)
 _LEFTOVER_BOLD = re.compile(r"\*\*([^*<>\n]+?)\*\*")
 _TAG = re.compile(r"(<[^>]*>)")
 _CITATION = re.compile(r"\[([QMPENTF]\d+)\]")
+# 一串相邻的出处编号：编号之间可以只有空格/制表符，也可以用顿号或逗号隔开（[N1]、[T2] / [N1]，[T2]），
+# 整串外面还可以带一层只包着这些编号的括号（（[N1]、[T2]）、([N1])）。
+# 括号按「成对」匹配：只有左右括号都在时才当成括号组，不会留下孤立的「（」或「）」。
+_CITE_ITEM = r"\[[QMPENTF]\d+\]"
+_CITE_JOIN = r"(?:[ \t]*[、，,][ \t]*|[ \t]*)"
+_CITE_BODY = rf"{_CITE_ITEM}(?:{_CITE_JOIN}{_CITE_ITEM})*"
+_CITE_RUN = re.compile(
+    rf"(?P<lead>[ \t]*)(?:"
+    rf"(?P<open>[（(])[ \t]*(?P<inner>{_CITE_BODY})(?P<tail>[ \t]*)(?P<close>[）)])"
+    rf"|(?P<plain>{_CITE_BODY})"
+    rf")"
+)
+_TABLE = re.compile(r"(<table>.*?</table>)", re.S)
 
 
 def _fix_leftover_bold(html: str) -> str:
@@ -41,6 +54,7 @@ def _fix_leftover_bold(html: str) -> str:
 def render_markdown(text: str | None) -> Markup:
     """Markdown 转 HTML；公式先替换成占位符，避免其中的 * 和 _ 被当成强调，渲染后再转义放回。
     代码段（围栏代码块、行内代码）原样保留，其中的 $ 不当公式、** 也不补加粗。
+    表格外面套一层 .table-wrap：宽表格在窄窗口里横向滚动，不撑破卡片。
     已知限制：链接地址里的 $（如 [a](https://e.com/$x$)）仍会被占位符破坏；转义的 \\$ 仍不被识别。"""
     spans: list[str] = []
     nonce = secrets.token_hex(4)
@@ -59,7 +73,7 @@ def render_markdown(text: str | None) -> Markup:
     pieces = [part if is_code else MATH.sub(stash, part) for part, is_code in split_code(source)]
     # 先补加粗、后恢复公式：公式里的 ** 不会被当成加粗
     html = _fix_leftover_bold(_MARKDOWN.render("".join(pieces)))
-    return Markup(_PLACEHOLDER.sub(restore, html))
+    return Markup(_TABLE.sub(r'<div class="table-wrap">\1</div>', _PLACEHOLDER.sub(restore, html)))
 
 
 def kp_url(course_id: int, key: int) -> str:
@@ -81,17 +95,79 @@ def evidence_url(view: dict[str, Any]) -> str:
     return f"/lectures/{view['lecture_id']}{time}"
 
 
+def _wrap_text_sources(html_fragment: str) -> str:
+    """把正文里的文字出处（〔第 3 讲 12:34〕、〔《资料名》第 5 页〕，以及旧的（第 3 讲 12:34））连同
+    前导空格包进 <span class="cite-group cite-text" data-evidence>：它和 [N1] 一样属于依据，关掉「显示依据」
+    时一起隐藏。只看代码之外的文字节点（<code> 里不动），标签属性不碰。"""
+    parts = _TAG.split(html_fragment)
+    depth = 0
+    for index, part in enumerate(parts):
+        if index % 2:
+            if part.startswith("<code"):
+                depth += 1
+            elif part.startswith("</code"):
+                depth = max(0, depth - 1)
+        elif depth == 0:
+            parts[index] = TEXT_SOURCE.sub(
+                lambda match: f'<span class="cite-group cite-text" data-evidence>{match.group(0)}</span>', part)
+    return "".join(parts)
+
+
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
-    （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。"""
+    （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。
 
-    def link(match: re.Match[str]) -> str:
-        view = evidence.get(match.group(1))
-        if view is None:
-            return match.group(0)
+    前导空格或制表符和相邻的一串有效编号一起包进 <span class="cite-group" data-evidence>：
+    关掉「显示依据」时整串（连同空格、编号之间的顿号/逗号、只包着这一串的外层括号）一起隐藏，
+    正文里不会留下悬空空格，也不会留下孤立的「、」「，」或「（）」。
+
+    文字出处（〔第 3 讲 12:34〕等）在这之后再包一层 cite-text，同样随依据开关隐藏。"""
+
+    def link(citation: str, view: dict[str, Any]) -> str:
         css = "cite page-link" if view["id"][0] == "P" else "cite"
         return (f'<a class="{css}" href="{escape(evidence_url(view))}" title="{escape(evidence_text(view))}">'
                 f"{escape(view['id'])}</a>")
+
+    def wrap_run(match: re.Match[str]) -> str:
+        """一段相邻编号：有效的挨着包成一组，遇到无效编号就先断开（它原样留在组外）。"""
+        lead = match.group("lead") or ""
+        opened = match.group("open") or ""
+        body = match.group("inner") if opened else match.group("plain")
+        close = match.group("close") or ""
+        tail = match.group("tail") or ""
+        found = list(_CITATION.finditer(body))
+        views = [evidence.get(item.group(1)) for item in found]
+        if opened and found and all(view is not None for view in views):
+            # 整串（含外层括号与分隔符）一起隐藏：关掉依据时不会留下孤立的「（」「）」或「、」「，」
+            pieces: list[str] = []
+            cursor = 0
+            for item, view in zip(found, views):
+                pieces.append(body[cursor:item.start()])
+                pieces.append(link(item.group(1), view))
+                cursor = item.end()
+            pieces.append(body[cursor:])
+            inner = "".join(pieces)
+            return f'<span class="cite-group" data-evidence>{lead}{opened}{inner}{tail}{close}</span>'
+        # 没有外层括号，或有编号不在依据里：按编号逐段成组，括号与无效编号原样留在组外
+        pieces: list[str] = []
+        group: list[str] = []
+        pending = lead + opened  # 前导空格与左括号跟着紧挨着的那一项走（有效就进组，无效就留在组外）
+        cursor = 0
+        for item, view in zip(found, views):
+            space = pending + body[cursor:item.start()]
+            pending = ""
+            cursor = item.end()
+            if view is None:
+                if group:
+                    pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}</span>')
+                    group = []
+                pieces.append(space + item.group(0))
+            else:
+                group.append(space + link(item.group(1), view))
+        if group:
+            pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}</span>')
+        pieces.append(body[cursor:] + tail + close)
+        return "".join(pieces)
 
     parts = _TAG.split(str(html))
     depth = 0
@@ -102,5 +178,5 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
             elif part.startswith("</code"):
                 depth = max(0, depth - 1)
         elif depth == 0:
-            parts[index] = _CITATION.sub(link, part)
+            parts[index] = _wrap_text_sources(_CITE_RUN.sub(wrap_run, part))
     return Markup("".join(parts))

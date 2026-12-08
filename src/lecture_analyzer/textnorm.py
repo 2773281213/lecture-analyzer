@@ -23,6 +23,16 @@ def normalize_zh(text: str) -> str:
 # 非围栏段再用 _INLINE_CODE 切出行内代码（内容不含反引号，两端反引号串长度相等）。
 # 不要把代码和公式合进同一个 alternation，否则正文里孤立的 $ 会吞进后续行内代码里的 $，把代码切碎。
 _FENCE_OPEN = re.compile(r"^[ \t]*+(?:(`{3,}+)[^`\n]*|(~{3,}+)[^\n]*)\r?\n$")
+# 标题行：行首 1–6 个 # 加空格和标题正文（与 qa_export 原来的正则完全一致）
+_HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+# 问答里模型从课程工作区自己查到内容时写的文字出处：新写法「〔第 3 讲 12:34〕」「〔《药理学课件》第 5 页〕」，
+# 旧回答里是「（第 3 讲 12:34）」「（《资料名》第 5 页）」。它们和 [N1] 一样属于依据：页面默认隐藏，纯净导出时去掉。
+# 旧写法只认「讲次 + 时间」「书名号 + 页码」这两种窄格式，不会误伤正文里的普通括号。
+TEXT_SOURCE = re.compile(
+    r"[ \t]*(?:〔[^〔〕\n]{1,60}〕"
+    r"|[（(]第\s*\d+\s*讲\s*\d{1,2}:\d{2}(?::\d{2})?[）)]"
+    r"|[（(]《[^《》\n]{1,40}》\s*第\s*\d+\s*页[）)])"
+)
 _FENCE_CLOSE = re.compile(r"^[ \t]*+(`{3,}+|~{3,}+)[ \t]*+\r?\n?$")
 _INLINE_CODE = re.compile(r"(?<!`)(`++)[^`\n]+?\1(?!`)")
 MATH = re.compile(r"\$\$.+?\$\$|\$[^$\n]+?\$", re.S)
@@ -169,6 +179,34 @@ def split_code(text: str) -> list[tuple[str, bool]]:
     return pieces
 
 
+def demote_headings(md_text: str, min_level: int = 3) -> str:
+    """把正文里的 Markdown 标题压到至少 min_level 级，避免与页面/导出的大纲抢同级；代码块原样保护。
+
+    与 pipeline/qa_export.py 原来的实现逐字一致（同一个标题正则、同样用本文件的 split_code 保护代码段）：
+    只改行首的 # 个数，行尾换行与缩进都保持原样。
+    """
+    if not md_text or "#" not in md_text:
+        return md_text
+    pieces: list[str] = []
+    for part, is_code in split_code(md_text):
+        if is_code:
+            pieces.append(part)
+            continue
+        lines: list[str] = []
+        for line in part.splitlines(keepends=True):
+            body = line
+            tail = ""
+            while body.endswith(("\n", "\r")):
+                tail = body[-1] + tail
+                body = body[:-1]
+            match = _HEADING_LINE.match(body.strip())
+            if match is not None and len(match.group(1)) < min_level:
+                body = " " * (len(body) - len(body.lstrip())) + "#" * min_level + " " + match.group(2)
+            lines.append(body + tail)
+        pieces.append("".join(lines))
+    return "".join(pieces)
+
+
 def _strip_asides(text: str, drop: Callable[[str], bool]) -> str:
     # 代码段原样保留，非代码片段里再跳过公式，只清理普通文字中的括号旁注
     pieces: list[str] = []
@@ -246,3 +284,10 @@ def cer(reference: str, hypothesis: str) -> float:
     if not ref:
         return 0.0 if not hyp else 1.0
     return Levenshtein.distance(ref, hyp) / len(ref)
+
+
+def strip_text_sources(text: str) -> str:
+    """去掉正文里的文字出处（见 TEXT_SOURCE），连同它前面的空格；代码段原样保留。"""
+    if not text:
+        return text
+    return "".join(part if is_code else TEXT_SOURCE.sub("", part) for part, is_code in split_code(text))

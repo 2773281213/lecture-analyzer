@@ -9,7 +9,7 @@
 {% set has_side = self.side() | trim | length > 0 %}
 {% set has_insp = self.insp() | trim | length > 0 %}
 {% set in_course = course is defined and course %}
-<html lang="zh-CN" data-theme="{{ ui.theme }}" data-chosen="{{ ui.theme }}"{% if ui.autodark %} data-autodark{% endif %}{% if not ui.glass %} data-glass="off"{% endif %}>
+<html lang="zh-CN" data-theme="{{ ui.theme }}" data-chosen="{{ ui.theme }}"{% if ui.autodark %} data-autodark{% endif %}{% if not ui.glass %} data-glass="off"{% endif %}{% if ui.evidence %} data-show-evidence{% endif %}>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">

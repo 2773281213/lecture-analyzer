@@ -1,0 +1,6 @@
+{# 「显示依据」开关：总复习、考前报告、问答三页共用。
+   默认关闭（页面上不出现老师原话、出处清单、模型名等技术信息），点开才显示；
+   状态由 app.js 写进 Cookie lec_evidence（"1" 开 / "0" 关），themes.ui_prefs 读出来直出到 <html data-show-evidence>。 #}
+<button type="button" class="button button-quiet evidence-toggle no-print" data-evidence-toggle
+        aria-pressed="{{ 'true' if ui.evidence else 'false' }}"
+        title="显示或隐藏老师原话、出处清单与生成信息（导出和打印里一律不出现）">显示依据</button>

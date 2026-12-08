@@ -78,10 +78,14 @@ def test_report_job_from_course_page(m1_env, monkeypatch):
     assert report.status_code == 200
     review_link = f'href="/courses/{m1_env.course_id}/review#k-1"'
     for text in (f'1. <a class="kp-link" {review_link}>阿司匹林的剂量分段</a>', "先背三段剂量", "可能题型：简答题",
-                 "查看知识点详细内容", "打印 / 另存为 PDF"):  # 知识点名称链接到总复习里的具体内容
+                 "关于本报告", "打印 / 另存为 PDF"):  # 知识点名称链接到总复习里的具体内容
         assert text in report.text
-    for text in ("这个期末一定会考", "共识分", "参考分"):  # 不显示推断过程
+    for text in ("共识分", "参考分"):  # 不显示推断过程（模型名次、分数）
         assert text not in report.text
+    # 老师原话只出现在「显示依据」打开的考点依据区里（带 data-evidence），不混进正文
+    quote_at = report.text.index("这个期末一定会考")
+    assert report.text.rindex('data-recall>', 0, quote_at) < report.text.rindex(
+        '<div class="point-evidence" data-evidence>', 0, quote_at)
     download = client.get(status["url"] + "/markdown")
     assert download.status_code == 200 and "attachment" in download.headers["content-disposition"]
     assert "## 1. 阿司匹林的剂量分段" in download.text
