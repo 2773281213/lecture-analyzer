@@ -194,3 +194,7 @@ powershell -ExecutionPolicy Bypass -File packaging\build.ps1 -InnoSetup <ISCC.ex
 ## 隐私与合规
 
 录音、转写、课件和资料只用于个人学习，不要公开传播。它们都保存在本地 `data/` 和 `experiments/output/` 目录（已被 git 忽略）；只有调用云端模型时，相关内容才会发给对应的模型服务商。
+
+## 友情链接
+
+- [LINUX DO](https://linux.do/)：新的理想型社区，真诚、友善、团结、专业。
