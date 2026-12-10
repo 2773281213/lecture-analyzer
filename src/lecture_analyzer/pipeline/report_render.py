@@ -1,7 +1,7 @@
 """考前报告导出为 Markdown（网页用同一份 JSON 渲染）；evidence_text 也给问答的出处链接作悬停提示。
 
-导出只给结论：生成时间与范围、考试方案、考点和它的考前速记（没有速记时用完整要点）。
-模型档案名、warnings、星级判定图例、老师原话和证据编号都不写进导出。
+导出只给结论：考试方案、考点和它的考前速记（没有速记时用完整要点）。
+生成时间与范围、模型档案名、warnings、星级判定图例、老师原话和证据编号都不写进导出。
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from typing import Any
 
 from ..exam_plans import PlanQuestionType, is_phantom_other_type
 from ..render import table_cell
-from ..textnorm import demote_headings
+from ..textnorm import demote_headings, strip_lecture_prefix
 from ..timecode import format_ms
 
 Lines = list[str]
@@ -45,10 +45,11 @@ def _lecture(view: dict[str, Any]) -> str:
 
 def render_report_markdown(title: str, result: dict[str, Any]) -> str:
     """按可能考到的程度列出考点：名称、星级、可能题型、考前速记（没有速记时用完整要点）。"""
-    lines = [f"# {result['course']} · {title}", "", *_meta(result)]
+    lines = [f"# {result['course']} · {title}"]
     if result.get("version", 1) < 2:
         lines += ["", "> 这是旧版报告，只保留了考点名称；重新生成可得到知识点要点。", ""]
-        return "\n".join(lines + [f"{row['rank']}. {row['name']}" for row in result.get("priorities", [])]) + "\n"
+        return "\n".join(lines + [f"{number}. {row['name']}"
+                                  for number, row in enumerate(result.get("priorities", []), start=1)]) + "\n"
     # 方案与答题要求先写：没有有效方案行时「答题要求」照样要有
     lines += _plan_lines(result)
     # 分组由 visible_groups 决定：旧报告只剩空白「其他」行时它返回空列表，退回下面 v2 的无分组写法
@@ -75,8 +76,9 @@ def render_report_markdown(title: str, result: dict[str, Any]) -> str:
             for number, rank in enumerate(group["ranks"], start=1):
                 lines += _point_lines(by_rank[rank], "###", number=number, group_type=group["type"])
     else:
-        for point in result["points"]:
-            lines += _point_lines(point, "##")
+        # 不分组时按显示顺序连续编号：旧报告 JSON 里的 rank 可能断层（1 → 13），不能直接印
+        for number, point in enumerate(result["points"], start=1):
+            lines += _point_lines(point, "##", number=number)
     if result["excluded"]:
         lines += ["", "## 不考的知识点", "", *(f"- {item['name']}" for item in result["excluded"])]
     return "\n".join(lines) + "\n"
@@ -87,7 +89,7 @@ def _point_lines(point: dict[str, Any], heading: str, *, number: int | None = No
     """一个考点：名次、名称、星级，接着可能题型，最后是考前速记（旧报告或提炼失败时用完整要点）。
 
     按题型分组时组内从 1 编号；与组名相同的题型不再重复写，其余题型写成「另可能考：…」。
-    正文里的标题压到考点标题的下一级，避免与考点抢同级大纲。
+    正文里的标题压到考点标题的下一级，避免与考点抢同级大纲；旧笔记回退正文的讲次前缀也一并去掉。
     """
     stars = "★" * point["priority"] if point.get("priority") else ""
     rank = number if number is not None else point["rank"]
@@ -101,7 +103,7 @@ def _point_lines(point: dict[str, Any], heading: str, *, number: int | None = No
         # 不分组时「其他」只会来自旧方案里的空白占位题型，没有信息量，不写
         lines += ["", f"可能题型：{'、'.join(types)}"]
     body = point.get("brief_md") or point.get("summary_md") or ""
-    return lines + ["", demote_body_headings(body, 4 if group_type is not None else 3)]
+    return lines + ["", demote_body_headings(strip_lecture_prefix(body), 4 if group_type is not None else 3)]
 
 
 def demote_body_headings(text: str, min_level: int) -> str:
@@ -190,14 +192,6 @@ def _plan_lines(result: dict[str, Any]) -> list[str]:
         lines += ["", "**答题要求**", ""]
         lines += [f"- {'［' + r['type'] + '］' if r['type'] else ''}{r['text']}" for r in result["answer_rules"]]
     return lines
-
-
-def _meta(result: dict[str, Any]) -> list[str]:
-    """导出的头部信息：只有生成时间和范围（模型档案名不写进导出）。"""
-    scope = result["scope"]
-    lectures = "第 " + "、".join(map(str, scope["lectures"])) + " 讲" if scope["lectures"] else "全部讲"
-    materials = "、".join(scope["materials"]) if scope["materials"] else "全部资料"
-    return [f"生成时间：{result['generated_at'].replace('T', ' ')}｜范围：{lectures}；{materials}"]
 
 
 PRIORITY_LEGEND = ("星级与课程页、总复习相同：★★★ 老师提示考试或明确划重点，或出现在往年真题、模拟题、复习提纲里；"

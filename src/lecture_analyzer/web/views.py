@@ -36,7 +36,7 @@ from ..pipeline.report_render import plan_has_numbers, plan_rows, visible_groups
 from ..reports import ReportStore
 from ..render import RELATION_LABELS, ROLE_LABELS, SIGNAL_LABELS, display_aliases, first_time, group_by_chapter, signal_stats
 from ..schemas import LectureNotes, Signal
-from ..textnorm import demote_headings, normalize_zh
+from ..textnorm import demote_headings, normalize_zh, strip_lecture_prefix
 from .exam_plan_page import plan_context
 
 # 书脊颜色：按课程编号轮换，和样式表里的配色一致
@@ -699,7 +699,10 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
     groups = visible_groups(report.result)
     return {"course": course, "report": report, "result": report.result, "spine": spine_color(course),
             "legacy": report.result.get("version", 1) < 2,
-            "review_progress": review_progress, "demote_headings": demote_headings,
+            # 分母口径：points_total 是本报告的全部考点；review_progress 只统计当前课程记忆里还能对上的考点，
+            # 两者不一致时页面写「共 N 个考点」，避免出现 0/1 这种与下方考点数自相矛盾的进度
+            "review_progress": review_progress, "points_total": len(points),
+            "demote_headings": demote_headings, "strip_lecture_prefix": strip_lecture_prefix,
             # 页面展示用：旧报告里空白的「其他」行、空的「其他」组在这里就去掉，导出与页面口径一致
             "display_plan_table": plan_table, "plan_has_numbers": plan_has_numbers(plan_table),
             "display_groups": groups,

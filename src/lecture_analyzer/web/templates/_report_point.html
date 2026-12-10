@@ -1,5 +1,6 @@
-{# 考前报告的一个考点（需要 point；调用处可用 with display_no 给出组内编号，group_type 给出所在组名）。
+{# 考前报告的一个考点（需要 point；调用处可用 with display_no 给出显示编号，group_type 给出所在组名）。
    正文优先显示考前速记（brief_md），完整要点折在「展开完整要点」里；旧报告只有 summary_md 时直接显示。
+   正文行首的 `**第2讲**：` 讲次前缀属于依据，页面与导出都去掉（strip_lecture_prefix）。
    依据区（老师原话、资料命中）在页面打开时从书库现查，带 data-evidence：默认不显示、导出与打印里也没有。 #}
 {% set no = display_no if display_no is defined else point.rank %}
 {% set group_name = group_type if group_type is defined else "" %}
@@ -22,13 +23,13 @@
     {% endif %}
   </header>
   {% if brief %}
-  <div class="prose" data-recall>{{ demote_headings(brief, 4) | md }}</div>
+  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(brief), 4) | md }}</div>
   <details class="report-full-summary no-print">
     <summary>展开完整要点</summary>
-    <div class="prose">{{ demote_headings(point.summary_md, 4) | md }}</div>
+    <div class="prose">{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md }}</div>
   </details>
   {% else %}
-  <div class="prose" data-recall>{{ demote_headings(point.summary_md, 4) | md }}</div>
+  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md }}</div>
   {% endif %}
   {% set ev = point_evidence.get(point.key) if point_evidence else none %}
   {% if ev %}

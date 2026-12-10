@@ -418,8 +418,10 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "models": [{"profile": run.name, "model": run.model, "error": run.error, "note": run.note} for run in runs],
         "scope": {"lectures": plan.lecture_seqs, "materials": plan.material_titles},
+        # 先过滤掉没有条目的共识项再编号：旧数据里缺条目时不能留下 1 → 13 这样的跳号
         "points": [_point(ctx, by_key[key], position, entries[key], briefs)
-                   for position, (key, _) in enumerate(ctx.consensus, start=1) if key in entries],
+                   for position, key in enumerate(
+                       (key for key, _score in ctx.consensus if key in entries), start=1)],
         "excluded": [{"key": item.kp.key, "name": item.kp.name} for item in ctx.scoring.excluded],
         "warnings": list(warnings),
     }

@@ -233,7 +233,7 @@ def test_job_pause_resume_retry_buttons(m1_env):
 
 
 def test_report_page_shows_review_progress(m1_env):
-    """报告页顶部显示本报告考点的复习进度；找不到 key 的旧知识不计入分母。"""
+    """报告页顶部显示复习进度；找不到 key 的旧知识不计入分母，分母与本报告考点数不一致时只写总数。"""
     _run(m1_env)
     points = [
         {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "要点"},
@@ -246,7 +246,7 @@ def test_report_page_shows_review_progress(m1_env):
         library.set_reviewed(course.id, "阿司匹林的剂量分段", True)
         report_id = ReportStore(library).add(course, "考前报告", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "复习进度：已复习 1/1 个考点" in page and "去总复习" in page
+    assert "共 2 个考点（已复习 1 个）" in page and "去总复习" in page
 
 
 def test_report_progress_checks_name_when_key_was_reused(m1_env, monkeypatch):

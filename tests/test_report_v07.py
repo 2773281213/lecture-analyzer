@@ -283,7 +283,7 @@ def test_export_has_no_model_name_warnings_quotes_or_evidence_ids():
     for text in ("agy_gemini", "gemini-4-neon", "LLMError", "中转站断网", "模型：", "注意：",
                  "星级与课程页、总复习相同", "这个期末一定会考", "（Q3）"):
         assert text not in markdown
-    assert "生成时间：" in markdown and "范围：" in markdown
+    assert "生成时间：" not in markdown and "范围：" not in markdown
 
 
 def test_export_course_rewrites_existing_report_markdown(m1_env):
