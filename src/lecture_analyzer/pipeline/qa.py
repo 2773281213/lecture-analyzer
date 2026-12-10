@@ -188,8 +188,17 @@ _CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENT
 _SEPARATORS = re.compile(r"[,，、]")
 # 私用区哨兵：标出「整组引用被删掉」的位置，随后据此清掉它前面的多余空格（避免纯净版满篇「 。」「 ：」）
 _STRIP_MARK = "\uE002"
-_STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=[，。；：、！？）》」】\n]|$)")
-# 哨兵两侧原来都有空格时只保留一个空格（「另见 [K4] 和」→「另见 和」而不是「另见  和」）
+# 表格单元格与行尾的收尾符：被删引用后面可能还跟着空格再是竖线/换行
+_TERMINATOR = r"[ \t]*(?:[，。；：、！？）》」】｜|]|\n|$)"
+_STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=" + _TERMINATOR + r")")
+# 悬空引导词：只在被删引用的紧邻位置去掉「见 / 参见 / 详见」（「重组与重排的区别见 [N7]。」→「……的区别。」）。
+# 后面必须是句末标点、竖线（表格分隔）或行尾；绝不对全篇做盲替换，正文里的「可见」「常见」不受影响。
+_DANGLING_LEAD = re.compile(r"(?:详见|参见|见)[ \t]*\uE002+(?=" + _TERMINATOR + r")")
+# 哨兵两侧都是汉字（左侧是汉字或标点）时直接合并、不留空格（「30～100 代 [N14] 基本一致」→「30～100 代基本一致」）；
+# 中英/数字混排处照旧保留原有的一个空格（「约 250 bp」不动）
+_MARK_BETWEEN_HANZI = re.compile(
+    r"(?<=[\u4e00-\u9fff，。；：、！？）》」】])[ \t]*\uE002+[ \t]*(?=[\u4e00-\u9fff])")
+# 哨兵两侧不是汉字（中英/数字混排）时：原来有空格就压成一个空格（不凭空造空格），没有就直接去掉
 _STRIP_MARK_GAP = re.compile(r"([ \t]*)\uE002+([ \t]*)")
 # 连排引用组：相邻的 [N1] 直接相接，或夹一个顿号/逗号或一段空格（「[N1][N1]」「[N1]、[N1]」「[N1] [N1]」都算同一组）
 _CITE_RUN = re.compile(
@@ -197,7 +206,7 @@ _CITE_RUN = re.compile(
 )
 # 组内逐片匹配：分隔符或一个引用编号（分隔符要保留，只删重复/超出上限的那个编号及其分隔符）
 _CITE_RUN_PIECE = re.compile(r"([ \t]*[,，、][ \t]*|[ \t]+)|\[([QMPENTFK]\d+)\]")
-MAX_CITE_RUN_IDS = 3  # 一组连排里最多保留的编号个数：真实产物最长连排 7 个，正文里挤成一团看不出重点
+MAX_CITE_RUN_IDS = 2  # 一组连排里最多保留的编号个数：正文里挤成一团看不出重点，只留最核心的 1–2 个
 
 
 @dataclass
@@ -1009,7 +1018,7 @@ def _merge_cite_run(match: re.Match[str]) -> str:
     """合并一组连排引用里的重复编号，并只保留前 MAX_CITE_RUN_IDS 个。
 
     「[N1][T1][N1]」→「[N1][T1]」；「[N1]、[N1]」与「[N1] [N1]」→「[N1]」（重复的那个编号连它前面的分隔符一起删）；
-    组里超过 3 个时后面的编号直接去掉（它们若在别处仍被引用，证据照样由别处保留）。
+    组里超过 2 个时后面的编号直接去掉（它们若在别处仍被引用，证据照样由别处保留）。
     """
     out: list[str] = []
     kept: list[str] = []
@@ -1036,8 +1045,10 @@ def clean_citations(
 
     整组引用被删干净时先写入私用区哨兵，随后连同它前面的空格一起清掉：
     「即气道肌张力的问题 [N1][T1]。」→「即气道肌张力的问题。」；行尾引用则连行尾空格一起去掉。
+    哨兵位置上还做两处局部清理（只在这一个位置，不碰正文其它空格与词）：悬空的「见 / 参见 / 详见」整词去掉，
+    两侧都是汉字时不留空格。
 
-    清完之后再收一遍连排组：相邻的重复编号只留一个，一组里最多留 3 个（真实产物出现过 7 个编号连排）。
+    清完之后再收一遍连排组：相邻的重复编号只留一个，一组里最多留 2 个（正文里连堆编号看不出重点）。
     被去掉的编号仍计入返回的引用列表——只要模型标过，它引用的证据就不会因为展示层去重而丢失。
     """
     cited: list[str] = []
@@ -1061,6 +1072,8 @@ def clean_citations(
             continue
         cleaned = _CITATION.sub(replace, part)
         if _STRIP_MARK in cleaned:
+            cleaned = _DANGLING_LEAD.sub("", cleaned)
+            cleaned = _MARK_BETWEEN_HANZI.sub("", cleaned)
             cleaned = _STRAY_SPACE.sub("", cleaned)
             # 剩下的哨兵：左侧原本有空格就压成一个空格，否则直接去掉（不凭空造空格）
             cleaned = _STRIP_MARK_GAP.sub(lambda match: " " if match.group(1) else "", cleaned)

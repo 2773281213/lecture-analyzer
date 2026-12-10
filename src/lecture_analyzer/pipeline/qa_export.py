@@ -45,6 +45,8 @@ _ORPHAN_SEP_PARENS = re.compile(r"[（(][ \t]*(?:[、，,；;][ \t]*)+[）)]")
 _ORPHAN_SEP = re.compile(r"[、，,；;](?=[、，,；;。！？：）)】]|$)")
 # 连续 3 个以上换行（两个以上空行）压成 2 个：纯净版里列表与标题之间常被模型塞满空行
 _BLANK_LINES = re.compile(r"\n{3,}")
+# 旧回答在表格里专设的依据列（「| 依据 |」）：单元格里只写编号，剥掉编号后整列为空，纯净版连这一列一起去掉
+_EVIDENCE_HEADERS = {"依据", "出处", "引用", "来源"}
 
 _BASIS_LABELS = {
     "course": "课程有依据",
@@ -265,11 +267,13 @@ def merge_thread_questions(turns: Sequence[QATurn], turn_id: int | None = None) 
 
 
 def _strip_citations(text: str, evidence: dict[str, Any]) -> str:
-    """纯净版：去掉证据编号，再去掉文字出处（「〔第 3 讲 12:34〕」等），并清掉留下的孤立分隔符与空括号。"""
+    """纯净版：去掉证据编号，再去掉文字出处（「〔第 3 讲 12:34〕」等），并清掉留下的孤立分隔符、空括号
+    与整列为空的「依据」列。"""
     if not text:
         return ""
     valid_ids = set(evidence)
-    cleaned = clean_citations(text, set(), strip_only=valid_ids)[0].strip() if valid_ids else text.strip()
+    # 没有 evidence 时也按通用编号正则剥掉孤立编号：旧回答里 evidence 为空、正文却仍带 [N1] 的情况
+    cleaned = clean_citations(text, set(), strip_only=valid_ids or None)[0].strip()
     cleaned = strip_text_sources(cleaned)
     cleaned = _ORPHAN_SEP_PARENS.sub("", cleaned)
     while True:  # 叠在一起的分隔符要清到不再变化（「甲、，。乙」→「甲。乙」）
@@ -279,7 +283,44 @@ def _strip_citations(text: str, evidence: dict[str, Any]) -> str:
         cleaned = shrunk
     cleaned = _STRAY_PUNCT_SPACE.sub("", cleaned)
     # 删掉编号后可能只剩一对空括号（模型爱写「（[N1]）」）：连括号一起去掉，别让纯净版满篇「（）」
-    return _EMPTY_PARENS.sub("", cleaned)
+    return _drop_empty_evidence_columns(_EMPTY_PARENS.sub("", cleaned))
+
+
+def _drop_empty_evidence_columns(text: str) -> str:
+    """表格里专设的「依据」列剥掉编号后整列变空：连表头和这一列一起去掉（只动整列为空的列）。"""
+    if "|" not in text:
+        return text
+    result: list[str] = []
+    block: list[str] = []
+
+    def flush() -> None:
+        if block:
+            result.extend(_drop_columns(block) if len(block) >= 2 and _TABLE_SEP_LINE.match(block[1].strip())
+                          else block)
+            block.clear()
+
+    for line in text.split("\n"):
+        if line.strip().startswith("|"):
+            block.append(line)
+        else:
+            flush()
+            result.append(line)
+    flush()
+    return "\n".join(result)
+
+
+def _drop_columns(block: Sequence[str]) -> list[str]:
+    """一个 Markdown 表格块：整列都空、且表头是依据类字样的列去掉；表头对齐的行、列数不一致的表不动。"""
+    rows = [line.strip().strip("|").split("|") for line in block]
+    width = len(rows[0])
+    if width < 2 or any(len(row) != width for row in rows):
+        return block
+    keep = [index for index, head in enumerate(rows[0])
+            if not (head.strip() in _EVIDENCE_HEADERS
+                    and all(row[index].strip() == "" for row in rows[2:]))]
+    if len(keep) == width:
+        return block
+    return ["|" + "|".join(row[index] for index in keep) + "|" for row in rows]
 
 
 def _item_title(item: dict[str, Any]) -> str:
@@ -381,8 +422,6 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
         text = _render_single_markdown(course_name, data, evidence, clean=clean)
         return _tidy_markdown(text) if clean else text
     lines = [f"# {course_name} · 逐题作答", "", _coverage_line(data, clean=clean)]
-    if data.get("created_at"):
-        lines.append(f"时间：{str(data['created_at']).replace('T', ' ')}")
     choice_rows = _choice_key_rows(questions)
     if choice_rows:
         lines += ["", "## 答案速查表", ""]

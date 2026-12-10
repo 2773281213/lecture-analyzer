@@ -34,6 +34,13 @@ _CITE_RUN = re.compile(
     rf")"
 )
 _TABLE = re.compile(r"(<table>.*?</table>)", re.S)
+_CITE_GROUP_OPEN = '<span class="cite-group" data-evidence>'
+# 悬空引导词「见 [N7]。」：编号被隐藏后只剩一个「见」。它紧挨着句末标点、竖线或行尾时，把「见」一起塞进
+# 这一串引用的 cite-group；「可见其作用」「常见于儿童」后面不是引用编号，不会匹配。
+_DANGLING_LEAD_GROUP = re.compile(
+    r"(详见|参见|见)[ \t]*(" + re.escape(_CITE_GROUP_OPEN) + r".*?</span>)"
+    r"(?=[ \t]*(?:[，。；：、！？）》」】｜]|\n|$))"
+)
 
 
 def _fix_leftover_bold(html: str) -> str:
@@ -113,6 +120,12 @@ def _wrap_text_sources(html_fragment: str) -> str:
     return "".join(parts)
 
 
+def _wrap_dangling_lead(fragment: str) -> str:
+    """把紧邻句末标点/竖线/行尾的「见 [N7]」里的「见」挪进 cite-group：关掉依据时不会只剩一个「见」。"""
+    return _DANGLING_LEAD_GROUP.sub(
+        lambda match: f"{_CITE_GROUP_OPEN}{match.group(1)}{match.group(2)[len(_CITE_GROUP_OPEN):]}", fragment)
+
+
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
     （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。
@@ -121,7 +134,8 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     关掉「显示依据」时整串（连同空格、编号之间的顿号/逗号、只包着这一串的外层括号）一起隐藏，
     正文里不会留下悬空空格，也不会留下孤立的「、」「，」或「（）」。
 
-    文字出处（〔第 3 讲 12:34〕等）在这之后再包一层 cite-text，同样随依据开关隐藏。"""
+    文字出处（〔第 3 讲 12:34〕等）在这之后再包一层 cite-text，同样随依据开关隐藏。
+    紧邻句末标点的悬空「见 [N7]」也一起进组，隐藏后不会留下孤零零的「见」字。"""
 
     def link(citation: str, view: dict[str, Any]) -> str:
         css = "cite page-link" if view["id"][0] == "P" else "cite"
@@ -178,5 +192,5 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
             elif part.startswith("</code"):
                 depth = max(0, depth - 1)
         elif depth == 0:
-            parts[index] = _wrap_text_sources(_CITE_RUN.sub(wrap_run, part))
+            parts[index] = _wrap_text_sources(_wrap_dangling_lead(_CITE_RUN.sub(wrap_run, part)))
     return Markup("".join(parts))
