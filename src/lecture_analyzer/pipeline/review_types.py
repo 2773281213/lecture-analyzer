@@ -18,7 +18,7 @@ from typing import Any, Callable, Sequence
 from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block
+from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
@@ -256,17 +256,23 @@ def _generic_targets(plan: ExamPlan | None) -> list[TargetType]:
 
 
 def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]:
-    """方案里的有效题型（跳过空白「其他」占位行并按名称去重）；为空时回退通用 6 题型。"""
+    """方案里的有效题型（跳过空白「其他」占位行并按名称去重）；为空时回退通用 6 题型。
+
+    旧数据里题型下拉框已改选成具体题型、名称还留着默认的「其他」时，按题型代码还原成正式名称。
+    """
     if plan is None:
         return (_generic_targets(plan), True)
     seen: set[str] = set()
     targets: list[TargetType] = []
     for item in plan.question_types:
         name = item.name.strip()
+        if name == "其他" and item.key in QUESTION_TYPES and item.key != "other":
+            name = QUESTION_TYPES[item.key]
         if not name or (item.key == "other" and name == "其他") or name in seen:
             continue
         seen.add(name)
-        targets.append(TargetType(name, item.key, _plan_row(item), _rules_for(plan, name, item.key)))
+        targets.append(TargetType(name, item.key, {**_plan_row(item), "name": name},
+                                  _rules_for(plan, name, item.key)))
     if not targets:
         return (_generic_targets(plan), True)
     return (targets, False)
@@ -874,6 +880,8 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
     for group in book.groups:
+        if not group.entries and not group.extra_entries:
+            continue  # 方案里有这个题型但当前没有候选知识点：不导出空标题
         brief = type_brief(group.plan_row) if group.plan_row else ""
         lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
         rules = [rule for rule in group.rules if rule not in global_rules]
