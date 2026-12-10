@@ -76,6 +76,7 @@
         <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}&focus=1">只看重点</a>
       </nav>
       {# 打印时不印复习进度与星级说明：留一行简短状态，长的星级口径收进折叠 #}
+      <div class="meta-bar no-print">
       <p class="meta no-print">
         <span data-review-full-kp>已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）</span>
         {% if kp_stale %} · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>{% endif %}
@@ -85,6 +86,7 @@
         <summary>星级说明</summary>
         <p class="meta">{% if mode == "types" %}同一个知识点可能出现在多个题型里，正文是本题型的答题内容。{% else %}重要程度由老师的考点信号计算：★★★ 提示考试或明确划重点，★★ 强调、易错或多次讲到，★ 一般；每章默认展开 ★★ 及以上知识点，其余折叠在章末。{% endif %}</p>
       </details>
+      </div>
       {{ jobs_panel(active_jobs) }}
       {% if mode == "types" %}
       {% if type_book.generic %}
