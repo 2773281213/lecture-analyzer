@@ -183,10 +183,10 @@
   {% endif %}
 
   {# 删除入口做成低调的单行按钮：旧版的大块红虚线框太重 #}
-  <p class="meta no-print">
+  <div class="meta no-print">
     <form method="post" action="/reports/{{ report.id }}/delete" class="inline-form" data-confirm="删除这份考前报告？导出的 Markdown 也会删除。">
       {{ csrf_field() }}<button class="link-button">删除这份报告</button>
     </form>
-  </p>
+  </div>
 </main>
 {% endblock %}

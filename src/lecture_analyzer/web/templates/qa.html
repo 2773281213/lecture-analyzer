@@ -84,10 +84,10 @@
       </p>
       {{ saved_files(r.get("attachments", []), course.id, r.get("multi")) }}
       {# 检索回落、技术提示、备用档案都属依据：默认隐藏，打印也不印 #}
-      {% if r.get("retrieval_fallback") %}<p class="muted small" data-evidence no-print>检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
-      {% if r.get("note") %}<p class="muted small qa-note" data-evidence no-print>{{ r.get("note").lstrip("；") }}</p>{% endif %}
+      {% if r.get("retrieval_fallback") %}<p class="muted small no-print" data-evidence>检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
+      {% if r.get("note") %}<p class="muted small qa-note no-print" data-evidence>{{ r.get("note").lstrip("；") }}</p>{% endif %}
       {% if r.get("fallback") %}
-      <p class="muted small qa-fallback-note" data-evidence no-print>本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
+      <p class="muted small qa-fallback-note no-print" data-evidence>本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
       {% endif %}
       {% if not r.found %}
       <p class="notice qa-not-found">
@@ -229,7 +229,7 @@
       </details>
       {% endif %}
       {# 时间、模型名、相关知识点都属依据：默认隐藏，打印也不印 #}
-      <p class="muted small" data-evidence no-print>
+      <p class="muted small no-print" data-evidence>
         {{ turn.created_at | replace("T", " ") }}
         <span>· {{ r.models.answer }}{% if r.kps %} · 相关知识点：{% for kp in r.kps %}<a href="{{ kp_url(course.id, kp.key) }}">{{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}{% endif %}</span>
       </p>

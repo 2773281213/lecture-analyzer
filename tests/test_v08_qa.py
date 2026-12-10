@@ -178,9 +178,9 @@ def test_qa_technical_notes_and_timestamp_row_are_evidence(m1_env):
                              note="输入超出预算，已精简：转写片段 4 条", retrieval_fallback=True))
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
 
-    assert 'class="muted small" data-evidence no-print>检索模型不可用' in page
-    assert 'class="muted small qa-note" data-evidence no-print>输入超出预算' in page
-    assert '<p class="muted small" data-evidence no-print>' in page  # 轮次底部的时间 / 模型 / 知识点行
+    assert 'class="muted small no-print" data-evidence>检索模型不可用' in page
+    assert 'class="muted small qa-note no-print" data-evidence>输入超出预算' in page
+    assert '<p class="muted small no-print" data-evidence>' in page  # 轮次底部的时间 / 模型 / 知识点行
     assert '<span class="cite-group" data-evidence>见 <a class="cite"' in page
 
 
