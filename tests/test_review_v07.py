@@ -350,7 +350,7 @@ def test_render_type_review_markdown_is_slim_and_evidence_free(tmp_path):
     assert "剂量计算例题" not in markdown and "已知半衰期 4 小时" not in markdown  # 例题不在按题型导出里重复
     assert "这是老师的原话" not in markdown and "<span" not in markdown and "<details" not in markdown
     assert "轻量归类" not in markdown and "待重新生成" not in markdown and "还没有生成复习内容" not in markdown
-    assert "#### 剂量分段" in markdown and "#### 答题顺序" in markdown
+    assert "#### 剂量分段" in markdown and "答题顺序" not in markdown  # 模型写的 strategy_md 不再导出
     assert "又称：" not in markdown and "Aspirin" not in markdown  # 别名只是标题的一部分，不再重复
     assert _deepest_heading(markdown) <= 4
 

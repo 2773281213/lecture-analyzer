@@ -26,8 +26,9 @@
       {% if not by_type and entry.question_types %}<span class="kp-types">{% for t in entry.question_types %}<span class="tag">{{ t }}</span>{% endfor %}</span>{% endif %}
     </div>
     <span class="card-meta">
-      {% for s in entry.sources %}<a class="appear" href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
-      {% if by_type %}<a class="appear" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
+      {# 讲次胶囊是出处（依据）：默认不显示，打开顶栏「显示依据」才出现，导出与打印都不出现 #}
+      {% for s in entry.sources %}<a class="appear" data-evidence href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
+      {% if by_type %}<a class="appear no-print" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
     </span>
   </header>
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
@@ -45,7 +46,7 @@
   {% endif %}
   {% for ex in entry.examples %}
   <details class="solution">
-    <summary>例题：{{ ex.title }}（第{{ ex.seq }}讲）</summary>
+    <summary>例题：{{ ex.title }}<span data-evidence>（第{{ ex.seq }}讲）</span></summary>
     <div class="prose">{{ demote_headings(ex.problem_md, 4) | md }}</div>
     {% if ex.solution_md %}
     <details class="solution-answer" data-recall>

@@ -872,6 +872,7 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
 
     导出里不写过程提示（待重新生成、由模型归类）也不贴老师原话：依据只在页面上可选展示。
+    答题要求只来自考试方案；模型自由发挥的 strategy_md 不导出（它写出来全是放之四海皆准的套话）。
     """
     lines = [f"# {course.name} · 总复习（按题型）", ""]
     if book.generic:
@@ -887,8 +888,6 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
         rules = [rule for rule in group.rules if rule not in global_rules]
         if rules:
             lines += ["", "**本题答题要求**", ""] + [f"- {rule}" for rule in rules]
-        if group.strategy_md:
-            lines += ["", demote_headings(group.strategy_md, REVIEW_TITLE_LEVEL)]
         for entry in group.entries:
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
