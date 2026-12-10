@@ -31,7 +31,7 @@
   <li class="toc-chapter-item">
     <details class="toc-chapter"{{ " open" if loop.first }}>
       <summary><a href="#ch-{{ ch_num }}">{{ chapter.chapter }}</a></summary>
-      <ol>{% for entry in chapter.entries %}<li{% if entry.priority < 2 %} class="toc-rest"{% endif %}><a href="#k-{{ entry.key }}" title="{{ entry.name }}">{{ entry.name }}</a></li>{% endfor %}</ol>
+      <ol>{% for entry in chapter.entries if entry.priority > 0 %}<li{% if entry.priority < 2 %} class="toc-rest"{% endif %}><a href="#k-{{ entry.key }}" title="{{ entry.name }}">{{ entry.name }}</a></li>{% endfor %}</ol>
     </details>
   </li>
   {% endfor %}
@@ -310,6 +310,8 @@
     <p class="notice">{% if focus %}{% if selected_type %}题型「{{ selected_type }}」没有标为重点的知识点{% else %}没有标为重点的知识点{% endif %}{% elif type_book.unclassified_pending %}这门课的知识点还没有标注适合的题型：点上面的「自动归类并生成按题型复习」，先按内容归类再整理。{% else %}还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。{% endif %}</p>
     {% endfor %}
     {% else %}
+    {# 老师或考试通知明确说不考的知识点不在章节里展开长卡片，全课统一收在页面最末的折叠清单里（与导出一致） #}
+    {% set excluded = namespace(names=[]) %}
     {% for chapter in chapters %}
     {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
     {% set ch_est = chapter_estimates.get(chapter.chapter, "") %}
@@ -329,11 +331,12 @@
       {% endif %}
       {% if chapter.overview_md %}<div class="prose overview">{{ demote_headings(chapter.overview_md, 4) | md }}</div>{% endif %}
       {% set must = chapter.entries | selectattr("priority", "ge", 2) | list %}
-      {% set rest = chapter.entries | rejectattr("priority", "ge", 2) | list %}
+      {% set rest = chapter.entries | selectattr("priority", "equalto", 1) | list %}
+      {% for entry in chapter.entries if entry.priority == 0 %}{% set _ = excluded.names.append(entry.name) %}{% endfor %}
       {% for entry in must %}{% include "_review_entry.html" %}{% endfor %}
       {% if rest %}
       <details class="rest-points">
-        <summary>{{ "本章没有重点知识点，" if not must }}其余 {{ rest | length }} 个知识点（★ 及以下<span class="no-print">，点开查看</span>）</summary>
+        <summary>{{ "本章没有重点知识点，" if not must }}其余 {{ rest | length }} 个一般知识点（★<span class="no-print">，点开查看</span>）</summary>
         {% for entry in rest %}{% include "_review_entry.html" %}{% endfor %}
       </details>
       {% endif %}
@@ -341,6 +344,12 @@
     {% else %}
     <p class="notice">{{ "没有标为重点的知识点" if focus else "课程记忆还没有建立：处理完至少一讲后会自动整合。" }}</p>
     {% endfor %}
+    {% if excluded.names %}
+    <details class="rest-points" id="excluded">
+      <summary>不考的知识点（{{ excluded.names | length }} 个）<span class="no-print">（点开查看）</span></summary>
+      <ul class="prose">{% for name in excluded.names %}<li>{{ name }}</li>{% endfor %}</ul>
+    </details>
+    {% endif %}
     {% endif %}
   </main>
 </div>

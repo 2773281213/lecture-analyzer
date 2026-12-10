@@ -308,12 +308,15 @@ class CourseMaterial(LectureCache):
         return result
 
     def fallback_summary(self, kp: KnowledgePoint) -> str:
-        """模型没写时的要点：单讲直接用笔记原文，不加讲次前缀；多讲按讲次列出。"""
+        """模型没写时的要点：单讲直接用笔记原文，不加讲次前缀；多讲按讲次顺序直接拼接。
+
+        不再拼「**第N讲**」：它既泄露讲次，又会破坏 Markdown 有序列表的解析。
+        """
         parts = [(a.seq, note.summary_md.strip()) for a in kp.appearances
                  if (note := self.note_kp(a.lecture_id, a.note_index)) is not None and note.summary_md.strip()]
         if len(parts) == 1:
             return parts[0][1]
-        return "\n\n".join(f"**第{seq}讲**\n\n{text}" for seq, text in parts)
+        return "\n\n".join(text for _, text in parts)
 
 
 def nearest_kp(segment_ids: Sequence[int], notes: LectureNotes) -> int | None:
@@ -1041,18 +1044,28 @@ def format_quote_line(quote: dict[str, Any]) -> str:
 
 
 def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> str:
-    """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。"""
+    """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。
+
+    老师或考试通知明确说不考的知识点不展开，统一在文末「不考的知识点」里只列名称，与页面一致。
+    """
     lines = [f"# {course.name} · 总复习", "",
              "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。"]
+    excluded: list[str] = []
     for chapter in chapters:
+        entries = [entry for entry in chapter.entries if entry.priority > 0]
+        excluded += [entry.name for entry in chapter.entries if entry.priority == 0]
+        if not entries and not chapter.overview_md:
+            continue  # 整章都是不考的知识点：不导出空章节标题
         lines += ["", f"## {chapter.chapter}"]
         if chapter.overview_md:
             lines += ["", demote_headings(chapter.overview_md, REVIEW_TITLE_LEVEL)]
-        for entry in chapter.entries:
-            stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
+        for entry in entries:
+            stars = "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
                       demote_headings(entry.summary_md, REVIEW_TITLE_LEVEL), *entry_detail_lines(entry)]
+    if excluded:
+        lines += ["", "## 不考的知识点", ""] + [f"- {name}" for name in excluded]
     return "\n".join(lines) + "\n"
 
 

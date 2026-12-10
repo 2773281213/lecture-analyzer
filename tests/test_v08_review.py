@@ -8,8 +8,12 @@ from fastapi.testclient import TestClient
 
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType
+from lecture_analyzer.knowledge import (
+    CourseMemory, ResolvedIntegration, ResolvedKP,
+)
 from lecture_analyzer.library import Library
-from lecture_analyzer.pipeline.review import ChapterView, EntryView
+from lecture_analyzer.pipeline.review import ChapterView, EntryView, render_review_markdown, review_book
+from lecture_analyzer.schemas import LectureNotes
 from lecture_analyzer.pipeline.review_types import (
     TypeEntryView, TypeGroupView, TypeReviewBook, render_type_review_markdown, resolve_target_types,
 )
@@ -188,6 +192,74 @@ def test_type_tab_hides_generated_strategy_and_prints_clean(m1_env, monkeypatch)
     bare = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
                  type_review_book_with_plan=lambda library, course: (book_with(()), None, None, []))
     assert "type-strategy" not in bare and strategy not in bare
+
+
+def _point(key: int, priority: int, name: str = "", summary: str = "") -> EntryView:
+    return EntryView(key=key, name=name or f"知识点{key}", aliases=(), norm_name=f"知识点{key}", priority=priority,
+                     summary_md=summary or f"知识点{key}的要点", generated=True, reviewed=False, sources=[],
+                     quotes=[], examples=[])
+
+
+def test_not_taken_points_are_collected_at_page_end(m1_env, monkeypatch):
+    """不考的知识点不出现在章节卡片与侧栏子目录里，全课统一收在页面最末的折叠清单里（只列名称）。"""
+    chapters = [ChapterView("高通量测序技术", "", [
+        _point(1, 3, "第三代测序技术的基本原理"),
+        _point(2, 1, "测序读长的一般知识"),
+        _point(3, 0, "第三代测序技术的技术创新", "SMRT 酶学改进：采用耐激光照射的高活性修饰聚合酶……" * 5),
+    ], "ready", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert 'id="excluded"' in page and "不考的知识点（1 个）" in page
+    assert '<li>第三代测序技术的技术创新</li>' in page
+    assert 'id="k-3"' not in page and 'href="#k-3"' not in page  # 章节卡片与侧栏都不列
+    assert "SMRT 酶学改进" not in page  # 不再展开长正文
+    assert "其余 1 个一般知识点（★" in page  # 一般知识点仍折在章末
+
+
+def test_markdown_puts_not_taken_points_in_a_final_list(tmp_path):
+    """总复习.md 只导出必考/次重点/一般条目，不考的知识点只在文末「不考的知识点」列名称。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        chapters = [ChapterView("高通量测序技术", "", [
+            _point(1, 3, "第三代测序技术的基本原理"),
+            _point(2, 0, "第三代测序技术的技术创新", "SMRT 酶学改进：采用耐激光照射的高活性修饰聚合酶"),
+        ], "ready", "", ""), ChapterView("只有不考的一章", "", [_point(3, 0, "不考的小节")], "ready", "", "")]
+        markdown = render_review_markdown(course, chapters)
+    assert "### 第三代测序技术的基本原理 ★★★" in markdown
+    assert "### 第三代测序技术的技术创新" not in markdown and "SMRT 酶学改进" not in markdown
+    assert "## 只有不考的一章" not in markdown  # 整章都不考时不导出空章节标题
+    assert markdown.rstrip().endswith("## 不考的知识点\n\n- 第三代测序技术的技术创新\n- 不考的小节")
+
+
+def _two_lecture_course(tmp_path):
+    """一讲一课、两讲讲同一个知识点：第二个知识点的要点由各讲笔记原文拼成。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lectures = [library.add_lecture(course, seq, [tmp_path / f"{seq}.wav"]) for seq in (1, 2)]
+    for lecture, text in zip(lectures, ("第一讲写的要点", "第二讲写的要点")):
+        library.save_notes(lecture.id, LectureNotes(
+            title="t", outline=["o"], examples=[], homework=[], signals=[],
+            knowledge_points=[{"name": "阿司匹林的剂量分段", "summary_md": text, "slide_pages": [],
+                               "segment_ids": [1], "minutes": 5}],
+        ), "fake", "fake-model")
+    memory = CourseMemory(library)
+    memory.apply(course, lectures[0].id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=1, is_new=True, name="阿司匹林的剂量分段", chapter="总论",
+                        aliases=[], role="first", minutes=5)], signal_keys=[], references=[]))
+    memory.apply(course, lectures[1].id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=1, is_new=False, name="阿司匹林的剂量分段", chapter="总论",
+                        aliases=[], role="review", minutes=5)], signal_keys=[], references=[]))
+    return library, course
+
+
+def test_markdown_fallback_for_multi_lecture_points_has_no_lecture_prefix(tmp_path):
+    """多讲拼回的笔记原文不再带「**第1讲**」前缀（既泄露讲次，又破坏有序列表解析）。"""
+    library, course = _two_lecture_course(tmp_path)
+    with library:
+        markdown = render_review_markdown(course, review_book(library, course))
+    assert "第一讲写的要点" in markdown and "第二讲写的要点" in markdown
+    assert "**第1讲**" not in markdown and "**第2讲**" not in markdown
 
 
 def test_type_export_skips_empty_groups_and_other_heading(tmp_path):
