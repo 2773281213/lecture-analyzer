@@ -416,4 +416,4 @@ def test_stored_records_without_format_version_default_to_one():
     """旧记录（没有 format_version）照样能反序列化，默认 1。"""
     assert StoredTypeGroup.model_validate({"strategy_md": "", "entries": []}).format_version == 1
     assert StoredChapter.model_validate({"overview_md": "", "entries": []}).format_version == 1
-    assert CURRENT_REVIEW_FORMAT_VERSION == 2
+    assert CURRENT_REVIEW_FORMAT_VERSION == 3

@@ -18,7 +18,9 @@ from typing import Any, Callable, Sequence
 from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
-from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block
+from ..exam_plans import (
+    QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block,
+)
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
@@ -78,15 +80,18 @@ TYPE_FORMAT_GUIDES = {
             "每条术语固定按「**术语名**：1–2 句标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词。」排版，"
             "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单；"
             "不要写成 Markdown 标题。",
-    "choice": "写 1–3 条高频结论与关键数值（剂量、比例、首选药物、界限值等），必要时附一个不超过 3 列的小对比表区分易混概念，"
-              "再写 1–2 条最常见的干扰项与易错点，合计约 120–200 字；"
-              "不要分成「高频考点结论」「易混对比」「典型干扰项」这样的三段式小标题，也不要写成 Markdown 标题。",
-    "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词，合计约 100–150 字；"
+    "choice": "写 2–3 条「**考点词**：1 句结论或数值」，再写 1 条「**易混/干扰**：A ≠ B」；"
+              "要把易混概念摆在一起时，用一个不超过 3 列的小表格**替代**这些要点，不要既写表格又写列表；"
+              "不要分成「高频考点结论」「易混对比」这样的三段式小标题，也不要写成 Markdown 标题。"
+              "篇幅示意（只是结构示意，不要照抄）：**临界值**：某指标超过 8 时判为阳性，首选 A 药。"
+              "**易混/干扰**：A 药 ≠ B 药（前者短效、后者长效）。",
+    "fill": "用 3–5 条短句列出最可能被挖空的关键词、数值、代表药物或菌种或部位；每句只**加粗** 1–2 个真正会挖空的词，不要整句加粗；"
             "不要写成 Markdown 标题。",
     "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
-    "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释，合计约 150–250 字；不要写成 Markdown 标题。",
-    "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；全文约 300–450 字；不要写成 Markdown 标题。",
-    "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路；不要写成 Markdown 标题。",
+    "short": "编号写 3–5 条得分点，每条固定「**得分词**：1 句解释」，得分词必须是判分时会找的那几个词；只写得分的结论，不写背景铺垫；不要写成 Markdown 标题。",
+    "essay": "用「总—分—总」提纲：**总述** 1 句（界定概念或核心地位）→ **分述** 3–4 点、每点 1–2 句（机制、分类对比、应用、影响因素，按材料分点展开，无素材的维度不硬凑）→ **小结** 1 句（点明核心区分、适用边界或决策结论，不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；不要写成 Markdown 标题。",
+    "calculation": "固定 4 块紧凑骨架：**公式**（LaTeX，只写 1 次，不要再用中文版或代入特例重复改写）→ **符号**（1 行分号并列，写清含义与单位）→ **步骤**（3 步短句，不复述公式）→ **易错**（1–2 条，各 1 句）；"
+                   "输入里有例题时点明解题套路；不要写成 Markdown 标题。",
     "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项；不要写成 Markdown 标题。",
     "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点；不要写成 Markdown 标题。",
 }
@@ -105,6 +110,7 @@ class TargetType:
     key: str  # 归一化题型代码，见 exam_plans.QUESTION_TYPES
     plan_row: dict[str, Any] | None  # 方案题型行；通用题型时为 None
     rules: tuple[str, ...]  # 适用于本题型的答题要求（含全局要求）
+    scope: tuple[str, ...] = ()  # 方案里的考试范围条目（要考/不考/重点）：提示词据此略去标为「不考」的细节
 
 
 @dataclass
@@ -264,6 +270,7 @@ def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]
         return (_generic_targets(plan), True)
     seen: set[str] = set()
     targets: list[TargetType] = []
+    scope = tuple(f"{SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope)
     for item in plan.question_types:
         name = item.name.strip()
         if name == "其他" and item.key in QUESTION_TYPES and item.key != "other":
@@ -272,7 +279,7 @@ def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]
             continue
         seen.add(name)
         targets.append(TargetType(name, item.key, {**_plan_row(item), "name": name},
-                                  _rules_for(plan, name, item.key)))
+                                  _rules_for(plan, name, item.key), scope))
     if not targets:
         return (_generic_targets(plan), True)
     return (targets, False)
@@ -309,6 +316,7 @@ def build_type_system_prompt(course: Course, target: TargetType) -> str:
     """按题型整理答题内容的系统提示词；提示词变了指纹也要变。"""
     settings = course.settings
     rules = "\n".join(f"- {rule}" for rule in target.rules) if target.rules else "无"
+    scope = "\n".join(f"- {item}" for item in target.scope) if target.scope else "（方案没有单列考试范围）"
     return load_prompt(
         "review_by_type",
         subject=settings.subject,
@@ -319,6 +327,7 @@ def build_type_system_prompt(course: Course, target: TargetType) -> str:
         question_type=target.name,
         type_guide=TYPE_FORMAT_GUIDES.get(target.key, TYPE_FORMAT_GUIDES["other"]),
         answer_rules=rules,
+        exam_scope=scope,
     )
 
 

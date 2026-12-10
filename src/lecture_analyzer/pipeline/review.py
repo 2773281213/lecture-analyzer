@@ -55,7 +55,7 @@ MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过�
 REVIEW_OUTPUT_RATIO = 0.45  # 结合 Claude Opus 真实样本校准（模式一 4 次加权 0.460、模式二 0.438，合并 0.448）
 CLASSIFY_OUTPUT_RATIO = 0.18  # 归类只输出 1–3 个题型名短 JSON（实测 0.157，理论 0.14–0.20，留余量）
 
-CURRENT_REVIEW_FORMAT_VERSION = 2  # 2：材料指纹 + 正文不再用 #/##/### 标题；1（字段默认值）是 v0.6.0 及更早的记录
+CURRENT_REVIEW_FORMAT_VERSION = 3  # 3：按星级锁死条数的骨架 + strategy_md 置空；2：材料指纹 + 正文不用 #/##/### 标题
 REVIEW_TITLE_LEVEL = 4  # 复习正文里的 Markdown 标题最高到 ####：页面卡片标题是 ###，导出的大纲也靠它分级
 
 # v0.6.0（提示词精炼之前）的 prompts/review.md 全文，冻结在这里只用于算旧记录的指纹：

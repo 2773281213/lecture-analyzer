@@ -7,16 +7,19 @@ import re
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType
+from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanScope
 from lecture_analyzer.knowledge import (
     CourseMemory, ResolvedIntegration, ResolvedKP,
 )
 from lecture_analyzer.library import Library
-from lecture_analyzer.pipeline.review import ChapterView, EntryView, render_review_markdown, review_book
-from lecture_analyzer.schemas import LectureNotes
-from lecture_analyzer.pipeline.review_types import (
-    TypeEntryView, TypeGroupView, TypeReviewBook, render_type_review_markdown, resolve_target_types,
+from lecture_analyzer.pipeline.review import (
+    CURRENT_REVIEW_FORMAT_VERSION, ChapterView, EntryView, build_system_prompt, render_review_markdown, review_book,
 )
+from lecture_analyzer.pipeline.review_types import (
+    TargetType, TypeEntryView, TypeGroupView, TypeReviewBook, build_type_system_prompt,
+    render_type_review_markdown, resolve_target_types,
+)
+from lecture_analyzer.schemas import LectureNotes
 from lecture_analyzer.web import create_app, views
 from lecture_analyzer.web.exam_plan_page import parse_plan
 
@@ -260,6 +263,39 @@ def test_markdown_fallback_for_multi_lecture_points_has_no_lecture_prefix(tmp_pa
         markdown = render_review_markdown(course, review_book(library, course))
     assert "第一讲写的要点" in markdown and "第二讲写的要点" in markdown
     assert "**第1讲**" not in markdown and "**第2讲**" not in markdown
+
+
+def test_not_taken_scope_is_injected_into_type_prompt(tmp_path):
+    """考试方案里写明「不考」的子主题要进按题型的系统提示词，并配一条「一律略去、不得展开」的硬指令。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    plan = ExamPlan(question_types=[PlanQuestionType(name="简答题", key="short", count=4)],
+                    scope=[PlanScope(kind="exclude", text="SMRT 技术的技术创新部分（酶学改进等）可以不记")]).computed()
+    with library:
+        [short] = resolve_target_types(plan)[0]
+        prompt = build_type_system_prompt(course, short)
+    assert "- 不考：SMRT 技术的技术创新部分（酶学改进等）可以不记" in prompt
+    assert "一律略去" in prompt
+    assert "{{" not in prompt
+
+
+def test_review_prompts_use_discrete_limits_and_a_short_example(tmp_path):
+    """按章提示词按星级锁死条数并附一条结构示意；按题意提示词去掉自相矛盾的「写完整」、公式只写 1 次。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        chapter_prompt = build_system_prompt(course)
+        type_prompt = build_type_system_prompt(course, TargetType("计算题", "calculation", None, ()))
+    assert "★★★：1 句核心结论（**加粗**关键术语与数值）+ 最多 4 条要点，每条 1 句；再加最多 1 条易错点" in chapter_prompt
+    assert "★★：1 句核心结论 + 最多 3 条要点，每条 1 句" in chapter_prompt
+    assert "★：1–2 句，不分条" in chapter_prompt
+    assert "不考：固定 1 句，不超过 30 字" in chapter_prompt
+    # 一条只讲结构的正面范例（约 130 字），锚定颗粒度而不是照抄某门课的内容
+    assert "**核心结论**：用 **A 因子**控制每步只放行 **1 个单位**" in chapter_prompt
+    assert "只是结构示意" in chapter_prompt
+    assert "写完整、可直接作答" not in chapter_prompt and "写完整" not in type_prompt
+    assert "只写 1 次" in type_prompt and "1 行分号并列" in type_prompt
+    assert CURRENT_REVIEW_FORMAT_VERSION == 3
 
 
 def test_type_export_skips_empty_groups_and_other_heading(tmp_path):
