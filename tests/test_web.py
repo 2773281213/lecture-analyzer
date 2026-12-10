@@ -278,7 +278,7 @@ def test_review_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
     folded = page.index('<details class="rest-points">')
     assert page.index('id="k-1"') < folded and page.index('id="k-98"') < folded  # 默认展开 ★★ 及以上
     assert folded < page.index('id="k-99"')
-    assert "其余 1 个知识点（★ 及以下" in page and 'class="toc-rest"><a href="#k-99"' in page
+    assert "其余 1 个一般知识点（★" in page and 'class="toc-rest"><a href="#k-99"' in page
     focus = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review?focus=1").text
     assert "次重点概念" in focus and "肝药酶诱导" not in focus and "rest-points" not in focus  # 只看重点保留 ★★
 

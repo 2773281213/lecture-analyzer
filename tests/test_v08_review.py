@@ -1,0 +1,314 @@
+"""v0.8 总复习：考试方案「其他」脏行、空题型组导出、依据边界、不考条目归底与提示词骨架。"""
+
+from __future__ import annotations
+
+import re
+
+from fastapi.testclient import TestClient
+
+from lecture_analyzer.course import CourseSettings
+from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanScope
+from lecture_analyzer.knowledge import (
+    CourseMemory, ResolvedIntegration, ResolvedKP,
+)
+from lecture_analyzer.library import Library
+from lecture_analyzer.pipeline.review import (
+    CURRENT_REVIEW_FORMAT_VERSION, ChapterView, EntryView, build_system_prompt, render_review_markdown, review_book,
+)
+from lecture_analyzer.pipeline.review_types import (
+    TargetType, TypeEntryView, TypeGroupView, TypeReviewBook, build_type_system_prompt,
+    render_type_review_markdown, resolve_target_types,
+)
+from lecture_analyzer.schemas import LectureNotes
+from lecture_analyzer.web import create_app, views
+from lecture_analyzer.web.exam_plan_page import parse_plan
+
+BASE = "http://127.0.0.1"
+DB = "lecture.db"
+
+
+class _Form:
+    """方案表格的最小输入：只有 get / getlist，和 Starlette 的 FormData 用法一致。"""
+
+    def __init__(self, values: dict[str, str | list[str]]) -> None:
+        self.values = values
+
+    def get(self, key: str, default: str = "") -> str:
+        value = self.values.get(key, default)
+        return value if isinstance(value, str) else default
+
+    def getlist(self, key: str) -> list[str]:
+        value = self.values.get(key, [])
+        return [value] if isinstance(value, str) else list(value)
+
+
+def _genome_plan() -> ExamPlan:
+    """基因组学真实方案的脏数据：3 条下拉框改过的「其他」行 + 简答题 + 计算题。"""
+    return ExamPlan(question_types=[
+        PlanQuestionType(name="其他", key="term", count=5, points_each=4),
+        PlanQuestionType(name="其他", key="fill", count=10, points_each=2),
+        PlanQuestionType(name="其他", key="choice", count=20, points_each=1),
+        PlanQuestionType(name="简答题", key="short", count=4, points_each=10),
+        PlanQuestionType(name="计算题", key="calculation", count=2, points_each=10),
+    ]).computed()
+
+
+def test_resolve_target_types_restores_other_rows_with_real_keys():
+    """「其他」只是没改过的名称：按题型代码还原成正式题型名，不再漏出一个叫「其他」的页签。"""
+    targets, generic = resolve_target_types(_genome_plan())
+    assert not generic
+    assert [t.name for t in targets] == ["名词解释", "填空题", "选择题", "简答题", "计算题"]
+    assert [t.key for t in targets] == ["term", "fill", "choice", "short", "calculation"]
+    assert targets[0].plan_row["name"] == "名词解释" and targets[0].plan_row["count"] == 5
+
+
+def test_saved_plan_row_named_other_gets_real_type_name():
+    """表格里名称还写着「其他」、下拉框已选具体题型时，保存的题型名改成该题型，不再留下「其他」。"""
+    form = _Form({
+        "qt_ref": ["", "", ""], "qt_name": ["其他", "其他", "其他"],
+        "qt_key": ["other", "term", "short"], "qt_count": ["", "5", "4"],
+        "qt_points": ["", "4", "10"], "qt_total": ["", "", ""], "qt_note": ["", "", ""],
+    })
+    plan = parse_plan(form, ExamPlan())
+    # 第一行名称是「其他」、代码也是 other 且什么都没填：空白占位行直接丢弃
+    assert [(item.name, item.key, item.count) for item in plan.question_types] == [
+        ("名词解释", "term", 5), ("简答题", "short", 4)]
+
+
+def _entry(key: int, priority: int) -> TypeEntryView:
+    return TypeEntryView(key=key, name=f"知识点{key}", aliases=(), norm_name=f"知识点{key}", priority=priority,
+                         answer_md=f"知识点{key}的答题要点", generated=True, reviewed=False, sources=[], quotes=[],
+                         examples=[])
+
+
+def _group(name: str, key: str, entries: list[TypeEntryView], strategy: str = "") -> TypeGroupView:
+    return TypeGroupView(question_type=name, type_key=key, plan_row=None, rules=(), strategy_md=strategy,
+                         entries=entries, extra_entries=[], state="ready", generated_at="", model="")
+
+
+def _entry_view(env, *, priority: int = 3, reviewed: bool = False, review_days: int | None = None) -> EntryView:
+    """一条真实形状的复习条目：带讲次胶囊、一条已校验原话和一道例题。"""
+    lecture_id = getattr(env, "lecture_id", 1)
+    return EntryView(
+        key=1, name="阿司匹林的剂量分段", aliases=(), norm_name="阿司匹林的剂量分段", priority=priority,
+        summary_md="小于 $75$ mg：**抗血凝**", generated=True, reviewed=reviewed,
+        sources=[{"seq": 1, "lecture_id": lecture_id, "role": "首次讲", "t": 2000}],
+        quotes=[{"label": "提示考试", "type": "exam_hint", "strength": 3, "quote": "这个期末一定会考",
+                 "meaning": "", "seq": 1, "lecture_id": lecture_id, "t": 2000}],
+        examples=[{"title": "剂量计算例题", "problem_md": "已知半衰期 4 小时，求给药间隔。", "solution_md": "",
+                   "seq": 1, "lecture_id": lecture_id, "t": None}],
+        review_days=review_days,
+    )
+
+
+def _page(env, monkeypatch, path: str, **patches) -> str:
+    """打开总复习页面；patches 替换 views 里的数据来源。"""
+    for name, value in patches.items():
+        monkeypatch.setattr(views, name, value)
+    client = TestClient(create_app(env.cfg), base_url=BASE, follow_redirects=False)
+    response = client.get(path)
+    assert response.status_code == 200
+    return response.text
+
+
+def test_review_card_head_lecture_capsule_and_example_seq_are_evidence(m1_env, monkeypatch):
+    """卡片头讲次胶囊与例题里的「（第X讲）」都是出处：挂在 data-evidence 上，依据关时页面与打印都不出现。"""
+    chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "ready", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert 'class="appear" data-evidence href="/lectures/' in page
+    assert "第1讲·首次讲" in page  # 仍然渲染，只是被 data-evidence 默认隐藏
+    assert "<span data-evidence>（第1讲）</span>" in page
+
+
+def test_review_progress_line_only_mentions_stale_when_nonzero(m1_env, monkeypatch):
+    """没有超过 7 天未回顾的知识点时，进度行不再写「0 个超过 7 天未回顾」。"""
+    fresh = [ChapterView("药理学总论", "", [_entry_view(m1_env, reviewed=True, review_days=1)], "ready", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (fresh, [], ""))
+    assert "已复习 1/1 个知识点" in page and "超过 7 天未回顾" not in page
+
+    stale = [ChapterView("药理学总论", "", [_entry_view(m1_env, reviewed=True, review_days=10)], "ready", "", "")]
+    old_page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                     review_book_with_plan=lambda library, course: (stale, [], ""))
+    assert "其中 1 个超过 7 天未回顾" in old_page
+
+
+def test_not_generated_notice_is_the_only_entry_when_orphan_reviews_remain(m1_env, monkeypatch):
+    """还有残留旧讲义但当前章节都没生成时，只出现一条提示（带删除入口），不再叠一个大提示框和「管理复习讲义」。"""
+    from .conftest import make_profile
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import StoredChapter
+
+    with Library(m1_env.cfg.data_dir / DB) as library:
+        course = library.course_by_id(m1_env.course_id)
+        CourseMemory(library).save_review(
+            course.id, "旧章节", "fp", StoredChapter(overview_md="旧概览", entries=[]).model_dump_json(),
+            make_profile(),
+        )
+
+    chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "missing", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert "还没有生成复习讲义，下面先按章节列出各讲笔记要点" in page
+    assert "列出各讲笔记原文和老师原话" not in page
+    assert 'class="review-manage' not in page
+    assert 'form="del-review-points"' in page and "删除旧版总复习" in page
+
+
+def test_upgradable_chapters_show_one_muted_hint_and_no_per_chapter_rewrite(m1_env, monkeypatch):
+    """8 章都是旧格式时：顶部只有 1 行不带提示框样式的小灰字，章节标题旁不再挂 8 个「重写本章」。"""
+    chapters = [ChapterView(f"第{i}章", "", [_entry_view(m1_env)], "upgradable", "", "") for i in range(1, 9)]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert page.count("还是旧版讲义格式，照常可用") == 1
+    assert '<p class="meta hint no-print">有 8 章还是旧版讲义格式，照常可用' in page
+    assert 'class="notice no-print">有 8 章' not in page
+    assert not any("重写本章" in head for head in re.findall(r"<h2>(.*?)</h2>", page, re.S))
+    assert "重写本章" in page  # 逐章重写入口收进「管理复习讲义」
+    assert '<span class="chip state-hint">可用新格式重写</span>' in page
+
+
+def test_type_tab_hides_generated_strategy_and_prints_clean(m1_env, monkeypatch):
+    """按题型的答题要求只来自考试方案；模型写的 strategy_md 不再渲染（空方案时连策略框都没有）。"""
+    entry = TypeEntryView(key=1, name="阿司匹林的剂量分段", aliases=(), norm_name="阿司匹林的剂量分段",
+                          priority=3, answer_md="小于 $75$ mg：**抗血凝**", generated=True, reviewed=False,
+                          sources=[{"seq": 1, "lecture_id": m1_env.lecture_id, "role": "首次讲", "t": 2000}],
+                          quotes=[], examples=[])
+    strategy = "先拆解设问再逐点作答，写出规范公式并明确临界阈值。"
+
+    def book_with(rules: tuple[str, ...]) -> TypeReviewBook:
+        group = TypeGroupView(question_type="简答题", type_key="short", plan_row=None, rules=rules,
+                              strategy_md=strategy, entries=[entry], extra_entries=[], state="stale",
+                              generated_at="", model="")
+        return TypeReviewBook(groups=[group], generic=False, classified=0, unclassified_pending=0,
+                              single_type_hint=False)
+
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
+                 type_review_book_with_plan=lambda library, course: (book_with(("答案要分点写。",)), None, None, []))
+    assert strategy not in page
+    assert "本题答题要求" in page and "答案要分点写。" in page
+    assert '<span class="chip state-stale no-print">待更新</span>' in page  # 状态胶囊不进打印
+    assert f'class="appear no-print" href="/courses/{m1_env.course_id}/review#k-1">原知识点</a>' in page
+    assert 'class="appear" data-evidence href="/lectures/' in page
+
+    bare = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
+                 type_review_book_with_plan=lambda library, course: (book_with(()), None, None, []))
+    assert "type-strategy" not in bare and strategy not in bare
+
+
+def _point(key: int, priority: int, name: str = "", summary: str = "") -> EntryView:
+    return EntryView(key=key, name=name or f"知识点{key}", aliases=(), norm_name=f"知识点{key}", priority=priority,
+                     summary_md=summary or f"知识点{key}的要点", generated=True, reviewed=False, sources=[],
+                     quotes=[], examples=[])
+
+
+def test_not_taken_points_are_collected_at_page_end(m1_env, monkeypatch):
+    """不考的知识点不出现在章节卡片与侧栏子目录里，全课统一收在页面最末的折叠清单里（只列名称）。"""
+    chapters = [ChapterView("高通量测序技术", "", [
+        _point(1, 3, "第三代测序技术的基本原理"),
+        _point(2, 1, "测序读长的一般知识"),
+        _point(3, 0, "第三代测序技术的技术创新", "SMRT 酶学改进：采用耐激光照射的高活性修饰聚合酶……" * 5),
+    ], "ready", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert 'id="excluded"' in page and "不考的知识点（1 个）" in page
+    assert '<li>第三代测序技术的技术创新</li>' in page
+    assert 'id="k-3"' not in page and 'href="#k-3"' not in page  # 章节卡片与侧栏都不列
+    assert "SMRT 酶学改进" not in page  # 不再展开长正文
+    assert "其余 1 个一般知识点（★" in page  # 一般知识点仍折在章末
+
+
+def test_markdown_puts_not_taken_points_in_a_final_list(tmp_path):
+    """总复习.md 只导出必考/次重点/一般条目，不考的知识点只在文末「不考的知识点」列名称。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        chapters = [ChapterView("高通量测序技术", "", [
+            _point(1, 3, "第三代测序技术的基本原理"),
+            _point(2, 0, "第三代测序技术的技术创新", "SMRT 酶学改进：采用耐激光照射的高活性修饰聚合酶"),
+        ], "ready", "", ""), ChapterView("只有不考的一章", "", [_point(3, 0, "不考的小节")], "ready", "", "")]
+        markdown = render_review_markdown(course, chapters)
+    assert "### 第三代测序技术的基本原理 ★★★" in markdown
+    assert "### 第三代测序技术的技术创新" not in markdown and "SMRT 酶学改进" not in markdown
+    assert "## 只有不考的一章" not in markdown  # 整章都不考时不导出空章节标题
+    assert markdown.rstrip().endswith("## 不考的知识点\n\n- 第三代测序技术的技术创新\n- 不考的小节")
+
+
+def _two_lecture_course(tmp_path):
+    """一讲一课、两讲讲同一个知识点：第二个知识点的要点由各讲笔记原文拼成。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    lectures = [library.add_lecture(course, seq, [tmp_path / f"{seq}.wav"]) for seq in (1, 2)]
+    for lecture, text in zip(lectures, ("第一讲写的要点", "第二讲写的要点")):
+        library.save_notes(lecture.id, LectureNotes(
+            title="t", outline=["o"], examples=[], homework=[], signals=[],
+            knowledge_points=[{"name": "阿司匹林的剂量分段", "summary_md": text, "slide_pages": [],
+                               "segment_ids": [1], "minutes": 5}],
+        ), "fake", "fake-model")
+    memory = CourseMemory(library)
+    memory.apply(course, lectures[0].id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=1, is_new=True, name="阿司匹林的剂量分段", chapter="总论",
+                        aliases=[], role="first", minutes=5)], signal_keys=[], references=[]))
+    memory.apply(course, lectures[1].id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=1, is_new=False, name="阿司匹林的剂量分段", chapter="总论",
+                        aliases=[], role="review", minutes=5)], signal_keys=[], references=[]))
+    return library, course
+
+
+def test_markdown_fallback_for_multi_lecture_points_has_no_lecture_prefix(tmp_path):
+    """多讲拼回的笔记原文不再带「**第1讲**」前缀（既泄露讲次，又破坏有序列表解析）。"""
+    library, course = _two_lecture_course(tmp_path)
+    with library:
+        markdown = render_review_markdown(course, review_book(library, course))
+    assert "第一讲写的要点" in markdown and "第二讲写的要点" in markdown
+    assert "**第1讲**" not in markdown and "**第2讲**" not in markdown
+
+
+def test_not_taken_scope_is_injected_into_type_prompt(tmp_path):
+    """考试方案里写明「不考」的子主题要进按题型的系统提示词，并配一条「一律略去、不得展开」的硬指令。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    plan = ExamPlan(question_types=[PlanQuestionType(name="简答题", key="short", count=4)],
+                    scope=[PlanScope(kind="exclude", text="SMRT 技术的技术创新部分（酶学改进等）可以不记")]).computed()
+    with library:
+        [short] = resolve_target_types(plan)[0]
+        prompt = build_type_system_prompt(course, short)
+    assert "- 不考：SMRT 技术的技术创新部分（酶学改进等）可以不记" in prompt
+    assert "一律略去" in prompt
+    assert "{{" not in prompt
+
+
+def test_review_prompts_use_discrete_limits_and_a_short_example(tmp_path):
+    """按章提示词按星级锁死条数并附一条结构示意；按题意提示词去掉自相矛盾的「写完整」、公式只写 1 次。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        chapter_prompt = build_system_prompt(course)
+        type_prompt = build_type_system_prompt(course, TargetType("计算题", "calculation", None, ()))
+    assert "★★★：1 句核心结论（**加粗**关键术语与数值）+ 最多 4 条要点，每条 1 句；再加最多 1 条易错点" in chapter_prompt
+    assert "★★：1 句核心结论 + 最多 3 条要点，每条 1 句" in chapter_prompt
+    assert "★：1–2 句，不分条" in chapter_prompt
+    assert "不考：固定 1 句，不超过 30 字" in chapter_prompt
+    # 一条只讲结构的正面范例（约 130 字），锚定颗粒度而不是照抄某门课的内容
+    assert "**核心结论**：用 **A 因子**控制每步只放行 **1 个单位**" in chapter_prompt
+    assert "只是结构示意" in chapter_prompt
+    assert "写完整、可直接作答" not in chapter_prompt and "写完整" not in type_prompt
+    assert "只写 1 次" in type_prompt and "1 行分号并列" in type_prompt
+    assert CURRENT_REVIEW_FORMAT_VERSION == 3
+
+
+def test_type_export_skips_empty_groups_and_other_heading(tmp_path):
+    """导出不出现空 `## 其他`，也不给 0 条目的题型留空标题；模型写的 strategy_md 同样不导出。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        book = TypeReviewBook(
+            groups=[_group("其他", "other", []), _group("计算题", "calculation", []),
+                    _group("简答题", "short", [_entry(5, 3)], strategy="简答题作答时先按设问拆解出核心概念……")],
+            generic=False, classified=0, unclassified_pending=0, single_type_hint=False,
+        )
+        markdown = render_type_review_markdown(course, book)
+    assert "## 其他" not in markdown and "## 计算题" not in markdown
+    assert "## 简答题" in markdown and "知识点5的答题要点" in markdown
+    assert "先按设问拆解出核心概念" not in markdown

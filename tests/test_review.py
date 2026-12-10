@@ -185,7 +185,7 @@ def test_review_page_and_command(m1_env, monkeypatch):
 
 
 def test_fallback_summary_single_vs_multi_lecture_markdown(tmp_path):
-    """单讲笔记原文不加讲次前缀；多讲用「**第N讲**」独立成段分隔。"""
+    """单讲笔记原文不加讲次前缀；多讲直接按讲次顺序拼接，也不再拼「**第N讲**」（v0.8 起）。"""
     library = Library(tmp_path / "lecture.db")
     course = library.add_course("药理学", CourseSettings(subject="药理学"))
     l1 = library.add_lecture(course, 1, [tmp_path / "1.wav"])
@@ -207,7 +207,7 @@ def test_fallback_summary_single_vs_multi_lecture_markdown(tmp_path):
     both = KnowledgePoint(key=1, name="阿司匹林", chapter="总论", aliases=(),
                           appearances=(KPAppearance(lecture_id=l1.id, seq=1, note_index=1, role="first", minutes=5),
                                        KPAppearance(lecture_id=l2.id, seq=2, note_index=1, role="deepen", minutes=5)))
-    assert material.fallback_summary(both) == "**第1讲**\n\n- 要点：小剂量抗血凝\n\n**第2讲**\n\n- 要点：大剂量解热镇痛"
+    assert material.fallback_summary(both) == "- 要点：小剂量抗血凝\n\n- 要点：大剂量解热镇痛"
 
 
 def test_chapter_input_marks_priority_and_protects_high_priority_on_trim(tmp_path):

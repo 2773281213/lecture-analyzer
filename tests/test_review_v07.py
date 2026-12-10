@@ -176,9 +176,9 @@ def test_new_record_is_ready_and_survives_prompt_change(tmp_path, monkeypatch):
 
 
 def test_display_aliases_drops_name_and_duplicates():
-    """别名先走 zh_aliases，再剔除与名称归一化相同的项，按归一化去重并保持原顺序。"""
+    """别名先走 zh_aliases，再剔除与名称重复（含只是名称一部分）的项，按归一化去重并保持原顺序。"""
     assert display_aliases(("阿司匹林", "Aspirin", "乙酰水杨酸", "乙酰水杨酸", " "), "阿司匹林的剂量分段") == [
-        "阿司匹林", "乙酰水杨酸"]
+        "乙酰水杨酸"]
     # 名称本身（含空白、标点差异）不再当别名重复显示
     assert display_aliases(("阿司匹林", "阿司匹林。"), "阿司匹林") == []
     assert display_aliases(("布洛芬",), "阿司匹林") == ["布洛芬"]
@@ -294,7 +294,7 @@ def test_render_review_markdown_has_no_evidence_or_process_lines(tmp_path):
         assert "#### 本章导语" in markdown and "\n## 剂量分段" not in markdown and "#### 剂量分段" in markdown
         assert "#### 例题：剂量计算例题" in markdown and "（第1讲）" not in markdown
         assert "已知半衰期 4 小时，求给药间隔。" in markdown
-        assert "又称：阿司匹林" in markdown and "Aspirin" not in markdown
+        assert "又称：" not in markdown and "Aspirin" not in markdown  # 别名只是标题的一部分，不再重复
         assert _deepest_heading(markdown) <= 4
 
     # 还没有生成讲义的章节：照常输出笔记原文，只是不再加提示行
@@ -350,8 +350,8 @@ def test_render_type_review_markdown_is_slim_and_evidence_free(tmp_path):
     assert "剂量计算例题" not in markdown and "已知半衰期 4 小时" not in markdown  # 例题不在按题型导出里重复
     assert "这是老师的原话" not in markdown and "<span" not in markdown and "<details" not in markdown
     assert "轻量归类" not in markdown and "待重新生成" not in markdown and "还没有生成复习内容" not in markdown
-    assert "#### 剂量分段" in markdown and "#### 答题顺序" in markdown
-    assert "又称：阿司匹林" in markdown and "Aspirin" not in markdown
+    assert "#### 剂量分段" in markdown and "答题顺序" not in markdown  # 模型写的 strategy_md 不再导出
+    assert "又称：" not in markdown and "Aspirin" not in markdown  # 别名只是标题的一部分，不再重复
     assert _deepest_heading(markdown) <= 4
 
 
@@ -416,4 +416,4 @@ def test_stored_records_without_format_version_default_to_one():
     """旧记录（没有 format_version）照样能反序列化，默认 1。"""
     assert StoredTypeGroup.model_validate({"strategy_md": "", "entries": []}).format_version == 1
     assert StoredChapter.model_validate({"overview_md": "", "entries": []}).format_version == 1
-    assert CURRENT_REVIEW_FORMAT_VERSION == 2
+    assert CURRENT_REVIEW_FORMAT_VERSION == 3
