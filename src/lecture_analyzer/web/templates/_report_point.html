@@ -5,9 +5,15 @@
    依据区（老师原话、资料命中）在页面打开时从书库现查，带 data-evidence：默认不显示、导出与打印里也没有。 #}
 {% set no = display_no if display_no is defined else point.rank %}
 {% set group_name = group_type if group_type is defined else "" %}
-<article class="card report-point" id="p-{{ point.key }}">
+{# 能在当前课程记忆里找到知识点的考点才有「已复习」勾选（views.report_view 的 point_review）：找不到的旧知识没有可勾的对象 #}
+{% set review = point_review.get(point.key) if point_review else none %}
+<article class="card report-point{{ ' is-reviewed' if review and review.reviewed }}" id="p-{{ point.key }}"
+         {%- if review %} data-kp-key="{{ review.key }}" data-report-point data-stale="{{ '1' if review.stale else '0' }}"{% endif %}>
   <header class="card-head">
     <div class="entry-title">
+      {% if review %}{% with back = "report", toggle_report = report.id, toggle_name = review.name,
+              toggle_key = review.key, toggle_reviewed = review.reviewed,
+              toggle_anchor = 'p-' ~ point.key %}{% include "_review_toggle.html" %}{% endwith %}{% endif %}
       <h3>{{ no }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
       {% with row = point %}{% include "_priority.html" %}{% endwith %}
     </div>

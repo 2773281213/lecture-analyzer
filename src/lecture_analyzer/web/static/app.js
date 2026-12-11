@@ -351,7 +351,9 @@
   });
   let openedForPrint = [];
   window.addEventListener("beforeprint", function () {
-    openedForPrint = Array.from(document.querySelectorAll("details.rest-points:not([open]), details.qa-item-question:not([open])"));
+    openedForPrint = Array.from(document.querySelectorAll(
+      "details.rest-points:not([open]), details.qa-item-question:not([open]), details.type-strategy:not([open])"
+    ));
     openedForPrint.forEach(function (d) { d.open = true; });
   });
   window.addEventListener("afterprint", function () {
@@ -1451,6 +1453,104 @@
     });
   }
 
+  // 考前报告：考点卡片上的勾选同步顶部「已复习 X/N」。报告的进度只统计这份报告的考点，
+  // 所以按页面上已渲染的勾选按钮重新数一遍，不用接口返回的全课进度。
+  function syncReportProgress() {
+    const cards = document.querySelectorAll("[data-report-point]");
+    if (!cards.length) return;
+    let reviewed = 0;
+    let stale = 0;
+    cards.forEach(function (card) {
+      const pressed = card.querySelector('button.check[aria-pressed="true"]');
+      if (!pressed) return;
+      reviewed += 1;
+      if (card.dataset.stale === "1") stale += 1;
+    });
+    document.querySelectorAll("[data-report-progress]").forEach(function (el) {
+      const total = Number(el.dataset.points || 0);
+      const reviewable = Number(el.dataset.reviewable || 0);
+      const days = el.dataset.days || "7";
+      if (reviewable >= total) {
+        el.textContent = "复习进度：已复习 " + reviewed + "/" + total + " 个考点"
+          + (stale ? "（" + stale + " 个超过 " + days + " 天未回顾）" : "");
+      } else {
+        el.textContent = "共 " + total + " 个考点" + (reviewed ? "（已复习 " + reviewed + " 个）" : "");
+      }
+    });
+  }
+
+  // 总复习：页内筛选（全部｜重点｜未复习）与搜索。纯前端过滤已经渲染好的卡片，不改后端、不重新请求：
+  // 「重点」= ★★ 及以上（与服务端 ?focus=1 同一个口径），「未复习」看卡片上的勾选状态；
+  // 命中的知识点在章节/题型的折叠区里时自动展开，整块一张都不剩时把这块收起。
+  function applyReviewFilter() {
+    const nav = document.querySelector("[data-review-filter]");
+    if (!nav) return;
+    const pressed = nav.querySelector('[data-review-scope][aria-pressed="true"]');
+    const scope = pressed ? pressed.dataset.reviewScope : "all";
+    const search = document.querySelector("[data-review-search]");
+    const query = search ? search.value.trim().toLowerCase() : "";
+    const active = scope !== "all" || Boolean(query);
+    let shown = 0;
+    document.querySelectorAll(".review-entry").forEach(function (card) {
+      const pressedCheck = card.querySelector('button.check[aria-pressed="true"]');
+      const reviewed = Boolean(pressedCheck) || card.classList.contains("is-reviewed");
+      let visible = true;
+      if (scope === "focus") visible = Number(card.dataset.kpPriority || 0) >= 2;
+      else if (scope === "unreviewed") visible = !reviewed;
+      if (visible && query) visible = card.textContent.toLowerCase().indexOf(query) >= 0;
+      card.hidden = !visible;
+      if (visible) shown += 1;
+    });
+    document.querySelectorAll("main .block").forEach(function (block) {
+      const cards = block.querySelectorAll(".review-entry");
+      if (!cards.length) return;  // 没有卡片的块（未生成提示、管理区）不参与筛选
+      block.hidden = !Array.prototype.some.call(cards, function (card) { return !card.hidden; });
+    });
+    // 折叠区（本题型其余知识点、本章其余一般知识点）：命中的卡片被筛掉时连折叠块一起收起，
+    // 不留一个点开是空的框；「不考的知识点」这类只列名称、没有卡片的折叠块不参与筛选。
+    document.querySelectorAll("details.rest-points").forEach(function (box) {
+      if (!box.querySelector(".review-entry")) return;
+      const hasMatch = Boolean(box.querySelector(".review-entry:not([hidden])"));
+      box.hidden = !hasMatch;
+      if (!hasMatch) return;
+      if (!active) {
+        if (box.dataset.filterOpened) {
+          box.open = false;
+          delete box.dataset.filterOpened;  // 清空筛选后收回自动展开的原样
+        }
+        return;
+      }
+      if (box.open) return;
+      box.open = true;
+      box.dataset.filterOpened = "1";
+    });
+    const empty = document.querySelector("[data-review-empty]");
+    if (empty) empty.hidden = !active || shown > 0;
+  }
+
+  (function setupReviewFilter() {
+    const nav = document.querySelector("[data-review-filter]");
+    if (!nav) return;
+    nav.addEventListener("click", function (event) {
+      const button = event.target.closest("[data-review-scope]");
+      if (!button) return;
+      event.preventDefault();
+      // 从 ?focus=1 打开的页面里服务端只渲染了 ★★ 及以上：点「全部」或「未复习」得回到
+      // 不带 focus 的完整页面，否则筛出来的「全部」其实还是裁剪后的内容
+      if (nav.dataset.serverFocus === "1" && nav.dataset.fullUrl && button.dataset.reviewScope !== "focus") {
+        window.location.href = nav.dataset.fullUrl;
+        return;
+      }
+      nav.querySelectorAll("[data-review-scope]").forEach(function (item) {
+        item.setAttribute("aria-pressed", item === button ? "true" : "false");
+      });
+      applyReviewFilter();
+    });
+    const search = document.querySelector("[data-review-search]");
+    if (search) search.addEventListener("input", applyReviewFilter);
+    applyReviewFilter();  // 带 ?focus=1 打开时页面直接落在「重点」
+  })();
+
   document.addEventListener("submit", async function (event) {
     const form = event.target.closest("form.review-toggle");
     if (!form) return;
@@ -1475,11 +1575,13 @@
       button.setAttribute("aria-pressed", on ? "true" : "false");
       button.title = on ? "已复习，点击取消" : "标记为已复习";
       button.setAttribute("aria-label", on ? "取消已复习" : "标记为已复习");
-      const container = form.closest(".kp-row, .review-entry");
+      const container = form.closest(".kp-row, .review-entry, .report-point");
       if (container) container.classList.toggle("is-reviewed", on);
       // 同一个知识点可能出现在多个卡片里（如按题型复习的多个分组），把所有卡片的复习状态同步掉
       document.querySelectorAll('[data-kp-key="' + data.key + '"]').forEach(function (card) {
         card.classList.toggle("is-reviewed", on);
+        // 考前报告的卡片记着「是不是超过 N 天没回顾」：刚勾过的当前不算过期
+        if (card.hasAttribute("data-report-point")) card.dataset.stale = "0";
         const input = card.querySelector('input[name="reviewed"]');
         if (input) input.value = on ? "0" : "1";
         const check = card.querySelector("button.check");
@@ -1490,6 +1592,8 @@
         }
       });
       syncReviewProgress(data);
+      syncReportProgress();
+      applyReviewFilter();  // 正在看「未复习」时，刚勾掉的卡片随即从页面上消失
     } catch (error) {
       // 网络或脚本异常时退回原生表单提交，保证用户操作不丢
       form.submit();

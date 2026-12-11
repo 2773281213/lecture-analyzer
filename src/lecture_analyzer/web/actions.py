@@ -109,6 +109,13 @@ async def reviewed(request: Request, course_id: int) -> Response:
         raw_anchor = form.get("anchor", "").strip()
         anchor = raw_anchor if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_anchor) else f"k-{key}"
         return redirect(f"/courses/{course_id}/review{query}#{anchor}")
+    if form.get("back") == "report":
+        # 考前报告卡片上的勾选：回到那份报告的同一个考点（锚点由页面给出 p-<考点编号>）
+        report_id = int_field(form, "report_id", "报告编号", required=False)
+        raw_anchor = form.get("anchor", "").strip()
+        anchor = raw_anchor if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw_anchor) else f"p-{key}"
+        if report_id is not None:
+            return redirect(f"/reports/{report_id}#{anchor}")
     return redirect(f"/courses/{course_id}#k-{key}")
 
 

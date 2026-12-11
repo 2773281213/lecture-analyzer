@@ -148,6 +148,14 @@
           </div>
         </details>
         {% endif %}
+        {# 题号跳转：非选择题的多题作业（或混合卷里没进答案速查的那几题）没有答案可查，给一行紧凑的题号芯片；
+           全部题目都有课程依据时不再逐题挂依据色框，免得整排发绿 #}
+        {% if r.questions | length >= 4 and (not quick or quick | length < r.questions | length) %}
+        <nav class="qa-num-chips no-print" aria-label="题号跳转">
+          <span class="muted small">跳到题目：</span>
+          {% for q in r.questions %}<a class="qa-quick-chip{{ '' if all_grounded else ' qa-basis-' ~ q.basis }}" href="#qa-t{{ turn.id }}-q{{ q.index }}" title="跳到第 {{ q.get('label') or q.index }} 题">{{ q.get('label') or q.index }}</a>{% endfor %}
+        </nav>
+        {% endif %}
       </div>
       {% if thread and has_memory and lectures and turn.id in current_homework_turn_ids %}
       <template data-qa-hint-tpl>
@@ -296,7 +304,12 @@
           <span class="muted small">图片、PDF、Word、PPT、TXT，单个不超过 {{ max_file_size }}，最多 {{ max_files }} 个 · 只用于这一次提问</span>
         </div>
         {# 模型与主机属于依据：保留通用隐私提醒，具体模型经哪台主机不收进页面默认视图 #}
-        <p class="muted small">附件内容会发给问答模型处理，截图前请遮挡姓名、学号等个人信息。{% if qa_hosts %}<span data-evidence>{% if qa_hosts | length > 1 %}检索模型（{{ qa_hosts[0] }}）和回答模型（{{ qa_hosts[1] }}）{% else %}检索与回答模型（{{ qa_hosts[0] }}）{% endif %}</span>{% endif %}</p>
+        <p class="muted small">附件内容会发给问答模型处理，截图前请遮挡姓名、学号等个人信息。</p>
+        {# 模型与主机属于依据：主机名自己可能带括号（如「googleapis.com（本机 Antigravity 直连）」），
+           所以不再套一层括号，单独写成一个完整短句，避免半截句和双括号。 #}
+        {% if qa_hosts %}
+        <p class="muted small" data-evidence>{% if qa_hosts | length > 1 %}检索模型由 {{ qa_hosts[0] }} 处理，回答模型由 {{ qa_hosts[1] }} 处理。{% else %}检索模型和回答模型都由 {{ qa_hosts[0] }} 处理。{% endif %}</p>
+        {% endif %}
         <div class="attach-drop" data-attach-drop>
           <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
           <span>把文件拖到这里，或 <button type="button" class="link-button" data-attach-pick>选择文件</button></span>

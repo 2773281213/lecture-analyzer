@@ -67,11 +67,12 @@
     {# 范围与生成时间只属于依据，统一收在下面的「关于本报告」里，顶部不再重复一行 #}
     <div class="meta-bar no-print">
     {% if points_total %}
+    {# 复习进度随考点卡片上的勾选实时更新：这句由 app.js 按 data-* 重算（无脚本时就是服务端算好的同一句话） #}
     <p class="meta no-print">
       {%- if review_progress.total >= points_total -%}
-      复习进度：已复习 {{ review_progress.reviewed }}/{{ points_total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %}
+      <span data-report-progress data-points="{{ points_total }}" data-reviewable="{{ review_progress.total }}" data-days="{{ REVIEW_STALE_DAYS }}">复习进度：已复习 {{ review_progress.reviewed }}/{{ points_total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %}</span>
       {%- else -%}
-      共 {{ points_total }} 个考点{% if review_progress.reviewed %}（已复习 {{ review_progress.reviewed }} 个）{% endif %}
+      <span data-report-progress data-points="{{ points_total }}" data-reviewable="{{ review_progress.total }}" data-days="{{ REVIEW_STALE_DAYS }}">共 {{ points_total }} 个考点{% if review_progress.reviewed %}（已复习 {{ review_progress.reviewed }} 个）{% endif %}</span>
       {%- endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}
     </p>
     {% endif %}

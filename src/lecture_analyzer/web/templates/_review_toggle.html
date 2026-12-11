@@ -1,5 +1,6 @@
 {# 知识点的"已复习"开关。需要：course、toggle_name（归一化名称）、toggle_key、toggle_reviewed、back（course / review）；
-   可选 toggle_mode / toggle_type / toggle_focus / toggle_anchor：无脚本提交时回到对应模式、题型与位置 #}
+    可选 toggle_mode / toggle_type / toggle_focus / toggle_anchor：无脚本提交时回到对应模式、题型与位置；
+   back 为 report 时提交 toggle_report（考前报告编号），无脚本提交后回到那份报告的对应考点 #}
 <form method="post" action="/courses/{{ course.id }}/reviewed" class="review-toggle no-print">
   <input type="hidden" name="csrf" value="{{ csrf_token }}">
   <input type="hidden" name="name" value="{{ toggle_name }}">
@@ -10,6 +11,7 @@
   {% if toggle_type %}<input type="hidden" name="type" value="{{ toggle_type }}">{% endif %}
   {% if toggle_focus %}<input type="hidden" name="focus" value="{{ toggle_focus }}">{% endif %}
   {% if toggle_anchor %}<input type="hidden" name="anchor" value="{{ toggle_anchor }}">{% endif %}
+  {% if toggle_report %}<input type="hidden" name="report_id" value="{{ toggle_report }}">{% endif %}
   <button type="submit" class="check" aria-pressed="{{ 'true' if toggle_reviewed else 'false' }}"
           title="{{ '已复习，点击取消' if toggle_reviewed else '标记为已复习' }}" aria-label="{{ '取消已复习' if toggle_reviewed else '标记为已复习' }}">
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>

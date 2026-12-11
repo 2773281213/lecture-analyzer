@@ -819,6 +819,10 @@ button.time:hover { color: var(--ac-fg); background: var(--ac); }
 .review-entry.is-reviewed { border-left: 3px solid var(--ok); }
 .review-entry.is-reviewed .card-head h3 { color: var(--muted); }
 .review-entry.is-reviewed:target, .review-entry:target { outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
+/* 考前报告的考点卡片复用同一套「已复习」勾选：状态样式与总复习的卡片一致，只弱化左边框与标题 */
+.report-point.is-reviewed { border-left: 3px solid var(--ok); }
+.report-point.is-reviewed .card-head h3 { color: var(--muted); }
+.report-point:target { outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
 .rest-points { margin: 14px 0 4px; }
 .rest-points > summary { padding: 8px 0; cursor: pointer; color: var(--ac-text); font-weight: 600; }
 .rest-points[open] > summary { margin-bottom: 8px; }
@@ -852,6 +856,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-quick-chip.qa-basis-course { border-color: var(--ac); color: var(--ac-text); }
 .qa-quick-chip.qa-basis-error { border-color: var(--danger); color: var(--danger); }
 .qa-quick-chip.qa-basis-none, .qa-quick-chip.qa-basis-inference { border-style: dashed; }
+/* 非选择题多题作业的题号跳转条：和答案速查的芯片同一套样式，只多一行等距排列 */
+.qa-num-chips { display: flex; flex-wrap: wrap; gap: 5px 6px; margin-top: 8px; }
 .qa-reask { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line-soft); }
 .qa-reask summary { cursor: pointer; color: var(--soft); }
 .qa-reask-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -1194,8 +1200,10 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   /* 卡片在纸上只留一条分隔底线；已复习的绿色左边框与灰标题属于界面状态，不印 */
   :is(.review-main, .report, .qa-main) .card,
   :is(.review-main, .report, .qa-main) .qa-item-card,
-  .review-entry.is-reviewed { padding: 0 0 8px; border: 0; border-bottom: 1px solid #ccc; border-radius: 0; }
-  .review-entry.is-reviewed .card-head h3 { color: inherit; }
+  .review-entry.is-reviewed,
+  .report-point.is-reviewed { padding: 0 0 8px; border: 0; border-bottom: 1px solid #ccc; border-radius: 0; }
+  .review-entry.is-reviewed .card-head h3,
+  .report-point.is-reviewed .card-head h3 { color: inherit; }
   /* 多题打印：折叠栏的「查看题目 · 摘要」不印，下面完整题干照印 */
   .qa-item-question > summary { display: none !important; }
   /* 长卡片可以跨页（否则一整章会被推到下一页），只让卡片标题不和正文分开 */
@@ -1205,7 +1213,7 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   a { color: inherit; }
   details { display: block; }
   /* 折叠区的正文在纸上要完整印出：app.js 的 beforeprint 会先展开，这里再兜一层（支持 ::details-content 的浏览器） */
-  .rest-points::details-content, .qa-item-question::details-content {
+  .rest-points::details-content, .qa-item-question::details-content, .type-strategy::details-content {
     content-visibility: visible; display: block;
   }
   /* 折叠区的说明在打印时当作普通分隔标题，读者才知道下面这一段是什么 */
@@ -1231,6 +1239,12 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 }
 .type-strategy .prose { margin: 0; }
 .type-strategy .prose + .prose { margin-top: 8px; }
+/* 通用答题要求默认折叠成一行标题：首屏留给下面的题型与知识点（导出仍写在文件开头） */
+.type-strategy > summary { cursor: pointer; color: var(--soft); font-weight: 600; }
+.type-strategy[open] > summary { margin-bottom: 8px; }
+/* 未生成提示压成紧凑单行内联条：提示 + 按钮排一行，不与下面的页签抢首屏 */
+.notice-compact { margin: 8px 0; padding: 6px 12px; font-size: 0.89286rem; }
+.notice-compact .button { padding: 3px 10px; font-size: 0.89286rem; }
 .kp-types { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .chip.state-pending { color: var(--muted); }
 .type-tabs { display: flex; flex-wrap: wrap; width: fit-content; max-width: 100%; margin: 10px 0 4px; }
@@ -1299,6 +1313,22 @@ a.cite.page-link { font-size: 0.72em; }
 /* 顶部元信息条：进度行与星级说明并成一行，省掉两行高度（打印时整条不印） */
 .meta-bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin: 0 0 4px; }
 .meta-bar > .meta { margin: 0; }
+/* 总复习的页内筛选与搜索：和进度行排在同一行，放不下时整组换到第二行（宽屏下不把首屏挤下去） */
+.review-filter { align-self: center; }
+.review-search { display: inline-flex; align-items: center; }
+.review-search input { width: 140px; height: 28px; padding: 2px 8px; font-size: 0.85714rem; }
+.review-search input::placeholder { color: var(--muted); }
+/* 进度句与星级说明合成一组：窄屏时整组换到第二行，筛选 + 搜索占第一行，合计不超过两行 */
+.review-progress { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
+.review-progress > .meta { margin: 0; }
+.review-progress > .meta-tip { margin: 0; }
+/* 页内筛选收起整块/整张卡片/整个折叠区用 hidden 属性，别被后面的 display 规则覆盖 */
+main .block[hidden], .review-entry[hidden], details.rest-points[hidden] { display: none; }
+@media (max-width: 768px) {
+  /* 窄屏两行封顶：筛选与搜索占第一行，进度句（连同星级说明）整组换到第二行 */
+  .review-progress { flex-basis: 100%; }
+  .review-search input { width: 8.5em; }
+}
 /* 顶部那行「已复习 …」下面的星级说明：默认折叠的小字，打印时整块不印 */
 .meta-tip { margin: 2px 0 8px; }
 .meta-bar > .meta-tip { margin: 0; }

@@ -290,7 +290,9 @@ def test_print_polish_is_scoped_to_three_pages(m1_env):
     assert '<h1 class="no-print">' in qa_page
     assert ":is(.review-main, .report, .qa-main) .prose { font-size: 10.5pt; line-height: 1.6; }" in STYLE_CSS
     assert ".qa-item-question > summary { display: none !important; }" in STYLE_CSS
-    assert ".review-entry.is-reviewed .card-head h3 { color: inherit; }" in STYLE_CSS
+    # 已复习的绿色左边框与灰标题同属界面状态：总复习与考前报告两类卡片在纸上都要还原
+    assert ".review-entry.is-reviewed .card-head h3," in STYLE_CSS
+    assert ".report-point.is-reviewed .card-head h3 { color: inherit; }" in STYLE_CSS
     assert "border-bottom: 1px solid #ccc" in STYLE_CSS
 
 
