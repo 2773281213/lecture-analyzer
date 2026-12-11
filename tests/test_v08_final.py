@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.conversations import QAStore
@@ -17,6 +19,8 @@ from lecture_analyzer.reports import ReportStore
 
 from .test_pipeline_run import _run
 from .test_web_analysis import _client
+
+WEB = Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web"
 
 
 def _seed_report(env, points: list[dict], version: int = 2) -> int:
@@ -81,3 +85,85 @@ def test_report_ask_link_only_for_points_matched_to_knowledge_point(m1_env):
     page = _client(m1_env).get(f"/reports/{report_id}").text
     assert page.count(_ask_link(m1_env.course_id, 1)) == 1
     assert "qa?kp=999" not in page
+
+
+# ---------- 第 2 项：提问页侧栏作业命名 + 一键纯净复制 ----------
+
+COPY_BTN = '<button type="button" class="pill small" data-qa-copy'
+
+
+def _attachment(name: str) -> dict:
+    return {"id": "0123456789abcdef01234567", "name": name, "size": 2048, "size_text": "2.0 KB",
+            "mime": "application/pdf", "is_image": False}
+
+
+def _answer(answer_md: str, attachments: list[dict] | None = None) -> dict:
+    return {"question": "", "answer_md": answer_md, "supplement_md": "", "found": True, "kps": [],
+            "lectures": [], "scope": None, "evidence": {}, "attachments": attachments or [],
+            "models": {"retrieve": "fake", "answer": "fake"}, "note": ""}
+
+
+def _note_evidence() -> dict:
+    return {"N1": {"id": "N1", "label": "第3讲笔记", "name": "剂量分段", "summary_md": "要点", "seq": 3,
+                   "lecture_id": 3, "note_index": 1, "t": None}}
+
+
+def test_sidebar_title_prefixes_first_attachment_for_generic_questions(m1_env):
+    """首轮带附件、且问题是默认文案或泛指令时侧栏标题前置第一个附件名；问题本身有信息量时保持原样。"""
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = QAStore(library)
+        store.add(course, None, 1, "严格用老师讲的知识回答以下问题",
+                  _answer("答", [_attachment("第三章作业.docx")]), ["fake"])
+        store.add(course, None, 2, "回答这些问题，并根据课程涉及到知识点的重要程度给他们作区分",
+                  _answer("答", [_attachment("作业截图.pdf")]), ["fake"])
+        store.add(course, None, 3, "请依据课程内容回答附件中的问题",
+                  _answer("答", [_attachment("第三次作业.pdf")]), ["fake"])
+        store.add(course, None, 4, "阿司匹林的剂量怎么分？", _answer("答", [_attachment("课件.pdf")]), ["fake"])
+        titles = {summary.thread: summary.title for summary in store.threads(course)}
+    assert titles[1] == "第三章作业.docx · 严格用老师讲的知识回答以下问题"
+    assert titles[2].startswith("作业截图.pdf · 回答这些问题")
+    assert titles[3] == "第三次作业.pdf · 请依据课程内容回答附件中的问题"
+    assert titles[4] == "阿司匹林的剂量怎么分？"  # 已经有信息量的具体问题不前置文件名
+
+
+def test_sidebar_lists_attachment_name_and_single_answer_has_plain_copy(m1_env):
+    """侧栏显示带文件名的标题；单题回答带 no-print 的「复制」，正文与它要复制的范围都标在 DOM 上。"""
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        QAStore(library).add(course, None, 1, "严格用老师讲的知识回答以下问题",
+                             {**_answer("按小剂量开始，逐步加量 [N1]。", [_attachment("第三章作业.docx")]),
+                              "evidence": _note_evidence()}, ["fake"])
+    page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
+    assert "第三章作业.docx · 严格用老师讲的知识回答以下问题" in page
+    # 单题回答：复制按钮带 no-print，正文本身标了 data-qa-copy-body（app.js 从这个节点克隆）
+    assert '<p class="qa-copy-row no-print">' + COPY_BTN in page
+    assert '<div class="prose" data-qa-copy-body>' in page and "按小剂量开始，逐步加量" in page
+    # 出处编号包在 data-evidence 里：克隆后整块删掉，剪贴板里不会有 N1 上标与出处文字
+    assert '<span class="cite-group" data-evidence>' in page and ">N1</a>" in page
+    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    assert 'clone.querySelectorAll("[data-evidence]")' in app_js
+    assert "copyPlainText(bodyPlainText(body))" in app_js
+
+
+def test_multi_card_gives_copy_button_to_non_choice_questions_only(m1_env):
+    """多题作业：非选择题卡片各带一个 no-print「复制」；选择题没进速查条时也不额外挂按钮。"""
+    questions = [
+        {"index": 1, "question": "第一题（选择）", "label": "1", "shared": "", "is_choice": True,
+         "answer_md": "**答案：A**", "choice": "A", "supplement_md": "", "inferred_choice": "", "inferred_md": "",
+         "basis": "course", "kps": [], "evidence": [], "citation_ok": True},
+        {"index": 2, "question": "第二题（简答）", "label": "2", "shared": "", "is_choice": False,
+         "answer_md": "简答要点一。", "choice": "", "supplement_md": "", "inferred_choice": "", "inferred_md": "",
+         "basis": "course", "kps": [], "evidence": [], "citation_ok": True},
+    ]
+    result = {**_answer("简答要点一。"), "multi": True, "question_count": 2,
+              "coverage": {"total": 2, "grounded": 2, "inferred": 0, "missing": 0, "failed": 0},
+              "questions": questions}
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        QAStore(library).add(library.course_by_id(m1_env.course_id), None, 1, "作业", result, ["fake"])
+    page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
+    choice_card, answer_card = page.split('<article class="qa-item-card')[1:]
+    assert COPY_BTN not in choice_card
+    assert '<p class="qa-copy-row no-print">' + COPY_BTN in answer_card
+    assert '<div class="prose" data-qa-copy-body>' in answer_card and "简答要点一" in answer_card
+

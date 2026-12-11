@@ -371,6 +371,7 @@ llm 适配器（anthropic / gemini / openai_compat），由 registry 按配置�
 
 - **多题的题号跳转（第三轮）**：非选择题的多题作业（以及混合卷里没进答案速查的那几题）在汇总区下方给一行 `.qa-num-chips` 题号芯片：`跳到题目：` 后面每个 `#qa-t<轮次>-q<题号>` 锚点一个芯片，点了直接跳到对应题卡；全部题目都有课程依据时不再逐题挂依据色框（与顶部统计同一个 `all_grounded` 判断），不足 4 题不渲染（一屏就看完了）。整行带 `no-print`，不打印。
 - **提问框的主机名写成完整短句（第三轮）**：`qa.html` 把「检索与回答模型（…）」拆成单独一段（`data-evidence`）——「检索模型和回答模型都由 X 处理。」或「检索模型由 X 处理，回答模型由 Y 处理。」。主机名自己可能带括号（如 `googleapis.com（本机 Antigravity 直连）`），所以这句不再套一层括号，也不会出现「模型（主机（…））」这种半截句和双括号。
+- **侧栏作业命名与一键纯净复制（发布前最后一版）**：带附件的作业提问常是同一句泛指令，侧栏原先几段对话撞名成「请依据课程内容回答附件中的问题」「回答这些问题…」。`conversations.QAStore.threads` 现在一并取出首轮的 `result_json`：首轮带附件、且问题是默认文案或泛指令（`_GENERIC_ATTACHMENT_QUESTIONS` 里的关键词，如「回答这些 / 回答以下 / 根据附件 / 严格用老师讲的知识」）时，`first_attachment_name` 返回第一个附件的文件名，`ThreadSummary.attachment` 记下它、`ThreadSummary.title` 拼成「文件名 · 问题」，`qa.html` 的侧栏用这个标题（没有附件或问题本身有信息量时就是原来的问题；不改表结构）。单题回答与非选择题的逐题卡片各带一个 `no-print` 的「复制」按钮（`[data-qa-copy]`，要复制的正文标 `[data-qa-copy-body]`）：`app.js` 先克隆正文 DOM、删掉所有 `[data-evidence]`（老师原话、资料出处，以及包着 `N1` 上标与文字出处的 `cite-group`），再把克隆挂进屏幕外的临时容器取 `innerText`（段落、列表各占一行），所以打开「显示依据」时复制也不会把上标和出处文字带进剪贴板；选择题仍走速查条上的「复制全部答案」。
 
 ## 22. 设置、密钥与书库位置（`config_edit.py`、`credentials.py`、`apphome.py`、`web/settings_page.py`）
 

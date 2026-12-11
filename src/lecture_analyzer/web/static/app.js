@@ -386,6 +386,30 @@
     document.body.removeChild(area);
   }
 
+  // 复制成功后把按钮文字换成「已复制」，1.5 秒后还原
+  function flashCopied(button) {
+    const label = button.textContent;
+    button.textContent = "已复制";
+    setTimeout(function () { button.textContent = label; }, 1500);
+  }
+
+  // 问答正文的纯文本：先克隆正文 DOM，去掉依据（[data-evidence]：老师原话、资料出处，以及包着 [N1]
+  // 上标与文字出处的 cite-group），再取文本——「显示依据」打开时复制也不会把出处带出去。
+  // 克隆挂到屏幕外的临时容器里取 innerText，段落、列表才会各占一行（游离节点只有挤在一起的 textContent）。
+  function bodyPlainText(source) {
+    const clone = source.cloneNode(true);
+    clone.querySelectorAll("[data-evidence]").forEach(function (el) { el.remove(); });
+    const holder = document.createElement("div");
+    holder.style.position = "absolute";
+    holder.style.left = "-10000px";
+    holder.style.top = "0";
+    holder.appendChild(clone);
+    document.body.appendChild(holder);
+    const text = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+    document.body.removeChild(holder);
+    return text;
+  }
+
   // 问答多题卡片按依据状态筛选（全部 / 有依据 / 推断 / 未找到 / 失败）
   document.addEventListener("click", function (event) {
     const copyBtn = event.target.closest("[data-qa-copy-key]");
@@ -398,9 +422,18 @@
       const rows = [];
       for (let i = 0; i < items.length; i += 10) rows.push(items.slice(i, i + 10).join(" "));
       copyPlainText(rows.join("\n"));
-      const label = copyBtn.textContent;
-      copyBtn.textContent = "已复制";
-      setTimeout(function () { copyBtn.textContent = label; }, 1500);
+      flashCopied(copyBtn);
+      return;
+    }
+    // 单题回答与多题里的非选择题卡片：复制这一条的纯净正文（不带 [N1] 上标与出处文字）
+    const copyBody = event.target.closest("[data-qa-copy]");
+    if (copyBody) {
+      event.preventDefault();
+      const body = (copyBody.closest(".qa-item-card") || copyBody.closest(".qa-turn"))
+        .querySelector("[data-qa-copy-body]");
+      if (!body) return;
+      copyPlainText(bodyPlainText(body));
+      flashCopied(copyBody);
       return;
     }
     const chip = event.target.closest(".qa-quick-chip");

@@ -880,6 +880,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-ocr-field[hidden] { display: none; }
 .qa-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0 0 6px; font-weight: 600; }
 .qa-item-question summary { cursor: pointer; color: var(--soft); font-size: 0.92857rem; margin-bottom: 6px; }
+/* 一键复制正文：按钮紧跟答案正文，只留一点上方间距 */
+.qa-copy-row { margin: 6px 0 0; }
 .qa-choice { margin: 4px 0 6px; font-weight: 600; color: var(--ac-text); }
 .qa-sources summary { margin-top: 8px; cursor: pointer; color: var(--ac-text); font-size: 0.96429rem; font-weight: 600; }
 .qa-final-answer { margin: 10px 0 4px; padding: 8px 12px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r); }

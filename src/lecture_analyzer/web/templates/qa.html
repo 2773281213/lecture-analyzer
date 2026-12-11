@@ -29,7 +29,8 @@
 <ol class="side-threads">
   {% for t in threads %}
   <li class="{{ 'is-active' if t.thread == thread }}">
-    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}">{{ t.first_question | truncate(40, true) }}</a>
+    {# 带附件的作业提问常是同一句泛指令：对话标题在 conversations.threads 里补上首个附件的文件名 #}
+    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}">{{ t.title | truncate(40, true) }}</a>
     <span>{% if t.turns %}{{ t.turns }} 问{% else %}未答成 / 进行中{% endif %} · {{ t.updated_at[:10] }}</span>
   </li>
   {% else %}
@@ -176,7 +177,11 @@
         </p>
         <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
-        <div class="prose">{{ demote_headings(q.answer_md, 4) | md | mark_subheads | cite(r.evidence) }}</div>
+        {# 题目与答案各占一行；非选择题没有速查条，卡片自带「复制」按钮（只复制正文，不带出处编号） #}
+        <div class="prose" data-qa-copy-body>{{ demote_headings(q.answer_md, 4) | md | mark_subheads | cite(r.evidence) }}</div>
+        {% if not q.choice %}
+        <p class="qa-copy-row no-print"><button type="button" class="pill small" data-qa-copy title="复制这道题的答案正文，不带 [N1] 等出处编号">复制</button></p>
+        {% endif %}
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
           <p class="field-label">推断（不是老师讲的，不要直接背）</p>
@@ -212,7 +217,9 @@
       </article>
       {% endfor %}
       {% else %}
-      <div class="prose">{{ demote_headings(r.answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
+      <div class="prose" data-qa-copy-body>{{ demote_headings(r.answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
+      {# 单题回答可以一键复制：app.js 先克隆正文、去掉依据（含 [N1] 上标）再取文本 #}
+      <p class="qa-copy-row no-print"><button type="button" class="pill small" data-qa-copy title="复制答案正文，不带 [N1] 等出处编号">复制</button></p>
       {% endif %}
       {% if r.get("citation_ok") is sameas false %}
       <p class="notice">{% if r.get("multi") %}有题目没有引用课程证据，请逐题核对后再使用。{% else %}这条回答没有引用任何课程证据，请结合课程内容核对后再使用。{% endif %}</p>
