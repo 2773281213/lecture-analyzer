@@ -444,7 +444,8 @@ def test_r7_2_merge_export_markdown_and_docx_roundtrip(m1_env):
                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                            ".docx", out_path, "2026-12-01T00:00:00")
     read_back = read_attachments([att], m1_env.tmp_path / "work")[0].text
-    assert "哮喘题 & <测试>" in read_back and "$C_{ss}$" in read_back
+    # 公式转为可读文本：$C_{ss}$ → C_ss（下标含字母时保留下划线写法），正文里不再留 $ 定界符
+    assert "哮喘题 & <测试>" in read_back and "C_ss" in read_back and "$" not in read_back
     assert "首选硝酸甘油 [N2]" in read_back and "参考出处" in read_back
 
     # HTTP 下载路由（默认纯净 / 单轮 / 显式带出处 / 404）

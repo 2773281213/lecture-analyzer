@@ -33,6 +33,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import __version__, backup
 from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
 from ..config import AppConfig, ConfigError, load_config
+from ..docx_render import DOCX_MIME, markdown_to_docx
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
 from ..jobs import STATE_LABELS as JOB_STATES
@@ -292,15 +293,18 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
     @app.get("/reports/{report_id}/markdown")
     def report_markdown(report_id: int, content: str = "full") -> Response:
         """下载 Markdown：content 选详细版、速记版或「速记 + 详细」，文件名按版本区分防覆盖。"""
-        mode = content if content in REPORT_EXPORT_MODES else "full"
         with Library(db_path) as library:
-            report = _report_or_404(library, report_id)
-        filename = report_filename(report)
-        has_briefs = any(str(point.get("brief_md") or "").strip() for point in report.result.get("points") or [])
-        if has_briefs and mode != "full":
-            filename = filename.removesuffix(".md") + ("-速记.md" if mode == "brief" else "-速记与详细.md")
-        return Response(render_report_markdown(report.title, report.result, content=mode),
-                        media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
+            markdown, stem = _report_export(library, report_id, content)
+        return Response(markdown, media_type="text/markdown; charset=utf-8",
+                        headers=attachment_headers(f"{stem}.md"))
+
+    @app.get("/reports/{report_id}/docx")
+    def report_docx(report_id: int, content: str = "full") -> Response:
+        """下载 Word：正文与 Markdown 同源（公式转可读文本），文件名随内容版本区分防覆盖。"""
+        with Library(db_path) as library:
+            markdown, stem = _report_export(library, report_id, content)
+        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+                        headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/lectures/{lecture_id}/markdown")
     def lecture_markdown(lecture_id: int) -> Response:
@@ -346,16 +350,19 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
 
     @app.get("/courses/{course_id}/review/markdown")
     def review_markdown(course_id: int, mode: str = "points") -> Response:
+        """下载 Markdown：按章 / 按题型。"""
         with Library(db_path) as library:
-            course = _course_or_404(library, course_id)
-            if mode == "types":
-                content = render_type_review_markdown(course, type_review_book(library, course))
-                filename = f"{safe_name(course.name)}-总复习-按题型.md"
-            else:
-                chapters = review_book(library, course)
-                content = render_review_markdown(course, chapters)
-                filename = f"{safe_name(course.name)}-总复习.md"
-        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
+            markdown, stem = _review_export(library, course_id, mode)
+        return Response(markdown, media_type="text/markdown; charset=utf-8",
+                        headers=attachment_headers(f"{stem}.md"))
+
+    @app.get("/courses/{course_id}/review/docx")
+    def review_docx(course_id: int, mode: str = "points") -> Response:
+        """下载 Word：与 Markdown 同源（公式转可读文本），文件名按内容区分。"""
+        with Library(db_path) as library:
+            markdown, stem = _review_export(library, course_id, mode)
+        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+                        headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/api/jobs")
     def jobs_json() -> dict[str, Any]:
@@ -439,3 +446,30 @@ def _course_or_404(library: Library, course_id: int) -> Course:
         return library.course_by_id(course_id)
     except LibraryError:
         raise HTTPException(404, "没有这门课") from None
+
+
+def _report_export(library: Library, report_id: int, content: str) -> tuple[str, str]:
+    """考前报告导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用。
+
+    content 选详细 / 速记 / 速记 + 详细；没有速记的旧报告一律按详细版，文件名也不加后缀，
+    免得凭空多出一个空的速记文件。
+    """
+    mode = content if content in REPORT_EXPORT_MODES else "full"
+    report = _report_or_404(library, report_id)
+    stem = report_filename(report).removesuffix(".md")
+    has_briefs = any(str(point.get("brief_md") or "").strip() for point in report.result.get("points") or [])
+    if has_briefs and mode != "full":
+        stem += "-速记" if mode == "brief" else "-速记与详细"
+    return render_report_markdown(report.title, report.result, content=mode), stem
+
+
+def _review_export(library: Library, course_id: int, mode: str) -> tuple[str, str]:
+    """总复习导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用同一份正文。
+
+    mode 为 types 时按题型导出。书库磁盘上的 总复习.md / 总复习-按题型.md 由 books.export_course 写。
+    """
+    course = _course_or_404(library, course_id)
+    if mode == "types":
+        markdown = render_type_review_markdown(course, type_review_book(library, course))
+        return markdown, f"{safe_name(course.name)}-总复习-按题型"
+    return render_review_markdown(course, review_book(library, course)), f"{safe_name(course.name)}-总复习"

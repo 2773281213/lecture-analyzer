@@ -1329,6 +1329,15 @@ a.cite.page-link { font-size: 0.72em; }
   font: 0.92857rem/1.5 var(--font); text-decoration: none;
 }
 .export-menu-panel .menu-item:hover { background: var(--sel-bg); color: var(--ac-text); }
+/* 导出菜单里的「同行双格式」行：左侧内容标签，右侧并排 Word / MD 两个紧凑链接，
+   免得「内容选项 × 格式」把下拉菜单撑成七八行、在 720×480 的窗口里撞到窗口底边 */
+.export-menu-panel .menu-row { display: flex; align-items: center; gap: 6px; padding: 5px 10px; }
+.export-menu-panel .menu-row .menu-label { flex: 1 1 auto; font: 0.92857rem/1.5 var(--font); color: var(--muted); }
+.export-menu-panel .menu-row .menu-link {
+  flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  font: 600 0.85714rem/1.6 var(--font); color: var(--ac-text); text-decoration: none; white-space: nowrap;
+}
+.export-menu-panel .menu-row .menu-link:hover { background: var(--sel-bg); border-color: color-mix(in srgb, var(--ac) 45%, var(--line)); }
 
 /* 考前报告：不知道分值时的一行题型条、考点依据区、关于本报告 */
 .plan-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; }

@@ -122,7 +122,9 @@ def test_export_menu_keeps_print_and_download_entries(m1_env):
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
     review = client.get(f"/courses/{m1_env.course_id}/review").text
-    assert "打印 / 另存为 PDF" in review and "下载总复习 .md" in review
+    assert "打印 / 另存为 PDF" in review and "全部知识点" in review
+    assert f"/courses/{m1_env.course_id}/review/docx?mode=points" in review
+    assert f"/courses/{m1_env.course_id}/review/markdown?mode=points" in review
     qa = client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text
     assert "打印 / 另存为 PDF" in qa and "下载 Markdown" in qa and "下载 Word" in qa
     assert "clean=" not in qa
@@ -167,7 +169,9 @@ def test_report_page_defaults_to_full_view_with_three_export_modes(m1_env):
     assert f'class="is-active" href="/reports/{report_id}?view=full">详细' in page
     assert f'href="/reports/{report_id}?view=brief">速记' in page
     for content, label in (("full", "详细版"), ("brief", "速记版"), ("both", "速记 + 详细")):
-        assert f'href="/reports/{report_id}/markdown?content={content}">下载 Markdown（{label}）' in page
+        assert f'<span class="menu-label">{label}</span>' in page
+        assert f'href="/reports/{report_id}/docx?content={content}">Word' in page
+        assert f'href="/reports/{report_id}/markdown?content={content}">MD' in page
     assert "展开完整要点" not in page and "report-full-summary" not in page
 
 
@@ -227,7 +231,8 @@ def test_legacy_report_without_briefs_ignores_view_and_cookie(m1_env):
         page = client.get(url).text
         assert "完整要点内容" in page
         assert 'aria-label="显示内容"' not in page and f"href=\"/reports/{report_id}?view=" not in page
-        assert f'href="/reports/{report_id}/markdown">下载 Markdown' in page
+        assert f'href="/reports/{report_id}/markdown">MD' in page
+        assert f'href="/reports/{report_id}/docx">Word' in page
         assert f'href="/reports/{report_id}/markdown?content=brief"' not in page
         assert "没有考前速记" not in page
 

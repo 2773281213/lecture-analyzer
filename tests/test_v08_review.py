@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.course import CourseSettings
+from lecture_analyzer.docx_render import DOCX_MIME
 from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanScope
 from lecture_analyzer.knowledge import (
     CourseMemory, ResolvedIntegration, ResolvedKP,
@@ -22,6 +24,9 @@ from lecture_analyzer.pipeline.review_types import (
 from lecture_analyzer.schemas import LectureNotes
 from lecture_analyzer.web import create_app, views
 from lecture_analyzer.web.exam_plan_page import parse_plan
+
+from .test_docx_render import docx_text
+from .test_pipeline_run import _run
 
 BASE = "http://127.0.0.1"
 DB = "lecture.db"
@@ -425,3 +430,25 @@ def test_single_type_page_hides_type_tabs_and_merges_range_toggle(m1_env, monkey
     bar = page[start:page.index("</div>", start)]
     assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
     assert "wide-only" not in page and "narrow-only" not in page
+
+
+# ---------- 总复习 Word 导出 ----------
+
+
+def test_review_docx_route_returns_valid_word_for_both_modes(m1_env):
+    """总复习 Word：按章与按题型都能下到合法 .docx，文件名区分，正文零 `$` 零依据。"""
+    _run(m1_env)
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    base = f"/courses/{m1_env.course_id}/review"
+
+    for query, suffix in (("", "-总复习.docx"), ("?mode=types", "-总复习-按题型.docx")):
+        response = client.get(f"{base}/docx{query}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith(DOCX_MIME)
+        assert unquote(response.headers["content-disposition"]).rsplit("''", 1)[1].endswith(suffix)
+        text = docx_text(response.content)
+        assert "这个期末一定会考" not in text and "生成时间" not in text
+        assert "$" not in text
+
+    # 按章的内容里能读到知识点；按题型这一份在测试用的课程记忆里没有条目，只校验格式与纯净度
+    assert "阿司匹林的剂量分段" in docx_text(client.get(f"{base}/docx").content)

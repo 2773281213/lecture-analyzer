@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 
 from .. import dataflow
 from ..conversations import QAStore, QATurn, ThreadSummary
+from ..docx_render import DOCX_MIME
 from ..job_runner import log_path
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
@@ -40,7 +41,6 @@ router = APIRouter()
 MAX_BULK_REASK = 30
 MAX_HINT_LECTURES = 3
 MAX_REASK_NOTE_CHARS = 300
-_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 # 证据编号首字母对应的中文类型（与提示词里的证据分区、report_render 的标签一致）
 EVIDENCE_KINDS: tuple[tuple[str, str], ...] = (
     ("N", "笔记"), ("T", "转写"), ("Q", "原话"), ("M", "资料题"),
@@ -541,7 +541,7 @@ def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0,
     course, data = _export_bundle(request, course_id, thread, turn)
     payload = render_qa_docx(course.name, data, clean=bool(clean))
     filename = _export_filename(course, thread, turn, bool(clean), "docx")
-    return Response(payload, media_type=_DOCX_MIME, headers=attachment_headers(filename))
+    return Response(payload, media_type=DOCX_MIME, headers=attachment_headers(filename))
 
 
 def _new_thread(library: Library, course: Course) -> int:
