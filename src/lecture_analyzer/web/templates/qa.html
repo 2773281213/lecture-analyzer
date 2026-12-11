@@ -295,8 +295,8 @@
       {{ csrf_field() }}
       {% if thread %}<input type="hidden" name="thread" value="{{ thread }}">{% endif %}
       <label class="field"><span class="field-label">{{ "接着问" if turns or pending or failed else "你的问题" }}</span>
-        <textarea name="question" rows="3" maxlength="{{ max_chars }}" required
-                  placeholder="用什么语言提问都可以；上传整份作业附件时可留空，或写明要求（如：只用课程内容、只要简练标准答案）"></textarea></label>
+        <textarea name="question" rows="3" maxlength="{{ max_chars }}" required{{ " autofocus" if question_prefill }}
+                  placeholder="用什么语言提问都可以；上传整份作业附件时可留空，或写明要求（如：只用课程内容、只要简练标准答案）">{{ question_prefill }}</textarea></label>
 
       <div class="attach-field" data-attach-field>
         <div class="attach-head">

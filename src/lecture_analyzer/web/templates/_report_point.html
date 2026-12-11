@@ -20,11 +20,13 @@
     {# 不分组时「其他」只会来自旧方案里的空白占位题型，没有信息量，不显示（与导出一致） #}
     {% set other_types = (point.types or []) | reject("equalto", group_name) | list if group_name else (point.types or []) | reject("equalto", "其他") | list %}
     {# 右侧两项合进同一个 .card-meta：space-between 的卡片头里只留「标题」「元信息」两个直接子元素，
-       中间不会悬着一块空白。分组模式下写「另可能考」，与导出口径一致；无分组报告仍写「可能题型」 #}
-    {% if other_types or group_name %}
+       中间不会悬着一块空白。分组模式下写「另可能考」，与导出口径一致；无分组报告仍写「可能题型」。
+       能对上知识点的考点同一行给「提问」入口（判断口径与「已复习」勾选一致），带着知识点编号去提问页预填 #}
+    {% if other_types or group_name or review %}
     <span class="card-meta">
       {% if other_types %}<span>{{ "另可能考：" if group_name else "可能题型：" }}{{ other_types | join("、") }}</span>{% endif %}
       {% if group_name %}<span>综合第 {{ point.rank }}</span>{% endif %}
+      {% if review %}<a class="appear no-print" href="/courses/{{ course.id }}/qa?kp={{ review.key }}">提问</a>{% endif %}
     </span>
     {% endif %}
   </header>

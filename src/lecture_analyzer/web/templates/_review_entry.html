@@ -29,6 +29,8 @@
       {# 讲次胶囊是出处（依据）：默认不显示，打开顶栏「显示依据」才出现，导出与打印都不出现 #}
       {% for s in entry.sources %}<a class="appear" data-evidence href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
       {% if by_type %}<a class="appear no-print" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
+      {# 追问入口：带着知识点编号到提问页预填，卡住时不用复制知识点名再切页粘贴；桌面版单窗口，不开新标签 #}
+      <a class="appear no-print" href="/courses/{{ course.id }}/qa?kp={{ entry.key }}">提问</a>
     </span>
   </header>
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
