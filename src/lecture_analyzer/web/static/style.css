@@ -608,13 +608,16 @@ table.signals .quote { font-size: 0.92857rem; color: var(--soft); max-width: 420
 .progress span { display: block; height: 100%; background: var(--spine); border-radius: inherit; }
 
 /* ================= 课程页 ================= */
-.page-intro { margin: 0 0 6px; }
+/* 三页首屏都从页头直接进正文：页头只留必要的一两行，间距压到最小 */
+.page-intro { margin: 0 0 4px; }
 .page-intro .meta { margin: 0; color: var(--muted); font-size: 0.92857rem; }
 .head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 0; }
 .instructions { margin-top: 10px; }
 .instructions summary { cursor: pointer; color: var(--ac-text); font-weight: 600; font-size: 0.96429rem; }
 .instructions pre { white-space: pre-wrap; }
 .block { margin: 30px 0; scroll-margin-top: 76px; }
+/* 首屏第一块正文紧跟页头：省下 30px 的分段间距，720×480 下才看得到第一张卡片正文 */
+.page-intro + .block, .page-intro ~ .block:first-of-type { margin-top: 14px; }
 .block > h2, .block > summary h2 {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; padding-bottom: 7px;
   font: var(--title-w) 1.35714rem/1.4 var(--font-title); border-bottom: 1px solid var(--line);
@@ -844,6 +847,9 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-reask-row input[type="text"] { flex: 1 1 220px; min-width: 160px; }
 .qa-item-card { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--card-bg); }
 .qa-item-card.qa-basis-none, .qa-item-card.qa-basis-error { border-style: dashed; }
+/* 多题作业：逐题卡片自己带边框，外层不要再来一层重边框和双层内边距 */
+.card.qa-turn-multi { padding: 0; background: none; border: 0; box-shadow: none; }
+.qa-turn-multi > .qa-question, .qa-turn-multi > .qa-multi-summary { padding: 0 4px; }
 .qa-preview { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-alt); }
 .qa-preview[hidden] { display: none; }
 .qa-preview-text { margin: 0; color: var(--ink); }
@@ -886,6 +892,9 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .attach-drop .i { width: 18px; height: 18px; }
 .qa-ask.is-file-dragover { outline: 2px dashed var(--ac); outline-offset: 3px; }
 .qa-ask.is-file-dragover .attach-drop { color: var(--ac-text); border-color: var(--ac); background: var(--ac-weak); }
+/* 提问框用正文字体（等宽字体只留给代码）；范围下拉限宽，操作栏在 720–1280 宽都能排成一行 */
+.qa-ask textarea { font-family: var(--font); }
+.qa-ask select[name="lecture"] { max-width: 210px; }
 .attach-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .attach-list[hidden] { display: none; }
 .attach-item {
@@ -1165,6 +1174,7 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   .recall-cover { display: none !important; }
   .main { overflow: visible; border: 0 !important; box-shadow: none !important; background: #fff !important; }
   .page-toolbar { position: static; backdrop-filter: none; background: none; border: 0; padding: 0 0 8px; }
+  .page-toolbar .crumb { display: none !important; }
   .course-page, .doc { max-width: none; padding: 0; }
   /* 长卡片可以跨页（否则一整章会被推到下一页），只让卡片标题不和正文分开 */
   .card { box-shadow: none; break-inside: auto; }
@@ -1172,6 +1182,10 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   .plan-summary { break-inside: auto; }
   a { color: inherit; }
   details { display: block; }
+  /* 折叠区的正文在纸上要完整印出：app.js 的 beforeprint 会先展开，这里再兜一层（支持 ::details-content 的浏览器） */
+  .rest-points::details-content, .qa-item-question::details-content {
+    content-visibility: visible; display: block;
+  }
   /* 折叠区的说明在打印时当作普通分隔标题，读者才知道下面这一段是什么 */
   .rest-points > summary { display: block; padding: 6px 0; font-weight: 700; color: inherit; }
   a.kp-name, a.kp-link { text-decoration: none; }
@@ -1239,7 +1253,7 @@ a.cite.page-link { font-size: 0.72em; }
 .prose tr:last-child td { border-bottom: 0; }
 
 /* 管理区：生成 / 重写 / 删除按钮收在这里，默认折叠。不做整行灰框，只留一行小字折叠标题，不占正文高度 */
-.review-manage { margin: 10px 0 4px; }
+.review-manage { margin: 4px 0 2px; }
 .review-manage > summary { display: inline-block; padding: 2px 0; cursor: pointer; font-size: 0.89286rem; font-weight: 600; color: var(--ac-text); }
 .review-manage[open] > summary { margin-bottom: 4px; }
 .review-manage[open] > .meta { margin: 0 0 4px; }
@@ -1249,11 +1263,16 @@ a.cite.page-link { font-size: 0.72em; }
 .review-manage .manage-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 0; border-top: 1px dashed var(--line); font-size: 0.92857rem; }
 .review-manage .manage-list .chip { align-self: center; }
 .review-manage .button.small { padding: 2px 10px; font-size: 0.89286rem; }
+/* 顶部元信息条：进度行与星级说明并成一行，省掉两行高度（打印时整条不印） */
+.meta-bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin: 0 0 4px; }
+.meta-bar > .meta { margin: 0; }
 /* 顶部那行「已复习 …」下面的星级说明：默认折叠的小字，打印时整块不印 */
 .meta-tip { margin: 2px 0 8px; }
+.meta-bar > .meta-tip { margin: 0; }
 .meta-tip > summary { cursor: pointer; font-size: 0.85714rem; color: var(--muted); }
 .meta-tip .meta { margin: 4px 0 0; }
-.meta.hint { margin: 2px 0 8px; }
+/* 低调的单行小灰字提示（旧版讲义格式、旧报告没有速记）：不要边框、不要底色 */
+.meta.hint { margin: 2px 0 6px; padding: 0; background: none; border: 0; font-size: 0.85714rem; color: var(--muted); }
 
 /* 温和提示用的浅色标记（可用新格式重写）：不影响「待更新」的告警色 */
 .chip.state-hint { color: var(--ac-text); }
@@ -1267,6 +1286,7 @@ a.cite.page-link { font-size: 0.72em; }
 .export-menu[open] > summary { color: var(--ac-text); }
 .export-menu-panel {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 12; min-width: 190px;
+  max-width: calc(100vw - 80px);  /* 右对齐后不越出视口：窄窗口里菜单照样完整可见 */
   display: flex; flex-direction: column; padding: 6px; gap: 2px;
   background: var(--menu-bg); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow-pop);
 }
@@ -1310,7 +1330,6 @@ a.cite.page-link { font-size: 0.72em; }
   .card-head { gap: 4px 8px; }
   .prose { font-size: 1rem; line-height: 1.7; }
   .review-manage .manage-list li { align-items: flex-start; }
-  .export-menu-panel { right: auto; left: 0; }
   .qa-item-card { padding: 8px 10px; }
 }
 

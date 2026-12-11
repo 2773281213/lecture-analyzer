@@ -26,14 +26,19 @@
 {% else %}
 <p class="side-group"><span>章节</span></p>
 <ol class="side-toc" data-spy>
+  {# 全是「不考」知识点的已生成章节正文不渲染，目录里也不列（与导出一致）；未生成 / 待更新的章节照常列 #}
+  {% set toc_open = namespace(done=false) %}
   {% for chapter in chapters %}
+  {% if chapter.state != "ready" or chapter.overview_md or chapter.entries | selectattr("priority", "gt", 0) | list %}
   {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
   <li class="toc-chapter-item">
-    <details class="toc-chapter"{{ " open" if loop.first }}>
+    <details class="toc-chapter"{{ " open" if not toc_open.done }}>
       <summary><a href="#ch-{{ ch_num }}">{{ chapter.chapter }}</a></summary>
       <ol>{% for entry in chapter.entries if entry.priority > 0 %}<li{% if entry.priority < 2 %} class="toc-rest"{% endif %}><a href="#k-{{ entry.key }}" title="{{ entry.name }}">{{ entry.name }}</a></li>{% endfor %}</ol>
     </details>
   </li>
+  {% set toc_open.done = true %}
+  {% endif %}
   {% endfor %}
 </ol>
 {% endif %}
@@ -317,6 +322,10 @@
     {% for chapter in chapters %}
     {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
     {% set ch_est = chapter_estimates.get(chapter.chapter, "") %}
+    {% for entry in chapter.entries if entry.priority == 0 %}{% set _ = excluded.names.append(entry.name) %}{% endfor %}
+    {# 已生成、没有导语、条目全是不考的章节：不再渲染一个空标题（与导出的做法一致）；
+       未生成 / 待更新的章节照常显示，页式标题旁的「生成本章 / 更新本章」按钮必须保留 #}
+    {% if chapter.state != "ready" or chapter.overview_md or chapter.entries | selectattr("priority", "gt", 0) | list %}
     <section id="ch-{{ ch_num }}" class="block">
       <h2>{{ chapter.chapter }}{% if chapter.state == "missing" %} <span class="chip state-pending no-print">未生成</span>{% endif %}{% if chapter.state == "stale" %} <span class="chip state-stale no-print">待更新</span>{% endif %}<span class="grow"></span>{% if ch_est %}<span class="count no-print">{{ ch_est }}</span>{% endif %}{% if chapter.state in ("missing", "stale") %}<button class="button button-quiet small no-print" type="submit" form="gen-ch-{{ ch_num }}">{{ "生成本章" if chapter.state == "missing" else "更新本章" }}</button>{% endif %}</h2>
       <form id="gen-ch-{{ ch_num }}" method="post" action="/courses/{{ course.id }}/review/generate" class="no-print" hidden>
@@ -334,7 +343,6 @@
       {% if chapter.overview_md %}<div class="prose overview">{{ demote_headings(chapter.overview_md, 4) | md }}</div>{% endif %}
       {% set must = chapter.entries | selectattr("priority", "ge", 2) | list %}
       {% set rest = chapter.entries | selectattr("priority", "equalto", 1) | list %}
-      {% for entry in chapter.entries if entry.priority == 0 %}{% set _ = excluded.names.append(entry.name) %}{% endfor %}
       {% for entry in must %}{% include "_review_entry.html" %}{% endfor %}
       {% if rest %}
       <details class="rest-points">
@@ -343,6 +351,7 @@
       </details>
       {% endif %}
     </section>
+    {% endif %}
     {% else %}
     <p class="notice">{{ "没有标为重点的知识点" if focus else "课程记忆还没有建立：处理完至少一讲后会自动整合。" }}</p>
     {% endfor %}

@@ -219,6 +219,21 @@ def test_not_taken_points_are_collected_at_page_end(m1_env, monkeypatch):
     assert "其余 1 个一般知识点（★" in page  # 一般知识点仍折在章末
 
 
+def test_chapter_with_only_excluded_points_is_hidden(m1_env, monkeypatch):
+    """整章都只有不考知识点时页面不渲染这个章节、侧栏也不列（与导出一致）；
+    未生成 / 待更新的章节照常显示，「生成本章 / 更新本章」按钮保留。"""
+    chapters = [ChapterView("只有不考的一章", "", [_point(1, 0, "不考的小节")], "ready", "", ""),
+                ChapterView("还没生成的一章", "", [_point(2, 0, "不考的小节二")], "missing", "", ""),
+                ChapterView("待更新的一章", "", [_point(3, 0, "不考的小节三")], "stale", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert 'id="ch-1"' not in page and 'href="#ch-1"' not in page  # 正文与侧栏都没有这一章
+    assert "<h2>只有不考的一章" not in page
+    assert 'id="ch-2"' in page and 'href="#ch-2"' in page and "生成本章" in page  # 未生成：照常显示
+    assert 'id="ch-3"' in page and "更新本章" in page  # 待更新：照常显示
+    assert "不考的知识点（3 个）" in page and "<li>不考的小节</li>" in page  # 名称仍收在文末清单
+
+
 def test_markdown_puts_not_taken_points_in_a_final_list(tmp_path):
     """总复习.md 只导出必考/次重点/一般条目，不考的知识点只在文末「不考的知识点」列名称。"""
     library = Library(tmp_path / DB)

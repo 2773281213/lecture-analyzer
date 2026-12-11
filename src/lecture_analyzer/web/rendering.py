@@ -34,6 +34,13 @@ _CITE_RUN = re.compile(
     rf")"
 )
 _TABLE = re.compile(r"(<table>.*?</table>)", re.S)
+_TABLE_ROW = re.compile(r"<tr\b[^>]*>.*?</tr>", re.S)
+_TABLE_CELL = re.compile(r"<t([hd])\b([^>]*)>(.*?)</t\1>", re.S)
+_TAG_INNER = re.compile(r"<[^>]+>")
+# 一个单元格里只有整串被隐藏的引用（或干脆是空的）：旧回答表格里专设的「依据」列就是这样
+_PURE_CITES = re.compile(r'(?:\s*<span class="cite-group" data-evidence>.*?</span>)+\s*', re.S)
+# 表格里专设的依据列，单元格只写编号：与 qa_export 的导出清洗同一套表头口径
+_EVIDENCE_HEADERS = {"依据", "出处", "引用", "来源"}
 _CITE_GROUP_OPEN = '<span class="cite-group" data-evidence>'
 # 悬空引导词「见 [N7]。」：编号被隐藏后只剩一个「见」。它紧挨着句末标点、竖线或行尾时，把「见」一起塞进
 # 这一串引用的 cite-group；「可见其作用」「常见于儿童」后面不是引用编号，不会匹配。
@@ -126,6 +133,46 @@ def _wrap_dangling_lead(fragment: str) -> str:
         lambda match: f"{_CITE_GROUP_OPEN}{match.group(1)}{match.group(2)[len(_CITE_GROUP_OPEN):]}", fragment)
 
 
+def _cell_is_pure_citations(content: str) -> bool:
+    """单元格里只有被隐藏的引用（或干脆是空的）：这种列整列都是依据。"""
+    text = content.strip()
+    return not text or _PURE_CITES.fullmatch(text) is not None
+
+
+def _mark_evidence_columns(html: str) -> str:
+    """旧回答在表格里专设的「依据」列只放引用编号：给这一列的表头和各单元格加 data-evidence，
+    关掉依据时整列一起隐藏，不会只剩一个「依据」表头和一片空格（口径与导出删列一致）。"""
+    def fix_table(table: str) -> str:
+        row_matches = list(_TABLE_ROW.finditer(table))
+        rows = [list(_TABLE_CELL.finditer(row.group(0))) for row in row_matches]
+        if len(rows) < 2 or len({len(cells) for cells in rows}) != 1 or len(rows[0]) < 2:
+            return table
+        evidence = {index for index, cell in enumerate(rows[0])
+                    if _TAG_INNER.sub("", cell.group(3)).strip() in _EVIDENCE_HEADERS
+                    and all(_cell_is_pure_citations(cells[index].group(3)) for cells in rows[1:])}
+        if not evidence:
+            return table
+        out: list[str] = []
+        cursor = 0
+        for row, cells in zip(row_matches, rows):
+            source = row.group(0)
+            inner: list[str] = []
+            inner_cursor = 0
+            for index, cell in enumerate(cells):
+                if index not in evidence or "data-evidence" in cell.group(2):
+                    continue
+                tag, attrs, content = cell.group(1), cell.group(2), cell.group(3)
+                inner += [source[inner_cursor:cell.start()],
+                          f"<t{tag}{attrs} data-evidence>{content}</t{tag}>"]
+                inner_cursor = cell.end()
+            inner.append(source[inner_cursor:])
+            out += [table[cursor:row.start()], "".join(inner)]
+            cursor = row.end()
+        out.append(table[cursor:])
+        return "".join(out)
+    return _TABLE.sub(lambda match: fix_table(match.group(1)), html)
+
+
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
     （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。
@@ -193,4 +240,4 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
                 depth = max(0, depth - 1)
         elif depth == 0:
             parts[index] = _wrap_text_sources(_wrap_dangling_lead(_CITE_RUN.sub(wrap_run, part)))
-    return Markup("".join(parts))
+    return Markup(_mark_evidence_columns("".join(parts)))

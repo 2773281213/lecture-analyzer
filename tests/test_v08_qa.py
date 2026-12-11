@@ -98,6 +98,22 @@ def test_clean_export_drops_all_empty_evidence_column():
     assert "| 依据 |" in kept and "点突变逐步积累" in kept
 
 
+def test_evidence_only_table_column_follows_evidence_toggle(m1_env):
+    """旧回答表格里只放编号的「依据」列：表头和各单元格一起挂 data-evidence（依据关时不剩空表头）；
+    带解析文字的「依据」列照常显示。"""
+    answer = ("| 知识点 | 题号 | 依据 |\n| --- | --- | --- |\n| 重组 | 19-D | [N7] |\n| 装配 | 23-D | |\n"
+              "\n"
+              "| 知识点 | 依据 |\n| --- | --- |\n| 突变 | 点突变逐步积累 [N7] |\n")
+    _run(m1_env)
+    _add_turn(m1_env, 1, "分级", _single_result("分级", answer))
+    page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
+
+    assert "<th data-evidence>依据</th>" in page  # 整列都是编号：连表头一起隐藏
+    assert page.count("<td data-evidence>") == 2
+    assert "<th>依据</th>" in page  # 有解析文字的那张表不动
+    assert "点突变逐步积累" in page
+
+
 def test_cite_run_keeps_at_most_two_ids():
     """一组连排最多留 2 个编号；被截掉的编号仍算引用过，证据不丢。"""
     assert MAX_CITE_RUN_IDS == 2
