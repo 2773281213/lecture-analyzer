@@ -8,7 +8,7 @@
 - 页面顶部不再重复「范围：」，进度分母与考点数不一致时写「共 N 个考点」；
 - 无题型分组的报告补齐侧栏考点目录；
 - 没有考前速记的旧报告顶部给一行 no-print 轻提示，折叠标题的「点开查看」带 no-print；
-- 考前速记提示词固定 3–4 条短标签骨架、去公式推导规则与正面范例。
+- 考前速记提示词 3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、去公式推导规则与正面范例。
 """
 
 from __future__ import annotations
@@ -142,11 +142,13 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
 
 
 def test_report_brief_prompt_has_fixed_skeleton_and_example():
-    """速记提示词：固定 3–4 条短标签骨架、易错条、公式只留 1 个、删推导、1 条正面范例、禁课堂元话语。"""
+    """速记提示词：3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、易错条不复述、公式只留 1 个。"""
     prompt = (PROMPTS / "report_brief.md").read_text(encoding="utf-8")
-    assert "固定写 3–4 条" in prompt and "每条只写 1 句" in prompt
+    assert "写 3–4 条" in prompt and "每条 1 句且不超过 40 字" in prompt
+    assert "整条总计不超过 160 字" in prompt and "精简一半以上" in prompt
     assert "- **短标签**：核心结论或数值" in prompt
-    assert "易错/陷阱" in prompt
+    assert "最多**加粗 2 处**" in prompt
+    assert "易错/陷阱" in prompt and "只写前面未提过的区分/扣分陷阱，不要复述上文" in prompt
     assert "只留 1 个核心公式" in prompt and "删去推导过程和长举例" in prompt
     assert "- **核心关系**：" in prompt  # 正面范例（通用示意，与用户课程无关）
     assert "不要写「老师说」「课堂上」「课件里」「板书」" in prompt

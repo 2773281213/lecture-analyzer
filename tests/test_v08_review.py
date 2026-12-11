@@ -345,16 +345,21 @@ def test_generic_type_targets_keep_the_plan_scope(tmp_path):
 
 
 def test_review_prompts_use_discrete_limits_and_a_short_example(tmp_path):
-    """按章提示词按星级锁死条数并附一条结构示意；按题意提示词去掉自相矛盾的「写完整」、公式只写 1 次。"""
+    """按章提示词按星级锁死条数与字数、禁复述、限加粗并附一条结构示意；按题意提示词去掉「写完整」、公式只写 1 次。"""
     library = Library(tmp_path / DB)
     course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
     with library:
         chapter_prompt = build_system_prompt(course)
         type_prompt = build_type_system_prompt(course, TargetType("计算题", "calculation", None, ()))
-    assert "★★★：1 句核心结论（**加粗**关键术语与数值）+ 最多 4 条要点，每条 1 句；再加最多 1 条易错点" in chapter_prompt
-    assert "★★：1 句核心结论 + 最多 3 条要点，每条 1 句" in chapter_prompt
-    assert "★：1–2 句，不分条" in chapter_prompt
+    assert ("★★★：1 句核心结论（≤45 字）+ 最多 4 条要点（每条 1 句、≤45 字）+ 最多 1 条易错点（≤45 字），"
+            "整条总计不超过 260 字") in chapter_prompt
+    assert "★★：1 句核心结论（≤45 字）+ 最多 3 条要点（每条 1 句、≤45 字），整条总计不超过 170 字" in chapter_prompt
+    assert "★：1–2 句，不分条，不超过 80 字" in chapter_prompt
     assert "不考：固定 1 句，不超过 30 字" in chapter_prompt
+    # 字数之外再锁死两件事：卡片内不许复述前文，每条正文最多加粗 2 处
+    assert "不得复述" in chapter_prompt and "最多**加粗 2 处**" in chapter_prompt
+    # 删除清单补上历史年份与演进趣闻
+    assert "历史年份与演进趣闻" in chapter_prompt
     # 一条只讲结构的正面范例（约 130 字），锚定颗粒度而不是照抄某门课的内容
     assert "**核心结论**：用 **A 因子**控制每步只放行 **1 个单位**" in chapter_prompt
     assert "只是结构示意" in chapter_prompt

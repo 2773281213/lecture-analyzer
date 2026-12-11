@@ -813,7 +813,7 @@ def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_p
     prompt = build_type_system_prompt(course, target)
     assert "{{" not in prompt
     assert "只留本题型判分直接用到的信息，其余一律略去" in prompt
-    assert "★★★/★★ 把得分点写全，★ 只写 1–2 句最关键的结论（保留公式与关键数值" in prompt
+    assert "★★★/★★ 在上面条数与字数上限内写清核心得分点（超出就删背景修饰与重复，不要拉长单句）" in prompt
     assert "[M编号]" in prompt and "覆盖这些题目考查的设问角度和关键得分点" in prompt
     assert "不要写 K、L、Q、E、M 编号" in prompt
     assert "strategy_md：固定输出空字符串" in prompt
@@ -850,7 +850,9 @@ def test_type_format_guides_tightened_and_23_balanced_batches(tmp_path, m1_env):
         "fill": "用 3–5 条短句列出最可能被挖空的关键词、数值、代表药物或菌种或部位；每句只**加粗** 1–2 个真正会挖空的词，不要整句加粗；"
                 "不要写成 Markdown 标题。",
         "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
-        "short": "编号写 3–5 条得分点，每条固定「**得分词**：1 句解释」，得分词必须是判分时会找的那几个词；只写得分的结论，不写背景铺垫；不要写成 Markdown 标题。",
+        "short": "编号写 3–5 条得分点（宁写 3–4 条精炼得分点，不硬凑 5 条），每条固定「**得分词**：1 句解释」（≤45 字），"
+                 "整条总计不超过 250 字；各条内容不要重叠（讲过的机制不再单起一条重复总结），"
+                 "只写得分结论与关键数值，不写背景铺垫、历史年份或空泛尾句；不要写成 Markdown 标题。",
         "essay": "用「总—分—总」提纲：**总述** 1 句（界定概念或核心地位）→ **分述** 3–4 点、每点 1–2 句（机制、分类对比、应用、影响因素，"
                  "按材料分点展开，无素材的维度不硬凑）→ **小结** 1 句（点明核心区分、适用边界或决策结论，"
                  "不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；不要写成 Markdown 标题。",

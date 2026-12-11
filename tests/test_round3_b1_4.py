@@ -68,8 +68,8 @@ def test_b1_4_review_fingerprint_unchanged_before_and_after(tmp_path):
     with library:
         ch = chapter_inputs(CourseMaterial(library, course))[0]
         fp = ch.fingerprint(course_system_prompt(library, course))
-        # v0.8 基线更新：prompts/review.md 改成按星级锁死条数的骨架 + 结构示意，输入与提示词都变了
-        assert fp == "2d7b546fb7bed4da"
+        # v0.8 基线更新：prompts/review.md 的星级骨架补上单条与整卡字数、禁复述、限加粗 2 处
+        assert fp == "13941914865a0d4b"
         # 存库用的是材料指纹：不含内置提示词模板正文，所以上面的提示词升级不会把它标成待更新
         material_fp = ch.material_fingerprint(course)
         assert material_fp == "21e80ff23b11f020" and material_fp != fp
