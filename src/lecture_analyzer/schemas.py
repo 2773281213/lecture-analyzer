@@ -278,7 +278,7 @@ class TypeReviewEntry(BaseModel):
 
 
 class TypeReviewGroup(BaseModel):
-    strategy_md: str = Field(description="本题型的总体答题思路与备考提醒（2–3 句话）")
+    strategy_md: str = Field(description="固定输出空字符串：答题要求只来自考试方案，不写通用备考套话")
     entries: list[TypeReviewEntry]
 
 

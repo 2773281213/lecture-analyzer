@@ -128,7 +128,7 @@
       {% else %}
       <details class="review-manage no-print">
         <summary>管理按题型复习</summary>
-        <p class="meta">{% if pending_type_count > 0 or type_book.unclassified_pending > 0 %}{% if missing_types %}还有 {{ missing_types | length }} 种题型未生成：{{ missing_types[:5] | join("、") }}{% if missing_types | length > 5 %} 等 {{ missing_types | length - 5 }} 种{% endif %}；{% endif %}{% if stale_types %}这些题型的内容有更新，待重新生成：{{ stale_types[:5] | join("、") }}{% if stale_types | length > 5 %} 等 {{ stale_types | length - 5 }} 种{% endif %}；{% endif %}{% if type_book.unclassified_pending %}还有 {{ type_book.unclassified_pending }} 个知识点待自动归类。{% endif %}{% endif %}{% if pending_type_count == 0 and type_book.unclassified_pending == 0 and upgradable_types %}全部 {{ active_type_count }} 种题型都已生成，其中 {{ upgradable_types | length }} 种可用新版精炼格式重写（不影响现在使用）。{% elif pending_type_count == 0 and type_book.unclassified_pending == 0 %}全部 {{ active_type_count }} 种题型的复习讲义已是最新。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
+        <p class="meta">{% if pending_type_count > 0 or type_book.unclassified_pending > 0 %}{% if missing_types %}还有 {{ missing_types | length }} 种题型未生成：{{ missing_types[:5] | join("、") }}{% if missing_types | length > 5 %} 等 {{ missing_types | length - 5 }} 种{% endif %}；{% endif %}{% if stale_types %}这些题型的内容有更新，待重新生成：{{ stale_types[:5] | join("、") }}{% if stale_types | length > 5 %} 等 {{ stale_types | length - 5 }} 种{% endif %}；{% endif %}{% if type_book.unclassified_pending %}还有 {{ type_book.unclassified_pending }} 个知识点待自动归类。{% endif %}{% endif %}{% if pending_type_count == 0 and type_book.unclassified_pending == 0 and upgradable_types %}全部 {{ active_type_count }} 种题型都已生成，其中 {{ upgradable_types | length }} 种可用新版格式重写（不影响现在使用）。{% elif pending_type_count == 0 and type_book.unclassified_pending == 0 %}全部 {{ active_type_count }} 种题型的复习讲义已是最新。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
         <div class="form-actions">
           {% if pending_type_count > 0 or type_book.unclassified_pending > 0 %}
           <form method="post" action="/courses/{{ course.id }}/review/generate">
@@ -217,12 +217,12 @@
       {% endif %}
       {# 旧版讲义格式只在页面顶部提一次（带 no-print），不再每章重复、也不在章标题旁挂按钮；这里只管生成 / 重写 / 删除 #}
       {% if upgradable %}
-      <p class="meta hint no-print">有 {{ upgradable | length }} 章还是旧版讲义格式，照常可用；需要更精炼的版本时可在「管理复习讲义」里按章或全部重写。</p>
+      <p class="meta hint no-print">有 {{ upgradable | length }} 章还是旧版讲义格式，照常可用；需要新版格式时可在「管理复习讲义」里按章或全部重写。</p>
       {% endif %}
       {% if ready_count > 0 or stale %}
       <details class="review-manage no-print">
         <summary>管理复习讲义</summary>
-        <p class="meta">{% if pending_count > 0 %}{% if missing %}还有 {{ missing | length }} 章未生成：{{ missing[:5] | join("、") }}{% if missing | length > 5 %} 等 {{ missing | length - 5 }} 章{% endif %}；{% endif %}{% if stale %}这些章节的内容有更新，待重新生成：{{ stale[:5] | join("、") }}{% if stale | length > 5 %} 等 {{ stale | length - 5 }} 章{% endif %}。{% endif %}{% elif ready_count > 0 %}{% if upgradable %}全部 {{ total_chapters }} 章都已生成，其中 {{ upgradable | length }} 章可用新版精炼格式重写（不影响现在使用）。{% else %}全部 {{ total_chapters }} 章复习讲义已是最新。{% endif %}{% else %}还有残留的旧总复习讲义。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
+        <p class="meta">{% if pending_count > 0 %}{% if missing %}还有 {{ missing | length }} 章未生成：{{ missing[:5] | join("、") }}{% if missing | length > 5 %} 等 {{ missing | length - 5 }} 章{% endif %}；{% endif %}{% if stale %}这些章节的内容有更新，待重新生成：{{ stale[:5] | join("、") }}{% if stale | length > 5 %} 等 {{ stale | length - 5 }} 章{% endif %}。{% endif %}{% elif ready_count > 0 %}{% if upgradable %}全部 {{ total_chapters }} 章都已生成，其中 {{ upgradable | length }} 章可用新版格式重写（不影响现在使用）。{% else %}全部 {{ total_chapters }} 章复习讲义已是最新。{% endif %}{% else %}还有残留的旧总复习讲义。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
         <div class="form-actions">
           {% if pending_count > 0 %}
           <form method="post" action="/courses/{{ course.id }}/review/generate">

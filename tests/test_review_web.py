@@ -494,8 +494,8 @@ def test_upgradable_chapter_counts_as_generated_and_offers_rewrite(m1_env):
     assert "有新版精炼格式，可以按新格式重写本章" not in page
     assert 'name="all" value="1"' in page  # 单章重写按钮带 all=1，后台才不会判成「已是最新」
     assert "生成剩余 / 更新章节" not in page  # upgradable 不计入待更新
-    # 管理区不再自相矛盾：有 upgradable 时不写「已是最新」，改写「都已生成，其中 M 章可用新版精炼格式重写」
-    assert "全部 1 章都已生成，其中 1 章可用新版精炼格式重写（不影响现在使用）" in page
+    # 管理区不再自相矛盾：有 upgradable 时不写「已是最新」，改写「都已生成，其中 M 章可用新版格式重写」
+    assert "全部 1 章都已生成，其中 1 章可用新版格式重写（不影响现在使用）" in page
     assert "全部 1 章复习讲义已是最新" not in page
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:

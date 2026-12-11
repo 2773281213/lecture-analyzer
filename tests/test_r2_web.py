@@ -275,7 +275,7 @@ def test_review_page_prints_clean_and_folds_sidebar_by_chapter(m1_env, monkeypat
     assert page.count('<details class="toc-chapter"') == 2
     assert page.count("<details class=\"toc-chapter\" open>") == 1  # 只展开第一章
     assert 'title="第二章知识点"' in page  # 单行截断的知识点链接仍能看全名
-    assert "全部 2 章都已生成，其中 1 章可用新版精炼格式重写（不影响现在使用）" in page
+    assert "全部 2 章都已生成，其中 1 章可用新版格式重写（不影响现在使用）" in page
 
 
 def _evidence_views() -> dict[str, dict]:
