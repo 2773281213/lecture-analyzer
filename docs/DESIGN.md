@@ -322,6 +322,8 @@ llm 适配器（anthropic / gemini / openai_compat），由 registry 按配置�
 
 - **考点卡片上的「已复习」勾选（第三轮）**：`views.report_view` 除了顶部进度，还给每个能在当前课程记忆里对上的考点算出 `point_review`（归一化名称、知识点编号、是否已复习、是否超过 `REVIEW_STALE_DAYS` 天）；`_report_point.html` 只在这些考点上渲染总复习那套无刷新勾选控件（`_review_toggle.html`，带 `back=report`、`report_id` 与 `p-<考点编号>` 锚点），勾选走同一个 `POST /courses/{id}/reviewed`：脚本路径由 `syncReportProgress` 按页面上的勾选按钮重算顶部「已复习 X/N 个考点」，无脚本路径重定向回 `/reports/{id}#p-<考点编号>`。对不上知识点的旧考点没有可勾的对象，不渲染控件，进度只写总数。卡片头的 `.card-meta` 里同一行还有 `no-print` 的「提问」链接（`?kp=<知识点编号>`，同样只有能对上知识点的考点才有，见第 13 节）。
 
+- **没有考前速记的报告给一行温和提示（发布前最后一版）**：`{% if not has_briefs and not legacy %}` 时页头补一行 `.meta.hint.no-print`——「这版报告没有考前速记，重新生成报告后可在顶部切换『详细｜速记』」，附一条去课程页 `#analysis` 重新生成的链接（升级后打开早先那份没有速记的报告时，至少知道顶栏为什么没有切换）。有速记的新报告与旧版报告都不显示这一行：前者顶栏本来就有切换，后者正文只有考点名称、页首已经说明是旧版。
+
 - **报告页的「全部｜未复习」筛选（发布前最后一版）**：元信息条 `.meta-bar` 里复用总复习那套纯前端筛选（`app.js` 的 `applyReviewFilter`），但只放「全部｜未复习」两个按钮、不加搜索框——720 宽的顶栏容不下第三个控件。只有能在当前课程记忆里对上的考点（卡片带 `data-report-point`）参与筛选，对不上知识点的旧考点照常显示；旧版报告没有可勾的考点时不渲染这个控件。筛选口径与总复习完全一致：命中「本题型其余 N 个考点」这类折叠区时自动展开并记 `dataset.filterOpened`，整组考点全被筛掉时把题型组与折叠区一起 `hidden`，清空筛选后折叠状态恢复原样；自测模式的「全部遮住」照旧遍历页面上所有 `[data-recall]`，被筛选隐藏的卡片也会一起遮住。
 
 ## 19. 后台任务（`jobs.py`、`job_runner.py`、`job_handlers.py`、`worker.py`）

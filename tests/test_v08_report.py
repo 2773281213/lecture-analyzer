@@ -141,7 +141,7 @@ def test_report_page_drops_scope_line_and_keeps_progress_honest(m1_env):
 
 
 def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
-    """无题型分组的报告也有考点目录，顶部只有「排列说明」一行；折叠标题的「点开查看」不打印。"""
+    """无题型分组的报告也有考点目录，顶部只有「排列说明」与一行无速记提示；折叠标题的「点开查看」不打印。"""
     _run(m1_env)
     result = _old_report_result()
     result["points"][0]["key"] = 1
@@ -157,8 +157,9 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
     assert '<li class="toc-rest"><a href="#p-8"' in page
     assert '<summary>排列说明</summary>' in page
     assert page.index('<div class="meta-bar no-print">') < page.index('<summary>排列说明</summary>')
-    # 顶部不再有「这版报告没有考前速记……」这类轻提示
-    assert "考前速记" not in page and 'class="meta hint no-print"' not in page
+    # 这版报告没有速记：顶部只有一行「这版报告没有考前速记…」的轻提示（带 no-print），没有别的复习提示
+    assert page.count('class="meta hint no-print"') == 1
+    assert "这版报告没有考前速记" in page
     assert ('<summary>其余 4 个考点（★★ 及以下）<span class="no-print">，点开查看</span></summary>' in page)
 
 

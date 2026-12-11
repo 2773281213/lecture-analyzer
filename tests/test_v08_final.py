@@ -1,9 +1,13 @@
-"""发布前最后一版：总复习 / 考前报告卡片上的「提问」入口。
+"""发布前最后一版：四项发布前的轻量改进。
 
 覆盖：
-- 两种卡片头都带 no-print 的「提问」链接，地址带知识点编号，不开新标签；
-- 提问页 ?kp= 只在「有课程记忆 + 查得到本课这个知识点 + 新对话」时预填并聚焦，不自动提交；
-- 考前报告只有对得上知识点的考点才有「提问」，找不到时不预填。
+- 总复习 / 考前报告卡片上的「提问」入口：链接带知识点编号、no-print、不开新标签；提问页 ?kp= 只在
+  「有课程记忆 + 查得到本课这个知识点 + 新对话」时预填并聚焦，不自动提交；报告里只有对得上知识点的考点才有；
+- 提问页侧栏作业命名（首轮带附件且问题是默认文案 / 泛指令时前置附件文件名）与单题、非选择题卡片的
+  一键纯净复制（克隆正文、去掉 [data-evidence] 后取文本）；
+- 考前报告的「全部｜未复习」页内筛选：只有能勾选的考点参与，旧报告不渲染控件；与总复习同一套
+  applyReviewFilter（自动展开命中折叠区、筛空的组与折叠区隐藏、清空后恢复）；
+- 没有考前速记的报告补一行温和提示，并链到课程页重新生成。
 """
 
 from __future__ import annotations
@@ -218,5 +222,34 @@ def test_report_without_checkable_points_has_no_filter_control(m1_env):
         }, ["fake"])
     legacy = client.get(f"/reports/{legacy_id}").text
     assert "这是旧版报告" in legacy and "data-review-filter" not in legacy
+
+
+# ---------- 第 4 项：没有速记的报告补一行温和提示 ----------
+
+NO_BRIEF_HINT = "这版报告没有考前速记，重新生成报告后可在顶部切换「详细｜速记」"
+
+
+def test_report_without_briefs_shows_a_gentle_hint(m1_env):
+    """没有考前速记的新格式报告给一行 no-print 提示，并链到课程页重新生成；有速记时不出现。"""
+    _run(m1_env)
+    client = _client(m1_env)
+    plain_id = _seed_report(m1_env, [
+        {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "先背三段剂量"},
+    ])
+    plain = client.get(f"/reports/{plain_id}").text
+    assert NO_BRIEF_HINT in plain
+    assert f'<a href="/courses/{m1_env.course_id}#analysis">去课程页重新生成</a>' in plain
+    assert '<p class="meta hint no-print">' + NO_BRIEF_HINT in plain
+    assert "详细｜速记" in plain  # 提示里提到了顶栏切换
+    assert 'href="/reports/' + str(plain_id) + '?view=brief"' not in plain  # 没有速记就没有切换
+
+    brief_id = _seed_report(m1_env, [
+        {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "先背三段剂量",
+         "brief_md": "- **剂量**：小剂量开始，逐步加量"},
+    ])
+    brief = client.get(f"/reports/{brief_id}").text
+    assert NO_BRIEF_HINT not in brief
+    assert f'href="/reports/{brief_id}?view=brief"' in brief  # 有速记时顶栏有切换
+
 
 

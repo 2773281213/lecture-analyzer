@@ -89,6 +89,10 @@
       <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if report_view == "brief" %}全部展开，正文是考前速记。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
     </details>
     </div>
+    {% if not has_briefs and not legacy %}
+    {# 没有考前速记的报告顶栏不显示「详细｜速记」切换：给一行温和提示，免得用户以为少了什么 #}
+    <p class="meta hint no-print">这版报告没有考前速记，重新生成报告后可在顶部切换「详细｜速记」。<a href="/courses/{{ course.id }}#analysis">去课程页重新生成</a></p>
+    {% endif %}
     <details class="report-about no-print" data-evidence>
       <summary>关于本报告</summary>
       <dl class="info-list">

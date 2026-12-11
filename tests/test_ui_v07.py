@@ -218,7 +218,8 @@ def test_report_markdown_downloads_three_contents_with_distinct_names(m1_env):
 
 
 def test_legacy_report_without_briefs_ignores_view_and_cookie(m1_env):
-    """旧报告没有 brief_md：带 Cookie 或 ?view=brief 也只显示完整要点，顶栏没有切换，导出一项下载。"""
+    """没有 brief_md 的报告：带 Cookie 或 ?view=brief 也只显示完整要点，顶栏没有切换，导出一项下载，
+    页头给一行「这版报告没有考前速记…」的温和提示。"""
     _run(m1_env)
     report_id = _seed_report(m1_env)
     client = _client(m1_env)
@@ -229,7 +230,7 @@ def test_legacy_report_without_briefs_ignores_view_and_cookie(m1_env):
         assert 'aria-label="显示内容"' not in page and f"href=\"/reports/{report_id}?view=" not in page
         assert f'href="/reports/{report_id}/markdown">下载 Markdown' in page
         assert f'href="/reports/{report_id}/markdown?content=brief"' not in page
-        assert "没有考前速记" not in page
+        assert "这版报告没有考前速记，重新生成报告后可在顶部切换「详细｜速记」" in page
 
 
 def test_report_point_evidence_is_read_from_library_and_marked(m1_env):
