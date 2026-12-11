@@ -349,6 +349,10 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 .page-toolbar form { margin: 0; }
 .page-toolbar .inline-form select { max-width: 210px; }
 .course-page, .library, .settings-page { max-width: var(--page-w); margin: 0 auto; padding: 20px 28px 72px; }
+/* 阅读栏宽：总复习 / 考前报告收到 57rem（默认 14px 字号下约 800px，一行约 47 字）；
+   提问页表单控件多，单独用 62rem，保证 1280 下操作栏仍在同一行 */
+.course-page:is(.review-main, .report) { --page-w: 57rem; }
+.course-page.qa-main { --page-w: 62rem; }
 
 /* 右侧详情栏 */
 .insp { grid-area: insp; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--panel-bg); border-left: 1px solid var(--line); }
@@ -1176,6 +1180,15 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   .page-toolbar { position: static; backdrop-filter: none; background: none; border: 0; padding: 0 0 8px; }
   .page-toolbar .crumb { display: none !important; }
   .course-page, .doc { max-width: none; padding: 0; }
+  /* 纸面字号与行距：只作用于这三页，讲次阅读页和资料页维持原样 */
+  :is(.review-main, .report, .qa-main) .prose { font-size: 10.5pt; line-height: 1.6; }
+  /* 卡片在纸上只留一条分隔底线；已复习的绿色左边框与灰标题属于界面状态，不印 */
+  :is(.review-main, .report, .qa-main) .card,
+  :is(.review-main, .report, .qa-main) .qa-item-card,
+  .review-entry.is-reviewed { padding: 0 0 8px; border: 0; border-bottom: 1px solid #ccc; border-radius: 0; }
+  .review-entry.is-reviewed .card-head h3 { color: inherit; }
+  /* 多题打印：折叠栏的「查看题目 · 摘要」不印，下面完整题干照印 */
+  .qa-item-question > summary { display: none !important; }
   /* 长卡片可以跨页（否则一整章会被推到下一页），只让卡片标题不和正文分开 */
   .card { box-shadow: none; break-inside: auto; }
   .card-head, .card-head h3, .block h2, .report-section { break-after: avoid; }
@@ -1188,6 +1201,7 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   }
   /* 折叠区的说明在打印时当作普通分隔标题，读者才知道下面这一段是什么 */
   .rest-points > summary { display: block; padding: 6px 0; font-weight: 700; color: inherit; }
+  .prose p.subhead { break-after: avoid; }
   a.kp-name, a.kp-link { text-decoration: none; }
 }
 
@@ -1244,6 +1258,18 @@ a.cite.page-link { font-size: 0.72em; }
 .prose ul, .prose ol { margin: 6px 0; padding-left: 1.4em; }
 .prose li { margin: 2px 0; }
 .prose li > p { margin: 2px 0; }
+/* 行内公式不要比正文大一号；单独成行的公式略大一点即可 */
+.prose .katex { font-size: 1.05em; }
+.prose .katex-display > .katex { font-size: 1.15em; }
+/* 总复习卡片的第一段「核心结论」要比下面的要点更显眼（旧数据第一段是列表，不会被命中） */
+.review-entry > .prose > p:first-child { color: var(--ink); margin-bottom: 8px; }
+/* 多行列表项之间留出气口，只作用于这三页 */
+:is(.review-entry, .report-point, .qa-main) .prose li + li { margin-top: 6px; }
+/* 问答里的「一、二、三」小节标题：和正文一样大，靠标题字体、墨色和段前空隙区分；
+   必须小于卡片标题 1.17857rem，不能抢主次 */
+.prose p.subhead { margin: 16px 0 6px; font: 600 1.07143rem/1.45 var(--font-title); color: var(--ink); }
+.prose > p.subhead:first-child { margin-top: 4px; }
+.prose p.subhead strong { font-weight: inherit; }
 
 /* 宽表格横向滚动，表头用主题里的表头底色，行间细线 */
 .table-wrap { overflow-x: auto; max-width: 100%; margin: 8px 0; }

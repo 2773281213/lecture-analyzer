@@ -207,6 +207,25 @@ def test_style_css_hides_evidence_and_prints_clean():
     assert "var(--card)" not in STYLE_CSS
 
 
+def test_print_polish_is_scoped_to_three_pages(m1_env):
+    """打印字号只作用于三页；@page 写在模板 head；问答打印不印重复大标题与「查看题目」摘要。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, brief="考前速记内容")
+    _seed_qa_turn(m1_env)
+    client = _client(m1_env)
+    pages = [client.get(f"/courses/{m1_env.course_id}/review").text,
+             client.get(f"/reports/{report_id}").text,
+             client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text]
+    for page in pages:
+        assert "@page { margin: 15mm 14mm; }" in page
+    qa_page = pages[2]
+    assert '<h1 class="no-print">' in qa_page
+    assert ":is(.review-main, .report, .qa-main) .prose { font-size: 10.5pt; line-height: 1.6; }" in STYLE_CSS
+    assert ".qa-item-question > summary { display: none !important; }" in STYLE_CSS
+    assert ".review-entry.is-reviewed .card-head h3 { color: inherit; }" in STYLE_CSS
+    assert "border-bottom: 1px solid #ccc" in STYLE_CSS
+
+
 def test_app_js_toggles_evidence_cookie_and_closes_export_menu():
     """开关按钮同步 aria-pressed 并写 Cookie lec_evidence；导出菜单点外面或按 Esc 关闭。"""
     assert "data-evidence-toggle" in APP_JS and "lec_evidence" in APP_JS

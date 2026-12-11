@@ -4,7 +4,7 @@
 {% from "_nav.html" import course_side %}
 {% set nav = "report" %}
 {% block title %}{{ report.title }} · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
 {% block side %}
 {% call course_side(course, active="analysis") %}
 {% if display_groups %}
@@ -21,10 +21,11 @@
   {% endfor %}
 </ol>
 {% elif result.points %}
-{# 无题型分组的旧报告也要有目录：直接列全部考点（锚点与卡片一致） #}
+{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——有速记时按原顺序，没有时先 ★★★ 后其余 #}
+{% set toc_points = result.points if has_briefs else ((result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list)) %}
 <p class="side-group"><span>本报告考点</span></p>
 <ol class="side-toc" data-spy>
-  {% for point in result.points %}<li><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
+  {% for point in toc_points %}<li{% if not has_briefs and point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
 </ol>
 {% endif %}
 {% endcall %}
@@ -51,6 +52,7 @@
 <main class="course-page report" style="--spine: {{ spine_var(course.id) }}">
   <header class="page-intro">
     {# 范围与生成时间只属于依据，统一收在下面的「关于本报告」里，顶部不再重复一行 #}
+    <div class="meta-bar no-print">
     {% if points_total %}
     <p class="meta no-print">
       {%- if review_progress.total >= points_total -%}
@@ -60,10 +62,14 @@
       {%- endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}
     </p>
     {% endif %}
+    <details class="meta-tip no-print">
+      <summary>排列说明</summary>
+      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if has_briefs %}全部展开，正文是考前速记，完整要点可单独展开。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+    </details>
+    </div>
     {% if not has_briefs and not legacy %}
-    <p class="meta no-print">这版报告没有考前速记，正文是完整要点；需要更好背的速记版时，重新生成一次报告即可。</p>
+    <p class="meta hint no-print">这版报告没有考前速记，正文是完整要点；需要更好背的速记版时，重新生成一次报告即可。</p>
     {% endif %}
-    <p class="meta no-print">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if has_briefs %}全部展开，正文是考前速记，完整要点可单独展开。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
     <details class="report-about no-print" data-evidence>
       <summary>关于本报告</summary>
       <dl class="info-list">

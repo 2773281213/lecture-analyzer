@@ -160,6 +160,22 @@ def test_mode_types_page_single_tab_recall_label_and_generic_notice(m1_env, monk
     assert "知识点2" in page2 and "全部 2 种题型的复习讲义已是最新" in page2
 
 
+def test_single_type_page_hides_type_tabs_and_keeps_range_toggle_in_meta_bar(m1_env, monkeypatch):
+    """只有一种题型时不显示题型页签；「全部｜只看重点」只剩一份，并和进度排在同一行。"""
+    book = TypeReviewBook(
+        groups=[_group("简答题", "short", [_type_entry(1, 3)])],
+        generic=False, classified=0, unclassified_pending=0, single_type_hint=True,
+    )
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}",
+                 type_review_book_with_plan=lambda library, course: (book, None, None, []))
+    assert 'aria-label="选择题型"' not in page
+    assert page.count('aria-label="显示范围"') == 1
+    start = page.index('<div class="meta-bar no-print">')
+    bar = page[start:page.index("</div>", start)]
+    assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
+    assert "wide-only" not in page and "narrow-only" not in page
+
+
 def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
     """无效 ?type= 回退到第一个有效题型；?focus=1 时优先回退到有重点条目的题型，且不丢总题型计数。"""
     book = TypeReviewBook(

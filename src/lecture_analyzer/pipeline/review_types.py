@@ -907,4 +907,4 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
             lines += ["", "#### 其余候选知识点", ""]
             lines += [f"- {entry.name} {'（不考）' if entry.priority == 0 else '★' * entry.priority}"
                       for entry in group.extra_entries]
-    return "\n".join(lines) + "\n"
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)) + "\n"

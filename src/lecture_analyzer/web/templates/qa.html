@@ -22,7 +22,7 @@
 {% endif %}
 {%- endmacro %}
 {% block title %}提问 · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% endblock %}
+{% block head %}{{ katex_head(static_version) }}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
 {% block side %}
 {% call course_side(course, active="qa") %}
 <p class="side-group"><span>对话</span><a href="/courses/{{ course.id }}/qa" title="开始新对话">＋ 新对话</a></p>
@@ -40,7 +40,7 @@
 {% endblock %}
 {% block toolbar %}
 <header class="page-toolbar">
-  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 提问</span><h1>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1></div>
+  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 提问</span><h1{% if turns %} class="no-print"{% endif %}>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1></div>
   <span class="grow"></span>
   {% include "_evidence_toggle.html" %}
   {% if thread and turns %}
@@ -168,13 +168,13 @@
         </p>
         <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
-        <div class="prose">{{ demote_headings(q.answer_md, 4) | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(q.answer_md, 4) | md | mark_subheads | cite(r.evidence) }}</div>
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
           <p class="field-label">推断（不是老师讲的，不要直接背）</p>
           {% if q.inferred_choice %}<p>推断选项：{{ q.inferred_choice }}</p>{% endif %}
-          {% if q.inferred_md %}<div class="prose">{{ strip_inference_prefix(q.inferred_md) | md }}</div>{% endif %}
-          {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md }}</div>{% endif %}
+          {% if q.inferred_md %}<div class="prose">{{ strip_inference_prefix(q.inferred_md) | md | mark_subheads }}</div>{% endif %}
+          {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md | mark_subheads }}</div>{% endif %}
         </div>
         {% endif %}
         {% if thread and has_memory and turn.id in current_homework_turn_ids %}
@@ -204,7 +204,7 @@
       </article>
       {% endfor %}
       {% else %}
-      <div class="prose">{{ demote_headings(r.answer_md, 3) | md | cite(r.evidence) }}</div>
+      <div class="prose">{{ demote_headings(r.answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
       {% endif %}
       {% if r.get("citation_ok") is sameas false %}
       <p class="notice">{% if r.get("multi") %}有题目没有引用课程证据，请逐题核对后再使用。{% else %}这条回答没有引用任何课程证据，请结合课程内容核对后再使用。{% endif %}</p>
@@ -212,13 +212,13 @@
       {% if r.get("final_answer_md") %}
       <details class="qa-final-answer">
         <summary>完整答案</summary>
-        <div class="prose">{{ demote_headings(r.final_answer_md, 3) | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(r.final_answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
       </details>
       {% endif %}
       {% if r.supplement_md and not r.get("questions") %}
       <div class="supplement">
         <p class="field-label">课程内容之外的补充（不是老师讲的）</p>
-        <div class="prose">{{ strip_inference_prefix(r.supplement_md) | md }}</div>
+        <div class="prose">{{ strip_inference_prefix(r.supplement_md) | md | mark_subheads }}</div>
       </div>
       {% endif %}
       {% if r.evidence %}

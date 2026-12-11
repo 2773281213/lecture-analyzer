@@ -327,3 +327,41 @@ def test_type_export_skips_empty_groups_and_other_heading(tmp_path):
     assert "## 其他" not in markdown and "## 计算题" not in markdown
     assert "## 简答题" in markdown and "知识点5的答题要点" in markdown
     assert "先按设问拆解出核心概念" not in markdown
+    assert "\n\n\n" not in markdown  # 标题与第一个二级标题之间不再留双空行
+
+
+def test_type_export_has_no_double_blank_lines_with_generic_and_global_rules(tmp_path):
+    """generic 与通用答题要求两条路径同时存在时，也不出现 3 个连续换行。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    entry = TypeEntryView(key=1, name="知识点1", aliases=(), norm_name="知识点1", priority=3,
+                          answer_md="知识点1的答题要点", generated=True, reviewed=False, sources=[], quotes=[],
+                          examples=[])
+    group = TypeGroupView(question_type="简答题", type_key="short", plan_row=None, rules=("专属要求",),
+                          strategy_md="", entries=[entry], extra_entries=[], state="ready",
+                          generated_at="", model="", global_rules=("通用要求",))
+    book = TypeReviewBook(groups=[group], generic=True, classified=0, unclassified_pending=0,
+                          single_type_hint=False)
+    with library:
+        markdown = render_type_review_markdown(course, book)
+    assert "\n\n\n" not in markdown
+    assert "**通用答题要求**" in markdown and "**本题答题要求**" in markdown
+
+
+def test_single_type_page_hides_type_tabs_and_merges_range_toggle(m1_env, monkeypatch):
+    """只有一种题型时不显示题型页签；范围切换只剩一份，放进 meta-bar 与进度同一行。"""
+    entry = TypeEntryView(key=1, name="阿司匹林的剂量分段", aliases=(), norm_name="阿司匹林的剂量分段",
+                          priority=3, answer_md="小于 75 mg 抗血凝", generated=True, reviewed=False,
+                          sources=[], quotes=[], examples=[])
+    group = TypeGroupView(question_type="简答题", type_key="short", plan_row=None, rules=(), strategy_md="",
+                          entries=[entry], extra_entries=[], state="ready", generated_at="", model="")
+    book = TypeReviewBook(groups=[group], generic=False, classified=0, unclassified_pending=0,
+                          single_type_hint=True)
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
+                 type_review_book_with_plan=lambda library, course: (book, None, None, []))
+    assert 'aria-label="选择题型"' not in page
+    assert page.count('aria-label="显示范围"') == 1
+    start = page.index('<div class="meta-bar no-print">')
+    bar = page[start:page.index("</div>", start)]
+    assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
+    assert "wide-only" not in page and "narrow-only" not in page

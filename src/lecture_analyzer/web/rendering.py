@@ -31,8 +31,10 @@ _CITE_RUN = re.compile(
     rf"(?P<lead>[ \t]*)(?:"
     rf"(?P<open>[（(])[ \t]*(?P<inner>{_CITE_BODY})(?P<tail>[ \t]*)(?P<close>[）)])"
     rf"|(?P<plain>{_CITE_BODY})"
-    rf")"
+    rf")(?P<after>[ \t]+)?"
 )
+# 中文夹缝里的引用组：隐藏后不能留下「代 基本」中间那个空格。左侧是汉字/全角收尾标点、右侧是汉字时才吞。
+_CJK_PUNCT_TAIL = "。！？；，、）】》”…"
 _TABLE = re.compile(r"(<table>.*?</table>)", re.S)
 _TABLE_ROW = re.compile(r"<tr\b[^>]*>.*?</tr>", re.S)
 _TABLE_CELL = re.compile(r"<t([hd])\b([^>]*)>(.*?)</t\1>", re.S)
@@ -88,6 +90,41 @@ def render_markdown(text: str | None) -> Markup:
     # 先补加粗、后恢复公式：公式里的 ** 不会被当成加粗
     html = _fix_leftover_bold(_MARKDOWN.render("".join(pieces)))
     return Markup(_TABLE.sub(r'<div class="table-wrap">\1</div>', _PLACEHOLDER.sub(restore, html)))
+
+
+_SUBHEAD_P = re.compile(r"<p><strong>([^<]+)</strong></p>")
+_SUBHEAD_BLOCK = re.compile(r"</?(?:ul|ol|li|table|thead|tbody|tr|td|th|blockquote)\b[^>]*>", re.I)
+
+
+def _apply_subheads(segment: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        label = re.sub(r"\s+", "", match.group(1))
+        # 判定要严：整段只有一个 strong、去掉空白不超过 24 字、结尾不是句末标点。
+        if not label or len(label) > 24 or label[-1] in "。！？；":
+            return match.group(0)
+        return f'<p class="subhead" role="heading" aria-level="4"><strong>{match.group(1)}</strong></p>'
+    return _SUBHEAD_P.sub(repl, segment)
+
+
+def mark_subheads(html: Markup) -> Markup:
+    """把「整段只有一个加粗短语」的段落标成小节标题（如「**一、高频必背定义**」）。
+
+    只在 .prose 的顶层段落生效：列表、表格、引用里的加粗不动；「**核心结论**：…」这种
+    后面还跟着正文的段落也不命中。调用方只把它接在答案/要点正文的 `| md` 之后，不改进
+    `md` 本身，讲次阅读页和导出都不受影响。"""
+    text = str(html)
+    parts: list[str] = []
+    cursor = 0
+    depth = 0
+    for token in _SUBHEAD_BLOCK.finditer(text):
+        segment = text[cursor:token.start()]
+        parts.append(_apply_subheads(segment) if depth == 0 else segment)
+        parts.append(token.group(0))
+        depth += -1 if token.group(0).startswith("</") else 1
+        cursor = token.end()
+    tail = text[cursor:]
+    parts.append(_apply_subheads(tail) if depth == 0 else tail)
+    return Markup("".join(parts))
 
 
 def kp_url(course_id: int, key: int) -> str:
@@ -196,8 +233,16 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
         body = match.group("inner") if opened else match.group("plain")
         close = match.group("close") or ""
         tail = match.group("tail") or ""
+        after = match.group("after") or ""
         found = list(_CITATION.finditer(body))
         views = [evidence.get(item.group(1)) for item in found]
+        before = match.string[match.start() - 1] if match.start() > 0 else ""
+        following = match.string[match.end():match.end() + 1]
+        # 中文夹缝：左侧汉字/全角收尾标点，右侧汉字，且整串编号都有效才把尾随空格一起藏掉。
+        keep_after = bool(after) and bool(found) and all(view is not None for view in views) and (
+            before in _CJK_PUNCT_TAIL or "\u4e00" <= before <= "\u9fff"
+        ) and "\u4e00" <= following <= "\u9fff"
+        outside_after = "" if keep_after else after
         if opened and found and all(view is not None for view in views):
             # 整串（含外层括号与分隔符）一起隐藏：关掉依据时不会留下孤立的「（」「）」或「、」「，」
             pieces: list[str] = []
@@ -208,7 +253,7 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
                 cursor = item.end()
             pieces.append(body[cursor:])
             inner = "".join(pieces)
-            return f'<span class="cite-group" data-evidence>{lead}{opened}{inner}{tail}{close}</span>'
+            return f'<span class="cite-group" data-evidence>{lead}{opened}{inner}{tail}{close}{after if keep_after else ""}</span>{outside_after}'
         # 没有外层括号，或有编号不在依据里：按编号逐段成组，括号与无效编号原样留在组外
         pieces: list[str] = []
         group: list[str] = []
@@ -226,8 +271,9 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
             else:
                 group.append(space + link(item.group(1), view))
         if group:
-            pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}</span>')
-        pieces.append(body[cursor:] + tail + close)
+            suffix = after if keep_after else ""
+            pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}{suffix}</span>')
+        pieces.append(body[cursor:] + tail + close + outside_after)
         return "".join(pieces)
 
     parts = _TAG.split(str(html))

@@ -4,7 +4,7 @@
 {% from "_nav.html" import course_side %}
 {% set nav = "review" %}
 {% block title %}{{ course.name }} 总复习 · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
 {% block side %}
 {% call course_side(course, active="review") %}
 {# 侧栏目录按「章 / 题型」折叠：默认只展开第一组，其余只显示标题；app.js 跟随滚动高亮到某个知识点时会自动展开它所在的组 #}
@@ -64,28 +64,24 @@
     <a class="{{ 'is-active' if mode == 'points' }}" href="/courses/{{ course.id }}/review?mode=points{% if focus %}&focus=1{% endif %}">重点知识点</a>
     <a class="{{ 'is-active' if mode == 'types' }}" href="/courses/{{ course.id }}/review?mode=types{% if focus %}&focus=1{% endif %}">按题型</a>
   </nav>
-  <nav class="seg no-print wide-only" aria-label="显示范围">
-    <a class="{{ 'is-active' if not focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}">全部</a>
-    <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}&focus=1">只看重点</a>
-  </nav>
 </header>
 {% endblock %}
 {% block body %}
 {% set type_q = ("&type=" ~ (selected_type | urlencode)) if mode == "types" and selected_type else "" %}
 <div style="--spine: {{ spine_var(course.id) }}">
-  <main class="course-page" lang="{{ course.settings.html_lang }}">
+  <main class="course-page review-main" lang="{{ course.settings.html_lang }}">
     <header class="page-intro">
-      {# 窄屏下从顶栏挪到内容区第一行的范围切换（宽屏由顶栏里的那一份负责） #}
-      <nav class="seg no-print narrow-only" aria-label="显示范围">
+      {# 打印时不印复习进度与星级说明：留一行简短状态，长的星级口径收进折叠 #}
+      <div class="meta-bar no-print">
+      {# 范围切换与进度并成一行；顶栏只留「重点知识点｜按题型」模式切换 #}
+      <nav class="seg no-print" aria-label="显示范围">
         <a class="{{ 'is-active' if not focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}">全部</a>
         <a class="{{ 'is-active' if focus }}" href="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}&focus=1">只看重点</a>
       </nav>
-      {# 打印时不印复习进度与星级说明：留一行简短状态，长的星级口径收进折叠 #}
-      <div class="meta-bar no-print">
       <p class="meta no-print">
         <span data-review-full-kp>已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）</span>
         {% if kp_stale %} · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>{% endif %}
-        {% if mode == "types" %} · 按题型整理答题内容，同一个知识点可能出现在多个题型里{% else %} · 每章默认展开 ★★ 及以上知识点{% endif %}
+        {% if mode != "types" %} · 每章默认展开 ★★ 及以上知识点{% endif %}
       </p>
       <details class="meta-tip no-print">
         <summary>星级说明</summary>
@@ -193,7 +189,7 @@
       </form>
       {% endif %}
       {% endfor %}
-      {% if type_tabs %}
+      {% if type_tabs | length > 1 %}
       <nav class="seg type-tabs no-print" aria-label="选择题型">
         {% for tab in type_tabs %}
         {% if tab.state == "stale" %}{% set tip = tab.name ~ "（待更新）" %}
@@ -214,7 +210,7 @@
         <span>还没有生成复习讲义，下面先按章节列出各讲笔记要点。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button">生成总复习</button>
         {% if has_stored_review %}
-        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除旧版总复习</button>
+        <button class="link-button" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除旧版总复习</button>
         {% endif %}
       </form>
       {% endif %}

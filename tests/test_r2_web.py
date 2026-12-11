@@ -303,7 +303,7 @@ def test_cite_links_keep_punctuation_and_brackets_inside_one_group():
     assert group.startswith("（") and group.endswith("）")  # 括号和分隔符一起隐藏，不留孤立的「（）」
     single = _cite("见 ([N1]) 说明")
     group = re.search(r'<span class="cite-group" data-evidence>(.*?)</span>', single).group(1)
-    assert group.lstrip().startswith("(") and group.endswith(")")
+    assert group.lstrip().startswith("(") and group.rstrip().endswith(")")
 
     mixed = _cite("见 [N1]、[X9] 两处")
     assert "[X9]" in mixed  # 不在依据里的编号原样保留

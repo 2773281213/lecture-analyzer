@@ -23,13 +23,13 @@
     {% endif %}
   </header>
   {% if brief %}
-  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(brief), 4) | md }}</div>
+  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(brief), 4) | md | mark_subheads }}</div>
   <details class="report-full-summary no-print">
     <summary>展开完整要点</summary>
-    <div class="prose">{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md }}</div>
+    <div class="prose">{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md | mark_subheads }}</div>
   </details>
   {% else %}
-  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md }}</div>
+  <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(point.summary_md), 4) | md | mark_subheads }}</div>
   {% endif %}
   {% set ev = point_evidence.get(point.key) if point_evidence else none %}
   {% if ev %}

@@ -32,7 +32,7 @@
     </span>
   </header>
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
-  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ demote_headings(entry.answer_md if by_type else entry.summary_md, 4) | md }}</div>
+  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ demote_headings(entry.answer_md if by_type else entry.summary_md, 4) | md | mark_subheads }}</div>
   {% if entry.quotes %}
   <ul class="quotes" data-evidence>
     {% for q in entry.quotes %}

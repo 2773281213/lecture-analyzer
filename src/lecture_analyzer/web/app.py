@@ -51,7 +51,7 @@ from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
 from . import actions, exam_plan_page, manage_courses, manage_lectures, qa_page, settings_page
 from .forms import attachment_headers, inline_headers, take_flash
-from .rendering import cite_links, evidence_url, kp_url, render_markdown
+from .rendering import cite_links, evidence_url, kp_url, mark_subheads, render_markdown
 from .themes import DARK_THEME, THEMES, spine_var, ui_prefs
 from .views import (
     SORTS, course_view, job_view, jobs_view, lecture_manage_state, lecture_state, lecture_view, material_view,
@@ -150,7 +150,8 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
 
 def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
     templates = Jinja2Templates(directory=WEB_DIR / "templates")
-    templates.env.filters.update(md=render_markdown, ts=format_ms, evidence=evidence_text, cite=cite_links)
+    templates.env.filters.update(md=render_markdown, ts=format_ms, evidence=evidence_text, cite=cite_links,
+                                 mark_subheads=mark_subheads)
 
     def active_job_count() -> int:
         """顶栏显示的、还没结束的后台任务数。"""

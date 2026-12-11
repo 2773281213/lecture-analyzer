@@ -127,7 +127,14 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
 
     for point in result["points"]:
         assert f'href="#p-{point["key"]}"' in page
-    assert '<p class="meta no-print">这版报告没有考前速记' in page
+    # 侧栏顺序与正文一致：先 ★★★ 再其余，折叠区的考点用 toc-rest 弱化
+    assert page.index('href="#p-1"') < page.index('href="#p-8"')
+    assert '<li class="toc-rest"><a href="#p-8"' in page
+    assert '<p class="meta hint no-print">这版报告没有考前速记' in page
+    # 「排列说明」与进度并进同一个 meta-bar；无速记提示单独一行
+    assert '<summary>排列说明</summary>' in page
+    assert page.index('<div class="meta-bar no-print">') < page.index('<summary>排列说明</summary>') < page.index(
+        '<p class="meta hint no-print">这版报告没有考前速记')
     assert ('<summary>其余 4 个考点（★★ 及以下）<span class="no-print">，点开查看</span></summary>' in page)
 
 

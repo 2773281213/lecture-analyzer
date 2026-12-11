@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.qa import MAX_CITE_RUN_IDS, clean_citations
 from lecture_analyzer.pipeline.qa_export import _strip_citations, render_qa_docx, render_qa_markdown
-from lecture_analyzer.web.rendering import cite_links, render_markdown
+from lecture_analyzer.web.rendering import cite_links, mark_subheads, render_markdown
 
 from .test_pipeline_run import _run
 from .test_web_analysis import _client
@@ -83,6 +84,26 @@ def test_page_wraps_dangling_lead_into_evidence_group():
     html = str(cite_links(render_markdown("重组与重排的区别见 [N7]。"), evidence))
     assert 'data-evidence>见 <a class="cite" href="/lectures/3"' in html
     assert "区别见" not in html and "N7</a></span>。" in html
+
+
+def test_page_hides_hanzi_space_after_citation_but_keeps_ascii_space():
+    """中文夹缝里的引用尾随空格随 cite-group 一起隐藏；引用后是英文/数字时空格必须保留。"""
+    evidence = {"N14": _note_view("N14", "传代"), "N1": _note_view("N1", "片段长度")}
+    html = str(cite_links(render_markdown("30～100 代 [N14] 基本一致；约 250 [N1] bp。"), evidence))
+    visible = re.sub(r"<[^>]+>", "", re.sub(r'<span class="cite-group" data-evidence>.*?</span>', "", html))
+    assert "代基本一致" in visible and "代 基本" not in visible
+    assert "约 250 bp" in visible
+
+
+def test_mark_subheads_only_marks_standalone_bold_paragraphs():
+    """只有「整段就是一个短加粗短语」才标成小节标题；核心结论、列表、引用都不命中。"""
+    html = mark_subheads(render_markdown(
+        "**一、高频必背定义**\n\n**核心结论**：先看结论\n\n- **列表里的加粗**\n\n> **引用里的加粗**\n"))
+    assert '<p class="subhead" role="heading" aria-level="4"><strong>一、高频必背定义</strong></p>' in html
+    assert html.count('class="subhead"') == 1
+    assert "<strong>核心结论</strong>：先看结论" in html
+    assert "<li><strong>列表里的加粗</strong></li>" in html
+    assert "<blockquote>" in html and 'class="subhead"' not in html.split("<blockquote>")[1]
 
 
 def test_clean_export_drops_all_empty_evidence_column():
