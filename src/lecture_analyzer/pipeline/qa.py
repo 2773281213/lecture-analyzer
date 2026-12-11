@@ -22,7 +22,7 @@ from typing import Any
 from ..asr.base import Segment
 from ..config import AppConfig, ConfigError
 from ..conversations import QATurn
-from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_type, plan_block, strip_phantom_other_types
+from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_plan_types, normalize_type, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
@@ -2598,12 +2598,11 @@ def _excerpt_text(view: dict[str, Any]) -> str:
 
 
 def _active_qa_plan(ctx: QAContext) -> ExamPlan | None:
-    """获取已确认的考试方案并剔除旧版遗留的空白「其他」占位行（不修改总复习/方案表）。"""
+    """获取已确认的考试方案并把题型归一到正式名称（见 normalize_plan_types；不修改总复习/方案表）。"""
     plan = ExamPlanStore(ctx.library).active(ctx.course)
     if plan is None:
         return None
-    cleaned, _removed = strip_phantom_other_types(plan)
-    return cleaned
+    return normalize_plan_types(plan)
 
 
 def _batch_type_guidance(

@@ -8,21 +8,27 @@
 - 页面顶部不再重复「范围：」，进度分母与考点数不一致时写「共 N 个考点」；
 - 无题型分组的报告补齐侧栏考点目录；
 - 没有考前速记的旧报告顶部给一行 no-print 轻提示，折叠标题的「点开查看」带 no-print；
-- 考前速记提示词 3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、去公式推导规则与正面范例。
+- 考前速记提示词 3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、去公式推导规则与正面范例；
+- 「其他」脏方案（下拉框已改、名称没改）在导出、打分与分组里还原成正式题型。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+from lecture_analyzer.config import ScoringConfig
+from lecture_analyzer.exam_plans import ExamPlanStore
 from lecture_analyzer.library import Library
-from lecture_analyzer.pipeline.report import ModelRun, assemble_report
+from lecture_analyzer.pipeline.report import ModelRun, assemble_report, clean_exam_plan, plan_sections
 from lecture_analyzer.pipeline.report_render import render_report_markdown
+from lecture_analyzer.pipeline.scoring import score_course
 from lecture_analyzer.reports import ReportStore
 from lecture_analyzer.textnorm import strip_lecture_prefix
 
 from .test_pipeline_run import _run
-from .test_report_v07 import _assemble, _ctx, _entry, _ranks
+from .test_report_v07 import _assemble, _ctx, _entry, _ranks, _result
+from .test_review_types import _course_with_points
+from .test_v08_review import _genome_plan
 from .test_web_analysis import _client
 
 PROMPTS = Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "prompts"
@@ -153,3 +159,40 @@ def test_report_brief_prompt_has_fixed_skeleton_and_example():
     assert "- **核心关系**：" in prompt  # 正面范例（通用示意，与用户课程无关）
     assert "不要写「老师说」「课堂上」「课件里」「板书」" in prompt
     assert "不要画表格" in prompt and "禁止 #、##、###" in prompt
+
+
+# ---------- P4：脏方案的题型归一 ----------
+
+
+def test_genome_dirty_plan_becomes_five_real_types(tmp_path):
+    """基因组学那种脏方案（3 条「其他 + term/fill/choice」+ 简答题 + 计算题）：
+    导出、打分与分组都还原成 5 个正式题型，导出不出现 `## 其他` 和「另可能考：其他」。"""
+    points = [(1, "考点一", ["名词解释"]), (2, "考点二", ["填空题"]), (3, "考点三", ["选择题"]),
+              (4, "考点四", ["简答题"]), (5, "考点五", ["计算题"])]
+    expected = ["名词解释", "填空题", "选择题", "简答题", "计算题"]
+    library, course = _course_with_points(tmp_path, [points])
+    with library:
+        store = ExamPlanStore(library)
+        store.save_draft(course, _genome_plan(), "fake")
+        course = store.confirm(library.course_by_id(course.id))[0]
+        plan = clean_exam_plan(store.active(course))
+        assert plan is not None and plan.type_names() == expected
+
+        # 打分：笔记里标注的题型要落到正式题型名上，不能全被映射成「其他」
+        scoring = score_course(library, course, ScoringConfig())
+        assert {item.kp.key: item.types for item in scoring.ranked} == {
+            1: ["名词解释"], 2: ["填空题"], 3: ["选择题"], 4: ["简答题"], 5: ["计算题"]}
+
+        ranked = [{"rank": index, "key": item.kp.key, "types": item.types}
+                  for index, item in enumerate(scoring.ranked, start=1)]
+        sections = plan_sections(plan, ranked, scoring)
+        assert [row["name"] for row in sections["plan_table"]] == expected
+        assert [group["type"] for group in sections["groups"]] == expected
+        assert sorted(rank for group in sections["groups"] for rank in group["ranks"]) == [1, 2, 3, 4, 5]
+
+        report_points = [{**point, "name": f"考点{point['rank']}", "chapter": "总论", "priority": 3,
+                          "summary_md": "要点", "lectures": [1], "brief_md": ""} for point in ranked]
+        markdown = render_report_markdown(
+            "考前报告", _result(report_points, sections["plan_table"], sections["groups"]))
+        assert "## 其他" not in markdown and "另可能考：其他" not in markdown
+        assert "## 名词解释（5 题 × 4 分 = 20 分" in markdown and "## 计算题（2 题 × 10 分 = 20 分" in markdown

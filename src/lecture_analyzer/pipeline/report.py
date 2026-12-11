@@ -29,7 +29,7 @@ from typing import Any
 
 from ..books import export_course, export_report
 from ..config import AppConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, plan_block, strip_phantom_other_types
+from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types, plan_block
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
     HarnessChannel, LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider,
@@ -203,15 +203,16 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:
-    """去掉旧版本留下的空白「其他」题型行；方案整个为空时按无方案处理。
+    """把方案题型归一到正式名称（见 normalize_plan_types）；方案整个为空时按无方案处理。
 
-    空白行会让 effective_top_n 按「每种题型算 3 个」虚增排名个数，也会让所有考点的可能题型变成「其他」。
-    清理后即使没有有效题型，方案里的考试范围、「不考」说明和答题要求仍要交给排名模型，所以方案保留；
+    空白「其他」行会让 effective_top_n 按「每种题型算 3 个」虚增排名个数，也会让所有考点的可能题型变成「其他」；
+    名称还写着「其他」、题型代码有效的行则是用户真实选中的题型，要还原成「名词解释/填空题/选择题」。
+    归一后即使没有有效题型，方案里的考试范围、「不考」说明和答题要求仍要交给排名模型，所以方案保留；
     没有题型时 effective_top_n 不放大、assemble_report 也不按题型分组（两处都判断 question_types）。
     """
     if plan is None:
         return None
-    plan, _removed = strip_phantom_other_types(plan)
+    plan = normalize_plan_types(plan)
     return None if plan.is_empty else plan
 
 
@@ -435,9 +436,9 @@ def plan_sections(plan: ExamPlan, points: list[dict[str, Any]], scoring: Scoring
 
     groups 里的 candidates 是当前范围里还没进入报告、笔记标注为这种题型的知识点数；
     assigned_elsewhere 是已进入报告、但归到别的题型组的同题型知识点数。两者供页面说明空组原因。
-    旧版本留下的空白「其他」行先清理掉，不写进分值表，也不建空组。
+    旧版本留下的空白「其他」行先清理掉、名称还是「其他」的行还原成正式题型名，不写进分值表，也不建空组。
     """
-    plan, _removed = strip_phantom_other_types(plan)
+    plan = normalize_plan_types(plan)
     names = plan.type_names()
     in_report = {point.get("key") for point in points}
     # candidates：还没进本次报告的候选；assigned_elsewhere：已在报告里、但归到别的题型组的考点。

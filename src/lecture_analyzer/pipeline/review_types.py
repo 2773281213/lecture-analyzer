@@ -19,7 +19,7 @@ from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
 from ..exam_plans import (
-    QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block,
+    SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_plan_types, normalize_type, plan_block,
 )
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
@@ -272,22 +272,19 @@ def _generic_targets(plan: ExamPlan | None) -> list[TargetType]:
 
 
 def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]:
-    """方案里的有效题型（跳过空白「其他」占位行并按名称去重）；为空时回退通用 6 题型。
+    """方案里的有效题型（与报告、打分共用 normalize_plan_types 的口径）；为空时回退通用 6 题型。
 
-    旧数据里题型下拉框已改选成具体题型、名称还留着默认的「其他」时，按题型代码还原成正式名称。
+    normalize_plan_types 已经跳过空白「其他」占位行、按题型代码还原了名称还是「其他」的行并按名称去重；
+    这里只再挡一次「其他」这种不成题型的行，然后照旧带上方案表行、答题要求与考试范围。
     """
     if plan is None:
         return (_generic_targets(plan), True)
-    seen: set[str] = set()
     targets: list[TargetType] = []
     scope = _scope_lines(plan)
-    for item in plan.question_types:
+    for item in normalize_plan_types(plan).question_types:
         name = item.name.strip()
-        if name == "其他" and item.key in QUESTION_TYPES and item.key != "other":
-            name = QUESTION_TYPES[item.key]
-        if not name or (item.key == "other" and name == "其他") or name in seen:
+        if not name or (item.key == "other" and name == "其他"):
             continue
-        seen.add(name)
         targets.append(TargetType(name, item.key, {**_plan_row(item), "name": name},
                                   _rules_for(plan, name, item.key), scope))
     if not targets:

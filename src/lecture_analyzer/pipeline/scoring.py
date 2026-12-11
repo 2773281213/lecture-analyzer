@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from statistics import median
 
 from ..config import ScoringConfig
-from ..exam_plans import ExamPlan, ExamPlanStore
+from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import Course, Library
 from ..materials import MATERIAL_KINDS
@@ -91,7 +91,10 @@ def score_course(library: Library, course: Course, cfg: ScoringConfig, scope: Sc
     hits = {key: [h for h in values if scope.has_material(h.material.id)]
             for key, values in material_hits(library, course).items()}
     factors = _score_factors([h for values in hits.values() for h in values], cfg.max_score_factor)
+    # 方案题型先归一（空白「其他」行去掉、名称还是「其他」的行还原成正式题型名），
+    # 否则笔记里标注的「名词解释」会被映射成「其他」，报告的分组与打分也跟着错
     plan = ExamPlanStore(library).active(course)
+    plan = normalize_plan_types(plan) if plan is not None else None
     cache = LectureCache(library) if plan else None
     scores = []
     for kp in _in_scope(memory.tree(course), scope, hits):

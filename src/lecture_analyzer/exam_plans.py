@@ -169,6 +169,34 @@ def strip_phantom_other_types(plan: ExamPlan) -> tuple[ExamPlan, int]:
     return plan.model_copy(update={"question_types": kept}).computed(), removed
 
 
+def normalize_plan_types(plan: ExamPlan) -> ExamPlan:
+    """题型归一的统一口径：先去掉空白「其他」占位行，再还原正式题型名，最后按名称去重保序。
+
+    空白「其他」行是旧版本在表格里留下的占位行（strip_phantom_other_types）；
+    用户在表格里把题型下拉框改选成具体题型、名称还留着默认的「其他」时，按题型代码还原成正式名称
+    （与按题型总复习、课程页的清理按钮同一口径，不能当成占位行删掉）；
+    同一题型出现两行（例如一行叫「名词解释」、一行还没改名）时只留先出现的那行。
+    """
+    plan, removed = strip_phantom_other_types(plan)
+    changed = bool(removed)
+    kept: list[PlanQuestionType] = []
+    seen: set[str] = set()
+    for item in plan.question_types:
+        name = item.name.strip()
+        if name == "其他" and item.key in QUESTION_TYPES and item.key != "other":
+            name = QUESTION_TYPES[item.key]
+            item = item.model_copy(update={"name": name})
+            changed = True
+        if name in seen:
+            changed = True
+            continue
+        seen.add(name)
+        kept.append(item)
+    if not changed:
+        return plan
+    return plan.model_copy(update={"question_types": kept}).computed()
+
+
 @dataclass(frozen=True)
 class StoredPlan:
     course_id: int
