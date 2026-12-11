@@ -1525,7 +1525,8 @@
       box.dataset.filterOpened = "1";
     });
     const empty = document.querySelector("[data-review-empty]");
-    if (empty) empty.hidden = !active || shown > 0;
+    // 页面本来就没有卡片时，服务端已经给出「没有标为重点的知识点」之类的提示，这里不再叠一条
+    if (empty) empty.hidden = !active || shown > 0 || !document.querySelector(".review-entry");
   }
 
   (function setupReviewFilter() {
