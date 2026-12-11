@@ -1500,8 +1500,24 @@
 
   // 总复习与考前报告：自测模式。开启后遮住要点、例题解答和资料答案，点「想一想再看」逐条揭开。
   // 状态按课程存在 localStorage（读写都在 try/catch 里）；无脚本或存储不可用时页面照常显示全部内容。
+  // 单条揭开后上方给「再遮住」，自测开关旁的「全部遮住」可一次重新盖上全页（含被筛选隐藏的卡片）。
   function recallKey(courseId) {
     return "lec.recall." + courseId;
+  }
+
+  // 去掉紧挨在正文前的遮罩 / 再遮住按钮（两种控件都插在 [data-recall] 的正上方）
+  function removeRecallControl(el) {
+    const control = el.previousElementSibling;
+    if (control && (control.classList.contains("recall-cover") || control.classList.contains("recall-rehide"))) {
+      control.remove();
+    }
+  }
+
+  // 「全部遮住」只在「自测开启 + 至少揭开过 1 条」时浮现；两个条件不满足时保持 hidden
+  function syncRecallReset(toggle) {
+    const reset = document.querySelector("[data-recall-reset]");
+    if (!reset) return;
+    reset.hidden = !(toggle && toggle.checked && document.querySelector(".recall-rehide"));
   }
 
   function restoreRecall(el) {
@@ -1510,35 +1526,55 @@
       el.open = el.dataset.recallWasOpen === "1";
       delete el.dataset.recallWasOpen;
     }
-    const button = el.previousElementSibling;
-    if (button && button.classList.contains("recall-cover")) button.remove();
+    removeRecallControl(el);
     delete el.dataset.recallReady;
   }
 
-  function coverRecall(el) {
-    if (el.dataset.recallReady) return;
-    el.dataset.recallReady = "1";
-    if (el.tagName === "DETAILS") el.dataset.recallWasOpen = el.open ? "1" : "0";
+  // 单条揭开后的「再遮住」：插在正文上方，点一下立刻盖回去
+  function addRecallRehide(el, toggle) {
+    removeRecallControl(el);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "recall-rehide no-print";
+    button.textContent = "再遮住";
+    button.addEventListener("click", function () {
+      coverRecall(el, toggle);
+      syncRecallReset(toggle);
+    });
+    el.parentNode.insertBefore(button, el);
+  }
+
+  function coverRecall(el, toggle) {
+    if (el.dataset.recallReady === "covered") return;
+    removeRecallControl(el);  // 已揭开的那条也可以重新盖上
+    if (el.tagName === "DETAILS" && el.dataset.recallWasOpen === undefined) {
+      el.dataset.recallWasOpen = el.open ? "1" : "0";
+    }
+    el.dataset.recallReady = "covered";
+    if (el.tagName === "DETAILS") el.open = false;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "recall-cover";
     button.textContent = el.dataset.recallLabel || "想一想再看";
     button.addEventListener("click", function () {
+      button.remove();
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;
-      button.remove();
-      delete el.dataset.recallReady;
+      el.dataset.recallReady = "revealed";
       delete el.dataset.recallWasOpen;
+      addRecallRehide(el, toggle);
+      syncRecallReset(toggle);
     });
     el.parentNode.insertBefore(button, el);
     el.classList.add("is-recall-hidden");
   }
 
-  function applyRecall(enabled) {
+  function applyRecall(toggle) {
     document.querySelectorAll("[data-recall]").forEach(function (el) {
-      if (enabled) coverRecall(el);
+      if (toggle.checked) coverRecall(el, toggle);
       else if (el.dataset.recallReady) restoreRecall(el);
     });
+    syncRecallReset(toggle);
   }
 
   function setupRecall() {
@@ -1553,10 +1589,21 @@
       enabled = window.localStorage.getItem(recallKey(courseId)) === "on";
     } catch (error) {}
     toggle.checked = enabled;
-    applyRecall(enabled);
+    applyRecall(toggle);
     document.documentElement.classList.remove("recall-pending");  // 先藏好再取消临时遮挡，避免闪出答案
+    const reset = document.querySelector("[data-recall-reset]");
+    if (reset) {
+      // 全页重置：连当前被筛选 / 搜索隐藏起来的卡片一起盖上，清掉筛选后不会半遮半开
+      reset.addEventListener("click", function () {
+        if (!toggle.checked) return;
+        document.querySelectorAll("[data-recall]").forEach(function (el) {
+          coverRecall(el, toggle);
+        });
+        syncRecallReset(toggle);
+      });
+    }
     toggle.addEventListener("change", function () {
-      applyRecall(toggle.checked);
+      applyRecall(toggle);
       try {
         if (toggle.checked) window.localStorage.setItem(recallKey(courseId), "on");
         else window.localStorage.removeItem(recallKey(courseId));
