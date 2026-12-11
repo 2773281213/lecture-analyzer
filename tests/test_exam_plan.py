@@ -286,7 +286,7 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "本课程的考试方案" in rank_calls[0]["system"] and "最可能考的 24 个" in rank_calls[0]["system"]
     assert "适合题型：名词解释、简答题" in rank_calls[0]["parts"][0].text
     review_calls = [c for p in created for c in p.calls if c["schema"].__name__ == "ReviewChapter"]
-    assert "重点知识点清单" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
+    assert "重点知识点讲义" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown

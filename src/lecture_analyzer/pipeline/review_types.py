@@ -19,7 +19,8 @@ from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
 from ..exam_plans import (
-    SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, normalize_plan_types, normalize_type, plan_block,
+    SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, legacy_review_plan_block, normalize_plan_types,
+    normalize_type, plan_fingerprint_text,
 )
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
@@ -158,6 +159,7 @@ class PlannedTypeGroup:
     input: TypeGroupInput
     fingerprint: str
     needed: bool  # 需要（重新）生成
+    legacy_fingerprint: str = ""  # v0.7.0 用旧方案用法句算出的指纹（材料没变时算 upgradable）
 
 
 class StoredTypeEntry(BaseModel):
@@ -516,7 +518,8 @@ def plan_type_review(
     """
     material = material or CourseMaterial(library, course)
     active_plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(active_plan, "review")
+    exam_plan = plan_fingerprint_text(active_plan)
+    legacy_plan = legacy_review_plan_block(active_plan)
     if assignments is None:
         plan = build_assignment_plan(library, course, material)
         stored = CourseMemory(library).type_map(course.id)
@@ -549,10 +552,12 @@ def plan_type_review(
             data.batches = [_type_group_input(material, target, chunk)
                             for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
         fingerprint = data.material_fingerprint(course, exam_plan)
+        legacy_fp = data.material_fingerprint(course, legacy_plan) if legacy_plan else ""
         record = stored.get(target.name)
-        state = chapter_state(record, fingerprint)
+        # v0.7.0 的按题型记录用旧的方案用法句算指纹：材料没变时同样只算「可用新版格式重写」，不变红
+        state = chapter_state(record, fingerprint, legacy_fp)
         needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
-        planned.append(PlannedTypeGroup(data, fingerprint, needed))
+        planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp))
     return planned
 
 
@@ -849,7 +854,7 @@ def type_review_book_with_plan(
         record = stored_reviews.get(target.name)
         if assign_plan.generic and not p.input.primary and not p.input.extra and record is None:
             continue  # 没有考试方案时跳过既无候选也无历史记录的空题型
-        state = chapter_state(record, p.fingerprint)
+        state = chapter_state(record, p.fingerprint, p.legacy_fingerprint)
         if record is not None and unclassified_pending > 0:
             state = "stale"  # 归类缓存已过期或有新未归类知识点：已生成题型需随新归类更新
         data = StoredTypeGroup.model_validate_json(record.result_json) if record else None

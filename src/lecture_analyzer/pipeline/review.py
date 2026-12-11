@@ -23,7 +23,9 @@ from typing import Any, Callable, Protocol, Sequence, TypeVar
 from pydantic import BaseModel
 
 from ..config import AppConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, normalize_type, plan_block
+from ..exam_plans import (
+    ExamPlan, ExamPlanStore, legacy_review_plan_block, normalize_type, plan_block, plan_fingerprint_text,
+)
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import Course, Library
 from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
@@ -519,11 +521,26 @@ def legacy_system_prompt(library: Library, course: Course) -> str:
     模板按文本读入（换行统一成 \\n），所以工作副本是 LF 还是 CRLF 都算出同一个指纹。
     """
     return _render_template(_LEGACY_REVIEW_MD, course,
-                            plan_block(ExamPlanStore(library).active(course), "review"))
+                            legacy_review_plan_block(ExamPlanStore(library).active(course)))
+
+
+def legacy_fingerprints(chapter: ChapterInput, course: Course, legacy_system: str,
+                        legacy_plan: str) -> tuple[str, ...]:
+    """旧版算法算出的章节指纹，只用来把旧记录认成 upgradable：
+
+    - v0.7.0 的材料指纹（考试方案部分带旧的用法句）；
+    - v0.6.0 的提示词指纹（含冻结的旧总复习提示词全文）。
+    没有考试方案时旧材料指纹与现行指纹相同，不重复收集。
+    """
+    values = [chapter.fingerprint(legacy_system)]
+    if legacy_plan:
+        values.insert(0, chapter.material_fingerprint(course, legacy_plan))
+    return tuple(value for value in values if value)
 
 
 def build_system_prompt(course: Course, exam_plan: str = "") -> str:
-    """exam_plan 为已确认的考试方案（没有时为空，提示词不变）；它也进入各章的材料指纹，方案变了相关章节标为待更新。"""
+    """exam_plan 为已确认的考试方案（没有时为空，提示词不变）；方案内容另经 plan_fingerprint_text 进入各章的
+    材料指纹，方案变了相关章节标为待更新。"""
     settings = course.settings
     return load_prompt(
         "review",
@@ -556,14 +573,16 @@ def plan_review(library: Library, course: Course, regenerate_all: bool = False) 
     """
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(plan, "review")
+    exam_plan = plan_fingerprint_text(plan)
+    legacy_plan = legacy_review_plan_block(plan)
     legacy_system = legacy_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
     planned = []
     for chapter in chapter_inputs(material, plan):
         fingerprint = chapter.material_fingerprint(course, exam_plan)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, fingerprint, chapter.fingerprint(legacy_system))
+        state = chapter_state(record, fingerprint, legacy_fingerprints(
+            chapter, course, legacy_system, legacy_plan))
         planned.append(PlannedChapter(chapter, fingerprint, regenerate_all or state in ("missing", "stale")))
     return planned
 
@@ -881,7 +900,8 @@ def review_book_with_plan(
     """一次构造整本书的展示讲义、章节规划与系统提示词，供总复习页同时渲染与算预估（避免重复读库）。"""
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(plan, "review")
+    exam_plan = plan_fingerprint_text(plan)
+    legacy_plan = legacy_review_plan_block(plan)
     system = course_system_prompt(library, course)
     legacy_system = legacy_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
@@ -892,7 +912,8 @@ def review_book_with_plan(
     for chapter in chapter_inputs(material, plan, include_batches=False):
         fingerprint = chapter.material_fingerprint(course, exam_plan)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, fingerprint, chapter.fingerprint(legacy_system))
+        state = chapter_state(record, fingerprint, legacy_fingerprints(
+            chapter, course, legacy_system, legacy_plan))
         planned.append(PlannedChapter(chapter, fingerprint, state in ("missing", "stale")))
         # 旧格式（upgradable）的讲义材料没变，照常使用；只有材料真的变了的 stale 才回退笔记原文
         data = (StoredChapter.model_validate_json(record.result_json)
@@ -927,19 +948,23 @@ def stored_format_version(result_json: str) -> int:
     return version if isinstance(version, int) else 1
 
 
-def chapter_state(record: Any, fingerprint: str, legacy_fingerprint: str = "") -> str:
+def chapter_state(record: Any, fingerprint: str,
+                  legacy_fingerprint: str | Sequence[str] = "") -> str:
     """记录相对当前材料指纹的状态（StoredReview 与 StoredTypeReview 通用）：
 
     - missing：还没有生成；
     - ready：材料与格式都是最新的；
-    - upgradable：材料没变，但讲义是旧格式（v0.6.0 的旧提示词算出的指纹，或格式版本低于当前）；
+    - upgradable：材料没变，但讲义是旧格式（旧版提示词/旧版方案用法句算出的指纹，或格式版本低于当前）；
     - stale：材料、课程说明或考试方案确实变了，需要重新生成。
+
+    legacy_fingerprint 可以给一个旧指纹，也可以给一组（旧版各算法算出的指纹），命中任一个都算 upgradable。
     """
     if record is None:
         return "missing"
     if record.fingerprint == fingerprint:
         return "ready" if stored_format_version(record.result_json) >= CURRENT_REVIEW_FORMAT_VERSION else "upgradable"
-    if legacy_fingerprint and record.fingerprint == legacy_fingerprint:
+    legacy = (legacy_fingerprint,) if isinstance(legacy_fingerprint, str) else tuple(legacy_fingerprint or ())
+    if any(value and record.fingerprint == value for value in legacy):
         return "upgradable"
     return "stale"
 

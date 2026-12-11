@@ -250,8 +250,8 @@ def _kp_row(kp: KnowledgePoint, stats: dict[str, Any], state: KPState, data: Lec
 # 按题型自测时的遮罩提示语（按 exam_plans.QUESTION_TYPES 代码映射，统一收口在一处）
 TYPE_RECALL_LABELS: dict[str, str] = {
     "term": "想一想定义再看",
-    "choice": "想一想易考数值与易混点再看",
-    "fill": "想一想易考数值与易混点再看",
+    "choice": "想一想关键结论与相近概念的区别再看",
+    "fill": "想一想必背关键词与数值再看",
     "judge": "想一想关键限定条件与正确结论再看",
     "short": "想一想分点答案再看",
     "essay": "想一想答题提纲再看",

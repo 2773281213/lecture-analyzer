@@ -437,7 +437,7 @@ _PLAN_USES = {
         "- 方案说不考的内容照常可以记录，但不要标为考点信号；老师在课上重申的范围仍按 scope_include / scope_exclude 记录。\n"
     ),
     "review": (
-        "结合考试方案的考试范围、重点与总体答题要求编写精炼的重点知识点清单："
+        "结合考试方案的考试范围、重点与总体答题要求编写结构清晰、按星级详略的重点知识点讲义："
         "方案标明重点或高分值模块的内容重点突出，方案明确不考的内容一句话带过即可"
         "（各题型的专门答题整理在「按题型」模式中单独生成）。\n"
     ),
@@ -461,6 +461,27 @@ def plan_block(plan: ExamPlan | None, use: str = "") -> str:
         return ""
     return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n" + plan_text(plan) + "\n"
             + _PLAN_USES.get(use, ""))
+
+
+# v0.7.0 及以前的总复习用法句，冻结在这里只用于识别旧记录（见 legacy_review_plan_block）
+_LEGACY_REVIEW_PLAN_USE = (
+    "结合考试方案的考试范围、重点与总体答题要求编写精炼的重点知识点清单："
+    "方案标明重点或高分值模块的内容重点突出，方案明确不考的内容一句话带过即可"
+    "（各题型的专门答题整理在「按题型」模式中单独生成）。\n"
+)
+
+
+def plan_fingerprint_text(plan: ExamPlan | None) -> str:
+    """只含方案内容本身（不含内置用法句），专供总复习算材料指纹。"""
+    return "" if plan is None or plan.is_empty else plan_text(plan)
+
+
+def legacy_review_plan_block(plan: ExamPlan | None) -> str:
+    """v0.7.0 及以前算总复习指纹所用的旧 plan_block，只用于把旧记录识别为 upgradable。"""
+    if plan is None or plan.is_empty:
+        return ""
+    return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n" + plan_text(plan) + "\n"
+            + _LEGACY_REVIEW_PLAN_USE)
 
 
 def _now() -> str:
