@@ -4,10 +4,12 @@
   理由、分数、名次和证据都不写进报告。
 - 报告里每个考点只有：名称、星级（与课程页、总复习同一规则）、可能题型、知识点要点（中文）。要点取自总复习：
   生成报告时先更新这些考点所在章节的复习讲义（没变的章节不重新生成），再把要点复制进报告保存，
-  之后总复习更新不影响已生成的报告。正文就是总复习里的完整要点，不再另外提炼简写版本。
+  之后总复习更新不影响已生成的报告。正文用的是总复习里的完整要点。
 - 考点数不超过 top_n：Borda 取的是各模型结果的并集，再由报告这边截到 top_n，篇幅不随模型数膨胀。
 - 可能题型按名次加权合并（模型给的第 1 个权重 2、第 2 个权重 1，其后不计），最多 2 个，避免通用小题型
   压过各模型的首选。
+- 考前速记（v0.7）：再调用一次模型，把每个考点的要点提炼成 3–4 条速记（brief_md），页面可切到速记视图、
+  导出可选速记版；失败不影响报告，正文回退到完整要点。
 - 某个模型失败时用其余模型的结果，并在报告里注明；更新总复习失败时暂用各讲笔记原文并注明。
 - 有已确认的考试方案时（version 3）：排名的提示词附上方案，要求每种题型都给出候选，排名个数按题数放大
   （effective_top_n）；考点的可能题型归到方案的题型名称（模型没给时用笔记里标注的题型），报告按题型分组，
@@ -29,18 +31,22 @@ from ..books import export_course, export_report
 from ..config import AppConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types, plan_block
 from ..library import Course, Lecture, Library, LibraryError
-from ..llm import LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
+from ..llm import (
+    HarnessChannel, LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider,
+)
 from ..locks import hold, memory_lock
 from ..materials import MaterialStore
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
 from ..reports import ReportStore
-from ..schemas import KPRanking
+from ..schemas import KPRanking, ReportBrief
+from ..textnorm import strip_citations
 from .extract import instructions_block
 from .integrate import parse_key
 from .materials import ensure_mapped, stale_materials
-from .memory import Section, assemble, input_budget, trimmed_note
+from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
 from .report_input import Evidence, build_evidence, rank_sections, scope_statements, type_stats
+from .report_render import demote_body_headings
 from .review import EntryView, update_review_for
 from .scoring import KPScore, Scope, Scoring, plan_types, score_course
 
@@ -51,6 +57,8 @@ MAX_TOP_N = 40  # 按题数放大后的排名个数上限
 OTHER_GROUP = "其他考点"
 MAX_POINT_TYPES = 2  # 每个考点最多写几种可能题型
 _TYPE_WEIGHTS = (2, 1)  # 模型给的第 1、第 2 个题型的权重，其后的题型不计
+BRIEF_HEADING_LEVEL = 4  # 考前速记里的正文标题压到这一级（分组模式下考点标题是 3 级）
+BRIEF_KEEP_CHARS = 120  # 输入超预算时，每个考点保留的要点字数
 _EVIDENCE_ID = re.compile(r"^\s*([QMPENTF])\s*(\d+)\s*$", re.I)  # 问答另有笔记要点 N、转写片段 T、学生附件 F
 
 
@@ -179,7 +187,8 @@ def generate_report(
     stale = stale_materials(library, plan.course)
     if stale:
         warnings.append("这些资料的题目还没对应到知识点，没有参与分析：" + "、".join(m.title for m in stale))
-    return assemble_report(ctx, plan, runs, entries, warnings)
+    briefs = _distill_report_briefs(ctx, library, entries, warnings, report, stop=stop)
+    return assemble_report(ctx, plan, runs, entries, warnings, briefs=briefs)
 
 
 def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> ReportContext:
@@ -318,13 +327,91 @@ def borda(rankings: dict[str, list[int]], top_n: int, tiebreak: dict[int, float]
     return sorted(points.items(), key=lambda kv: (-kv[1], -tiebreak.get(kv[0], 0), kv[0]))
 
 
+# ---------- 考前速记 ----------
+
+
+def _distill_report_briefs(ctx: ReportContext, library: Library, entries: dict[int, EntryView],
+                           warnings: list[str], report: Report = print,
+                           stop: Callable[[], bool] | None = None) -> dict[int, str]:
+    """把本次报告各考点的要点提炼成 3–4 条考前速记（一次结构化调用），返回 {K 编号: 速记}。
+
+    复用 [steps] review 的档案和推理强度（不用另加配置项），用量记到步骤 report。
+    任何异常（暂停、取消等停止信号除外）都不能让报告失败：写一条 warning 并返回空字典，
+    正文回退到完整要点；个别考点漏写时那一个考点的速记留空。
+    """
+    profile: ModelProfile | HarnessChannel | None = None
+    try:
+        if stop is not None and stop():
+            raise ParallelStopped(STOP_MESSAGE)
+        sections = brief_sections(ctx, entries)
+        if not sections:
+            return {}
+        profile = ctx.cfg.profile_for_step("review")
+        settings = ctx.course.settings
+        system = load_prompt("report_brief", subject=settings.subject, teaching=settings.teaching_description)
+        ask = f"请为这 {len(sections)} 个考点写出考前速记。"
+        assembled = assemble(sections, input_budget(profile, ctx.cfg.report.budget), profile,
+                             fixed_chars=len(system) + len(ask))
+        report(f"正在提炼 {len(sections)} 个考点的考前速记…{trimmed_note(assembled.trimmed)}")
+        provider = create_provider(profile)
+        result = provider.generate_structured([TextPart(assembled.text), TextPart(ask)], ReportBrief,
+                                              system=system, effort=ctx.cfg.effort_for_step("review"))
+        used = billed_profile(result, profile)
+        library.log_call(None, "report", used, result.usage, course_id=ctx.course.id)
+        return clean_briefs(ctx, entries, result.output)
+    except ParallelStopped:  # 暂停或取消：不再发请求，也不出半份报告
+        raise
+    except Exception as exc:  # 速记只是锦上添花：失败照常出报告，正文用完整要点
+        if profile is not None and isinstance(exc, LLMError) and exc.usage != Usage():
+            library.log_call(None, "report", profile, exc.usage, course_id=ctx.course.id)
+        report(f"考前速记没能生成：{type(exc).__name__}: {exc}")
+        warnings.append("考前速记没能生成，已保留完整要点")
+        return {}
+
+
+def brief_items(ctx: ReportContext, entries: dict[int, EntryView]) -> list[tuple[int, EntryView, KPScore]]:
+    """本次速记输入里的考点（共识顺序）：只含既在共识里、又拿到复习条目的 K。"""
+    by_key = ctx.scoring.by_key()
+    return [(key, entries[key], by_key[key]) for key, _score in ctx.consensus
+            if key in entries and key in by_key]
+
+
+def brief_sections(ctx: ReportContext, entries: dict[int, EntryView]) -> list[Section]:
+    """每个考点一段：标题行写编号、名称、首选题型、星级，正文是它在总复习里的完整要点。
+
+    输入超出预算时按共识顺序从后往前裁剪（名次靠后的考点先只留要点开头）。
+    """
+    sections: list[Section] = []
+    for position, (key, entry, item) in enumerate(brief_items(ctx, entries), start=1):
+        types = point_types(ctx, item)
+        head = "｜".join([f"[K{key}] {item.kp.name}", types[0] if types else "题型未定",
+                          "★" * entry.priority if entry.priority else "一般"])
+        text = entry.summary_md.strip()
+        sections.append(Section(head, [Item(text, snippet(text, BRIEF_KEEP_CHARS), keep=0)],
+                                trim_rank=-position))  # 名次越靠后越先裁剪
+    return sections
+
+
+def clean_briefs(ctx: ReportContext, entries: dict[int, EntryView], output: ReportBrief) -> dict[int, str]:
+    """只接受输入里存在的 K 编号；去掉引用编号，并把正文标题压到考点标题的下一级。"""
+    allowed = {key for key, _entry, _item in brief_items(ctx, entries)}
+    labels = set(getattr(ctx.evidence, "views", {}) or {})
+    briefs: dict[int, str] = {}
+    for item in output.items:
+        key = parse_key(item.kp)
+        text = (item.brief_md or "").strip()
+        if key not in allowed or key in briefs or not text:
+            continue
+        briefs[key] = demote_body_headings(strip_citations(text, labels), BRIEF_HEADING_LEVEL)
+    return briefs
+
 
 # ---------- 拼装 ----------
 
 
 def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRun], entries: dict[int, EntryView],
-                    warnings: Sequence[str]) -> dict[str, Any]:
-    """拼装报告：每个考点只有名称、星级、可能题型和总复习里的完整要点。"""
+                    warnings: Sequence[str], briefs: dict[int, str] | None = None) -> dict[str, Any]:
+    """拼装报告；briefs 是考前速记（{K 编号: 速记}），没有速记的考点 brief_md 为空字符串。"""
     by_key = ctx.scoring.by_key()
     result = {
         "version": REPORT_VERSION,
@@ -333,7 +420,7 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
         "models": [{"profile": run.name, "model": run.model, "error": run.error, "note": run.note} for run in runs],
         "scope": {"lectures": plan.lecture_seqs, "materials": plan.material_titles},
         # 先过滤掉没有条目的共识项再编号：旧数据里缺条目时不能留下 1 → 13 这样的跳号
-        "points": [_point(ctx, by_key[key], position, entries[key])
+        "points": [_point(ctx, by_key[key], position, entries[key], briefs)
                    for position, key in enumerate(
                        (key for key, _score in ctx.consensus if key in entries), start=1)],
         "excluded": [{"key": item.kp.key, "name": item.kp.name} for item in ctx.scoring.excluded],
@@ -410,14 +497,15 @@ def point_types(ctx: ReportContext, item: KPScore) -> list[str]:
     return types
 
 
-def _point(ctx: ReportContext, item: KPScore, position: int, entry: EntryView) -> dict[str, Any]:
+def _point(ctx: ReportContext, item: KPScore, position: int, entry: EntryView,
+           briefs: dict[int, str] | None = None) -> dict[str, Any]:
     """报告里的一个考点：只有结论（名称、星级、可能题型、要点），不带理由和证据。
 
-    有考试方案时，模型没给出题型的考点用笔记里按方案标注的题型。
+    有考试方案时，模型没给出题型的考点用笔记里按方案标注的题型；brief_md 是考前速记，没有时为空。
     """
     return {"rank": position, "key": item.kp.key, "name": item.kp.name, "chapter": item.kp.chapter,
             "priority": entry.priority, "types": point_types(ctx, item), "summary_md": entry.summary_md,
-            "lectures": item.lectures}
+            "lectures": item.lectures, "brief_md": (briefs or {}).get(item.kp.key, "")}
 
 
 # ---------- 保存 ----------

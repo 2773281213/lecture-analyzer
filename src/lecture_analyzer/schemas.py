@@ -76,6 +76,15 @@ class KPRanking(BaseModel):
     ranking: list[RankedKP] = Field(description="最可能考的知识点，按可能性从高到低")
 
 
+class ReportBriefItem(BaseModel):
+    kp: str = Field(description="课程知识点编号，如 K3；只能填输入里给出的编号")
+    brief_md: str = Field(description="考前速记：3–4 条 Markdown 无序列表，突出得分关键词与数值，不写标题、出处和易错点")
+
+
+class ReportBrief(BaseModel):
+    items: list[ReportBriefItem] = Field(description="每个考点一条速记；输入里的每个考点都要有")
+
+
 class QARetrieval(BaseModel):
     knowledge_points: list[str] = Field(description="和问题相关的知识点编号，如 K12，最相关的在前，最多 8 个；没有相关的就留空")
     lectures: list[int] = Field(description="问题针对某几讲的整体内容时（如「第 3 讲讲了什么」）填讲次，否则留空")
