@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.course import CourseSettings
+from lecture_analyzer.docx_render import DOCX_MIME
 from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanScope
 from lecture_analyzer.knowledge import (
     CourseMemory, ResolvedIntegration, ResolvedKP,
@@ -22,6 +24,9 @@ from lecture_analyzer.pipeline.review_types import (
 from lecture_analyzer.schemas import LectureNotes
 from lecture_analyzer.web import create_app, views
 from lecture_analyzer.web.exam_plan_page import parse_plan
+
+from .test_docx_render import docx_text
+from .test_pipeline_run import _run
 
 BASE = "http://127.0.0.1"
 DB = "lecture.db"
@@ -425,3 +430,128 @@ def test_single_type_page_hides_type_tabs_and_merges_range_toggle(m1_env, monkey
     bar = page[start:page.index("</div>", start)]
     assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
     assert "wide-only" not in page and "narrow-only" not in page
+
+# ---------- 导出多选项（全部 / 仅重点、全部题型 / 当前题型）与 Word ----------
+
+
+def _focus_chapters() -> list[ChapterView]:
+    """三章：一章含三档星级与不考条目，一章只有 ★（仅重点时应整章跳过），
+    还有一章只有导语、没有可展开条目（全量导出照旧保留，仅重点时跳过）。"""
+    return [ChapterView("重点章", "", [_point(1, 3), _point(2, 2), _point(3, 1), _point(4, 0)], "ready", "", ""),
+            ChapterView("只有一星章", "", [_point(5, 1)], "ready", "", ""),
+            ChapterView("导语章", "本章只有导语。", [_point(6, 0)], "ready", "", "")]
+
+
+def _typed(key: int, priority: int, name: str) -> TypeEntryView:
+    return TypeEntryView(key=key, name=name, aliases=(), norm_name=name, priority=priority,
+                         answer_md=f"{name}的答题要点", generated=True, reviewed=False, sources=[], quotes=[],
+                         examples=[])
+
+
+def _two_type_book() -> TypeReviewBook:
+    """两个题型：简答题有 ★★★/★/不考条目与「其余候选」，名词解释有一条 ★★。"""
+    rules = ("答案要分点写。",)
+    short = TypeGroupView(question_type="简答题", type_key="short", plan_row=None, rules=("先写结论。",),
+                          strategy_md="", entries=[_typed(1, 3, "三星简答"), _typed(2, 1, "一星简答"),
+                                                   _typed(3, 0, "不考简答")],
+                          extra_entries=[_typed(4, 1, "候选简答")], state="ready", generated_at="", model="",
+                          global_rules=rules)
+    term = TypeGroupView(question_type="名词解释", type_key="term", plan_row=None, rules=(), strategy_md="",
+                         entries=[_typed(5, 2, "两星名解")], extra_entries=[], state="ready", generated_at="",
+                         model="", global_rules=rules)
+    return TypeReviewBook(groups=[short, term], generic=False, classified=0, unclassified_pending=0,
+                          single_type_hint=False)
+
+
+def test_chapter_export_focus_only_keeps_two_stars_and_skips_thin_chapters(tmp_path):
+    """按章导出 ?focus=1：只留 ★★ 及以上、整章都是 ★ 就跳过、不写文末不考清单；默认仍是全量。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    with library:
+        full = render_review_markdown(course, _focus_chapters())
+        focus = render_review_markdown(course, _focus_chapters(), focus_only=True)
+
+    assert full.splitlines()[0] == "# 基因组学 · 总复习"
+    assert "### 知识点3 ★" in full and "### 知识点4 （不考）" not in full
+    assert "## 不考的知识点" in full and "- 知识点4" in full  # 磁盘导出（默认参数）仍是全量
+    # 只有导语、没有可展开条目的章：全量照旧保留（磁盘上的 总复习.md 不变），仅重点时跳过
+    assert "## 导语章" in full and "本章只有导语。" in full
+    assert "## 导语章" not in focus
+    assert focus.splitlines()[0] == "# 基因组学 · 总复习（重点）"
+    assert "（已过滤 ★ 与不考）" in focus
+    assert "### 知识点1 ★★★" in focus and "### 知识点2 ★★" in focus
+    assert "知识点3 ★" not in focus and "知识点4" not in focus
+    assert "## 只有一星章" not in focus and "## 不考的知识点" not in focus
+
+
+def test_type_export_can_pick_one_question_type_and_drop_extras(tmp_path):
+    """按题型导出：type 命中某个题型时只导这一组（未命中回退全部），focus=1 再清空「其余候选」。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    book = _two_type_book()
+    with library:
+        only_short = render_type_review_markdown(course, book, question_type="简答题")
+        focus = render_type_review_markdown(course, book, question_type="简答题", focus_only=True)
+        unknown = render_type_review_markdown(course, book, question_type="不存在的题型")
+        whole = render_type_review_markdown(course, book)
+
+    assert only_short.splitlines()[0] == "# 基因组学 · 总复习（简答题）"
+    assert "三星简答" in only_short and "## 名词解释" not in only_short and "两星名解" not in only_short
+    assert only_short.count("答案要分点写。") == 1  # 通用答题要求仍只写一次
+    assert "候选简答" in only_short  # 未过滤时「其余候选知识点」照常保留
+    assert focus.splitlines()[0] == "# 基因组学 · 总复习（简答题 · 重点）"
+    assert "三星简答" in focus and "一星简答" not in focus and "不考简答" not in focus
+    assert "其余候选知识点" not in focus and "候选简答" not in focus
+    # 未命中的题型安全回退全部题型，标题不带题型名
+    assert unknown.splitlines()[0] == "# 基因组学 · 总复习（按题型）" and "两星名解" in unknown
+    # 默认（磁盘导出走的路）仍是全量
+    assert whole.splitlines()[0] == "# 基因组学 · 总复习（按题型）"
+    assert "一星简答" in whole and "候选简答" in whole and "两星名解" in whole
+
+
+def test_review_docx_route_returns_valid_word_for_both_modes(m1_env):
+    """总复习 Word：按章（含 ?focus=1）与按题型都能下到合法 .docx，文件名区分，正文零 $ 零依据。"""
+    _run(m1_env)
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE, follow_redirects=False)
+    base = f"/courses/{m1_env.course_id}/review"
+
+    for query, suffix in (("", "-总复习.docx"), ("?focus=1", "-总复习-重点.docx")):
+        response = client.get(f"{base}/docx{query}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith(DOCX_MIME)
+        assert unquote(response.headers["content-disposition"]).rsplit("''", 1)[1].endswith(suffix)
+        text = docx_text(response.content)
+        assert "阿司匹林的剂量分段" in text
+        assert "这个期末一定会考" not in text and "生成时间" not in text
+
+    types = client.get(f"{base}/docx?mode=types")
+    assert types.status_code == 200
+    assert unquote(types.headers["content-disposition"]).rsplit("''", 1)[1].endswith("-总复习-按题型.docx")
+    assert "$" not in docx_text(types.content)
+    # 未知题型安全回退全部题型，不 500、文件名不带题型名
+    unknown = client.get(f"{base}/docx?mode=types&type=不存在的题型")
+    assert unknown.status_code == 200
+    assert unquote(unknown.headers["content-disposition"]).rsplit("''", 1)[1].endswith("-总复习-按题型.docx")
+    assert "$" not in docx_text(client.get(f"{base}/docx").content)
+
+
+def test_export_menu_offers_word_and_markdown_per_scope(m1_env, monkeypatch):
+    """导出菜单：每个内容选项右侧并排 Word 与 MD；按题型时还多一行「当前题型」。"""
+    base = f"/courses/{m1_env.course_id}/review"
+    chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "ready", "", "")]
+    page = _page(m1_env, monkeypatch, base,
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert "全部知识点" in page and "仅重点（★★ 以上）" in page
+    for query in ("mode=points", "mode=points&focus=1"):
+        assert f'href="{base}/docx?{query}">Word' in page
+        assert f'href="{base}/markdown?{query}">MD' in page
+
+    book = _two_type_book()
+    type_page = _page(m1_env, monkeypatch, f"{base}?mode=types&type=简答题",
+                      type_review_book_with_plan=lambda library, course: (book, None, None, []))
+    encoded = "%E7%AE%80%E7%AD%94%E9%A2%98"
+    assert "当前题型（简答题）" in type_page
+    assert f'href="{base}/docx?mode=types&type={encoded}">Word' in type_page
+    assert f'href="{base}/markdown?mode=types&type={encoded}">MD' in type_page
+    assert "全部题型" in type_page and "全部题型（仅重点）" in type_page
+    assert f'href="{base}/docx?mode=types&focus=1">Word' in type_page

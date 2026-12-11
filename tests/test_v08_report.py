@@ -19,6 +19,7 @@ from urllib.parse import unquote
 
 from lecture_analyzer import schemas
 from lecture_analyzer.config import ScoringConfig
+from lecture_analyzer.docx_render import DOCX_MIME
 from lecture_analyzer.exam_plans import ExamPlanStore
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline.report import ModelRun, assemble_report, clean_exam_plan, plan_sections
@@ -30,6 +31,7 @@ from lecture_analyzer.textnorm import strip_lecture_prefix
 from .test_pipeline_run import _run
 from .test_report_v07 import _assemble, _ctx, _entry, _point, _ranks, _result
 from .test_review_types import _course_with_points
+from .test_docx_render import docx_text
 from .test_v08_review import _genome_plan
 from .test_web_analysis import _client
 
@@ -123,6 +125,56 @@ def test_legacy_report_exports_fall_back_to_summary_in_every_mode(m1_env):
         assert "完整要点：同型产乳酸" in response.text
         assert "**考前速记**" not in response.text and "**详细要点**" not in response.text
         # 没有速记的旧报告不改文件名：不凭空多出一个 -速记.md
+        assert "-速记" not in unquote(response.headers["content-disposition"])
+
+
+def test_report_docx_route_three_contents_with_formulas_and_no_evidence(m1_env):
+    """考前报告 Word 导出：详细 / 速记 / 速记 + 详细三档都合法，公式转可读文本，零依据零 $。"""
+    _run(m1_env)
+    result = _old_report_result()
+    result["points"][0]["summary_md"] = "完整要点：浓度 $10^{-3}$ mol/L 时同型产乳酸"
+    result["points"][0]["brief_md"] = "- **阈值**：$10^{-3}$ mol/L"
+    report_id = _seed_report(m1_env, result)
+    client = _client(m1_env)
+
+    def download(query: str = "") -> tuple[str, str]:
+        response = client.get(f"/reports/{report_id}/docx{query}")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith(DOCX_MIME)
+        name = unquote(response.headers["content-disposition"]).rsplit("''", 1)[1]
+        return docx_text(response.content), name
+
+    full, name_full = download()
+    assert name_full.endswith(".docx") and "-速记" not in name_full
+    assert "完整要点：浓度 10⁻³ mol/L 时同型产乳酸" in full and "考前速记" not in full
+    assert "生成时间" not in full and "范围" not in full and "这个期末一定会考" not in full
+    assert "$" not in full
+
+    brief, name_brief = download("?content=brief")
+    assert name_brief == name_full.removesuffix(".docx") + "-速记.docx"
+    assert "阈值：10⁻³ mol/L" in brief and "完整要点：" not in brief
+
+    both, name_both = download("?content=both")
+    assert name_both == name_full.removesuffix(".docx") + "-速记与详细.docx"
+    assert both.index("考前速记") < both.index("阈值：10⁻³ mol/L") < both.index("详细要点") < both.index("完整要点：")
+
+    # 非法取值按详细版
+    fallback, name_fallback = download("?content=bogus")
+    assert name_fallback == name_full and fallback == full
+
+
+def test_legacy_report_docx_falls_back_and_keeps_name(m1_env):
+    """没有速记的旧报告：Word 三档都回退完整要点，文件名不凭空多出「-速记」。"""
+    _run(m1_env)
+    result = _old_report_result()
+    result["points"][0]["summary_md"] = "完整要点：同型产乳酸"
+    report_id = _seed_report(m1_env, result)
+    client = _client(m1_env)
+    for content in ("full", "brief", "both"):
+        response = client.get(f"/reports/{report_id}/docx?content={content}")
+        assert response.status_code == 200
+        text = docx_text(response.content)
+        assert "完整要点：同型产乳酸" in text and "考前速记" not in text and "详细要点" not in text
         assert "-速记" not in unquote(response.headers["content-disposition"])
 
 
@@ -235,3 +287,22 @@ def test_export_skips_empty_type_groups():
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "- **小剂量**：抗血凝" in markdown
     # 方案表里没有「其他」行：「另可能考」里也不出现「其他」
     assert "另可能考：" not in markdown
+
+
+def test_grouped_report_page_also_drops_other_in_other_possible_types(m1_env):
+    """分组报告的网页与打印视图：「另可能考」也要过滤掉「其他」，与 Markdown / Word 导出口径一致。"""
+    _run(m1_env)
+    result = _result(
+        [_point(1, 1, KP_NAME, ["其他", "简答题", "名词解释"], summary="- **小剂量**：抗血凝"),
+         _point(2, 2, "另一种考点", ["简答题"])],
+        [{"name": "简答题", "count": 4, "points_each": 10, "total_points": 40, "share": 1.0, "note": ""}],
+        [{"type": "简答题", "ranks": [1, 2], "candidates": 0, "assigned_elsewhere": 0}],
+    )
+    for point in result["points"]:  # 分组视图按 point["group"] 归组
+        point["group"] = "简答题"
+    report_id = _seed_report(m1_env, result)
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "另可能考：名词解释" in page  # 与组名不同的题型照常写
+    assert "另可能考：其他、名词解释" not in page and "另可能考：其他" not in page
+    # 导出（Markdown 与 Word 同源）本来就是这么写的：两边一致
+    assert "另可能考：其他" not in render_report_markdown("考前报告", result)
