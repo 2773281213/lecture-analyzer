@@ -11,8 +11,12 @@
       <h3>{{ no }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
       {% with row = point %}{% include "_priority.html" %}{% endwith %}
     </div>
-    {# 不分组时「其他」只会来自旧方案里的空白占位题型，没有信息量，不显示（与导出一致） #}
-    {% set other_types = (point.types or []) | reject("equalto", group_name) | list if group_name else (point.types or []) | reject("equalto", "其他") | list %}
+    {# 旧方案里空白占位题型留下的「其他」没有信息量，不分组与分组两种视图都不写（与导出
+       report_render._point_lines 的口径一致：方案表里没有「其他」行时连分组视图也不写它） #}
+    {% set plan_type_names = (display_plan_table | map(attribute="name") | map("string") | map("trim") | list) if display_plan_table is defined else [] %}
+    {% set point_types = (point.types or []) | list %}
+    {% set point_types = (point_types | reject("equalto", "其他") | list) if "其他" not in plan_type_names else point_types %}
+    {% set other_types = (point_types | reject("equalto", group_name) | list) if group_name else point_types %}
     {# 右侧两项合进同一个 .card-meta：space-between 的卡片头里只留「标题」「元信息」两个直接子元素，
        中间不会悬着一块空白。分组模式下写「另可能考」，与导出口径一致；无分组报告仍写「可能题型」 #}
     {% if other_types or group_name %}

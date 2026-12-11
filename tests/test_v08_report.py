@@ -286,3 +286,22 @@ def test_export_skips_empty_type_groups():
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "- **小剂量**：抗血凝" in markdown
     # 方案表里没有「其他」行：「另可能考」里也不出现「其他」
     assert "另可能考：" not in markdown
+
+
+def test_grouped_report_page_also_drops_other_in_other_possible_types(m1_env):
+    """分组报告的网页与打印视图：「另可能考」也要过滤掉「其他」，与 Markdown / Word 导出口径一致。"""
+    _run(m1_env)
+    result = _result(
+        [_point(1, 1, KP_NAME, ["其他", "简答题", "名词解释"], summary="- **小剂量**：抗血凝"),
+         _point(2, 2, "另一种考点", ["简答题"])],
+        [{"name": "简答题", "count": 4, "points_each": 10, "total_points": 40, "share": 1.0, "note": ""}],
+        [{"type": "简答题", "ranks": [1, 2], "candidates": 0, "assigned_elsewhere": 0}],
+    )
+    for point in result["points"]:  # 分组视图按 point["group"] 归组
+        point["group"] = "简答题"
+    report_id = _seed_report(m1_env, result)
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "另可能考：名词解释" in page  # 与组名不同的题型照常写
+    assert "另可能考：其他、名词解释" not in page and "另可能考：其他" not in page
+    # 导出（Markdown 与 Word 同源）本来就是这么写的：两边一致
+    assert "另可能考：其他" not in render_report_markdown("考前报告", result)

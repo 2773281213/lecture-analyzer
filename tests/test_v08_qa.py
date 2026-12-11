@@ -106,6 +106,35 @@ def test_page_wraps_dangling_lead_into_evidence_group():
     assert "区别见" not in html and "N7</a></span>。" in html
 
 
+def test_ou_jian_and_bu_jian_keep_their_jian_character():
+    """「偶见」「不见」也是成词：「正常组织中偶见 [N1]。」不能只剩「偶」，「消失不见 [N1]。」不能只剩「不」。
+
+    审查员实测的这两句同时覆盖导出（.md / Word 共用的 _strip_citations）与网页（cite_links）；
+    同族的「初见 / 频见 / 均见 / 皆见」一并按成词处理。
+    """
+    evidence = {eid: _note_view(eid, eid) for eid in ("N1", "N2", "N3", "N4", "N5", "N6")}
+    cases = (("正常组织中偶见 [N1]。", "正常组织中偶见。"),
+             ("核仁在分裂期消失不见 [N2]。", "核仁在分裂期消失不见。"),
+             ("切片里初见 [N3] 该结构。", "切片里初见该结构。"),
+             ("该现象频见 [N4] 于儿童。", "该现象频见于儿童。"),
+             ("两组的峰均见 [N5]。", "两组的峰均见。"),
+             ("三种情况皆见 [N6]。", "三种情况皆见。"))
+    for raw, expected in cases:
+        cleaned = _strip_citations(raw, evidence)
+        assert cleaned == expected  # 导出：一个「见」都不少
+        html = str(cite_links(render_markdown(raw), evidence))
+        visible = re.sub(r"<[^>]+>", "", re.sub(r'<span class="cite-group" data-evidence>.*?</span>', "", html))
+        assert visible.strip() == expected  # 网页关掉依据后同样保「见」
+
+    markdown = render_qa_markdown("组织学", {**_virus_text_data(), "answer_md": "正常组织中偶见 [N1]。",
+                                             "evidence": {"N1": _note_view("N1", "偶见")}}, clean=True)
+    assert "正常组织中偶见。" in markdown
+    with zipfile.ZipFile(io.BytesIO(render_qa_docx(
+            "组织学", {**_virus_text_data(), "answer_md": "正常组织中偶见 [N1]。",
+                      "evidence": {"N1": _note_view("N1", "偶见")}}, clean=True))) as archive:
+        assert "正常组织中偶见。" in archive.read("word/document.xml").decode("utf-8")
+
+
 def test_page_hides_hanzi_space_after_citation_but_keeps_ascii_space():
     """中文夹缝里的引用尾随空格随 cite-group 一起隐藏；引用后是英文/数字时空格必须保留。"""
     evidence = {"N14": _note_view("N14", "传代"), "N1": _note_view("N1", "片段长度")}
