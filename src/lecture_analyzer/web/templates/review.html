@@ -61,8 +61,8 @@
       {% set type_q = (selected_type | urlencode) if mode == "types" and selected_type else "" %}
       {% if mode == "types" and selected_type and type_tabs | length > 1 %}
       <div class="menu-row"><span class="menu-label">当前题型（{{ selected_type }}）</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types{% if type_q %}&type={{ type_q }}{% endif %}{% if focus %}&focus=1{% endif %}">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types{% if type_q %}&type={{ type_q }}{% endif %}{% if focus %}&focus=1{% endif %}">MD</a></div>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types{% if type_q %}&type={{ type_q }}{% endif %}">Word</a>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types{% if type_q %}&type={{ type_q }}{% endif %}">MD</a></div>
       {% endif %}
       {% if mode == "types" %}
       <div class="menu-row"><span class="menu-label">全部题型</span>
