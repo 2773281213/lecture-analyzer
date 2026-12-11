@@ -290,7 +290,9 @@ def test_old_plan_report_without_candidates_keeps_old_text(m1_env):
     assert "这种题型没有排进前列的考点" in page
     assert "没有标注适合它的知识点" not in page
     markdown = _client(m1_env).get(f"/reports/{report_id}/markdown").text
-    assert "（这种题型没有排进前列的考点）" in markdown
+    # 空题型组只在网页上说明：导出不写空 `## 名词解释` 标题，也不写空组提示句
+    assert "## 名词解释" not in markdown
+    assert "没有排进前列的考点" not in markdown
 
 
 def test_report_shows_must_points_and_folds_the_rest(m1_env):

@@ -9,7 +9,7 @@
 - 无题型分组的报告补齐侧栏考点目录；
 - 没有考前速记的旧报告顶部给一行 no-print 轻提示，折叠标题的「点开查看」带 no-print；
 - 考前速记提示词 3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、去公式推导规则与正面范例；
-- 「其他」脏方案（下拉框已改、名称没改）在导出、打分与分组里还原成正式题型。
+- 「其他」脏方案（下拉框已改、名称没改）在导出、打分与分组里还原成正式题型，空题型组不进导出。
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from lecture_analyzer.reports import ReportStore
 from lecture_analyzer.textnorm import strip_lecture_prefix
 
 from .test_pipeline_run import _run
-from .test_report_v07 import _assemble, _ctx, _entry, _ranks, _result
+from .test_report_v07 import _assemble, _ctx, _entry, _point, _ranks, _result
 from .test_review_types import _course_with_points
 from .test_v08_review import _genome_plan
 from .test_web_analysis import _client
@@ -196,3 +196,20 @@ def test_genome_dirty_plan_becomes_five_real_types(tmp_path):
             "考前报告", _result(report_points, sections["plan_table"], sections["groups"]))
         assert "## 其他" not in markdown and "另可能考：其他" not in markdown
         assert "## 名词解释（5 题 × 4 分 = 20 分" in markdown and "## 计算题（2 题 × 10 分 = 20 分" in markdown
+
+
+def test_export_skips_empty_type_groups():
+    """方案里有这种题型、本次报告没有它的考点：导出不写空 `##` 标题和空组提示句（网页上仍说明）。"""
+    result = _result(
+        [_point(1, 1, "阿司匹林的剂量分段", ["其他", "简答题"], brief="- **小剂量**：抗血凝")],
+        [{"name": "名词解释", "count": 5, "points_each": 4, "total_points": 20, "share": 0.5, "note": ""},
+         {"name": "简答题", "count": 4, "points_each": 10, "total_points": 40, "share": 0.5, "note": ""}],
+        [{"type": "名词解释", "ranks": [], "candidates": 3, "assigned_elsewhere": 0},
+         {"type": "简答题", "ranks": [1], "candidates": 0, "assigned_elsewhere": 0}],
+    )
+    markdown = render_report_markdown("考前报告", result)
+    assert "## 名词解释" not in markdown and "适合这种题型" not in markdown
+    assert "## 简答题（4 题 × 10 分 = 40 分，占 50%）" in markdown
+    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "- **小剂量**：抗血凝" in markdown
+    # 方案表里没有「其他」行：「另可能考」里也不出现「其他」
+    assert "另可能考：" not in markdown

@@ -287,7 +287,9 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "重点知识点清单" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
-    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "已经按其他题型排进本次报告" in markdown
+    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown
+    # 空题型组只在网页上说明（见下面的页面断言）：导出不写空 `## 名词解释` 标题和空组提示句
+    assert "## 名词解释" not in markdown and "已经按其他题型排进本次报告" not in markdown
     # 组内从 1 编号；与组名相同的题型不再重复写「可能题型」
     assert "可能题型：" not in markdown and "另可能考：" not in markdown
     # 没配考前速记的路由时优雅回退：正文用完整要点，warning 只留在 JSON 里，不进导出
