@@ -21,11 +21,11 @@
   {% endfor %}
 </ol>
 {% elif result.points %}
-{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——有速记时按原顺序，没有时先 ★★★ 后其余 #}
-{% set toc_points = result.points if has_briefs else ((result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list)) %}
+{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——先 ★★★ 后其余 #}
+{% set toc_points = (result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list) %}
 <p class="side-group"><span>本报告考点</span></p>
 <ol class="side-toc" data-spy>
-  {% for point in toc_points %}<li{% if not has_briefs and point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
+  {% for point in toc_points %}<li{% if point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
 </ol>
 {% endif %}
 {% endcall %}
@@ -47,7 +47,7 @@
 </header>
 {% endblock %}
 {% block body %}
-{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、考前速记），不显示理由、分数、模型名次和原话；
+{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、完整要点），不显示理由、分数、模型名次和原话；
    模型名与技术提示收进「关于本报告」，老师原话和资料命中只放在「显示依据」打开后的依据区 #}
 <main class="course-page report" style="--spine: {{ spine_var(course.id) }}">
   <header class="page-intro">
@@ -64,12 +64,9 @@
     {% endif %}
     <details class="meta-tip no-print">
       <summary>排列说明</summary>
-      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if has_briefs %}全部展开，正文是考前速记，完整要点可单独展开。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；每组默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}按可能考到的程度排列；默认展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
     </details>
     </div>
-    {% if not has_briefs and not legacy %}
-    <p class="meta hint no-print">这版报告没有考前速记，正文是完整要点；需要更好背的速记版时，重新生成一次报告即可。</p>
-    {% endif %}
     <details class="report-about no-print" data-evidence>
       <summary>关于本报告</summary>
       <dl class="info-list">
@@ -117,16 +114,11 @@
   {% for group in display_groups %}
   {% set row = display_plan_table | selectattr("name", "equalto", group.type) | first %}
   {% set members = result.points | selectattr("group", "equalto", group.type) | list %}
-  {# 有考前速记的新报告每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点（★★★ 优先） #}
+  {# 每组默认展开前 3 个考点（★★★ 优先），其余折叠在后面：正文都是详细要点，全展开会让页面很长 #}
   {% set stars3 = members | selectattr("priority", "equalto", 3) | list %}
-  {% if has_briefs %}
-  {% set must = members %}
-  {% set rest = [] %}
-  {% else %}
   {% set ordered = stars3 + (members | rejectattr("priority", "equalto", 3) | list) %}
   {% set must = ordered[:3] %}
   {% set rest = ordered[3:] %}
-  {% endif %}
   {% set number = namespace(i=0) %}
   <section class="block report-group" id="g-{{ loop.index }}">
     <h2 class="report-section">{{ group.type }}{% if row and type_brief(row) %}<span class="muted small">（{{ type_brief(row) }}）</span>{% endif %} · {{ members | length }} 个考点 <a class="appear no-print" href="/courses/{{ course.id }}/review?mode=types&type={{ group.type | urlencode }}">按题型复习</a></h2>
@@ -141,7 +133,7 @@
       {% else %}
       <p class="muted">这种题型没有排进前列的考点。</p>
       {% endif %}
-    {% elif not has_briefs and rest and not stars3 %}<p class="muted small no-print">这一组没有 ★★★ 必考考点，先按顺序列出前 {{ must | length }} 个，其余折叠在下面。</p>{% endif %}
+    {% elif rest and not stars3 %}<p class="muted small no-print">这一组没有 ★★★ 必考考点，先按顺序列出前 {{ must | length }} 个，其余折叠在下面。</p>{% endif %}
     {% if rest %}
     <details class="rest-points">
       <summary>本题型其余 {{ rest | length }} 个考点<span class="no-print">（点开查看）</span></summary>
@@ -160,17 +152,12 @@
   </details>
   {% endif %}
   {% else %}
-  {# 无题型分组的旧报告：有考前速记时全部展开，没有速记时保持「只展开 ★★★、其余折叠」的规则。
+  {# 无题型分组的报告：只展开 ★★★、其余折叠在后面。
      编号一律按显示顺序连续（1、2、3…），旧报告 JSON 里断层的 rank 不能直接印出来。 #}
-  {% if has_briefs %}
-  {% set must = result.points %}
-  {% set rest = [] %}
-  {% else %}
   {% set must = result.points | selectattr("priority", "equalto", 3) | list %}
   {% set rest = result.points | rejectattr("priority", "equalto", 3) | list %}
-  {% endif %}
   {% set number = namespace(i=0) %}
-  <h2 class="report-section">{% if has_briefs %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
+  <h2 class="report-section">必考（★★★，{{ must | length }} 个）</h2>
   {% for point in must %}{% set number.i = number.i + 1 %}{% with display_no = number.i %}{% include "_report_point.html" %}{% endwith %}{% else %}
   <p class="muted">这次分析没有找到 ★★★ 必考考点（老师没有提示考试、划重点，资料里也没有对应的真题、提纲）。其余考点见下面。</p>
   {% endfor %}

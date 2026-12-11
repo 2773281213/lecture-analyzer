@@ -621,7 +621,6 @@ def unready_models(cfg: AppConfig, ready: Sequence[str]) -> list[tuple[str, list
 
 # 报告 warnings 里学生需要知道的那几句：其余（模型失败、证据不足被降级等）只在「关于本报告」里给技术信息
 _STUDENT_WARNINGS: tuple[tuple[str, str], ...] = (
-    ("考前速记没能生成", "考前速记没能生成，已保留完整要点。"),
     ("知识点要点没能整理成复习讲义", "知识点要点没能整理成复习讲义，暂用各讲笔记原文。"),
     ("这些资料的题目还没对应到知识点", ""),  # 原句本身就是学生要知道的（哪些资料没参与分析）
 )
@@ -709,8 +708,6 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
             # 题型条与方案表的锚点按组名映射（g-1、g-2…），不能用方案表的行号：方案里的题型不一定都排进了报告
             "group_anchor_map": {str(group["type"]): f"g-{index}"
                                  for index, group in enumerate(groups, start=1)},
-            # 有考前速记（新版报告）时每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点
-            "has_briefs": any(str(point.get("brief_md") or "").strip() for point in points),
             "point_evidence": point_evidence(library, course, points, point_kp),
             "student_warnings": student_warnings, "technical_warnings": technical_warnings}
 

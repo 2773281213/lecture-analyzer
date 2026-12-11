@@ -1,4 +1,4 @@
-"""v0.7 页面层：全局「显示依据」开关、三页统一顶栏与导出菜单、依据标记、报告速记与题型条、样式表规则。
+"""v0.7 页面层：全局「显示依据」开关、三页统一顶栏与导出菜单、依据标记、报告正文与题型条、样式表规则。
 
 三个页面（总复习 / 考前报告 / 提问）的依据默认不显示：老师原话、出处清单、模型名与生成信息都挂在
 [data-evidence] 上，开关（Cookie lec_evidence）打开后由 <html data-show-evidence> 才显示。
@@ -56,12 +56,12 @@ def _seed_qa_turn(env) -> int:
                                    result, ["fake"])
 
 
-def _seed_report(env, *, brief: str | None, plan_table: list[dict] | None = None,
+def _seed_report(env, *, brief_md: str | None = None, plan_table: list[dict] | None = None,
                  groups: list[dict] | None = None) -> int:
-    """一份考前报告：brief 为 None 时模拟旧报告（没有 brief_md 键）。"""
+    """一份考前报告：brief_md 用来模拟旧报告 JSON 里遗留的简写版本（页面应当忽略它）。"""
     point = {"rank": 1, "key": 1, "name": KP_NAME, "priority": 3, "types": ["简答题"], "summary_md": "完整要点内容"}
-    if brief is not None:
-        point["brief_md"] = brief
+    if brief_md is not None:
+        point["brief_md"] = brief_md
     result: dict = {"version": 2, "course": "药理学", "generated_at": "2026-12-07T21:00:00",
                     "models": [{"profile": "fake", "model": "fake-model"}], "warnings": [],
                     "scope": {"lectures": [], "materials": []}, "points": [point], "excluded": []}
@@ -87,7 +87,7 @@ def test_ui_prefs_reads_evidence_cookie():
 def test_three_pages_toggle_evidence_and_share_toolbar(m1_env):
     """三页都有「显示依据」按钮、粘性顶栏与导出菜单；<html> 上的 data-show-evidence 跟着 Cookie 走。"""
     _run(m1_env)
-    report_id = _seed_report(m1_env, brief="考前速记内容")
+    report_id = _seed_report(m1_env)
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
     urls = [f"/courses/{m1_env.course_id}/review", f"/reports/{report_id}", f"/courses/{m1_env.course_id}/qa?thread=1"]
@@ -149,25 +149,25 @@ def test_qa_page_drops_k_numbers_and_folds_sources(m1_env):
 # ---------- 考前报告 ----------
 
 
-def test_report_page_shows_brief_and_folds_full_summary(m1_env):
-    """有考前速记时正文显示速记，完整要点折进「展开完整要点」；旧报告没有 brief_md 直接显示完整要点。"""
+def test_report_page_shows_full_summary_and_ignores_legacy_brief(m1_env):
+    """正文直接是完整要点；旧报告 JSON 里残留的 brief_md 不显示，也没有「展开完整要点」这类折叠。"""
     _run(m1_env)
-    with_brief = _seed_report(m1_env, brief="考前速记内容")
-    legacy_point = _seed_report(m1_env, brief=None)
+    plain = _seed_report(m1_env)
+    legacy = _seed_report(m1_env, brief_md="- 旧报告里残留的简写版本")
     client = _client(m1_env)
 
-    page = client.get(f"/reports/{with_brief}").text
-    assert "考前速记内容" in page and "展开完整要点" in page and "完整要点内容" in page
-    assert page.index("考前速记内容") < page.index('class="report-full-summary')
+    page = client.get(f"/reports/{plain}").text
+    assert "完整要点内容" in page and "展开完整要点" not in page
 
-    fallback = client.get(f"/reports/{legacy_point}").text
-    assert "完整要点内容" in fallback and "展开完整要点" not in fallback
+    old = client.get(f"/reports/{legacy}").text
+    assert "完整要点内容" in old and "旧报告里残留的简写版本" not in old
+    assert "展开完整要点" not in old and "report-full-summary" not in old
 
 
 def test_report_point_evidence_is_read_from_library_and_marked(m1_env):
     """报告页的就地依据区从当前书库现查老师原话，带 data-evidence（默认不显示），不改报告 JSON。"""
     _run(m1_env)
-    report_id = _seed_report(m1_env, brief="考前速记内容")
+    report_id = _seed_report(m1_env)
     page = _client(m1_env).get(f"/reports/{report_id}").text
     assert '<div class="point-evidence" data-evidence>' in page
     quote_at = page.index(QUOTE)
@@ -183,7 +183,7 @@ def test_report_all_empty_plan_table_has_no_untold_cells(m1_env):
     """方案表全都没写题数和分值时，不出现全是「未提及」的表格，压成一行题型条。"""
     _run(m1_env)
     report_id = _seed_report(
-        m1_env, brief="考前速记内容",
+        m1_env,
         plan_table=[{"name": "简答题", "count": 0, "points_each": 0, "total_points": 0, "share": 0, "note": ""}],
         groups=[{"type": "简答题", "ranks": [1]}],
     )
@@ -201,7 +201,7 @@ def test_style_css_hides_evidence_and_prints_clean():
     assert "html:not([data-show-evidence]) [data-evidence] { display: none !important; }" in STYLE_CSS
     assert "html.recall-pending [data-recall] ~ [data-evidence]" in STYLE_CSS
     assert "[data-recall].is-recall-hidden ~ [data-evidence]" in STYLE_CSS
-    assert "[data-evidence], .report-full-summary { display: none !important; }" in STYLE_CSS
+    assert "[data-evidence] { display: none !important; }" in STYLE_CSS
     assert "@media print" in STYLE_CSS and "@media (max-width: 768px)" in STYLE_CSS
     assert "opacity: .72" not in STYLE_CSS
     assert "var(--card)" not in STYLE_CSS
@@ -210,7 +210,7 @@ def test_style_css_hides_evidence_and_prints_clean():
 def test_print_polish_is_scoped_to_three_pages(m1_env):
     """打印字号只作用于三页；@page 写在模板 head；问答打印不印重复大标题与「查看题目」摘要。"""
     _run(m1_env)
-    report_id = _seed_report(m1_env, brief="考前速记内容")
+    report_id = _seed_report(m1_env)
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
     pages = [client.get(f"/courses/{m1_env.course_id}/review").text,

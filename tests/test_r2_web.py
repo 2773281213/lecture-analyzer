@@ -371,18 +371,18 @@ def _report_result(points: list[dict], *, plan_table: list[dict] | None = None,
 
 
 def _point(rank: int, key: int, name: str, priority: int, group: str, types: list[str],
-           brief: str | None = None) -> dict:
+           brief_md: str | None = None) -> dict:
     point = {"rank": rank, "key": key, "name": name, "priority": priority, "group": group,
              "types": types, "summary_md": f"{name}的完整要点"}
-    if brief is not None:
-        point["brief_md"] = brief
+    if brief_md is not None:  # 旧报告 JSON 里可能还留着简写版本：页面必须忽略它
+        point["brief_md"] = brief_md
     return point
 
 
 def test_report_card_head_single_meta_anchor_map_and_answer_rules(m1_env):
     """报告卡片头只有「标题」「元信息」两个直接子元素；分组里写「另可能考」；锚点按组名映射；无方案表也显示答题要求。"""
-    points = [_point(1, 1, "阿司匹林的剂量分段", 3, "简答题", ["简答题", "选择题"], brief="考前速记内容"),
-              _point(2, 2, "肝药酶诱导", 2, "简答题", ["简答题"], brief="考前速记内容")]
+    points = [_point(1, 1, "阿司匹林的剂量分段", 3, "简答题", ["简答题", "选择题"]),
+              _point(2, 2, "肝药酶诱导", 2, "简答题", ["简答题"])]
     plan_table = [{"name": "简答题", "count": 5, "points_each": 4, "total_points": 20, "share": 0.2, "note": ""},
                   {"name": "论述题", "count": 0, "points_each": 0, "total_points": 0, "share": 0, "note": ""}]
     report_id = _seed_report(m1_env, _report_result(
@@ -414,25 +414,22 @@ def test_report_card_head_single_meta_anchor_map_and_answer_rules(m1_env):
     assert "题型与分值（考试方案）" not in bare and "未公布" not in bare
 
 
-def test_report_expands_all_with_briefs_but_only_three_without(m1_env):
-    """有考前速记时每组全部展开；旧报告没有速记时每组只默认展开前 3 个（★★★ 优先），其余折起来。"""
-    briefs = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief=f"速记{rank}") for rank in range(1, 6)]
-    with_briefs = _seed_report(m1_env, _report_result(
-        briefs, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
-    page = _client(m1_env).get(f"/reports/{with_briefs}").text
-    assert '<details class="rest-points">' not in page
-    for rank in range(1, 6):
-        assert f"速记{rank}" in page
-
-    old = [_point(rank, rank, f"旧考点{rank}", 3 if rank <= 2 else 2, "简答题", ["简答题"]) for rank in range(1, 6)]
-    without = _seed_report(m1_env, _report_result(
-        old, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
-    page = _client(m1_env).get(f"/reports/{without}").text
+def test_report_expands_first_three_points_per_group(m1_env):
+    """每组默认展开前 3 个考点（★★★ 优先），其余折起来；旧 JSON 里的简写版本一律不显示。"""
+    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"- 速记{rank}")
+              for rank in range(1, 6)]
+    report_id = _seed_report(m1_env, _report_result(
+        points, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
+    page = _client(m1_env).get(f"/reports/{report_id}").text
     folded = page.index('<details class="rest-points">')
     for rank in (1, 2, 3):
-        assert page.index(f'id="p-{rank}"') < folded  # ★★★ 优先，前 3 个默认展开
+        assert page.index(f'id="p-{rank}"') < folded
     for rank in (4, 5):
         assert folded < page.index(f'id="p-{rank}"')
+    # 正文是完整要点：旧 JSON 里的 brief_md 不显示，也不再有「展开完整要点」
+    for rank in range(1, 6):
+        assert f"考点{rank}的完整要点" in page and f"- 速记{rank}" not in page
+    assert "展开完整要点" not in page
     # 「（点开查看）」只是打印时的提示：包在 no-print 里，纸上不会出现
     assert '本题型其余 2 个考点<span class="no-print">（点开查看）</span>' in page
 

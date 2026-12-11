@@ -1174,8 +1174,8 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000; }
   .app { display: block; height: auto; padding: 0; background: none !important; }
   .rail, .side, .insp, .status, .no-print, .theme-menu, .page-toolbar .head-actions, .solution summary::marker { display: none !important; }
-  /* 依据（老师原话、出处清单、生成信息）和完整要点一律不印 */
-  [data-evidence], .report-full-summary { display: none !important; }
+  /* 依据（老师原话、出处清单、生成信息）一律不印 */
+  [data-evidence] { display: none !important; }
   html.recall-pending [data-recall], .is-recall-hidden { visibility: visible !important; display: block !important; }
   .recall-cover { display: none !important; }
   .main { overflow: visible; border: 0 !important; box-shadow: none !important; background: #fff !important; }
@@ -1239,9 +1239,7 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 html:not([data-show-evidence]) [data-evidence] { display: none !important; }
 /* 自测模式：依据和答案一起遮、一起揭开（答案在正文里，依据是它后面的兄弟节点） */
 html.recall-pending [data-recall] ~ [data-evidence],
-[data-recall].is-recall-hidden ~ [data-evidence],
-html.recall-pending [data-recall] ~ .report-full-summary,
-[data-recall].is-recall-hidden ~ .report-full-summary { display: none !important; }
+[data-recall].is-recall-hidden ~ [data-evidence] { display: none !important; }
 
 /* 出处编号：轻量的小号上标，只有打开依据时才看得到 */
 .cite-group { white-space: nowrap; }
@@ -1299,7 +1297,7 @@ a.cite.page-link { font-size: 0.72em; }
 .meta-bar > .meta-tip { margin: 0; }
 .meta-tip > summary { cursor: pointer; font-size: 0.85714rem; color: var(--muted); }
 .meta-tip .meta { margin: 4px 0 0; }
-/* 低调的单行小灰字提示（旧版讲义格式、旧报告没有速记）：不要边框、不要底色 */
+/* 低调的单行小灰字提示（旧版讲义格式等）：不要边框、不要底色 */
 .meta.hint { margin: 2px 0 6px; padding: 0; background: none; border: 0; font-size: 0.85714rem; color: var(--muted); }
 
 /* 温和提示用的浅色标记（可用新格式重写）：不影响「待更新」的告警色 */
@@ -1332,8 +1330,6 @@ a.cite.page-link { font-size: 0.72em; }
 .report-about .info-list { padding: 8px 0 0; font-size: 0.89286rem; }
 .point-evidence { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--line-strong); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: var(--card-alt); }
 .point-evidence .field-label { margin-bottom: 2px; font-size: 0.89286rem; }
-.report-full-summary { margin: 8px 0 0; }
-.report-full-summary > summary { cursor: pointer; font-size: 0.92857rem; color: var(--ac-text); }
 .qa-sources summary { font-weight: 500; }
 
 /* ================= 窄窗口 ================= */

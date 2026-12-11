@@ -1,6 +1,6 @@
 """考前报告导出为 Markdown（网页用同一份 JSON 渲染）；evidence_text 也给问答的出处链接作悬停提示。
 
-导出只给结论：考试方案、考点和它的考前速记（没有速记时用完整要点）。
+导出只给结论：考试方案、考点和它的完整要点。
 生成时间与范围、模型档案名、warnings、星级判定图例、老师原话和证据编号都不写进导出。
 """
 
@@ -44,7 +44,7 @@ def _lecture(view: dict[str, Any]) -> str:
 
 
 def render_report_markdown(title: str, result: dict[str, Any]) -> str:
-    """按可能考到的程度列出考点：名称、星级、可能题型、考前速记（没有速记时用完整要点）。"""
+    """按可能考到的程度列出考点：名称、星级、可能题型、完整要点。"""
     lines = [f"# {result['course']} · {title}"]
     if result.get("version", 1) < 2:
         lines += ["", "> 这是旧版报告，只保留了考点名称；重新生成可得到知识点要点。", ""]
@@ -78,7 +78,7 @@ def render_report_markdown(title: str, result: dict[str, Any]) -> str:
 
 def _point_lines(point: dict[str, Any], heading: str, *, number: int | None = None,
                  group_type: str | None = None, drop_other: bool = True) -> list[str]:
-    """一个考点：名次、名称、星级，接着可能题型，最后是考前速记（旧报告或提炼失败时用完整要点）。
+    """一个考点：名次、名称、星级，接着可能题型，最后是总复习里的完整要点。
 
     按题型分组时组内从 1 编号；与组名相同的题型不再重复写，其余题型写成「另可能考：…」。
     drop_other：方案表里没有「其他」行时连「其他」也不写（它只来自旧方案里的空白占位题型）。
@@ -95,7 +95,7 @@ def _point_lines(point: dict[str, Any], heading: str, *, number: int | None = No
     elif types := [t for t in types if t != OTHER_TYPE_NAME]:
         # 不分组时「其他」只会来自旧方案里的空白占位题型，没有信息量，不写
         lines += ["", f"可能题型：{'、'.join(types)}"]
-    body = point.get("brief_md") or point.get("summary_md") or ""
+    body = point.get("summary_md") or ""
     return lines + ["", demote_body_headings(strip_lecture_prefix(body), 4 if group_type is not None else 3)]
 
 

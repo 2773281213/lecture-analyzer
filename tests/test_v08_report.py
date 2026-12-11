@@ -7,8 +7,7 @@
 - 导出不再写「生成时间：」「范围：」；
 - 页面顶部不再重复「范围：」，进度分母与考点数不一致时写「共 N 个考点」；
 - 无题型分组的报告补齐侧栏考点目录；
-- 没有考前速记的旧报告顶部给一行 no-print 轻提示，折叠标题的「点开查看」带 no-print；
-- 考前速记提示词 3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、去公式推导规则与正面范例；
+- 折叠标题的「点开查看」带 no-print；正文一律是总复习里的完整要点（旧 JSON 里残留的简写版本被忽略）；
 - 「其他」脏方案（下拉框已改、名称没改）在导出、打分与分组里还原成正式题型，空题型组不进导出。
 """
 
@@ -16,6 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from lecture_analyzer import schemas
 from lecture_analyzer.config import ScoringConfig
 from lecture_analyzer.exam_plans import ExamPlanStore
 from lecture_analyzer.library import Library
@@ -47,10 +47,10 @@ def test_strip_lecture_prefix_removes_only_lecture_marks():
 
 
 def _old_report_result() -> dict:
-    """发酵学旧报告的样子：rank 断层 1、8、12、13、16，正文带着 `**第2讲**：` 前缀，没有速记。"""
+    """发酵学旧报告的样子：rank 断层 1、8、12、13、16，正文带着 `**第2讲**：` 前缀。"""
     ranks = [1, 8, 12, 13, 16]
     points = [{"rank": rank, "key": rank, "name": f"考点{rank}", "chapter": "总论", "priority": 2,
-               "types": ["简答题"], "summary_md": "完整要点", "lectures": [1], "brief_md": ""}
+               "types": ["简答题"], "summary_md": "完整要点", "lectures": [1]}
               for rank in ranks]
     points[0]["summary_md"] = "**第2讲**：1. **底物消耗速率**：按 Monod 方程\n2. **细胞得率**：按碳源折算"
     return {"version": 2, "course": "发酵学", "generated_at": "2026-11-09T16:48:02",
@@ -98,13 +98,15 @@ def test_assemble_report_numbers_points_without_gaps():
 
 
 def test_report_export_has_no_generated_time_or_scope():
-    """导出开头只有标题：生成时间与范围属于依据，一律不写。"""
+    """导出开头只有标题：生成时间与范围属于依据，一律不写；旧 JSON 里的简写版本被忽略。"""
     result = _old_report_result()
     result["points"][0]["brief_md"] = "- **核心区别**：同型产乳酸"
+    result["points"][0]["summary_md"] = "完整要点：同型产乳酸、异型产乙醇"
     markdown = render_report_markdown("考前报告", result)
     assert markdown.splitlines()[0] == "# 发酵学 · 考前报告"
     assert "生成时间：" not in markdown and "范围：" not in markdown
-    assert "- **核心区别**：同型产乳酸" in markdown
+    assert "完整要点：同型产乳酸、异型产乙醇" in markdown
+    assert "- **核心区别**：同型产乳酸" not in markdown
 
 
 def test_report_page_drops_scope_line_and_keeps_progress_honest(m1_env):
@@ -122,7 +124,7 @@ def test_report_page_drops_scope_line_and_keeps_progress_honest(m1_env):
 
 
 def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
-    """无题型分组的报告也有考点目录；没有速记时顶部一行 no-print 轻提示；折叠标题的「点开查看」不打印。"""
+    """无题型分组的报告也有考点目录，顶部只有「排列说明」一行；折叠标题的「点开查看」不打印。"""
     _run(m1_env)
     result = _old_report_result()
     result["points"][0]["key"] = 1
@@ -136,29 +138,20 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
     # 侧栏顺序与正文一致：先 ★★★ 再其余，折叠区的考点用 toc-rest 弱化
     assert page.index('href="#p-1"') < page.index('href="#p-8"')
     assert '<li class="toc-rest"><a href="#p-8"' in page
-    assert '<p class="meta hint no-print">这版报告没有考前速记' in page
-    # 「排列说明」与进度并进同一个 meta-bar；无速记提示单独一行
     assert '<summary>排列说明</summary>' in page
-    assert page.index('<div class="meta-bar no-print">') < page.index('<summary>排列说明</summary>') < page.index(
-        '<p class="meta hint no-print">这版报告没有考前速记')
+    assert page.index('<div class="meta-bar no-print">') < page.index('<summary>排列说明</summary>')
+    # 顶部不再有「这版报告没有考前速记……」这类轻提示
+    assert "考前速记" not in page and 'class="meta hint no-print"' not in page
     assert ('<summary>其余 4 个考点（★★ 及以下）<span class="no-print">，点开查看</span></summary>' in page)
 
 
-# ---------- P3：考前速记提示词 ----------
+# ---------- P3：不再有考前速记这一步 ----------
 
 
-def test_report_brief_prompt_has_fixed_skeleton_and_example():
-    """速记提示词：3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、易错条不复述、公式只留 1 个。"""
-    prompt = (PROMPTS / "report_brief.md").read_text(encoding="utf-8")
-    assert "写 3–4 条" in prompt and "每条 1 句且不超过 40 字" in prompt
-    assert "整条总计不超过 160 字" in prompt and "精简一半以上" in prompt
-    assert "- **短标签**：核心结论或数值" in prompt
-    assert "最多**加粗 2 处**" in prompt
-    assert "易错/陷阱" in prompt and "只写前面未提过的区分/扣分陷阱，不要复述上文" in prompt
-    assert "只留 1 个核心公式" in prompt and "删去推导过程和长举例" in prompt
-    assert "- **核心关系**：" in prompt  # 正面范例（通用示意，与用户课程无关）
-    assert "不要写「老师说」「课堂上」「课件里」「板书」" in prompt
-    assert "不要画表格" in prompt and "禁止 #、##、###" in prompt
+def test_report_brief_prompt_and_schema_are_gone():
+    """考点正文直接用总复习的完整要点：简写版本的提示词文件与 schema 都已删除。"""
+    assert not (PROMPTS / "report_brief.md").exists()
+    assert not hasattr(schemas, "ReportBrief") and not hasattr(schemas, "ReportBriefItem")
 
 
 # ---------- P4：脏方案的题型归一 ----------
@@ -191,7 +184,7 @@ def test_genome_dirty_plan_becomes_five_real_types(tmp_path):
         assert sorted(rank for group in sections["groups"] for rank in group["ranks"]) == [1, 2, 3, 4, 5]
 
         report_points = [{**point, "name": f"考点{point['rank']}", "chapter": "总论", "priority": 3,
-                          "summary_md": "要点", "lectures": [1], "brief_md": ""} for point in ranked]
+                          "summary_md": "要点", "lectures": [1]} for point in ranked]
         markdown = render_report_markdown(
             "考前报告", _result(report_points, sections["plan_table"], sections["groups"]))
         assert "## 其他" not in markdown and "另可能考：其他" not in markdown
@@ -201,7 +194,7 @@ def test_genome_dirty_plan_becomes_five_real_types(tmp_path):
 def test_export_skips_empty_type_groups():
     """方案里有这种题型、本次报告没有它的考点：导出不写空 `##` 标题和空组提示句（网页上仍说明）。"""
     result = _result(
-        [_point(1, 1, "阿司匹林的剂量分段", ["其他", "简答题"], brief="- **小剂量**：抗血凝")],
+        [_point(1, 1, "阿司匹林的剂量分段", ["其他", "简答题"], summary="- **小剂量**：抗血凝")],
         [{"name": "名词解释", "count": 5, "points_each": 4, "total_points": 20, "share": 0.5, "note": ""},
          {"name": "简答题", "count": 4, "points_each": 10, "total_points": 40, "share": 0.5, "note": ""}],
         [{"type": "名词解释", "ranks": [], "candidates": 3, "assigned_elsewhere": 0},

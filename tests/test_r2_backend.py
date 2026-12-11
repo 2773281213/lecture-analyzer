@@ -38,7 +38,7 @@ def _blank_other_report(**extra) -> dict:
                        for _ in range(3)],
         "groups": [{"type": "其他", "ranks": [1, 2, 3, 4, 5]}],
         "points": [{"rank": index, "key": index, "name": f"考点{index}", "chapter": "总论", "priority": 2,
-                    "types": ["其他"], "summary_md": "完整要点", "lectures": [1], "brief_md": f"- 速记{index}"}
+                    "types": ["其他"], "summary_md": f"完整要点{index}", "lectures": [1]}
                    for index in range(1, 6)],
         "excluded": [],
     }
@@ -57,11 +57,10 @@ def test_blank_other_report_degrades_to_ungrouped_export():
     # 不分组时「其他」只会来自旧方案的空白占位题型，没有信息量，不写；真实题型照常写「可能题型：」
     assert "可能题型：其他" not in markdown and "可能题型" not in markdown
     mixed = _blank_other_report(points=[{"rank": 1, "key": 1, "name": "考点1", "chapter": "总论", "priority": 2,
-                                         "types": ["其他", "简答题"], "summary_md": "完整要点", "lectures": [1],
-                                         "brief_md": "- 速记1"}])
+                                         "types": ["其他", "简答题"], "summary_md": "完整要点1", "lectures": [1]}])
     assert "可能题型：简答题" in render_report_markdown("考前报告", mixed)
     assert "**答题要求**" in markdown and "［简答题］按要点编号作答" in markdown
-    assert "- 速记1" in markdown
+    assert "完整要点1" in markdown and "完整要点5" in markdown
 
 
 def test_plan_report_still_groups_normally():
@@ -73,7 +72,7 @@ def test_plan_report_still_groups_normally():
                      "note": ""}],
         groups=[{"type": "其他", "ranks": []}, {"type": "简答题", "ranks": [1, 2]}],
         points=[{"rank": index, "key": index, "name": f"考点{index}", "chapter": "总论", "priority": 3,
-                 "types": ["简答题"], "summary_md": "完整要点", "lectures": [1], "brief_md": f"- 速记{index}"}
+                 "types": ["简答题"], "summary_md": f"完整要点{index}", "lectures": [1]}
                 for index in (1, 2)],
     )
     assert [group["type"] for group in visible_groups(result)] == ["简答题"]

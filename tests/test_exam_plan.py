@@ -292,9 +292,10 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "## 名词解释" not in markdown and "已经按其他题型排进本次报告" not in markdown
     # 组内从 1 编号；与组名相同的题型不再重复写「可能题型」
     assert "可能题型：" not in markdown and "另可能考：" not in markdown
-    # 没配考前速记的路由时优雅回退：正文用完整要点，warning 只留在 JSON 里，不进导出
-    assert "小于 75 mg 抗血凝" in markdown and "考前速记没能生成" in "；".join(result["warnings"])
-    assert "考前速记没能生成" not in markdown and "fake-model" not in markdown and "模型：" not in markdown
+    # 正文就是总复习的完整要点；warning 只留在 JSON 里，不进导出
+    assert "小于 75 mg 抗血凝" in markdown
+    assert "考前速记" not in "；".join(result["warnings"])
+    assert "fake-model" not in markdown and "模型：" not in markdown
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
     assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
     assert page.index('id="g-2"') < page.index('id="p-1"')
