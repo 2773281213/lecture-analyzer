@@ -207,7 +207,7 @@
       {% if ready_count == 0 and not stale %}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions no-print">
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <span>还没有生成复习讲义，下面先按章节列出各讲笔记要点。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
+        <span class="notice-text">还没有生成复习讲义，下面先按章节列出各讲笔记要点。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
         <button class="button">生成总复习</button>
         {% if has_stored_review %}
         <button class="link-button" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除旧版总复习</button>
