@@ -1068,19 +1068,27 @@ def format_quote_line(quote: dict[str, Any]) -> str:
     return f"- {quote['label']}（第{quote['seq']}讲{when}）：{quote_html(quote['quote'], quote.get('meaning', ''))}"
 
 
-def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> str:
+def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
+                           focus_only: bool = False) -> str:
     """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。
 
     老师或考试通知明确说不考的知识点不展开，统一在文末「不考的知识点」里只列名称，与页面一致。
+    focus_only 为真时只导出 ★★ 及以上的重点（页面「只看重点」口径），文末也不再列不考的知识点；
+    书库磁盘上的 总复习.md 始终是全量（books.export_course 不传这个参数）。
     """
-    lines = [f"# {course.name} · 总复习", "",
-             "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。"]
+    title = "总复习（重点）" if focus_only else "总复习"
+    legend = ("重要程度：★★★ 必考重点 · ★★ 次重点（已过滤 ★ 与不考）。" if focus_only
+              else "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。")
+    lines = [f"# {course.name} · {title}", "", legend]
     excluded: list[str] = []
     for chapter in chapters:
-        entries = [entry for entry in chapter.entries if entry.priority > 0]
-        excluded += [entry.name for entry in chapter.entries if entry.priority == 0]
-        if not entries and not chapter.overview_md:
-            continue  # 整章都是不考的知识点：不导出空章节标题
+        entries = [entry for entry in chapter.entries
+                   if entry.priority > 0 and (entry.priority >= 2 or not focus_only)]
+        if not focus_only:
+            excluded += [entry.name for entry in chapter.entries if entry.priority == 0]
+        if not entries and (focus_only or not chapter.overview_md):
+            # 全量导出仍照旧保留「只有导语、没有可展开条目」的章；仅重点时无条目的章一律跳过
+            continue  # 整章都是不考（仅重点时还包括都是 ★）的知识点：不导出空章节标题
         lines += ["", f"## {chapter.chapter}"]
         if chapter.overview_md:
             lines += ["", demote_headings(chapter.overview_md, REVIEW_TITLE_LEVEL)]

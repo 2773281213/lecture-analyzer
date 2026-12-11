@@ -58,14 +58,27 @@
     <summary class="button button-quiet">导出</summary>
     <div class="export-menu-panel">
       <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
+      {# 题型名只存转义后的值，`&type=` 写在链接里：放进 set 变量会被自动转义成 `&amp;type=` #}
+      {% set type_q = (selected_type | urlencode) if mode == "types" and selected_type else "" %}
+      {% if mode == "types" and selected_type and type_tabs | length > 1 %}
+      <div class="menu-row"><span class="menu-label">当前题型（{{ selected_type }}）</span>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types{% if type_q %}&type={{ type_q }}{% endif %}{% if focus %}&focus=1{% endif %}">Word</a>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types{% if type_q %}&type={{ type_q }}{% endif %}{% if focus %}&focus=1{% endif %}">MD</a></div>
+      {% endif %}
       {% if mode == "types" %}
       <div class="menu-row"><span class="menu-label">全部题型</span>
         <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types">Word</a>
         <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types">MD</a></div>
+      <div class="menu-row"><span class="menu-label">全部题型（仅重点）</span>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types&focus=1">Word</a>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types&focus=1">MD</a></div>
       {% else %}
       <div class="menu-row"><span class="menu-label">全部知识点</span>
         <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=points">Word</a>
         <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=points">MD</a></div>
+      <div class="menu-row"><span class="menu-label">仅重点（★★ 以上）</span>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=points&focus=1">Word</a>
+        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=points&focus=1">MD</a></div>
       {% endif %}
     </div>
   </details>

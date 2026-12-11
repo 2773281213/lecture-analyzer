@@ -349,18 +349,20 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         return Response(content, media_type="text/vtt; charset=utf-8", headers=inline_headers(filename))
 
     @app.get("/courses/{course_id}/review/markdown")
-    def review_markdown(course_id: int, mode: str = "points") -> Response:
-        """下载 Markdown：按章 / 按题型。"""
+    def review_markdown(course_id: int, mode: str = "points", focus: int = 0,
+                        question_type: str = Query(default="", alias="type")) -> Response:
+        """下载 Markdown：按章 / 按题型，focus=1 只导 ★★ 及以上的重点。"""
         with Library(db_path) as library:
-            markdown, stem = _review_export(library, course_id, mode)
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
         return Response(markdown, media_type="text/markdown; charset=utf-8",
                         headers=attachment_headers(f"{stem}.md"))
 
     @app.get("/courses/{course_id}/review/docx")
-    def review_docx(course_id: int, mode: str = "points") -> Response:
-        """下载 Word：与 Markdown 同源（公式转可读文本），文件名按内容区分。"""
+    def review_docx(course_id: int, mode: str = "points", focus: int = 0,
+                    question_type: str = Query(default="", alias="type")) -> Response:
+        """下载 Word：与 Markdown 同源同筛选（公式转可读文本），文件名按内容区分。"""
         with Library(db_path) as library:
-            markdown, stem = _review_export(library, course_id, mode)
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
         return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
                         headers=attachment_headers(f"{stem}.docx"))
 
@@ -463,13 +465,23 @@ def _report_export(library: Library, report_id: int, content: str) -> tuple[str,
     return render_report_markdown(report.title, report.result, content=mode), stem
 
 
-def _review_export(library: Library, course_id: int, mode: str) -> tuple[str, str]:
-    """总复习导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用同一份正文。
+def _review_export(library: Library, course_id: int, mode: str, focus: bool,
+                   question_type: str) -> tuple[str, str]:
+    """总复习导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用同一套筛选。
 
-    mode 为 types 时按题型导出。书库磁盘上的 总复习.md / 总复习-按题型.md 由 books.export_course 写。
+    mode 为 types 时按题型导出；question_type 命中某个题型时只导这一组（未命中回退全部题型）；
+    focus 只导 ★★ 及以上的重点。书库磁盘上的 总复习.md / 总复习-按题型.md 始终是全量（books.export_course）。
     """
     course = _course_or_404(library, course_id)
+    stem = f"{safe_name(course.name)}-总复习"
     if mode == "types":
-        markdown = render_type_review_markdown(course, type_review_book(library, course))
-        return markdown, f"{safe_name(course.name)}-总复习-按题型"
-    return render_review_markdown(course, review_book(library, course)), f"{safe_name(course.name)}-总复习"
+        book = type_review_book(library, course)
+        wanted = question_type.strip()
+        wanted = wanted if any(group.question_type == wanted for group in book.groups) else ""
+        markdown = render_type_review_markdown(course, book, focus_only=focus, question_type=wanted)
+        stem += f"-{safe_name(wanted)}" if wanted else "-按题型"
+    else:
+        markdown = render_review_markdown(course, review_book(library, course), focus_only=focus)
+    if focus:
+        stem += "-重点"
+    return markdown, stem

@@ -887,34 +887,46 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     return book
 
 
-def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
+def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
+                                focus_only: bool = False, question_type: str = "") -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
 
     导出里不写过程提示（待重新生成、由模型归类）也不贴老师原话：依据只在页面上可选展示。
     答题要求只来自考试方案；模型自由发挥的 strategy_md 不导出（它写出来全是放之四海皆准的套话）。
+    question_type 命中某个题型时只导出这一组（未命中回退全部组，不报错）；focus_only 只留 ★★ 及以上
+    并清空「其余候选知识点」。书库磁盘上的 总复习-按题型.md 始终是全量。
     """
-    lines = [f"# {course.name} · 总复习（按题型）", ""]
+    wanted = question_type.strip()
+    groups = [group for group in book.groups if group.question_type == wanted] if wanted else list(book.groups)
+    if not groups:
+        groups, wanted = list(book.groups), ""
+    heading = f"总复习（{wanted}）" if wanted else "总复习（按题型）"
+    if focus_only:
+        heading = heading[:-1] + " · 重点）"
+    lines = [f"# {course.name} · {heading}", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
-    for group in book.groups:
-        if not group.entries and not group.extra_entries:
+    for group in groups:
+        entries = [entry for entry in group.entries if entry.priority >= 2] if focus_only else group.entries
+        extras = [] if focus_only else group.extra_entries
+        if not entries and not extras:
             continue  # 方案里有这个题型但当前没有候选知识点：不导出空标题
         brief = type_brief(group.plan_row) if group.plan_row else ""
         lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
         rules = [rule for rule in group.rules if rule not in global_rules]
         if rules:
             lines += ["", "**本题答题要求**", ""] + [f"- {rule}" for rule in rules]
-        for entry in group.entries:
+        for entry in entries:
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
                       demote_headings(entry.answer_md, REVIEW_TITLE_LEVEL),
                       *entry_detail_lines(entry, include_examples=False)]
-        if group.extra_entries:
+        if extras:
             lines += ["", "#### 其余候选知识点", ""]
             lines += [f"- {entry.name} {'（不考）' if entry.priority == 0 else '★' * entry.priority}"
-                      for entry in group.extra_entries]
+                      for entry in extras]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)) + "\n"
