@@ -34,7 +34,7 @@ def test_review_page_has_single_range_control_with_search(m1_env):
     assert "applyReviewFilter" in app_js and "data-review-search" in app_js
     assert "details.rest-points" in app_js and "dataset.filterOpened" in app_js  # 自动展开后能收回
     # 整块都不剩时隐藏那一章/那个题型，连折叠区一起收起（不留点开是空的框）
-    assert "block.hidden = !Array.prototype.some" in app_js
+    assert "block.hidden = !block.querySelector" in app_js
     assert "box.hidden = !hasMatch" in app_js
     assert "details.rest-points[hidden]" in (WEB / "static" / "style.css").read_text(encoding="utf-8")
 

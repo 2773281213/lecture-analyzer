@@ -386,19 +386,31 @@
     document.body.removeChild(area);
   }
 
-  // 复制成功后把按钮文字换成「已复制」，1.5 秒后还原
+  // 复制成功后把按钮文字换成「已复制」，1.5 秒后还原。原文字只在第一次点击时缓存进 dataset：
+  // 每次都以当前文字为准的话，连点第二次会把「已复制」当成原文字，之后就再也还原不回来；
+  // 连点时先清掉上一个定时器，从最后一次点击重新计时。
   function flashCopied(button) {
-    const label = button.textContent;
+    if (!button.dataset.copyLabel) button.dataset.copyLabel = button.textContent;
+    clearTimeout(Number(button.dataset.copyTimer));
     button.textContent = "已复制";
-    setTimeout(function () { button.textContent = label; }, 1500);
+    button.dataset.copyTimer = setTimeout(function () {
+      button.textContent = button.dataset.copyLabel;
+    }, 1500);
   }
 
   // 问答正文的纯文本：先克隆正文 DOM，去掉依据（[data-evidence]：老师原话、资料出处，以及包着 [N1]
   // 上标与文字出处的 cite-group），再取文本——「显示依据」打开时复制也不会把出处带出去。
+  // KaTeX 把每条公式渲染成隐藏的 .katex-mathml 原文 + 可见的 .katex-html 排版两份，直接取文本会重复、
+  // 还会被排版节点拆成碎片，所以先把 mathml 整份删掉，再把每个 .katex 换回它 .katex-html 压平后的单行文字。
   // 克隆挂到屏幕外的临时容器里取 innerText，段落、列表才会各占一行（游离节点只有挤在一起的 textContent）。
   function bodyPlainText(source) {
     const clone = source.cloneNode(true);
     clone.querySelectorAll("[data-evidence]").forEach(function (el) { el.remove(); });
+    clone.querySelectorAll(".katex-mathml").forEach(function (el) { el.remove(); });
+    clone.querySelectorAll(".katex").forEach(function (el) {
+      const html = el.querySelector(".katex-html");
+      el.replaceWith(document.createTextNode(html ? html.textContent.replace(/\s+/g, " ").trim() : ""));
+    });
     const holder = document.createElement("div");
     holder.style.position = "absolute";
     holder.style.left = "-10000px";
@@ -1539,7 +1551,8 @@
     document.querySelectorAll("main .block").forEach(function (block) {
       const cards = block.querySelectorAll(".review-entry, .report-point[data-report-point]");
       if (!cards.length) return;  // 没有卡片的块（未生成提示、管理区、题型与分值表）不参与筛选
-      block.hidden = !Array.prototype.some.call(cards, function (card) { return !card.hidden; });
+      // 报告里对不上知识点的旧考点不参与筛选、会一直显示：只要这一块还有一张卡片看得见，整块就不能藏
+      block.hidden = !block.querySelector(".review-entry:not([hidden]), .report-point:not([hidden])");
     });
     // 折叠区（本题型其余知识点、本章其余一般知识点、报告里「本题型其余 N 个考点」）：命中的卡片被筛掉时
     // 连折叠块一起收起，不留一个点开是空的框；「不考的知识点」这类只列名称、没有卡片的折叠块不参与筛选。
@@ -1560,8 +1573,13 @@
       box.dataset.filterOpened = "1";
     });
     const empty = document.querySelector("[data-review-empty]");
-    // 页面本来就没有卡片时，服务端已经给出「没有标为重点的知识点」之类的提示，这里不再叠一条
-    if (empty) empty.hidden = !active || shown > 0 || !document.querySelector(".review-entry, .report-point");
+    // 页面本来就没有卡片时，服务端已经给出「没有标为重点的知识点」之类的提示，这里不再叠一条；
+    // 报告页里还有对不上知识点的旧考点，它们不参与筛选、会一直显示，所以按页面上所有还看得见的
+    // .report-point 判空：一个都不剩时才提示「都已经复习完了」。
+    const anyVisible = Boolean(document.querySelector(".report-point:not([hidden])"));
+    if (empty) {
+      empty.hidden = !active || shown > 0 || anyVisible || !document.querySelector(".review-entry, .report-point");
+    }
   }
 
   (function setupReviewFilter() {
@@ -1767,6 +1785,19 @@
     if (inp) inp.dataset.userEdited = "1";
   });
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupRecall);
-  else setupRecall();
+  // 从总复习 / 考前报告卡片上的「提问」跳过来时，提问框带 autofocus 且预填了「关于「××」：」——
+  // Chromium / WebView2 会把光标放在最开头，直接打字就插到预填内容前面，这里把光标移到文字末尾。
+  function setupQuestionPrefill() {
+    const box = document.querySelector('textarea[name="question"][autofocus]');
+    if (!box || !box.value) return;
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
+
+  function onReady() {
+    setupRecall();
+    setupQuestionPrefill();
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", onReady);
+  else onReady();
 })();

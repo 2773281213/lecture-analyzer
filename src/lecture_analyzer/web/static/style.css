@@ -326,7 +326,7 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 }
 .side-threads { list-style: none; margin: 0; padding: 0; }
 .side-threads li { display: flex; flex-direction: column; padding: 5px 8px; border-radius: var(--r-sm); }
-.side-threads li a { color: var(--side-on-fg); font-size: 0.92857rem; }
+.side-threads li a { color: var(--side-on-fg); font-size: 0.92857rem; overflow-wrap: anywhere; }
 .side-threads li span { font-size: 0.82143rem; color: var(--side-muted); }
 .side-threads li.is-active { background: var(--side-on-bg); box-shadow: var(--side-on-shadow); }
 

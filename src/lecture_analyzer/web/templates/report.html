@@ -91,7 +91,7 @@
     </div>
     {% if not has_briefs and not legacy %}
     {# 没有考前速记的报告顶栏不显示「详细｜速记」切换：给一行温和提示，免得用户以为少了什么 #}
-    <p class="meta hint no-print">这版报告没有考前速记，重新生成报告后可在顶部切换「详细｜速记」。<a href="/courses/{{ course.id }}#analysis">去课程页重新生成</a></p>
+    <p class="meta hint no-print">这版报告没有考前速记，去课程页<a href="/courses/{{ course.id }}#analysis">重新生成</a>后可在顶部切换「详细｜速记」。</p>
     {% endif %}
     <details class="report-about no-print" data-evidence>
       <summary>关于本报告</summary>
@@ -110,6 +110,9 @@
   </header>
 
   {% for warning in student_warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
+
+  {# 与总复习共用同一条空状态提示位（data-review-empty）：全部考点都复习完时点「未复习」，由 app.js 显示 #}
+  <p class="notice no-print" data-review-empty hidden>这份报告里的考点都已经复习完了。</p>
 
   {% if legacy %}
   <p class="notice">这是旧版报告，只保留了考点名称；重新生成可得到知识点要点。</p>
@@ -194,10 +197,13 @@
   {% set rest = result.points | rejectattr("priority", "equalto", 3) | list %}
   {% endif %}
   {% set number = namespace(i=0) %}
+  {# 必考这一组包进 .block：筛选把这一组的考点全藏起来时整块跟着隐藏，空白页上不会孤零零留一个标题 #}
+  <section class="block">
   <h2 class="report-section">{% if report_view == "brief" %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
   {% for point in must %}{% set number.i = number.i + 1 %}{% with display_no = number.i %}{% include "_report_point.html" %}{% endwith %}{% else %}
   <p class="muted">这次分析没有找到 ★★★ 必考考点（老师没有提示考试、划重点，资料里也没有对应的真题、提纲）。其余考点见下面。</p>
   {% endfor %}
+  </section>
   {% if rest or result.excluded %}
   <details class="rest-points">
     <summary>其余 {{ rest | length }} 个考点（★★ 及以下）{% if result.excluded %}和 {{ result.excluded | length }} 个不考的知识点{% endif %}<span class="no-print">，点开查看</span></summary>

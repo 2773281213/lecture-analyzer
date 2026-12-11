@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -141,6 +142,10 @@ def test_sidebar_lists_attachment_name_and_single_answer_has_plain_copy(m1_env):
                               "evidence": _note_evidence()}, ["fake"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
     assert "第三章作业.docx · 严格用老师讲的知识回答以下问题" in page
+    # 侧栏标题截断后全名仍能悬停看全；长文件名没有空格也不会把侧栏撑出去（overflow-wrap: anywhere）
+    assert 'title="第三章作业.docx · 严格用老师讲的知识回答以下问题"' in page
+    css = (WEB / "static" / "style.css").read_text(encoding="utf-8")
+    assert re.search(r"\.side-threads li a \{[^}]*overflow-wrap: anywhere;", css)
     # 单题回答：复制按钮带 no-print，正文本身标了 data-qa-copy-body（app.js 从这个节点克隆）
     assert '<p class="qa-copy-row no-print">' + COPY_BTN in page
     assert '<div class="prose" data-qa-copy-body>' in page and "按小剂量开始，逐步加量" in page
@@ -191,11 +196,19 @@ def test_report_filter_offers_all_and_unreviewed_for_checkable_points(m1_env):
     meta_bar = page.split('<div class="meta-bar no-print">', 1)[1].split("</header>", 1)[0]
     assert "data-review-filter" in meta_bar
     assert "data-report-point" in page  # 只有能勾选的考点参与筛选
+    # 全部可勾考点都复习完之后切「未复习」，由 app.js 显示这句空状态提示
+    assert ('<p class="notice no-print" data-review-empty hidden>这份报告里的考点都已经复习完了。</p>' in page)
+    # 无分组报告的必考组包进 .block：整组被筛空时连标题一起隐藏，不留孤立的 <h2>
+    start = page.index('<section class="block">')
+    assert re.search(r'<section class="block">\s*<h2 class="report-section">必考', page)
+    assert start < page.index('id="p-1"') < page.index("</section>", start)
 
     # 与总复习同一套前端过滤：报告卡片也被 applyReviewFilter 收进来（折叠区自动展开、筛空的组隐藏同一套逻辑）
     app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
     assert ".review-entry, .report-point[data-report-point]" in app_js
     assert "dataset.filterOpened" in app_js and "box.hidden = !hasMatch" in app_js
+    assert "block.hidden = !block.querySelector(" in app_js  # 块里还有看得见的卡片就不藏
+    assert '".report-point:not([hidden])"' in app_js  # 空状态按页面上所有看得见的考点判断
 
     # 勾成已复习后卡片带 is-reviewed、控件 aria-pressed=true：「未复习」就是按这个状态把已复习的卡片藏起来
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -226,7 +239,7 @@ def test_report_without_checkable_points_has_no_filter_control(m1_env):
 
 # ---------- 第 4 项：没有速记的报告补一行温和提示 ----------
 
-NO_BRIEF_HINT = "这版报告没有考前速记，重新生成报告后可在顶部切换「详细｜速记」"
+NO_BRIEF_HINT = "这版报告没有考前速记，去课程页"
 
 
 def test_report_without_briefs_shows_a_gentle_hint(m1_env):
@@ -237,10 +250,11 @@ def test_report_without_briefs_shows_a_gentle_hint(m1_env):
         {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "先背三段剂量"},
     ])
     plain = client.get(f"/reports/{plain_id}").text
-    assert NO_BRIEF_HINT in plain
-    assert f'<a href="/courses/{m1_env.course_id}#analysis">去课程页重新生成</a>' in plain
-    assert '<p class="meta hint no-print">' + NO_BRIEF_HINT in plain
-    assert "详细｜速记" in plain  # 提示里提到了顶栏切换
+    hint = (f'<p class="meta hint no-print">{NO_BRIEF_HINT}'
+            f'<a href="/courses/{m1_env.course_id}#analysis">重新生成</a>后可在顶部切换「详细｜速记」。</p>')
+    assert hint in plain
+    start = plain.index('class="meta hint no-print"')
+    assert plain[start:plain.index("</p>", start)].count("重新生成") == 1  # 一句话里只说一次，不重复
     assert 'href="/reports/' + str(plain_id) + '?view=brief"' not in plain  # 没有速记就没有切换
 
     brief_id = _seed_report(m1_env, [
@@ -250,6 +264,25 @@ def test_report_without_briefs_shows_a_gentle_hint(m1_env):
     brief = client.get(f"/reports/{brief_id}").text
     assert NO_BRIEF_HINT not in brief
     assert f'href="/reports/{brief_id}?view=brief"' in brief  # 有速记时顶栏有切换
+
+
+# ---------- 验收收口：app.js 里只能靠源码断言的三处细节 ----------
+
+
+def test_app_js_moves_caret_flashes_once_and_flattens_katex():
+    """① 预填后光标移到末尾；③ 连点不卡在「已复制」；④ 公式只留可见那一份（KaTeX 的 mathml 副本先删掉）。"""
+    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    # ① 带初始值的 autofocus 会把光标放在最开头：初始化时挪到末尾
+    assert 'textarea[name="question"][autofocus]' in app_js
+    assert "box.setSelectionRange(box.value.length, box.value.length)" in app_js
+    assert "function setupQuestionPrefill()" in app_js and "setupQuestionPrefill();" in app_js
+    # ③ 原文字只在第一次点击时缓存，之后每次先清掉上一个定时器再重设
+    assert "if (!button.dataset.copyLabel) button.dataset.copyLabel = button.textContent;" in app_js
+    assert "clearTimeout(Number(button.dataset.copyTimer));" in app_js
+    # ④ KaTeX 的双层节点：先删 .katex-mathml，再把 .katex 换回 .katex-html 压平后的单行文字
+    assert 'clone.querySelectorAll(".katex-mathml")' in app_js
+    assert 'el.querySelector(".katex-html")' in app_js
+    assert r'replace(/\s+/g, " ").trim()' in app_js
 
 
 

@@ -29,8 +29,9 @@
 <ol class="side-threads">
   {% for t in threads %}
   <li class="{{ 'is-active' if t.thread == thread }}">
-    {# 带附件的作业提问常是同一句泛指令：对话标题在 conversations.threads 里补上首个附件的文件名 #}
-    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}">{{ t.title | truncate(40, true) }}</a>
+    {# 带附件的作业提问常是同一句泛指令：对话标题在 conversations.threads 里补上首个附件的文件名，
+       截断后的全名放进 title，长文件名也能悬停看全 #}
+    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}" title="{{ t.title }}">{{ t.title | truncate(40, true) }}</a>
     <span>{% if t.turns %}{{ t.turns }} 问{% else %}未答成 / 进行中{% endif %} · {{ t.updated_at[:10] }}</span>
   </li>
   {% else %}
