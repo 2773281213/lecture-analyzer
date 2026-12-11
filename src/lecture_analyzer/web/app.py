@@ -40,7 +40,7 @@ from ..knowledge import CourseMemory
 from ..library import EXAM_PLAN_LABELS, SLIDES_LABELS, Course, Lecture, Library, LibraryError, safe_name
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
-from ..pipeline.report_render import evidence_text, render_report_markdown, type_brief
+from ..pipeline.report_render import REPORT_EXPORT_MODES, evidence_text, render_report_markdown, type_brief
 from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
 from ..pipeline.review_types import render_type_review_markdown, type_review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
@@ -252,10 +252,17 @@ def _register_analysis_pages(app: FastAPI, templates: Jinja2Templates, db_path: 
         return templates.TemplateResponse(request, "material.html", context)
 
     @app.get("/reports/{report_id}", response_class=HTMLResponse)
-    def report_page(request: Request, report_id: int) -> HTMLResponse:
+    def report_page(request: Request, report_id: int, view: str | None = None) -> Response:
+        """考前报告页；?view=brief 看考前速记，选择记进 Cookie（旧报告没有速记，不记）。"""
+        requested = view if view in ("full", "brief") else None
+        pref = requested or ui_prefs(request)["report_view"]
         with Library(db_path) as library:
             context = report_view(library, _report_or_404(library, report_id).id)
-        return templates.TemplateResponse(request, "report.html", context)
+        context["report_view"] = "brief" if pref == "brief" and context["has_briefs"] else "full"
+        response = templates.TemplateResponse(request, "report.html", context)
+        if requested is not None and context["has_briefs"]:
+            response.set_cookie("lec_report_view", requested, max_age=31536000, path="/", samesite="lax")
+        return response
 
     @app.get("/jobs", response_class=HTMLResponse)
     def jobs_page(request: Request) -> HTMLResponse:
@@ -283,12 +290,17 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         return FileResponse(path, media_type="image/png")
 
     @app.get("/reports/{report_id}/markdown")
-    def report_markdown(report_id: int) -> Response:
+    def report_markdown(report_id: int, content: str = "full") -> Response:
+        """下载 Markdown：content 选详细版、速记版或「速记 + 详细」，文件名按版本区分防覆盖。"""
+        mode = content if content in REPORT_EXPORT_MODES else "full"
         with Library(db_path) as library:
             report = _report_or_404(library, report_id)
-        return Response(render_report_markdown(report.title, report.result),
-                        media_type="text/markdown; charset=utf-8",
-                        headers=attachment_headers(report_filename(report)))
+        filename = report_filename(report)
+        has_briefs = any(str(point.get("brief_md") or "").strip() for point in report.result.get("points") or [])
+        if has_briefs and mode != "full":
+            filename = filename.removesuffix(".md") + ("-速记.md" if mode == "brief" else "-速记与详细.md")
+        return Response(render_report_markdown(report.title, report.result, content=mode),
+                        media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
 
     @app.get("/lectures/{lecture_id}/markdown")
     def lecture_markdown(lecture_id: int) -> Response:

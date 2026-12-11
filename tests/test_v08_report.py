@@ -7,13 +7,15 @@
 - 导出不再写「生成时间：」「范围：」；
 - 页面顶部不再重复「范围：」，进度分母与考点数不一致时写「共 N 个考点」；
 - 无题型分组的报告补齐侧栏考点目录；
-- 折叠标题的「点开查看」带 no-print；正文一律是总复习里的完整要点（旧 JSON 里残留的简写版本被忽略）；
+- 折叠标题的「点开查看」带 no-print；默认视图是完整要点（旧 JSON 里残留的简写版本只在速记版里出现）；
+- 考前速记的提示词不含易错条目与「必留一条」槽位；
 - 「其他」脏方案（下拉框已改、名称没改）在导出、打分与分组里还原成正式题型，空题型组不进导出。
 """
 
 from __future__ import annotations
 
 from pathlib import Path
+from urllib.parse import unquote
 
 from lecture_analyzer import schemas
 from lecture_analyzer.config import ScoringConfig
@@ -98,15 +100,30 @@ def test_assemble_report_numbers_points_without_gaps():
 
 
 def test_report_export_has_no_generated_time_or_scope():
-    """导出开头只有标题：生成时间与范围属于依据，一律不写；旧 JSON 里的简写版本被忽略。"""
+    """导出开头只有标题：生成时间与范围属于依据，一律不写；详细版不混进速记。"""
     result = _old_report_result()
     result["points"][0]["brief_md"] = "- **核心区别**：同型产乳酸"
     result["points"][0]["summary_md"] = "完整要点：同型产乳酸、异型产乙醇"
     markdown = render_report_markdown("考前报告", result)
     assert markdown.splitlines()[0] == "# 发酵学 · 考前报告"
     assert "生成时间：" not in markdown and "范围：" not in markdown
-    assert "完整要点：同型产乳酸、异型产乙醇" in markdown
+    assert markdown.count("完整要点：同型产乳酸、异型产乙醇") == 1
     assert "- **核心区别**：同型产乳酸" not in markdown
+
+
+def test_legacy_report_exports_fall_back_to_summary_in_every_mode(m1_env):
+    """旧报告（没有 brief_md）请求速记版或合集版也回退完整要点，不出现空的「考前速记」标签。"""
+    _run(m1_env)
+    result = _old_report_result()
+    result["points"][0]["summary_md"] = "完整要点：同型产乳酸"
+    report_id = _seed_report(m1_env, result)
+    client = _client(m1_env)
+    for content in ("full", "brief", "both"):
+        response = client.get(f"/reports/{report_id}/markdown?content={content}")
+        assert "完整要点：同型产乳酸" in response.text
+        assert "**考前速记**" not in response.text and "**详细要点**" not in response.text
+        # 没有速记的旧报告不改文件名：不凭空多出一个 -速记.md
+        assert "-速记" not in unquote(response.headers["content-disposition"])
 
 
 def test_report_page_drops_scope_line_and_keeps_progress_honest(m1_env):
@@ -145,13 +162,24 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
     assert ('<summary>其余 4 个考点（★★ 及以下）<span class="no-print">，点开查看</span></summary>' in page)
 
 
-# ---------- P3：不再有考前速记这一步 ----------
+# ---------- P3：考前速记的提示词与输出结构 ----------
 
 
-def test_report_brief_prompt_and_schema_are_gone():
-    """考点正文直接用总复习的完整要点：简写版本的提示词文件与 schema 都已删除。"""
-    assert not (PROMPTS / "report_brief.md").exists()
-    assert not hasattr(schemas, "ReportBrief") and not hasattr(schemas, "ReportBriefItem")
+def test_report_brief_prompt_has_fixed_skeleton_without_mistake_items():
+    """速记提示词：3–4 条短标签骨架、单条与整条字数、每条最多加粗 2 处、公式只留 1 个；不单列易错条目。"""
+    prompt = (PROMPTS / "report_brief.md").read_text(encoding="utf-8")
+    assert "写 3–4 条" in prompt and "每条 1 句且不超过 40 字" in prompt
+    assert "整条总计不超过 160 字" in prompt and "精简一半以上" in prompt
+    assert "- **短标签**：核心结论或数值" in prompt
+    assert "最多**加粗 2 处**" in prompt
+    assert "只留 1 个核心公式" in prompt and "删去推导过程和长举例" in prompt
+    assert "不要画表格" in prompt and "禁止 #、##、###" in prompt
+    assert "不要写「老师说」「课堂上」「课件里」「板书」" in prompt
+    # 不单列易错点：没有「必留一条易错」的槽位，示例里也不再示范易错条
+    assert "必留一条" not in prompt and "**易错/陷阱**：" not in prompt
+    assert "不要单列「易错点」「易错/陷阱」「易错提醒」条目" in prompt
+    assert "- **核心关系**：" in prompt and "- **适用范围**：" in prompt  # 正面范例（通用示意，与用户课程无关）
+    assert "不写标题、出处和易错点" in schemas.ReportBriefItem.model_fields["brief_md"].description
 
 
 # ---------- P4：脏方案的题型归一 ----------

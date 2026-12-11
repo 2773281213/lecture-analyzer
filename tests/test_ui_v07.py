@@ -1,4 +1,4 @@
-"""v0.7 页面层：全局「显示依据」开关、三页统一顶栏与导出菜单、依据标记、报告正文与题型条、样式表规则。
+"""v0.7 页面层：全局「显示依据」开关、三页统一顶栏与导出菜单、依据标记、报告视图切换与题型条、样式表规则。
 
 三个页面（总复习 / 考前报告 / 提问）的依据默认不显示：老师原话、出处清单、模型名与生成信息都挂在
 [data-evidence] 上，开关（Cookie lec_evidence）打开后由 <html data-show-evidence> 才显示。
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from types import SimpleNamespace
+from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 
@@ -58,7 +59,7 @@ def _seed_qa_turn(env) -> int:
 
 def _seed_report(env, *, brief_md: str | None = None, plan_table: list[dict] | None = None,
                  groups: list[dict] | None = None) -> int:
-    """一份考前报告：brief_md 用来模拟旧报告 JSON 里遗留的简写版本（页面应当忽略它）。"""
+    """一份考前报告：brief_md 给出时模拟带考前速记的新版报告，省略时模拟没有速记的旧报告。"""
     point = {"rank": 1, "key": 1, "name": KP_NAME, "priority": 3, "types": ["简答题"], "summary_md": "完整要点内容"}
     if brief_md is not None:
         point["brief_md"] = brief_md
@@ -82,6 +83,14 @@ def test_ui_prefs_reads_evidence_cookie():
     assert ui_prefs(_request(lec_evidence="1"))["evidence"] is True
     assert ui_prefs(_request(lec_evidence="0"))["evidence"] is False
     assert ui_prefs(_request(lec_evidence="on"))["evidence"] is False
+
+
+def test_ui_prefs_reads_report_view_cookie():
+    """考前报告默认看详细要点；lec_report_view=brief 才切到速记（取值不认识时按详细）。"""
+    assert ui_prefs(_request())["report_view"] == "full"
+    assert ui_prefs(_request(lec_report_view="brief"))["report_view"] == "brief"
+    assert ui_prefs(_request(lec_report_view="full"))["report_view"] == "full"
+    assert ui_prefs(_request(lec_report_view="bad"))["report_view"] == "full"
 
 
 def test_three_pages_toggle_evidence_and_share_toolbar(m1_env):
@@ -149,19 +158,78 @@ def test_qa_page_drops_k_numbers_and_folds_sources(m1_env):
 # ---------- 考前报告 ----------
 
 
-def test_report_page_shows_full_summary_and_ignores_legacy_brief(m1_env):
-    """正文直接是完整要点；旧报告 JSON 里残留的 brief_md 不显示，也没有「展开完整要点」这类折叠。"""
+def test_report_page_defaults_to_full_view_with_three_export_modes(m1_env):
+    """带速记的新报告默认看详细要点：「详细」高亮，导出菜单给三种内容各一个下载。"""
     _run(m1_env)
-    plain = _seed_report(m1_env)
-    legacy = _seed_report(m1_env, brief_md="- 旧报告里残留的简写版本")
+    report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
+    page = _client(m1_env).get(f"/reports/{report_id}").text
+    assert "完整要点内容" in page and "速记：小剂量抗血凝" not in page
+    assert f'class="is-active" href="/reports/{report_id}?view=full">详细' in page
+    assert f'href="/reports/{report_id}?view=brief">速记' in page
+    for content, label in (("full", "详细版"), ("brief", "速记版"), ("both", "速记 + 详细")):
+        assert f'href="/reports/{report_id}/markdown?content={content}">下载 Markdown（{label}）' in page
+    assert "展开完整要点" not in page and "report-full-summary" not in page
+
+
+def test_report_view_brief_shows_brief_and_sets_cookie(m1_env):
+    """?view=brief 显示速记、切到「速记」高亮，并把选择记进 Cookie lec_report_view。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
+    response = _client(m1_env).get(f"/reports/{report_id}?view=brief")
+    assert "速记：小剂量抗血凝" in response.text and "完整要点内容" not in response.text
+    assert f'class="is-active" href="/reports/{report_id}?view=brief">速记' in response.text
+    assert "lec_report_view=brief" in response.headers.get("set-cookie", "")
+
+
+def test_report_view_cookie_persists_and_switches_back(m1_env):
+    """选择记在 Cookie 里：带 lec_report_view=brief 打开无参地址仍是速记，?view=full 切回详细并更新。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
+    client = _client(m1_env)
+    client.cookies.set("lec_report_view", "brief")
+    page = client.get(f"/reports/{report_id}").text
+    assert "速记：小剂量抗血凝" in page and "完整要点内容" not in page
+
+    switched = client.get(f"/reports/{report_id}?view=full")
+    assert "完整要点内容" in switched.text and "速记：小剂量抗血凝" not in switched.text
+    assert "lec_report_view=full" in switched.headers.get("set-cookie", "")
+
+
+def test_report_markdown_downloads_three_contents_with_distinct_names(m1_env):
+    """无参、?content=full 与非法取值都下详细版且文件名不变；速记版与合集版各用自己的文件名。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, brief_md="- **小剂量**：抗血凝")
     client = _client(m1_env)
 
-    page = client.get(f"/reports/{plain}").text
-    assert "完整要点内容" in page and "展开完整要点" not in page
+    def filename(query: str) -> str:
+        disposition = client.get(f"/reports/{report_id}/markdown{query}").headers["content-disposition"]
+        return unquote(disposition).rsplit("''", 1)[1]
 
-    old = client.get(f"/reports/{legacy}").text
-    assert "完整要点内容" in old and "旧报告里残留的简写版本" not in old
-    assert "展开完整要点" not in old and "report-full-summary" not in old
+    full = filename("")
+    assert full == filename("?content=full") == filename("?content=bad")
+    assert full.endswith(".md") and "-速记" not in full
+    assert filename("?content=brief") == full.removesuffix(".md") + "-速记.md"
+    assert filename("?content=both") == full.removesuffix(".md") + "-速记与详细.md"
+
+    brief = client.get(f"/reports/{report_id}/markdown?content=brief").text
+    assert "- **小剂量**：抗血凝" in brief and "完整要点内容" not in brief
+    both = client.get(f"/reports/{report_id}/markdown?content=both").text
+    assert both.index("**考前速记**") < both.index("- **小剂量**：抗血凝") < both.index("**详细要点**")
+
+
+def test_legacy_report_without_briefs_ignores_view_and_cookie(m1_env):
+    """旧报告没有 brief_md：带 Cookie 或 ?view=brief 也只显示完整要点，顶栏没有切换，导出一项下载。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env)
+    client = _client(m1_env)
+    client.cookies.set("lec_report_view", "brief")
+    for url in (f"/reports/{report_id}", f"/reports/{report_id}?view=brief"):
+        page = client.get(url).text
+        assert "完整要点内容" in page
+        assert 'aria-label="显示内容"' not in page and f"href=\"/reports/{report_id}?view=" not in page
+        assert f'href="/reports/{report_id}/markdown">下载 Markdown' in page
+        assert f'href="/reports/{report_id}/markdown?content=brief"' not in page
+        assert "没有考前速记" not in page
 
 
 def test_report_point_evidence_is_read_from_library_and_marked(m1_env):

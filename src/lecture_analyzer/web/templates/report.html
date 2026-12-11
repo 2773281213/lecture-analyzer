@@ -21,11 +21,11 @@
   {% endfor %}
 </ol>
 {% elif result.points %}
-{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——先 ★★★ 后其余 #}
-{% set toc_points = (result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list) %}
+{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——速记视图按原顺序，详细视图先 ★★★ 后其余 #}
+{% set toc_points = result.points if report_view == "brief" else ((result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list)) %}
 <p class="side-group"><span>本报告考点</span></p>
 <ol class="side-toc" data-spy>
-  {% for point in toc_points %}<li{% if point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
+  {% for point in toc_points %}<li{% if report_view != "brief" and point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
 </ol>
 {% endif %}
 {% endcall %}
@@ -40,10 +40,23 @@
     <summary class="button button-quiet">导出</summary>
     <div class="export-menu-panel">
       <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
+      {% if has_briefs %}
+      <a class="menu-item" href="/reports/{{ report.id }}/markdown?content=full">下载 Markdown（详细版）</a>
+      <a class="menu-item" href="/reports/{{ report.id }}/markdown?content=brief">下载 Markdown（速记版）</a>
+      <a class="menu-item" href="/reports/{{ report.id }}/markdown?content=both">下载 Markdown（速记 + 详细）</a>
+      {% else %}
       <a class="menu-item" href="/reports/{{ report.id }}/markdown">下载 Markdown</a>
+      {% endif %}
       <a class="menu-item" href="/courses/{{ course.id }}#analysis">返回课程</a>
     </div>
   </details>
+  {% if has_briefs and not legacy %}
+  {# 有速记的新报告：顶栏切「详细｜速记」，服务端按 ?view= 直出，选择记进 Cookie lec_report_view #}
+  <nav class="seg no-print" aria-label="显示内容">
+    <a class="{{ 'is-active' if report_view != 'brief' }}" href="/reports/{{ report.id }}?view=full">详细</a>
+    <a class="{{ 'is-active' if report_view == 'brief' }}" href="/reports/{{ report.id }}?view=brief">速记</a>
+  </nav>
+  {% endif %}
 </header>
 {% endblock %}
 {% block body %}
@@ -64,7 +77,7 @@
     {% endif %}
     <details class="meta-tip no-print">
       <summary>排列说明</summary>
-      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；每组默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}按可能考到的程度排列；默认展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if report_view == "brief" %}全部展开，正文是考前速记。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
     </details>
     </div>
     <details class="report-about no-print" data-evidence>
@@ -114,11 +127,17 @@
   {% for group in display_groups %}
   {% set row = display_plan_table | selectattr("name", "equalto", group.type) | first %}
   {% set members = result.points | selectattr("group", "equalto", group.type) | list %}
-  {# 每组默认展开前 3 个考点（★★★ 优先），其余折叠在后面：正文都是详细要点，全展开会让页面很长 #}
+  {# 速记视图全部展开（每张只有 3–4 行，一眼扫完才有速记的价值）；
+     详细视图每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面，避免页面过长 #}
   {% set stars3 = members | selectattr("priority", "equalto", 3) | list %}
+  {% if report_view == "brief" %}
+  {% set must = members %}
+  {% set rest = [] %}
+  {% else %}
   {% set ordered = stars3 + (members | rejectattr("priority", "equalto", 3) | list) %}
   {% set must = ordered[:3] %}
   {% set rest = ordered[3:] %}
+  {% endif %}
   {% set number = namespace(i=0) %}
   <section class="block report-group" id="g-{{ loop.index }}">
     <h2 class="report-section">{{ group.type }}{% if row and type_brief(row) %}<span class="muted small">（{{ type_brief(row) }}）</span>{% endif %} · {{ members | length }} 个考点 <a class="appear no-print" href="/courses/{{ course.id }}/review?mode=types&type={{ group.type | urlencode }}">按题型复习</a></h2>
@@ -152,12 +171,17 @@
   </details>
   {% endif %}
   {% else %}
-  {# 无题型分组的报告：只展开 ★★★、其余折叠在后面。
+  {# 无题型分组的报告：速记视图全部展开，详细视图只展开 ★★★、其余折叠在后面。
      编号一律按显示顺序连续（1、2、3…），旧报告 JSON 里断层的 rank 不能直接印出来。 #}
+  {% if report_view == "brief" %}
+  {% set must = result.points %}
+  {% set rest = [] %}
+  {% else %}
   {% set must = result.points | selectattr("priority", "equalto", 3) | list %}
   {% set rest = result.points | rejectattr("priority", "equalto", 3) | list %}
+  {% endif %}
   {% set number = namespace(i=0) %}
-  <h2 class="report-section">必考（★★★，{{ must | length }} 个）</h2>
+  <h2 class="report-section">{% if report_view == "brief" %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
   {% for point in must %}{% set number.i = number.i + 1 %}{% with display_no = number.i %}{% include "_report_point.html" %}{% endwith %}{% else %}
   <p class="muted">这次分析没有找到 ★★★ 必考考点（老师没有提示考试、划重点，资料里也没有对应的真题、提纲）。其余考点见下面。</p>
   {% endfor %}

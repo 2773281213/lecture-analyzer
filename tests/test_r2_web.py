@@ -374,7 +374,7 @@ def _point(rank: int, key: int, name: str, priority: int, group: str, types: lis
            brief_md: str | None = None) -> dict:
     point = {"rank": rank, "key": key, "name": name, "priority": priority, "group": group,
              "types": types, "summary_md": f"{name}的完整要点"}
-    if brief_md is not None:  # 旧报告 JSON 里可能还留着简写版本：页面必须忽略它
+    if brief_md is not None:  # 新版报告的考前速记：只在速记视图里显示
         point["brief_md"] = brief_md
     return point
 
@@ -414,9 +414,9 @@ def test_report_card_head_single_meta_anchor_map_and_answer_rules(m1_env):
     assert "题型与分值（考试方案）" not in bare and "未公布" not in bare
 
 
-def test_report_expands_first_three_points_per_group(m1_env):
-    """每组默认展开前 3 个考点（★★★ 优先），其余折起来；旧 JSON 里的简写版本一律不显示。"""
-    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"- 速记{rank}")
+def test_report_full_view_expands_first_three_points_per_group(m1_env):
+    """详细视图每组默认展开前 3 个考点（★★★ 优先），其余折起来；正文是完整要点。"""
+    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
               for rank in range(1, 6)]
     report_id = _seed_report(m1_env, _report_result(
         points, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
@@ -426,12 +426,36 @@ def test_report_expands_first_three_points_per_group(m1_env):
         assert page.index(f'id="p-{rank}"') < folded
     for rank in (4, 5):
         assert folded < page.index(f'id="p-{rank}"')
-    # 正文是完整要点：旧 JSON 里的 brief_md 不显示，也不再有「展开完整要点」
     for rank in range(1, 6):
-        assert f"考点{rank}的完整要点" in page and f"- 速记{rank}" not in page
+        assert f"考点{rank}的完整要点" in page and f"速记{rank}" not in page
     assert "展开完整要点" not in page
     # 「（点开查看）」只是打印时的提示：包在 no-print 里，纸上不会出现
     assert '本题型其余 2 个考点<span class="no-print">（点开查看）</span>' in page
+
+
+def test_report_brief_view_shows_brief_and_expands_every_group(m1_env):
+    """速记视图：正文换成速记、全部分组展开（没有 rest-points），排列说明写全部展开。"""
+    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
+              for rank in range(1, 6)]
+    report_id = _seed_report(m1_env, _report_result(
+        points, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
+    page = _client(m1_env).get(f"/reports/{report_id}?view=brief").text
+    assert '<details class="rest-points">' not in page and "本题型其余" not in page
+    for rank in range(1, 6):
+        assert f"速记{rank}" in page and f"考点{rank}的完整要点" not in page
+    assert "全部展开，正文是考前速记" in page
+
+
+def test_ungrouped_report_brief_view_expands_all_points(m1_env):
+    """无分组的报告切速记视图：标题写「考点（N 个）」，全部展开，目录不把其余考点弱化。"""
+    points = [_point(rank, rank, f"考点{rank}", 3 if rank == 1 else 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
+              for rank in range(1, 4)]
+    report_id = _seed_report(m1_env, _report_result(points))
+    page = _client(m1_env).get(f"/reports/{report_id}?view=brief").text
+    assert "考点（3 个）" in page and "必考（★★★" not in page
+    assert '<details class="rest-points">' not in page and '<li class="toc-rest">' not in page
+    for rank in range(1, 4):
+        assert f"速记{rank}" in page and f"考点{rank}的完整要点" not in page
 
 
 def _seed_multi_turn(env, *, all_grounded: bool, thread: int) -> None:

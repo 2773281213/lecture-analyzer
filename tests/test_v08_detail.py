@@ -1,12 +1,11 @@
-"""v0.8 详细化验收：要详细、不列易错点、没有速记残影。
+"""v0.8 详细化验收：要详细、不列易错点（速记也不列）。
 
 对应「详细化方案」第 4 节，可自动跑的检查：
 - 提示词：不再要求单列「易错点 / 易错提醒 / 易错/陷阱 / 易混/干扰」——这些词只允许出现在
   「不要单列……」这类禁止语句里；按章、按题型都按星级安排详略，不再压条数与字数；
 - 模板与样式表：没有任何单列易错条目的标签或样式；
-- 三个页面（总复习 / 考前报告 / 问答）与三种导出（.md）：上述四种说法 0 命中；
-- 旧报告 JSON 里还留着 brief_md 时，页面与导出都显示 summary_md，且没有「展开完整要点」
-  和「这版报告没有考前速记」。
+- 三个页面（总复习 / 考前报告 / 问答）与各种导出（.md）：上述四种说法 0 命中；
+- 考前报告默认显示详细要点，速记只在速记视图与速记版下载里出现，两种正文都不列易错点。
 """
 
 from __future__ import annotations
@@ -101,15 +100,18 @@ def test_templates_and_styles_have_no_mistake_sections():
 
 
 def _surfaces(env) -> dict[str, str]:
-    """三个页面与三种导出的正文（报告里故意留着一份旧版的简写版本）。"""
+    """三个页面与各种导出的正文（报告里带着一份考前速记）。"""
     _run(env)
-    report_id = _seed_report(env, brief_md="- 旧报告里残留的简写版本")
+    report_id = _seed_report(env, brief_md="- 速记：小剂量抗血凝")
     _seed_qa_turn(env)
     client = _client(env)
     course = env.course_id
     urls = {
         "报告页": f"/reports/{report_id}",
+        "报告速记页": f"/reports/{report_id}?view=brief",
         "报告导出": f"/reports/{report_id}/markdown",
+        "报告速记导出": f"/reports/{report_id}/markdown?content=brief",
+        "报告合集导出": f"/reports/{report_id}/markdown?content=both",
         "总复习页": f"/courses/{course}/review",
         "总复习导出": f"/courses/{course}/review/markdown",
         "问答页": f"/courses/{course}/qa?thread=1",
@@ -134,15 +136,18 @@ def test_pages_and_exports_have_no_mistake_sections(m1_env):
         assert hits == [], f"{name}: {hits}"
 
 
-def test_legacy_brief_json_shows_summary_on_page_and_export(m1_env):
-    """旧报告 JSON 里有 brief_md 时，页面与导出都显示 summary_md；也不再提示没有速记。"""
-    report_id = _seed_report(m1_env, brief_md="- 旧报告里残留的简写版本")
+def test_report_page_shows_summary_and_brief_only_in_brief_view(m1_env):
+    """报告默认页面与导出都是完整要点；速记只在速记视图与速记版下载里出现。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
     client = _client(m1_env)
     page = client.get(f"/reports/{report_id}").text
     markdown = client.get(f"/reports/{report_id}/markdown").text
     for text in (page, markdown):
         assert "完整要点内容" in text
-        assert "旧报告里残留的简写版本" not in text
+        assert "速记：小剂量抗血凝" not in text
+    brief = client.get(f"/reports/{report_id}?view=brief").text
+    assert "速记：小剂量抗血凝" in brief and "完整要点内容" not in brief
     assert "展开完整要点" not in page
     assert "这版报告没有考前速记" not in page
     assert "report-full-summary" not in page
