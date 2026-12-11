@@ -290,7 +290,7 @@ def test_answer_prompt_limits_citations_and_bans_class_meta_talk():
     assert "每段或每条要点的末尾，每处只标 1 个最核心的编号" in prompt
     assert "不要把多个编号连排堆在一起" in prompt and "不写「[N2][Q5]」这种同源连堆" in prompt
     assert "不要写「老师明确提示」「课上红标」「按课程考试方案」" in prompt
-    assert "不要在末尾另起一节复读前文已经写过的易错提醒" in prompt
+    assert "不要单列「易错点」「易错提醒」小节或条目" in prompt
     assert "每条只写 1 个概念" in prompt and "核心得分词用 **加粗**" in prompt
     assert "表格里不要单设「依据」列" in prompt
     # 结构要求与字段说明保持不动
