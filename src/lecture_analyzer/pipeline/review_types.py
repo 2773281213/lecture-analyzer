@@ -257,8 +257,18 @@ def global_answer_rules(plan: ExamPlan | None) -> tuple[str, ...]:
     ))
 
 
+def _scope_lines(plan: ExamPlan | None) -> tuple[str, ...]:
+    """方案里的考试范围条目（要考 / 不考 / 重点）：按题型的提示词据此略去标为「不考」的细节。"""
+    if plan is None:
+        return ()
+    return tuple(f"{SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope)
+
+
 def _generic_targets(plan: ExamPlan | None) -> list[TargetType]:
-    return [TargetType(name, key, None, _rules_for(plan, name, key)) for name, key in _TYPE_KEYS.items()]
+    """回退到通用 6 题型时同样带上方案里的考试范围（与 resolve_target_types 同一口径）：
+    否则方案里写明「不考」，按题型的系统提示词里也不会有这一条。"""
+    scope = _scope_lines(plan)
+    return [TargetType(name, key, None, _rules_for(plan, name, key), scope) for name, key in _TYPE_KEYS.items()]
 
 
 def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]:
@@ -270,7 +280,7 @@ def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]
         return (_generic_targets(plan), True)
     seen: set[str] = set()
     targets: list[TargetType] = []
-    scope = tuple(f"{SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope)
+    scope = _scope_lines(plan)
     for item in plan.question_types:
         name = item.name.strip()
         if name == "其他" and item.key in QUESTION_TYPES and item.key != "other":

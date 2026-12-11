@@ -78,6 +78,26 @@ def test_clean_export_strips_isolated_ids_when_evidence_is_empty():
     assert _strip_citations("结论见 [Q5]。", {}) == "结论。"  # 悬空引导词一起清掉
 
 
+def test_compound_words_keep_their_jian_character():
+    """「常见 / 可见 / 多见 / 意见」里的「见」是词的一部分：纯净导出与网页都不能当成悬空引导词删掉；
+    真正的悬空引导词（区别见 / 详见 / 另见）照旧去掉。"""
+    evidence = {eid: _note_view(eid, eid) for eid in ("N1", "N2", "N3", "N7")}
+    for raw in ("此突变在临床上很常见 [N1]。", "电镜下清晰可见 [N1]。",
+                "多见 [N1]，很常见。", "意见 [N2]。"):
+        cleaned = _strip_citations(raw, evidence)
+        assert "见" in cleaned
+        html = str(cite_links(render_markdown(raw), evidence))
+        visible = re.sub(r"<[^>]+>", "", re.sub(r'<span class="cite-group" data-evidence>.*?</span>', "", html))
+        assert visible.strip() == cleaned.strip()  # 网页与导出结果一致，字都在
+
+    assert _strip_citations("重组与重排的区别见 [N7]。", evidence) == "重组与重排的区别。"
+    assert _strip_citations("详见 [N3]。", evidence) == "。"
+    assert _strip_citations("另见 [N3]。", evidence) == "。"
+    for raw, lead in (("重组与重排的区别见 [N7]。", "见"), ("详见 [N3]。", "详见"), ("另见 [N3]。", "另见")):
+        html = str(cite_links(render_markdown(raw), evidence))
+        assert f'data-evidence>{lead} <a class="cite"' in html
+
+
 def test_page_wraps_dangling_lead_into_evidence_group():
     """页面渲染把紧邻句末的「见 [N7]」整串包进 cite-group：关掉依据后不会只剩一个「见」字。"""
     evidence = {"N7": _note_view("N7", "重组")}
@@ -117,6 +137,23 @@ def test_clean_export_drops_all_empty_evidence_column():
 
     kept = _strip_citations("| 知识点 | 依据 |\n| --- | --- |\n| 突变 | 点突变逐步积累 [N6] |\n", evidence)
     assert "| 依据 |" in kept and "点突变逐步积累" in kept
+
+
+def test_clean_export_drops_evidence_column_left_with_only_separators():
+    """依据列里编号之间夹着顿号（「[N1]、[N2]」）时，剥掉编号后剩下的「、」也要清掉，这一列才能整列消失。"""
+    evidence = {"N1": {}, "N2": {}}
+    cleaned = _strip_citations("| 知识点 | 依据 |\n| --- | --- |\n| DNA | [N1]、[N2] |\n", evidence)
+    assert "依据" not in cleaned and "、" not in cleaned
+    assert "知识点" in cleaned and "DNA" in cleaned
+
+
+def test_page_marks_evidence_column_written_with_text_sources():
+    """依据列里只有文字出处（〔第 3 讲 00:01〕）时，这一列也要挂上 data-evidence：关掉依据时整列一起隐藏。"""
+    evidence = _virus_text_data()["evidence"]
+    html = str(cite_links(render_markdown("| 知识点 | 依据 |\n| --- | --- |\n| DNA | 〔第 3 讲 00:01〕 |\n"),
+                          evidence))
+    assert "<th data-evidence>依据</th>" in html
+    assert '<td data-evidence><span class="cite-group cite-text" data-evidence>〔第 3 讲 00:01〕</span></td>' in html
 
 
 def test_evidence_only_table_column_follows_evidence_toggle(m1_env):

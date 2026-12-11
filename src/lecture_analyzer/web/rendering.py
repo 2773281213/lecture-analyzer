@@ -9,6 +9,7 @@ from typing import Any
 from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 
+from ..pipeline.qa import DANGLING_LEAD_PREFIXES
 from ..pipeline.report_render import evidence_text
 from ..textnorm import MATH, TEXT_SOURCE, split_code
 
@@ -39,15 +40,19 @@ _TABLE = re.compile(r"(<table>.*?</table>)", re.S)
 _TABLE_ROW = re.compile(r"<tr\b[^>]*>.*?</tr>", re.S)
 _TABLE_CELL = re.compile(r"<t([hd])\b([^>]*)>(.*?)</t\1>", re.S)
 _TAG_INNER = re.compile(r"<[^>]+>")
-# 一个单元格里只有整串被隐藏的引用（或干脆是空的）：旧回答表格里专设的「依据」列就是这样
-_PURE_CITES = re.compile(r'(?:\s*<span class="cite-group" data-evidence>.*?</span>)+\s*', re.S)
+# 一个单元格里只有整串被隐藏的引用（或干脆是空的）：旧回答表格里专设的「依据」列就是这样。
+# 文字出处（〔第 1 讲 00:01〕）也包成 cite-group cite-text，只写文字出处的依据列同样整列隐藏。
+_PURE_CITES = re.compile(
+    r'(?:\s*<span class="cite-group(?: cite-text)?" data-evidence>.*?</span>)+\s*', re.S)
 # 表格里专设的依据列，单元格只写编号：与 qa_export 的导出清洗同一套表头口径
 _EVIDENCE_HEADERS = {"依据", "出处", "引用", "来源"}
 _CITE_GROUP_OPEN = '<span class="cite-group" data-evidence>'
 # 悬空引导词「见 [N7]。」：编号被隐藏后只剩一个「见」。它紧挨着句末标点、竖线或行尾时，把「见」一起塞进
-# 这一串引用的 cite-group；「可见其作用」「常见于儿童」后面不是引用编号，不会匹配。
+# 这一串引用的 cite-group；「可见其作用」「常见于儿童」后面不是引用编号，不会匹配。「见」前面是成词前缀
+# （常见、可见、意见……）时不算悬空引导词，前缀表与导出清洗（pipeline/qa.py）共用同一份。
 _DANGLING_LEAD_GROUP = re.compile(
-    r"(详见|参见|见)[ \t]*(" + re.escape(_CITE_GROUP_OPEN) + r".*?</span>)"
+    r"((?:详见|参见|另见|(?<![" + DANGLING_LEAD_PREFIXES + r"])见))[ \t]*("
+    + re.escape(_CITE_GROUP_OPEN) + r".*?</span>)"
     r"(?=[ \t]*(?:[，。；：、！？）》」】｜]|\n|$))"
 )
 

@@ -252,9 +252,9 @@ def _question_type(row: dict[str, str], old: PlanQuestionType | None) -> PlanQue
     name = _text(row["name"], 40)
     key = row["key"] if row["key"] in QUESTION_TYPES else ""
     filled = any(row[k] for k in ("count", "points", "total", "note"))
-    if name == "其他" and key != "other":
+    if name == "其他" and key and key != "other":
         name = QUESTION_TYPES[key]  # 下拉框已改选具体题型、名称还留着默认的「其他」：按题型名存
-    elif (not name or name == "其他") and not filled:
+    elif (not name or name == "其他") and key in ("", "other") and not filled:
         return None  # 表格里新增的空白行（默认选中「其他」）：没填任何内容就不算一种题型
     if not name and key:
         name = QUESTION_TYPES[key]

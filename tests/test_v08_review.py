@@ -75,6 +75,30 @@ def test_saved_plan_row_named_other_gets_real_type_name():
         ("名词解释", "term", 5), ("简答题", "short", 4)]
 
 
+def test_other_row_without_a_valid_type_key_saves_instead_of_failing():
+    """名称是「其他」、下拉框没选具体题型（key 为空或无效）时按名称存，不再 KeyError 让保存页 500。"""
+    for key in ("", "bogus"):
+        form = _Form({"qt_ref": [""], "qt_name": ["其他"], "qt_key": [key], "qt_count": ["5"],
+                      "qt_points": ["4"], "qt_total": [""], "qt_note": [""]})
+        plan = parse_plan(form, ExamPlan())
+        assert [(item.name, item.key, item.count) for item in plan.question_types] == [("其他", "other", 5)]
+
+
+def test_row_with_only_a_selected_type_is_kept():
+    """新增一行只选了下拉框里的题型（名称、题数、分值、说明都没填）也要按题型名保存，不再整行丢掉。"""
+    form = _Form({"qt_ref": [""], "qt_name": [""], "qt_key": ["choice"], "qt_count": [""],
+                  "qt_points": [""], "qt_total": [""], "qt_note": [""]})
+    plan = parse_plan(form, ExamPlan())
+    assert [(item.name, item.key) for item in plan.question_types] == [("选择题", "choice")]
+
+
+def test_blank_other_row_is_still_dropped():
+    """名称「其他」+ 题型 other + 什么都没填的空白行照旧丢弃（新增行默认就是这样）。"""
+    form = _Form({"qt_ref": [""], "qt_name": ["其他"], "qt_key": ["other"], "qt_count": [""],
+                  "qt_points": [""], "qt_total": [""], "qt_note": [""]})
+    assert parse_plan(form, ExamPlan()).question_types == []
+
+
 def _entry(key: int, priority: int) -> TypeEntryView:
     return TypeEntryView(key=key, name=f"知识点{key}", aliases=(), norm_name=f"知识点{key}", priority=priority,
                          answer_md=f"知识点{key}的答题要点", generated=True, reviewed=False, sources=[], quotes=[],
@@ -234,6 +258,18 @@ def test_chapter_with_only_excluded_points_is_hidden(m1_env, monkeypatch):
     assert "不考的知识点（3 个）" in page and "<li>不考的小节</li>" in page  # 名称仍收在文末清单
 
 
+def test_upgradable_chapter_with_only_excluded_points_keeps_manage_forms(m1_env, monkeypatch):
+    """旧格式（upgradable）、全是「不考」、没有导语的章节：正文与目录都不渲染，
+    但「管理复习讲义」里的重写 / 删除按钮要靠的 gen-ch-N、del-ch-N 两个隐藏表单仍在。"""
+    chapters = [ChapterView("只有不考的一章", "", [_point(1, 0, "不考的小节")], "upgradable", "", "")]
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                 review_book_with_plan=lambda library, course: (chapters, [], ""))
+    assert 'id="ch-1"' not in page and 'href="#ch-1"' not in page
+    assert "<h2>只有不考的一章" not in page
+    assert 'id="gen-ch-1"' in page and 'id="del-ch-1"' in page
+    assert 'form="gen-ch-1"' in page and 'form="del-ch-1"' in page
+
+
 def test_markdown_puts_not_taken_points_in_a_final_list(tmp_path):
     """总复习.md 只导出必考/次重点/一般条目，不考的知识点只在文末「不考的知识点」列名称。"""
     library = Library(tmp_path / DB)
@@ -292,6 +328,20 @@ def test_not_taken_scope_is_injected_into_type_prompt(tmp_path):
     assert "- 不考：SMRT 技术的技术创新部分（酶学改进等）可以不记" in prompt
     assert "一律略去" in prompt
     assert "{{" not in prompt
+
+
+def test_generic_type_targets_keep_the_plan_scope(tmp_path):
+    """方案里没有有效题型、回退到通用 6 题型时，考试范围（标为「不考」的条目）照样进按题型的系统提示词。"""
+    library = Library(tmp_path / DB)
+    course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
+    plan = ExamPlan(question_types=[PlanQuestionType(name="其他", key="other")],
+                    scope=[PlanScope(kind="exclude", text="SMRT 技术的技术创新部分可以不记")]).computed()
+    with library:
+        targets, generic = resolve_target_types(plan)
+        assert generic
+        prompt = build_type_system_prompt(course, targets[0])
+    assert "- 不考：SMRT 技术的技术创新部分可以不记" in prompt
+    assert "一律略去" in prompt
 
 
 def test_review_prompts_use_discrete_limits_and_a_short_example(tmp_path):
