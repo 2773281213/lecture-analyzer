@@ -806,14 +806,14 @@ def test_type_review_book_with_plan_reuses_plan_and_matches_estimates(tmp_path, 
 
 
 def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_path):
-    """按题型系统提示词：只留判分要用的信息、按星级控制详略、覆盖 [M编号] 课程资料题目、strategy_md 置空。"""
+    """按题型系统提示词：紧扣本题型把得分点写全写透、覆盖 [M编号] 课程资料题目、strategy_md 置空。"""
     library = Library(tmp_path / DB)
     course = library.add_course("药理学", CourseSettings(subject="药理学"))
     target = TargetType("名词解释", "term", None, ("定义简洁准确",))
     prompt = build_type_system_prompt(course, target)
     assert "{{" not in prompt
-    assert "只留本题型判分直接用到的信息，其余一律略去" in prompt
-    assert "★★★/★★ 在上面条数与字数上限内写清核心得分点（超出就删背景修饰与重复，不要拉长单句）" in prompt
+    assert "紧扣本题型作答需要整理知识内容" in prompt
+    assert "★★★/★★ 按得分点写全写透" in prompt and "★ 写 1–3 句最关键的结论" in prompt
     assert "[M编号]" in prompt and "覆盖这些题目考查的设问角度和关键得分点" in prompt
     assert "不要写 K、L、Q、E、M 编号" in prompt
     assert "strategy_md：固定输出空字符串" in prompt
@@ -822,15 +822,15 @@ def test_type_system_prompt_includes_priority_length_and_material_coverage(tmp_p
 
     # 论述题小结去套话：新指引只出现在论述题的提示词里，其他题型不带
     essay_prompt = build_type_system_prompt(course, TargetType("论述题", "essay", None, ()))
-    assert "不写「紧扣设问作答」之类考试要求套话" in essay_prompt and "无素材的维度不硬凑" in essay_prompt
+    assert "不重复上文、不写考试套话" in essay_prompt and "无素材的维度不硬凑" in essay_prompt
     for key in ("term", "choice", "fill", "judge", "short", "calculation", "case", "other"):
         other = build_type_system_prompt(course, TargetType(f"题型-{key}", key, None, ()))
-        assert "紧扣设问作答" not in other and "无素材的维度不硬凑" not in other
+        assert "不写考试套话" not in other and "无素材的维度不硬凑" not in other
 
 
-def test_type_format_guides_tightened_and_23_balanced_batches(tmp_path, m1_env):
-    """v0.8 把 9 种题型的格式指引从「约 N 字」改成离散条数骨架（逐字锁定）：每种都禁止写成 Markdown 标题，
-    每条都给出可直接照做的条数/句数上限；23 条均衡切 12+11 且指纹/预估不变。"""
+def test_type_format_guides_written_through_and_23_balanced_batches(tmp_path, m1_env):
+    """v0.8 的题型格式指引不再压条数与字数（逐字锁定）：把得分点写全写透、区分相近概念时不单列
+    易错条目；每种都禁止写成 Markdown 标题；23 条均衡切 12+11 且指纹/预估不变。"""
     import math
     from lecture_analyzer.llm import Usage
     from lecture_analyzer.pipeline.review import CLASSIFY_OUTPUT_RATIO, round_estimate_cost
@@ -842,31 +842,26 @@ def test_type_format_guides_tightened_and_23_balanced_batches(tmp_path, m1_env):
     assert "不要自创「标准定义（可直接默写）」「要点补充」等小标题" in term_guide
 
     expected_other_guides = {
-        "choice": "写 2–3 条「**考点词**：1 句结论或数值」，再写 1 条「**易混/干扰**：A ≠ B」；"
-                  "要把易混概念摆在一起时，用一个不超过 3 列的小表格**替代**这些要点，不要既写表格又写列表；"
-                  "不要分成「高频考点结论」「易混对比」这样的三段式小标题，也不要写成 Markdown 标题。"
-                  "篇幅示意（只是结构示意，不要照抄）：**临界值**：某指标超过 8 时判为阳性，首选 A 药。"
-                  "**易混/干扰**：A 药 ≠ B 药（前者短效、后者长效）。",
-        "fill": "用 3–5 条短句列出最可能被挖空的关键词、数值、代表药物或菌种或部位；每句只**加粗** 1–2 个真正会挖空的词，不要整句加粗；"
-                "不要写成 Markdown 标题。",
-        "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
-        "short": "编号写 3–5 条得分点（宁写 3–4 条精炼得分点，不硬凑 5 条），每条固定「**得分词**：1 句解释」（≤45 字），"
-                 "整条总计不超过 250 字；各条内容不要重叠（讲过的机制不再单起一条重复总结），"
-                 "只写得分结论与关键数值，不写背景铺垫、历史年份或空泛尾句；不要写成 Markdown 标题。",
-        "essay": "用「总—分—总」提纲：**总述** 1 句（界定概念或核心地位）→ **分述** 3–4 点、每点 1–2 句（机制、分类对比、应用、影响因素，"
-                 "按材料分点展开，无素材的维度不硬凑）→ **小结** 1 句（点明核心区分、适用边界或决策结论，"
-                 "不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；不要写成 Markdown 标题。",
-        "calculation": "固定 4 块紧凑骨架：**公式**（LaTeX，只写 1 次，不要再用中文版或代入特例重复改写）→ **符号**（1 行分号并列，写清含义与单位）"
-                       "→ **步骤**（3 步短句，不复述公式）→ **易错**（1–2 条，各 1 句）；"
-                       "输入里有例题时点明解题套路；不要写成 Markdown 标题。",
+        "choice": "分条整理高频考点，每条以「**考点词**：准确结论、条件或数值」展开，把判断标准和关键限定词讲清楚（不限条数）；"
+                  "涉及相近概念需要区分时，直接用「**概念 A 与概念 B 的区别**」写清知识差异，或用不超过 3 列的小表格对比（用表格时不再用列表重复）；"
+                  "不要单列「易错点」「易混/干扰」标签，不要分成多级小标题，也不要写成 Markdown 标题。",
+        "fill": "分条列出最可能被挖空的关键词、数值、代表药物、菌种或部位及其完整结论（不限条数）；每条只**加粗**真正会挖空的 1–2 个词，不要整句加粗；"
+                "不要单列「易错点」，不要写成 Markdown 标题。",
+        "judge": "分条写清容易被偷换概念或绝对化的准确知识结论与限定条件（如范围词、因果方向、关键阈值），**加粗**核心限定词；不要单列「易错点」，不要写成 Markdown 标题。",
+        "short": "按得分点编号分条整理，每条以「**得分词**：详细说明」起头，把判分需要的原理、步骤、条件、关键数值与必要举例讲清楚（每条可写多句，不设条数和字数上限）；"
+                 "各条之间不要重复，正文克制加粗，不要单列「易错点」，不要写成 Markdown 标题。",
+        "essay": "用「总—分—总」结构：**总述**（界定概念或核心地位）→ **分述**（按材料涵盖的机制、分类对比、应用、影响因素等维度充分展开，无素材的维度不硬凑）→ **小结**（点明适用边界或核心结论，不重复上文、不写考试套话）；不要单列「易错点」，不要写成 Markdown 标题。",
+        "calculation": "按 3 块组织：**公式**（LaTeX，写清适用条件，不再用中文版重复改写）→ **符号**（分号并列写清含义与单位）→ **步骤**（分步讲清推导、代入与单位换算流程，输入里有例题时讲透解题套路）；不要单列「易错」块，不要写成 Markdown 标题。",
         "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项；不要写成 Markdown 标题。",
         "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点；不要写成 Markdown 标题。",
     }
     assert set(TYPE_FORMAT_GUIDES) == {"term", *expected_other_guides}
     # 全部题型（含 term）都要明确禁止写成 Markdown 标题
     assert all("不要写成 Markdown 标题" in guide for guide in TYPE_FORMAT_GUIDES.values())
-    # 选择题的指引自带一条简短篇幅示意，锚定「2–3 条 + 1 条易混」的颗粒度
-    assert "篇幅示意" in TYPE_FORMAT_GUIDES["choice"] and "**易混/干扰**：A 药 ≠ B 药" in TYPE_FORMAT_GUIDES["choice"]
+    # 不再有按条数/字数压缩的骨架：选择题不再固定「2–3 条 + 1 条易混」，计算题不再固定 3 步
+    assert "写 2–3 条" not in TYPE_FORMAT_GUIDES["choice"] and "篇幅示意" not in TYPE_FORMAT_GUIDES["choice"]
+    assert "3–5 条" not in TYPE_FORMAT_GUIDES["fill"] and "3–5 条得分点" not in TYPE_FORMAT_GUIDES["short"]
+    assert "≤45 字" not in TYPE_FORMAT_GUIDES["short"] and "250 字" not in TYPE_FORMAT_GUIDES["short"]
 
     sub_prompt = tmp_path / "prompt_check"
     sub_prompt.mkdir()

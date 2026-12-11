@@ -344,27 +344,32 @@ def test_generic_type_targets_keep_the_plan_scope(tmp_path):
     assert "一律略去" in prompt
 
 
-def test_review_prompts_use_discrete_limits_and_a_short_example(tmp_path):
-    """按章提示词按星级锁死条数与字数、禁复述、限加粗并附一条结构示意；按题意提示词去掉「写完整」、公式只写 1 次。"""
+def test_review_prompts_write_points_through_and_skip_mistakes(tmp_path):
+    """按章提示词按星级安排详略、不压条数、不列易错点并附一条详细结构示意；
+    按题意提示词同样写全写透，公式只写一次。"""
     library = Library(tmp_path / DB)
     course = library.add_course("基因组学", CourseSettings(subject="基因组学"))
     with library:
         chapter_prompt = build_system_prompt(course)
         type_prompt = build_type_system_prompt(course, TargetType("计算题", "calculation", None, ()))
-    assert ("★★★：1 句核心结论（≤45 字）+ 最多 4 条要点（每条 1 句、≤45 字）+ 最多 1 条易错点（≤45 字），"
-            "整条总计不超过 260 字") in chapter_prompt
-    assert "★★：1 句核心结论（≤45 字）+ 最多 3 条要点（每条 1 句、≤45 字），整条总计不超过 170 字" in chapter_prompt
-    assert "★：1–2 句，不分条，不超过 80 字" in chapter_prompt
-    assert "不考：固定 1 句，不超过 30 字" in chapter_prompt
-    # 字数之外再锁死两件事：卡片内不许复述前文，每条正文最多加粗 2 处
-    assert "不得复述" in chapter_prompt and "最多**加粗 2 处**" in chapter_prompt
-    # 删除清单补上历史年份与演进趣闻
-    assert "历史年份与演进趣闻" in chapter_prompt
-    # 一条只讲结构的正面范例（约 130 字），锚定颗粒度而不是照抄某门课的内容
+    assert ("★★★：先用 1 句给出**核心结论**，再按逻辑维度分条详细展开机制、步骤、条件、分类对比、关键数值、公式与课堂举例"
+            "（每条可写多句，不设条数和字数上限，把得分点写全写透）") in chapter_prompt
+    assert ("★★：先用 1 句给出**核心结论**，再分条讲清核心机制、关键条件与必记数值，详略适中") in chapter_prompt
+    assert "★：1–3 句简要概括定义与核心结论，不铺开长列表" in chapter_prompt
+    assert "不考：固定 1 句简要交代概念定位，不展开正文" in chapter_prompt
+    # 不再有字数/条数硬上限，也不再要求单列易错条目
+    assert "硬性上限" not in chapter_prompt and "260 字" not in chapter_prompt and "≤45 字" not in chapter_prompt
+    assert "不要单列「易错点」「易错提醒」「陷阱」条目或小节" in chapter_prompt
+    # 卡片内不许复述前文，正文克制加粗（2–3 处）
+    assert "**不要重复复述**" in chapter_prompt and "只**加粗** 2–3 处" in chapter_prompt
+    assert "不要刻意压缩成简略速记" in chapter_prompt
+    # 一条只讲结构的正面范例（详细展开的样子），锚定颗粒度而不是照抄某门课的内容
     assert "**核心结论**：用 **A 因子**控制每步只放行 **1 个单位**" in chapter_prompt
     assert "只是结构示意" in chapter_prompt
-    assert "写完整、可直接作答" not in chapter_prompt and "写完整" not in type_prompt
-    assert "只写 1 次" in type_prompt and "1 行分号并列" in type_prompt
+    assert "**易错点**" not in chapter_prompt
+    assert "按得分点写全写透" in type_prompt and "1–3 句最关键的结论" in type_prompt
+    assert "不要单列「易错点」「易错提醒」条目或小节" in type_prompt and "写完整" not in type_prompt
+    assert "不再用中文版重复改写" in type_prompt and "分号并列" in type_prompt
     assert CURRENT_REVIEW_FORMAT_VERSION == 3
 
 
