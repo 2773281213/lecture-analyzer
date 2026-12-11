@@ -68,8 +68,8 @@ def test_b1_4_review_fingerprint_unchanged_before_and_after(tmp_path):
     with library:
         ch = chapter_inputs(CourseMaterial(library, course))[0]
         fp = ch.fingerprint(course_system_prompt(library, course))
-        # v0.8 基线更新：prompts/review.md 改成按星级写全写透（不压条数、不列易错点）
-        assert fp == "45229fd673336ca4"
+        # v0.8 基线更新：prompts/review.md 补了「每条一个子维度、1–3 句讲透」的软节奏规则
+        assert fp == "f34483ba0e127c78"
         # 存库用的是材料指纹：不含内置提示词模板正文，所以上面的提示词升级不会把它标成待更新
         material_fp = ch.material_fingerprint(course)
         assert material_fp == "21e80ff23b11f020" and material_fp != fp

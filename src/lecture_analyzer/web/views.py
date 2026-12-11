@@ -687,8 +687,19 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
     points = report.result.get("points", [])
-    statuses = [review_state(kp, reviewed, reviewed_times)
-                for point in points if (kp := point_kp(point)) is not None]
+    statuses: list[tuple[bool, int | None, bool]] = []
+    # 每个考点自己的「已复习」状态：报告页在卡片上复用总复习的勾选控件，只给能在当前课程记忆里
+    # 找到知识点的考点（找不到的旧知识没有可勾的对象，页面也不渲染控件）
+    point_review: dict[Any, dict[str, Any]] = {}
+    for point in points:
+        kp = point_kp(point)
+        if kp is None:
+            continue
+        state, days, stale = review_state(kp, reviewed, reviewed_times)
+        statuses.append((state, days, stale))
+        if point.get("key") is not None:
+            point_review[point["key"]] = {"key": kp.key, "name": normalize_zh(kp.name),
+                                          "reviewed": state, "stale": stale}
     review_progress = {
         "reviewed": sum(1 for state, _, _ in statuses if state),
         "total": len(statuses),
@@ -701,7 +712,7 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
             "legacy": report.result.get("version", 1) < 2,
             # 分母口径：points_total 是本报告的全部考点；review_progress 只统计当前课程记忆里还能对上的考点，
             # 两者不一致时页面写「共 N 个考点」，避免出现 0/1 这种与下方考点数自相矛盾的进度
-            "review_progress": review_progress, "points_total": len(points),
+            "review_progress": review_progress, "points_total": len(points), "point_review": point_review,
             "demote_headings": demote_headings, "strip_lecture_prefix": strip_lecture_prefix,
             # 页面展示用：旧报告里空白的「其他」行、空的「其他」组在这里就去掉，导出与页面口径一致
             "display_plan_table": plan_table, "plan_has_numbers": plan_has_numbers(plan_table),

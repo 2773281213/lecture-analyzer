@@ -273,12 +273,20 @@ def test_single_turn_hides_per_turn_export_but_two_turns_keep_it(m1_env):
 
 
 def test_ask_form_keeps_host_name_as_evidence(m1_env, monkeypatch):
-    """提问框保留通用隐私提醒，具体主机名随「显示依据」开关显示。"""
+    """提问框保留通用隐私提醒，具体主机名随「显示依据」开关显示；主机名单独成句、不再套一层括号。"""
     _run(m1_env)
     monkeypatch.setattr(dataflow, "qa_hosts", lambda cfg: ["gemini.googleapis.com"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa").text
     assert "截图前请遮挡" in page
-    assert '<span data-evidence>检索与回答模型（gemini.googleapis.com）</span>' in page
+    assert '<p class="muted small" data-evidence>检索模型和回答模型都由 gemini.googleapis.com 处理。</p>' in page
+
+    # 两个主机时也写成完整短句；本机 Harness 的主机名本身带括号，不能出现「（…（…））」这种嵌套
+    monkeypatch.setattr(dataflow, "qa_hosts",
+                        lambda cfg: ["relay.example.com", "googleapis.com（本机 Antigravity 直连）"])
+    page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa").text
+    assert "检索模型由 relay.example.com 处理" in page
+    assert "回答模型由 googleapis.com（本机 Antigravity 直连）" in page
+    assert "（googleapis.com（" not in page
 
 
 # ---------- Q3：提示词 ----------
