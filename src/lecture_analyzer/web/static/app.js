@@ -1561,7 +1561,6 @@
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;
       el.dataset.recallReady = "revealed";
-      delete el.dataset.recallWasOpen;
       addRecallRehide(el, toggle);
       syncRecallReset(toggle);
     });
