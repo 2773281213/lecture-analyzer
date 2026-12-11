@@ -322,6 +322,8 @@ llm 适配器（anthropic / gemini / openai_compat），由 registry 按配置�
 
 - **考点卡片上的「已复习」勾选（第三轮）**：`views.report_view` 除了顶部进度，还给每个能在当前课程记忆里对上的考点算出 `point_review`（归一化名称、知识点编号、是否已复习、是否超过 `REVIEW_STALE_DAYS` 天）；`_report_point.html` 只在这些考点上渲染总复习那套无刷新勾选控件（`_review_toggle.html`，带 `back=report`、`report_id` 与 `p-<考点编号>` 锚点），勾选走同一个 `POST /courses/{id}/reviewed`：脚本路径由 `syncReportProgress` 按页面上的勾选按钮重算顶部「已复习 X/N 个考点」，无脚本路径重定向回 `/reports/{id}#p-<考点编号>`。对不上知识点的旧考点没有可勾的对象，不渲染控件，进度只写总数。卡片头的 `.card-meta` 里同一行还有 `no-print` 的「提问」链接（`?kp=<知识点编号>`，同样只有能对上知识点的考点才有，见第 13 节）。
 
+- **报告页的「全部｜未复习」筛选（发布前最后一版）**：元信息条 `.meta-bar` 里复用总复习那套纯前端筛选（`app.js` 的 `applyReviewFilter`），但只放「全部｜未复习」两个按钮、不加搜索框——720 宽的顶栏容不下第三个控件。只有能在当前课程记忆里对上的考点（卡片带 `data-report-point`）参与筛选，对不上知识点的旧考点照常显示；旧版报告没有可勾的考点时不渲染这个控件。筛选口径与总复习完全一致：命中「本题型其余 N 个考点」这类折叠区时自动展开并记 `dataset.filterOpened`，整组考点全被筛掉时把题型组与折叠区一起 `hidden`，清空筛选后折叠状态恢复原样；自测模式的「全部遮住」照旧遍历页面上所有 `[data-recall]`，被筛选隐藏的卡片也会一起遮住。
+
 ## 19. 后台任务（`jobs.py`、`job_runner.py`、`job_handlers.py`、`worker.py`）
 
 - 任务记在 `job` 表（类型、参数、状态、进度说明、结果、错误），网页每 2 秒查询 `/api/jobs/{编号}` 显示进度。M4 起任务类型有：处理讲、重建课程记忆、导入资料、继续处理资料、下载本地模型（重任务），考前报告、总复习、问答（轻任务）。

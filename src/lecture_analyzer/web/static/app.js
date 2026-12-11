@@ -1512,9 +1512,11 @@
     });
   }
 
-  // 总复习：页内筛选（全部｜重点｜未复习）与搜索。纯前端过滤已经渲染好的卡片，不改后端、不重新请求：
-  // 「重点」= ★★ 及以上（与服务端 ?focus=1 同一个口径），「未复习」看卡片上的勾选状态；
-  // 命中的知识点在章节/题型的折叠区里时自动展开，整块一张都不剩时把这块收起。
+  // 总复习与考前报告：页内筛选（全部｜重点｜未复习，报告页只有全部｜未复习）与搜索。纯前端过滤已经
+  // 渲染好的卡片，不改后端、不重新请求：「重点」= ★★ 及以上（与服务端 ?focus=1 同一个口径），
+  // 「未复习」看卡片上的勾选状态；报告里只有能勾选的考点（带 data-report-point）参与筛选，
+  // 对不上知识点的旧考点照常显示。命中的知识点在章节/题型/「其余考点」的折叠区里时自动展开，
+  // 整块一张都不剩时把这块收起。
   function applyReviewFilter() {
     const nav = document.querySelector("[data-review-filter]");
     if (!nav) return;
@@ -1524,7 +1526,7 @@
     const query = search ? search.value.trim().toLowerCase() : "";
     const active = scope !== "all" || Boolean(query);
     let shown = 0;
-    document.querySelectorAll(".review-entry").forEach(function (card) {
+    document.querySelectorAll(".review-entry, .report-point[data-report-point]").forEach(function (card) {
       const pressedCheck = card.querySelector('button.check[aria-pressed="true"]');
       const reviewed = Boolean(pressedCheck) || card.classList.contains("is-reviewed");
       let visible = true;
@@ -1535,15 +1537,15 @@
       if (visible) shown += 1;
     });
     document.querySelectorAll("main .block").forEach(function (block) {
-      const cards = block.querySelectorAll(".review-entry");
-      if (!cards.length) return;  // 没有卡片的块（未生成提示、管理区）不参与筛选
+      const cards = block.querySelectorAll(".review-entry, .report-point[data-report-point]");
+      if (!cards.length) return;  // 没有卡片的块（未生成提示、管理区、题型与分值表）不参与筛选
       block.hidden = !Array.prototype.some.call(cards, function (card) { return !card.hidden; });
     });
-    // 折叠区（本题型其余知识点、本章其余一般知识点）：命中的卡片被筛掉时连折叠块一起收起，
-    // 不留一个点开是空的框；「不考的知识点」这类只列名称、没有卡片的折叠块不参与筛选。
+    // 折叠区（本题型其余知识点、本章其余一般知识点、报告里「本题型其余 N 个考点」）：命中的卡片被筛掉时
+    // 连折叠块一起收起，不留一个点开是空的框；「不考的知识点」这类只列名称、没有卡片的折叠块不参与筛选。
     document.querySelectorAll("details.rest-points").forEach(function (box) {
-      if (!box.querySelector(".review-entry")) return;
-      const hasMatch = Boolean(box.querySelector(".review-entry:not([hidden])"));
+      if (!box.querySelector(".review-entry, .report-point[data-report-point]")) return;
+      const hasMatch = Boolean(box.querySelector(".review-entry:not([hidden]), .report-point:not([hidden])"));
       box.hidden = !hasMatch;
       if (!hasMatch) return;
       if (!active) {
@@ -1559,7 +1561,7 @@
     });
     const empty = document.querySelector("[data-review-empty]");
     // 页面本来就没有卡片时，服务端已经给出「没有标为重点的知识点」之类的提示，这里不再叠一条
-    if (empty) empty.hidden = !active || shown > 0 || !document.querySelector(".review-entry");
+    if (empty) empty.hidden = !active || shown > 0 || !document.querySelector(".review-entry, .report-point");
   }
 
   (function setupReviewFilter() {

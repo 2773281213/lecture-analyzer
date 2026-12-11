@@ -16,6 +16,7 @@ from lecture_analyzer.conversations import QAStore
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.library import Library
 from lecture_analyzer.reports import ReportStore
+from lecture_analyzer.textnorm import normalize_zh
 
 from .test_pipeline_run import _run
 from .test_web_analysis import _client
@@ -166,4 +167,56 @@ def test_multi_card_gives_copy_button_to_non_choice_questions_only(m1_env):
     assert COPY_BTN not in choice_card
     assert '<p class="qa-copy-row no-print">' + COPY_BTN in answer_card
     assert '<div class="prose" data-qa-copy-body>' in answer_card and "简答要点一" in answer_card
+
+
+# ---------- 第 3 项：考前报告的「全部｜未复习」筛选 ----------
+
+
+def test_report_filter_offers_all_and_unreviewed_for_checkable_points(m1_env):
+    """新报告在元信息条里给「全部｜未复习」两个按钮（不加搜索框、不放「重点」），卡片状态供「未复习」判断。"""
+    _run(m1_env)
+    report_id = _seed_report(m1_env, [
+        {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "要点"},
+    ])
+    client = _client(m1_env)
+    page = client.get(f"/reports/{report_id}").text
+    assert 'data-review-filter' in page
+    assert 'data-review-scope="all"' in page and 'data-review-scope="unreviewed"' in page
+    assert 'data-review-scope="focus"' not in page  # 报告页只放两项
+    assert "data-review-search" not in page  # 不加搜索框，720 宽的顶栏才不挤
+    meta_bar = page.split('<div class="meta-bar no-print">', 1)[1].split("</header>", 1)[0]
+    assert "data-review-filter" in meta_bar
+    assert "data-report-point" in page  # 只有能勾选的考点参与筛选
+
+    # 与总复习同一套前端过滤：报告卡片也被 applyReviewFilter 收进来（折叠区自动展开、筛空的组隐藏同一套逻辑）
+    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    assert ".review-entry, .report-point[data-report-point]" in app_js
+    assert "dataset.filterOpened" in app_js and "box.hidden = !hasMatch" in app_js
+
+    # 勾成已复习后卡片带 is-reviewed、控件 aria-pressed=true：「未复习」就是按这个状态把已复习的卡片藏起来
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        library.set_reviewed(m1_env.course_id, normalize_zh("阿司匹林的剂量分段"), True)
+    reviewed = client.get(f"/reports/{report_id}").text
+    assert 'class="card report-point is-reviewed"' in reviewed and 'aria-pressed="true"' in reviewed
+
+
+def test_report_without_checkable_points_has_no_filter_control(m1_env):
+    """对不上知识点的报告与旧版报告都没有可勾的考点：不显示这个筛选控件。"""
+    _run(m1_env)
+    client = _client(m1_env)
+    stale_id = _seed_report(m1_env, [
+        {"rank": 1, "key": 999, "name": "已删除的知识点", "priority": 2, "types": [], "summary_md": "要点"},
+    ])
+    assert "data-review-filter" not in client.get(f"/reports/{stale_id}").text
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        legacy_id = ReportStore(library).add(course, "旧报告", {}, {
+            "version": 1, "course": "药理学", "generated_at": "2026-01-02T08:00:00", "models": [],
+            "scope": {"lectures": [], "materials": []},
+            "priorities": [{"rank": 1, "key": None, "name": "旧考点"}],
+        }, ["fake"])
+    legacy = client.get(f"/reports/{legacy_id}").text
+    assert "这是旧版报告" in legacy and "data-review-filter" not in legacy
+
 

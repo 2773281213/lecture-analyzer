@@ -76,6 +76,14 @@
       {%- endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}
     </p>
     {% endif %}
+    {% if point_review %}
+    {# 与总复习共用 app.js 的页内筛选，只放「全部｜未复习」两个按钮：这里不加搜索框，720 宽的顶栏才不挤。
+       只有能勾选的考点（对得上知识点的那些，卡片带 data-report-point）参与筛选；旧报告没有勾选时不显示 #}
+    <nav class="seg review-filter no-print" aria-label="显示范围" data-review-filter>
+      <button type="button" aria-pressed="true" data-review-scope="all">全部</button>
+      <button type="button" aria-pressed="false" data-review-scope="unreviewed">未复习</button>
+    </nav>
+    {% endif %}
     <details class="meta-tip no-print">
       <summary>排列说明</summary>
       <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if report_view == "brief" %}全部展开，正文是考前速记。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
