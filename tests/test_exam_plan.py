@@ -267,8 +267,10 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     _run(m1_env)
     ranking = {"ranking": [{"kp": "K1", "reason": "老师说期末一定会考", "question_types": ["简答", "论述题"],
                             "evidence": ["Q1"]}]}
+    brief = {"items": [{"kp": "K1", "brief_md": "- **小于 75 mg**：抗血凝"}]}
     created = _fake_models(monkeypatch, {"KPRanking": [json.dumps(ranking, ensure_ascii=False)],
-                                         "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)]})
+                                         "ReviewChapter": [json.dumps(REVIEW, ensure_ascii=False)],
+                                         "ReportBrief": [json.dumps(brief, ensure_ascii=False)]})
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         plan = build_plan(m1_env.cfg, library, course)
@@ -284,15 +286,18 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "本课程的考试方案" in rank_calls[0]["system"] and "最可能考的 24 个" in rank_calls[0]["system"]
     assert "适合题型：名词解释、简答题" in rank_calls[0]["parts"][0].text
     review_calls = [c for p in created for c in p.calls if c["schema"].__name__ == "ReviewChapter"]
-    assert "重点知识点清单" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
+    assert "重点知识点讲义" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
     assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
-    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown and "已经按其他题型排进本次报告" in markdown
+    assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown
+    # 空题型组只在网页上说明（见下面的页面断言）：导出不写空 `## 名词解释` 标题和空组提示句
+    assert "## 名词解释" not in markdown and "已经按其他题型排进本次报告" not in markdown
     # 组内从 1 编号；与组名相同的题型不再重复写「可能题型」
     assert "可能题型：" not in markdown and "另可能考：" not in markdown
-    # 没配考前速记的路由时优雅回退：正文用完整要点，warning 只留在 JSON 里，不进导出
-    assert "小于 75 mg 抗血凝" in markdown and "考前速记没能生成" in "；".join(result["warnings"])
-    assert "考前速记没能生成" not in markdown and "fake-model" not in markdown and "模型：" not in markdown
+    # 导出默认是详细版（完整要点）；速记只在速记版下载与页面速记视图里出现
+    assert "小于 75 mg 抗血凝" in markdown
+    assert "考前速记" not in markdown and "考前速记没能生成" not in "；".join(result["warnings"])
+    assert "fake-model" not in markdown and "模型：" not in markdown
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
     assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
     assert page.index('id="g-2"') < page.index('id="p-1"')

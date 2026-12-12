@@ -4,7 +4,7 @@
 {% from "_nav.html" import course_side %}
 {% set nav = "report" %}
 {% block title %}{{ report.title }} · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}{% endblock %}
+{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
 {% block side %}
 {% call course_side(course, active="analysis") %}
 {% if display_groups %}
@@ -20,6 +20,13 @@
   </li>
   {% endfor %}
 </ol>
+{% elif result.points %}
+{# 无题型分组的旧报告也要有目录：顺序必须和正文一致——速记视图按原顺序，详细视图先 ★★★ 后其余 #}
+{% set toc_points = result.points if report_view == "brief" else ((result.points | selectattr("priority", "equalto", 3) | list) + (result.points | rejectattr("priority", "equalto", 3) | list)) %}
+<p class="side-group"><span>本报告考点</span></p>
+<ol class="side-toc" data-spy>
+  {% for point in toc_points %}<li{% if report_view != "brief" and point.priority < 3 %} class="toc-rest"{% endif %}><a href="#p-{{ point.key }}" title="{{ point.name }}">{{ point.name }}</a></li>{% endfor %}
+</ol>
 {% endif %}
 {% endcall %}
 {% endblock %}
@@ -33,22 +40,67 @@
     <summary class="button button-quiet">导出</summary>
     <div class="export-menu-panel">
       <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
-      <a class="menu-item" href="/reports/{{ report.id }}/markdown">下载 Markdown</a>
+      {% if has_briefs %}
+      <div class="menu-row"><span class="menu-label">详细版</span>
+        <a class="menu-link" href="/reports/{{ report.id }}/docx?content=full">Word</a>
+        <a class="menu-link" href="/reports/{{ report.id }}/markdown?content=full">MD</a></div>
+      <div class="menu-row"><span class="menu-label">速记版</span>
+        <a class="menu-link" href="/reports/{{ report.id }}/docx?content=brief">Word</a>
+        <a class="menu-link" href="/reports/{{ report.id }}/markdown?content=brief">MD</a></div>
+      <div class="menu-row"><span class="menu-label">速记 + 详细</span>
+        <a class="menu-link" href="/reports/{{ report.id }}/docx?content=both">Word</a>
+        <a class="menu-link" href="/reports/{{ report.id }}/markdown?content=both">MD</a></div>
+      {% else %}
+      <div class="menu-row"><span class="menu-label">下载文档</span>
+        <a class="menu-link" href="/reports/{{ report.id }}/docx">Word</a>
+        <a class="menu-link" href="/reports/{{ report.id }}/markdown">MD</a></div>
+      {% endif %}
       <a class="menu-item" href="/courses/{{ course.id }}#analysis">返回课程</a>
     </div>
   </details>
+  {% if has_briefs and not legacy %}
+  {# 有速记的新报告：顶栏切「详细｜速记」，服务端按 ?view= 直出，选择记进 Cookie lec_report_view #}
+  <nav class="seg no-print" aria-label="显示内容">
+    <a class="{{ 'is-active' if report_view != 'brief' }}" href="/reports/{{ report.id }}?view=full">详细</a>
+    <a class="{{ 'is-active' if report_view == 'brief' }}" href="/reports/{{ report.id }}?view=brief">速记</a>
+  </nav>
+  {% endif %}
 </header>
 {% endblock %}
 {% block body %}
-{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、考前速记），不显示理由、分数、模型名次和原话；
+{# M4 修订：只给判断后的知识点本身（名称、星级、可能题型、完整要点），不显示理由、分数、模型名次和原话；
    模型名与技术提示收进「关于本报告」，老师原话和资料命中只放在「显示依据」打开后的依据区 #}
 <main class="course-page report" style="--spine: {{ spine_var(course.id) }}">
   <header class="page-intro">
-    <p class="meta">范围：{% if result.scope.lectures %}第 {{ result.scope.lectures | join("、") }} 讲{% else %}全部讲{% endif %}；{% if result.scope.materials %}{{ result.scope.materials | join("、") }}{% else %}全部资料{% endif %}</p>
-    {% if review_progress.total %}
-    <p class="meta no-print">复习进度：已复习 {{ review_progress.reviewed }}/{{ review_progress.total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}</p>
+    {# 范围与生成时间只属于依据，统一收在下面的「关于本报告」里，顶部不再重复一行 #}
+    <div class="meta-bar no-print">
+    {% if points_total %}
+    {# 复习进度随考点卡片上的勾选实时更新：这句由 app.js 按 data-* 重算（无脚本时就是服务端算好的同一句话） #}
+    <p class="meta no-print">
+      {%- if review_progress.total >= points_total -%}
+      <span data-report-progress data-points="{{ points_total }}" data-reviewable="{{ review_progress.total }}" data-days="{{ REVIEW_STALE_DAYS }}">复习进度：已复习 {{ review_progress.reviewed }}/{{ points_total }} 个考点{% if review_progress.stale %}（{{ review_progress.stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾）{% endif %}</span>
+      {%- else -%}
+      <span data-report-progress data-points="{{ points_total }}" data-reviewable="{{ review_progress.total }}" data-days="{{ REVIEW_STALE_DAYS }}">共 {{ points_total }} 个考点{% if review_progress.reviewed %}（已复习 {{ review_progress.reviewed }} 个）{% endif %}</span>
+      {%- endif %} · <a href="/courses/{{ course.id }}/review">去总复习</a>{% if display_groups %} · <a href="/courses/{{ course.id }}/review?mode=types">按题型复习</a>{% endif %}
+    </p>
     {% endif %}
-    <p class="meta no-print">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if has_briefs %}全部展开，正文是考前速记，完整要点可单独展开。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+    {% if point_review %}
+    {# 与总复习共用 app.js 的页内筛选，只放「全部｜未复习」两个按钮：这里不加搜索框，720 宽的顶栏才不挤。
+       只有能勾选的考点（对得上知识点的那些，卡片带 data-report-point）参与筛选；旧报告没有勾选时不显示 #}
+    <nav class="seg review-filter no-print" aria-label="显示范围" data-review-filter>
+      <button type="button" aria-pressed="true" data-review-scope="all">全部</button>
+      <button type="button" aria-pressed="false" data-review-scope="unreviewed">未复习</button>
+    </nav>
+    {% endif %}
+    <details class="meta-tip no-print">
+      <summary>排列说明</summary>
+      <p class="meta">{% if display_groups %}按考试方案的题型分组，组内按可能考到的程度排列；{% else %}按可能考到的程度排列；{% endif %}{% if report_view == "brief" %}全部展开，正文是考前速记。{% elif display_groups %}每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面。{% else %}只展开 ★★★ 必考考点，其余折叠在后面。{% endif %}</p>
+    </details>
+    </div>
+    {% if not has_briefs and not legacy %}
+    {# 没有考前速记的报告顶栏不显示「详细｜速记」切换：给一行温和提示，免得用户以为少了什么 #}
+    <p class="meta hint no-print">这版报告没有考前速记，去课程页<a href="/courses/{{ course.id }}#analysis">重新生成</a>后可在顶部切换「详细｜速记」。</p>
+    {% endif %}
     <details class="report-about no-print" data-evidence>
       <summary>关于本报告</summary>
       <dl class="info-list">
@@ -66,6 +118,9 @@
   </header>
 
   {% for warning in student_warnings %}<p class="notice">{{ warning }}</p>{% endfor %}
+
+  {# 与总复习共用同一条空状态提示位（data-review-empty）：全部考点都复习完时点「未复习」，由 app.js 显示 #}
+  <p class="notice no-print" data-review-empty hidden>这份报告里的考点都已经复习完了。</p>
 
   {% if legacy %}
   <p class="notice">这是旧版报告，只保留了考点名称；重新生成可得到知识点要点。</p>
@@ -96,9 +151,10 @@
   {% for group in display_groups %}
   {% set row = display_plan_table | selectattr("name", "equalto", group.type) | first %}
   {% set members = result.points | selectattr("group", "equalto", group.type) | list %}
-  {# 有考前速记的新报告每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点（★★★ 优先） #}
+  {# 速记视图全部展开（每张只有 3–4 行，一眼扫完才有速记的价值）；
+     详细视图每组只默认展开前 3 个考点（★★★ 优先），其余折叠在后面，避免页面过长 #}
   {% set stars3 = members | selectattr("priority", "equalto", 3) | list %}
-  {% if has_briefs %}
+  {% if report_view == "brief" %}
   {% set must = members %}
   {% set rest = [] %}
   {% else %}
@@ -120,10 +176,10 @@
       {% else %}
       <p class="muted">这种题型没有排进前列的考点。</p>
       {% endif %}
-    {% elif not has_briefs and rest and not stars3 %}<p class="muted small no-print">这一组没有 ★★★ 必考考点，先按顺序列出前 {{ must | length }} 个，其余折叠在下面。</p>{% endif %}
+    {% elif rest and not stars3 %}<p class="muted small no-print">这一组没有 ★★★ 必考考点，先按顺序列出前 {{ must | length }} 个，其余折叠在下面。</p>{% endif %}
     {% if rest %}
     <details class="rest-points">
-      <summary>本题型其余 {{ rest | length }} 个考点（点开查看）</summary>
+      <summary>本题型其余 {{ rest | length }} 个考点<span class="no-print">（点开查看）</span></summary>
       {% for point in rest %}{% set number.i = number.i + 1 %}{% with display_no = number.i, group_type = group.type %}{% include "_report_point.html" %}{% endwith %}{% endfor %}
     </details>
     {% endif %}
@@ -131,7 +187,7 @@
   {% endfor %}
   {% if result.excluded %}
   <details class="rest-points">
-    <summary>{{ result.excluded | length }} 个不考的知识点，点开查看</summary>
+    <summary>{{ result.excluded | length }} 个不考的知识点<span class="no-print">，点开查看</span></summary>
     <section class="block" id="excluded">
       <h2>不考的知识点</h2>
       <ul>{% for item in result.excluded %}<li>{% if item.key %}<a class="kp-link" href="{{ kp_url(course.id, item.key) }}">{{ item.name }}</a>{% else %}{{ item.name }}{% endif %}</li>{% endfor %}</ul>
@@ -139,22 +195,27 @@
   </details>
   {% endif %}
   {% else %}
-  {# 无题型分组的旧报告：有考前速记时全部展开，没有速记时保持「只展开 ★★★、其余折叠」的规则 #}
-  {% if has_briefs %}
+  {# 无题型分组的报告：速记视图全部展开，详细视图只展开 ★★★、其余折叠在后面。
+     编号一律按显示顺序连续（1、2、3…），旧报告 JSON 里断层的 rank 不能直接印出来。 #}
+  {% if report_view == "brief" %}
   {% set must = result.points %}
   {% set rest = [] %}
   {% else %}
   {% set must = result.points | selectattr("priority", "equalto", 3) | list %}
   {% set rest = result.points | rejectattr("priority", "equalto", 3) | list %}
   {% endif %}
-  <h2 class="report-section">{% if has_briefs %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
-  {% for point in must %}{% include "_report_point.html" %}{% else %}
+  {% set number = namespace(i=0) %}
+  {# 必考这一组包进 .block：筛选把这一组的考点全藏起来时整块跟着隐藏，空白页上不会孤零零留一个标题 #}
+  <section class="block">
+  <h2 class="report-section">{% if report_view == "brief" %}考点（{{ must | length }} 个）{% else %}必考（★★★，{{ must | length }} 个）{% endif %}</h2>
+  {% for point in must %}{% set number.i = number.i + 1 %}{% with display_no = number.i %}{% include "_report_point.html" %}{% endwith %}{% else %}
   <p class="muted">这次分析没有找到 ★★★ 必考考点（老师没有提示考试、划重点，资料里也没有对应的真题、提纲）。其余考点见下面。</p>
   {% endfor %}
+  </section>
   {% if rest or result.excluded %}
   <details class="rest-points">
-    <summary>其余 {{ rest | length }} 个考点（★★ 及以下）{% if result.excluded %}和 {{ result.excluded | length }} 个不考的知识点{% endif %}，点开查看</summary>
-    {% for point in rest %}{% include "_report_point.html" %}{% endfor %}
+    <summary>其余 {{ rest | length }} 个考点（★★ 及以下）{% if result.excluded %}和 {{ result.excluded | length }} 个不考的知识点{% endif %}<span class="no-print">，点开查看</span></summary>
+    {% for point in rest %}{% set number.i = number.i + 1 %}{% with display_no = number.i %}{% include "_report_point.html" %}{% endwith %}{% endfor %}
     {% if result.excluded %}
     <section class="block" id="excluded">
       <h2>不考的知识点</h2>
@@ -165,10 +226,11 @@
   {% endif %}
   {% endif %}
 
-  <section class="block danger-zone no-print">
+  {# 删除入口做成低调的单行按钮：旧版的大块红虚线框太重 #}
+  <div class="meta no-print">
     <form method="post" action="/reports/{{ report.id }}/delete" class="inline-form" data-confirm="删除这份考前报告？导出的 Markdown 也会删除。">
-      {{ csrf_field() }}<button class="button button-quiet">删除这份报告</button>
+      {{ csrf_field() }}<button class="link-button">删除这份报告</button>
     </form>
-  </section>
+  </div>
 </main>
 {% endblock %}

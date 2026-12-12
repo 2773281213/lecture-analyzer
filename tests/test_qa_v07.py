@@ -2,7 +2,7 @@
 
 覆盖：
 - 导出接口默认纯净版、`?clean=0` 取带出处版、`?clean=1` 仍纯净，默认文件名不再标「-纯净版」；
-- `clean_citations` 合并相邻重复编号、连排超过 3 个截断、不存在编号照旧处理、代码块不受影响；
+- `clean_citations` 合并相邻重复编号、连排超过 2 个截断、不存在编号照旧处理、代码块不受影响；
 - 纯净版标题去「（课程有依据）」、推断题保留标注、连续空行压缩、空括号清理、统计行简写；
 - `evidence_summary` 按证据类型计数；
 - 提示词里的新引用规则与禁止标题规则；
@@ -116,13 +116,13 @@ def test_v07_clean_citations_merges_adjacent_duplicates():
 
 
 def test_v07_clean_citations_caps_long_run_keeps_evidence():
-    """一组连排超过 3 个只留前 3 个；被截掉的编号仍算引用过，证据不丢。"""
+    """一组连排超过 2 个只留前 2 个；被截掉的编号仍算引用过，证据不丢。"""
     valid = {"N1", "N2", "T1", "P1", "Q1"}
     text, cited = clean_citations("发病机制 [N1][N2][T1][P1][Q1]", valid)
-    assert text == "发病机制 [N1][N2][T1]"
+    assert text == "发病机制 [N1][N2]"
     assert cited == ["N1", "N2", "T1", "P1", "Q1"]
-    # 恰好 3 个时不动
-    assert clean_citations("[N1][N2][T1]", valid)[0] == "[N1][N2][T1]"
+    # 恰好 2 个时不动
+    assert clean_citations("[N1][N2]", valid)[0] == "[N1][N2]"
 
 
 def test_v07_clean_citations_keeps_unknown_ids_behavior_and_code_blocks():
@@ -181,10 +181,10 @@ def test_v07_evidence_summary_counts_by_kind():
 
 
 def test_v07_answer_prompt_citation_rule_and_no_headings():
-    """单题提示词：每段/每条末尾最多 1–2 个核心编号、禁止 #/##/### 标题与免责套话。"""
+    """单题提示词：每条要点末尾只标 1 个核心编号、禁止 #/##/### 标题与免责套话。"""
     prompt = (PROMPTS / "qa_answer.md").read_text(encoding="utf-8")
     assert "每段或每条要点的末尾" in prompt
-    assert "最多标 1–2 个最核心的编号" in prompt
+    assert "每处只标 1 个最核心的编号" in prompt
     assert "不要在句子中间频繁插编号" in prompt
     assert "不要把多个编号连排堆在一起" in prompt
     assert "同一条要点里不要重复同一个编号" in prompt
@@ -200,7 +200,7 @@ def test_v07_batch_prompt_citation_rule_and_locked_wording():
     """逐题提示词：同样的引用密度与标题规则；被锁定的 choice/basis 措辞保持不动。"""
     prompt = (PROMPTS / "qa_answer_batch.md").read_text(encoding="utf-8")
     assert "每段或每条要点的末尾" in prompt
-    assert "最多标 1–2 个最核心的编号" in prompt
+    assert "每处只标 1 个最核心的编号" in prompt
     assert "不要把多个编号连排堆在一起" in prompt
     assert "同一条里不要重复同一个编号" in prompt
     assert "禁止使用 #、##、### 标题" in prompt

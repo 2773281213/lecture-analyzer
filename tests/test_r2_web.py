@@ -219,7 +219,7 @@ def test_chapter_manage_buttons_bind_their_own_form(m1_env, monkeypatch):
 
 
 def test_type_page_shows_exclusive_rules_and_skips_empty_strategy(m1_env, monkeypatch):
-    """按题型正文只列本题专属要求（通用要求已在顶部写过）；没有专属要求也没有 strategy_md 时不渲染空块。"""
+    """按题型正文只列本题专属要求（通用要求已在顶部写过）；模型写的 strategy_md 不再渲染。"""
     _run(m1_env)
     generic = ("按老师要求的格式作答",)
 
@@ -239,8 +239,8 @@ def test_type_page_shows_exclusive_rules_and_skips_empty_strategy(m1_env, monkey
                 type_review_book_with_plan=lambda library, course: (book_with_rules(), None, None, []))
     assert "通用答题要求" in page
     assert "本题答题要求" in page and "每条先写踩分关键词" in page
-    # strategy_md 里的标题降到 4 级，不与卡片标题抢级
-    assert "<h4>" in page
+    # 答题要求只来自考试方案：模型自由发挥的 strategy_md（这里是一条 Markdown 标题）不再渲染
+    assert "先定义再分点" not in page
     # 顶部通用要求里已经写过的那一条不再在本题里重复
     assert page.count("按老师要求的格式作答") == 1
 
@@ -275,7 +275,7 @@ def test_review_page_prints_clean_and_folds_sidebar_by_chapter(m1_env, monkeypat
     assert page.count('<details class="toc-chapter"') == 2
     assert page.count("<details class=\"toc-chapter\" open>") == 1  # 只展开第一章
     assert 'title="第二章知识点"' in page  # 单行截断的知识点链接仍能看全名
-    assert "全部 2 章都已生成，其中 1 章可用新版精炼格式重写（不影响现在使用）" in page
+    assert "全部 2 章都已生成，其中 1 章可用新版格式重写（不影响现在使用）" in page
 
 
 def _evidence_views() -> dict[str, dict]:
@@ -303,7 +303,7 @@ def test_cite_links_keep_punctuation_and_brackets_inside_one_group():
     assert group.startswith("（") and group.endswith("）")  # 括号和分隔符一起隐藏，不留孤立的「（）」
     single = _cite("见 ([N1]) 说明")
     group = re.search(r'<span class="cite-group" data-evidence>(.*?)</span>', single).group(1)
-    assert group.lstrip().startswith("(") and group.endswith(")")
+    assert group.lstrip().startswith("(") and group.rstrip().endswith(")")
 
     mixed = _cite("见 [N1]、[X9] 两处")
     assert "[X9]" in mixed  # 不在依据里的编号原样保留
@@ -371,18 +371,18 @@ def _report_result(points: list[dict], *, plan_table: list[dict] | None = None,
 
 
 def _point(rank: int, key: int, name: str, priority: int, group: str, types: list[str],
-           brief: str | None = None) -> dict:
+           brief_md: str | None = None) -> dict:
     point = {"rank": rank, "key": key, "name": name, "priority": priority, "group": group,
              "types": types, "summary_md": f"{name}的完整要点"}
-    if brief is not None:
-        point["brief_md"] = brief
+    if brief_md is not None:  # 新版报告的考前速记：只在速记视图里显示
+        point["brief_md"] = brief_md
     return point
 
 
 def test_report_card_head_single_meta_anchor_map_and_answer_rules(m1_env):
     """报告卡片头只有「标题」「元信息」两个直接子元素；分组里写「另可能考」；锚点按组名映射；无方案表也显示答题要求。"""
-    points = [_point(1, 1, "阿司匹林的剂量分段", 3, "简答题", ["简答题", "选择题"], brief="考前速记内容"),
-              _point(2, 2, "肝药酶诱导", 2, "简答题", ["简答题"], brief="考前速记内容")]
+    points = [_point(1, 1, "阿司匹林的剂量分段", 3, "简答题", ["简答题", "选择题"]),
+              _point(2, 2, "肝药酶诱导", 2, "简答题", ["简答题"])]
     plan_table = [{"name": "简答题", "count": 5, "points_each": 4, "total_points": 20, "share": 0.2, "note": ""},
                   {"name": "论述题", "count": 0, "points_each": 0, "total_points": 0, "share": 0, "note": ""}]
     report_id = _seed_report(m1_env, _report_result(
@@ -414,26 +414,48 @@ def test_report_card_head_single_meta_anchor_map_and_answer_rules(m1_env):
     assert "题型与分值（考试方案）" not in bare and "未公布" not in bare
 
 
-def test_report_expands_all_with_briefs_but_only_three_without(m1_env):
-    """有考前速记时每组全部展开；旧报告没有速记时每组只默认展开前 3 个（★★★ 优先），其余折起来。"""
-    briefs = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief=f"速记{rank}") for rank in range(1, 6)]
-    with_briefs = _seed_report(m1_env, _report_result(
-        briefs, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
-    page = _client(m1_env).get(f"/reports/{with_briefs}").text
-    assert '<details class="rest-points">' not in page
-    for rank in range(1, 6):
-        assert f"速记{rank}" in page
-
-    old = [_point(rank, rank, f"旧考点{rank}", 3 if rank <= 2 else 2, "简答题", ["简答题"]) for rank in range(1, 6)]
-    without = _seed_report(m1_env, _report_result(
-        old, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
-    page = _client(m1_env).get(f"/reports/{without}").text
+def test_report_full_view_expands_first_three_points_per_group(m1_env):
+    """详细视图每组默认展开前 3 个考点（★★★ 优先），其余折起来；正文是完整要点。"""
+    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
+              for rank in range(1, 6)]
+    report_id = _seed_report(m1_env, _report_result(
+        points, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
+    page = _client(m1_env).get(f"/reports/{report_id}").text
     folded = page.index('<details class="rest-points">')
     for rank in (1, 2, 3):
-        assert page.index(f'id="p-{rank}"') < folded  # ★★★ 优先，前 3 个默认展开
+        assert page.index(f'id="p-{rank}"') < folded
     for rank in (4, 5):
         assert folded < page.index(f'id="p-{rank}"')
-    assert "本题型其余 2 个考点（点开查看）" in page
+    for rank in range(1, 6):
+        assert f"考点{rank}的完整要点" in page and f"速记{rank}" not in page
+    assert "展开完整要点" not in page
+    # 「（点开查看）」只是打印时的提示：包在 no-print 里，纸上不会出现
+    assert '本题型其余 2 个考点<span class="no-print">（点开查看）</span>' in page
+
+
+def test_report_brief_view_shows_brief_and_expands_every_group(m1_env):
+    """速记视图：正文换成速记、全部分组展开（没有 rest-points），排列说明写全部展开。"""
+    points = [_point(rank, rank, f"考点{rank}", 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
+              for rank in range(1, 6)]
+    report_id = _seed_report(m1_env, _report_result(
+        points, plan_table=[], groups=[{"type": "简答题", "ranks": [1, 2, 3, 4, 5]}]))
+    page = _client(m1_env).get(f"/reports/{report_id}?view=brief").text
+    assert '<details class="rest-points">' not in page and "本题型其余" not in page
+    for rank in range(1, 6):
+        assert f"速记{rank}" in page and f"考点{rank}的完整要点" not in page
+    assert "全部展开，正文是考前速记" in page
+
+
+def test_ungrouped_report_brief_view_expands_all_points(m1_env):
+    """无分组的报告切速记视图：标题写「考点（N 个）」，全部展开，目录不把其余考点弱化。"""
+    points = [_point(rank, rank, f"考点{rank}", 3 if rank == 1 else 2, "简答题", ["简答题"], brief_md=f"速记{rank}")
+              for rank in range(1, 4)]
+    report_id = _seed_report(m1_env, _report_result(points))
+    page = _client(m1_env).get(f"/reports/{report_id}?view=brief").text
+    assert "考点（3 个）" in page and "必考（★★★" not in page
+    assert '<details class="rest-points">' not in page and '<li class="toc-rest">' not in page
+    for rank in range(1, 4):
+        assert f"速记{rank}" in page and f"考点{rank}的完整要点" not in page
 
 
 def _seed_multi_turn(env, *, all_grounded: bool, thread: int) -> None:
@@ -454,7 +476,8 @@ def _seed_multi_turn(env, *, all_grounded: bool, thread: int) -> None:
 
 
 def test_qa_single_turn_export_and_grounded_chip(m1_env):
-    """问答页：单题对话底部有「仅导出本轮」；全部有课程依据时胶囊与统计细分随依据开关隐藏；文字出处也随依据隐藏。"""
+    """问答页：单轮对话不重复「仅导出本轮」（顶栏导出就是这一轮），两轮时才按轮给入口；
+    全部有课程依据时胶囊与统计细分随依据开关隐藏；文字出处也随依据隐藏。"""
     _run(m1_env)
     single = {
         "question": "剂量怎么分？", "answer_md": "小于 75 mg 抗血凝〔第 3 讲 12:34〕", "supplement_md": "",
@@ -462,12 +485,17 @@ def test_qa_single_turn_export_and_grounded_chip(m1_env):
         "models": {"retrieve": "fake-retrieve", "answer": "fake-answer"}, "note": "",
     }
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
-        turn_id = QAStore(library).add(library.course_by_id(m1_env.course_id), None, 1, "剂量怎么分？", single, ["fake"])
+        QAStore(library).add(library.course_by_id(m1_env.course_id), None, 1, "剂量怎么分？", single, ["fake"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert f"/qa/1/export.docx?turn={turn_id}" in page and f"/qa/1/export.md?turn={turn_id}" in page
-    assert "仅导出本轮" in page and "clean=" not in page
+    assert "/qa/1/export.docx" in page and "/qa/1/export.md" in page  # 顶栏导出整段对话
+    assert "仅导出本轮" not in page and "?turn=" not in page and "clean=" not in page
     assert '<span class="cite-group cite-text" data-evidence>〔第 3 讲 12:34〕</span>' in page
     assert '<p class="eyebrow">' not in page
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:  # 同一段对话的第二个问题
+        second_id = QAStore(library).add(library.course_by_id(m1_env.course_id), None, 1, "接着问？", single, ["fake"])
+    two_turns = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
+    assert "仅导出本轮" in two_turns and f"/qa/1/export.md?turn={second_id}" in two_turns
 
     _seed_multi_turn(m1_env, all_grounded=True, thread=2)
     grounded = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=2").text

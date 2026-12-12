@@ -6,6 +6,7 @@ import json
 
 from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.course import CourseSettings
+from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, PlanRule, legacy_review_plan_block
 from lecture_analyzer.knowledge import (
     CourseMemory, HistorySignal, KnowledgePoint, LectureCache, ResolvedIntegration, ResolvedKP, StoredTypeMap,
 )
@@ -140,6 +141,70 @@ def test_v06_legacy_record_is_upgradable_and_never_rewritten(m1_env, monkeypatch
         assert "新笔记原文" in fresh[chapter.chapter].entries[0].summary_md
 
 
+def _confirmed_plan(library, course):
+    """给课程确认一份含「简答题」的考试方案（总分 100%）。"""
+    store = ExamPlanStore(library)
+    store.save_draft(course, ExamPlan(
+        exam_form="闭卷笔试",
+        question_types=[PlanQuestionType(name="简答题", count=4, points_each=10)],
+        answer_rules=[PlanRule(question_type="简答题", text="先写结论，再按得分点分条写机制。")],
+    ), "fake")
+    course, _ = store.confirm(library.course_by_id(course.id))
+    return course, store.active(course)
+
+
+def test_v07_records_with_plan_are_upgradable_after_fingerprint_decoupling(tmp_path, monkeypatch, example_config):
+    """有已确认方案、材料没变的 v0.7.0 记录：按章与按题型都只算「可用新版格式重写」，报告不会静默重跑。
+
+    材料指纹改成「只含方案内容」后，旧记录存的是带旧用法句的指纹与旧提示词指纹；
+    两者都要命中成 upgradable——判成 stale 的话，下次生成考前报告会把整门课重写一遍、消耗额度。
+    """
+    from lecture_analyzer.config import load_config
+
+    library, course, _material = _priority2_course(tmp_path, 3)
+    with library:
+        course, plan = _confirmed_plan(library, course)
+        assert plan is not None
+        legacy_plan = legacy_review_plan_block(plan)
+        memory = CourseMemory(library)
+
+        # 按章：v0.7.0 用旧 plan_block 算出的材料指纹（format_version 记为 2）
+        [chapter] = chapter_inputs(CourseMaterial(library, course), plan)
+        legacy_chapter_fp = chapter.material_fingerprint(course, legacy_plan)
+        memory.save_review(course.id, chapter.chapter, legacy_chapter_fp, StoredChapter(
+            overview_md="旧导语",
+            entries=[StoredEntry(key=key, summary_md=f"旧要点{key}", sources=[], signals=[], examples=[],
+                                 generated=True) for key in (1, 2, 3)],
+            format_version=2,
+        ).model_dump_json(), make_profile())
+
+        # 按题型：同样的旧指纹写进 review_by_type
+        group = next(item for item in plan_type_review(library, course) if item.input.target.name == "简答题")
+        legacy_type_fp = group.input.material_fingerprint(course, legacy_plan)
+        assert legacy_type_fp != group.fingerprint  # 旧指纹与新指纹确实不同，才需要兜底
+        memory.save_type_review(course.id, "简答题", "short", legacy_type_fp, StoredTypeGroup(
+            strategy_md="", entries=[], format_version=2).model_dump_json(), make_profile())
+
+        # 1) 状态：两处都是 upgradable，不是 stale
+        chapters = {item.chapter: item for item in review_book(library, course)}
+        assert chapters[chapter.chapter].state == "upgradable"
+        assert chapters[chapter.chapter].entries[0].summary_md == "旧要点1"
+        book, *_ = review_types.type_review_book_with_plan(library, course)
+        assert {item.question_type: item.state for item in book.groups}["简答题"] == "upgradable"
+
+        # 2) 规划：都不需要重新生成（按章与按题型）
+        assert not any(item.needed for item in plan_review(library, course))
+        assert not any(item.needed for item in plan_type_review(library, course))
+
+        # 3) 考前报告式的 update_review_for 零模型调用，拿到的仍是旧讲义
+        def no_provider(*_args, **_kwargs):  # 一旦真的重写就会走到这里
+            raise AssertionError("材料没变时不应调用模型重写总复习")
+
+        monkeypatch.setattr(review_module, "create_provider", no_provider)
+        entries = update_review_for(load_config(example_config), library, course, [1], lambda _: None)
+        assert entries[1].summary_md == "旧要点1"
+
+
 def test_new_record_is_ready_and_survives_prompt_change(tmp_path, monkeypatch):
     """新生成记录（材料指纹 + format_version=2）为 ready；只改内置提示词模板仍是 ready，不会重写。"""
     library, course, _ = _one_kp_course(tmp_path)
@@ -176,9 +241,9 @@ def test_new_record_is_ready_and_survives_prompt_change(tmp_path, monkeypatch):
 
 
 def test_display_aliases_drops_name_and_duplicates():
-    """别名先走 zh_aliases，再剔除与名称归一化相同的项，按归一化去重并保持原顺序。"""
+    """别名先走 zh_aliases，再剔除与名称重复（含只是名称一部分）的项，按归一化去重并保持原顺序。"""
     assert display_aliases(("阿司匹林", "Aspirin", "乙酰水杨酸", "乙酰水杨酸", " "), "阿司匹林的剂量分段") == [
-        "阿司匹林", "乙酰水杨酸"]
+        "乙酰水杨酸"]
     # 名称本身（含空白、标点差异）不再当别名重复显示
     assert display_aliases(("阿司匹林", "阿司匹林。"), "阿司匹林") == []
     assert display_aliases(("布洛芬",), "阿司匹林") == ["布洛芬"]
@@ -294,7 +359,7 @@ def test_render_review_markdown_has_no_evidence_or_process_lines(tmp_path):
         assert "#### 本章导语" in markdown and "\n## 剂量分段" not in markdown and "#### 剂量分段" in markdown
         assert "#### 例题：剂量计算例题" in markdown and "（第1讲）" not in markdown
         assert "已知半衰期 4 小时，求给药间隔。" in markdown
-        assert "又称：阿司匹林" in markdown and "Aspirin" not in markdown
+        assert "又称：" not in markdown and "Aspirin" not in markdown  # 别名只是标题的一部分，不再重复
         assert _deepest_heading(markdown) <= 4
 
     # 还没有生成讲义的章节：照常输出笔记原文，只是不再加提示行
@@ -350,8 +415,8 @@ def test_render_type_review_markdown_is_slim_and_evidence_free(tmp_path):
     assert "剂量计算例题" not in markdown and "已知半衰期 4 小时" not in markdown  # 例题不在按题型导出里重复
     assert "这是老师的原话" not in markdown and "<span" not in markdown and "<details" not in markdown
     assert "轻量归类" not in markdown and "待重新生成" not in markdown and "还没有生成复习内容" not in markdown
-    assert "#### 剂量分段" in markdown and "#### 答题顺序" in markdown
-    assert "又称：阿司匹林" in markdown and "Aspirin" not in markdown
+    assert "#### 剂量分段" in markdown and "答题顺序" not in markdown  # 模型写的 strategy_md 不再导出
+    assert "又称：" not in markdown and "Aspirin" not in markdown  # 别名只是标题的一部分，不再重复
     assert _deepest_heading(markdown) <= 4
 
 
@@ -416,4 +481,4 @@ def test_stored_records_without_format_version_default_to_one():
     """旧记录（没有 format_version）照样能反序列化，默认 1。"""
     assert StoredTypeGroup.model_validate({"strategy_md": "", "entries": []}).format_version == 1
     assert StoredChapter.model_validate({"overview_md": "", "entries": []}).format_version == 1
-    assert CURRENT_REVIEW_FORMAT_VERSION == 2
+    assert CURRENT_REVIEW_FORMAT_VERSION == 3

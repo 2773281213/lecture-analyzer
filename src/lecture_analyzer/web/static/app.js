@@ -351,7 +351,9 @@
   });
   let openedForPrint = [];
   window.addEventListener("beforeprint", function () {
-    openedForPrint = Array.from(document.querySelectorAll("details.rest-points:not([open]), details.qa-item-question:not([open])"));
+    openedForPrint = Array.from(document.querySelectorAll(
+      "details.rest-points:not([open]), details.qa-item-question:not([open]), details.type-strategy:not([open])"
+    ));
     openedForPrint.forEach(function (d) { d.open = true; });
   });
   window.addEventListener("afterprint", function () {
@@ -384,6 +386,42 @@
     document.body.removeChild(area);
   }
 
+  // 复制成功后把按钮文字换成「已复制」，1.5 秒后还原。原文字只在第一次点击时缓存进 dataset：
+  // 每次都以当前文字为准的话，连点第二次会把「已复制」当成原文字，之后就再也还原不回来；
+  // 连点时先清掉上一个定时器，从最后一次点击重新计时。
+  function flashCopied(button) {
+    if (!button.dataset.copyLabel) button.dataset.copyLabel = button.textContent;
+    clearTimeout(Number(button.dataset.copyTimer));
+    button.textContent = "已复制";
+    button.dataset.copyTimer = setTimeout(function () {
+      button.textContent = button.dataset.copyLabel;
+    }, 1500);
+  }
+
+  // 问答正文的纯文本：先克隆正文 DOM，去掉依据（[data-evidence]：老师原话、资料出处，以及包着 [N1]
+  // 上标与文字出处的 cite-group），再取文本——「显示依据」打开时复制也不会把出处带出去。
+  // KaTeX 把每条公式渲染成隐藏的 .katex-mathml 原文 + 可见的 .katex-html 排版两份，直接取文本会重复、
+  // 还会被排版节点拆成碎片，所以先把 mathml 整份删掉，再把每个 .katex 换回它 .katex-html 压平后的单行文字。
+  // 克隆挂到屏幕外的临时容器里取 innerText，段落、列表才会各占一行（游离节点只有挤在一起的 textContent）。
+  function bodyPlainText(source) {
+    const clone = source.cloneNode(true);
+    clone.querySelectorAll("[data-evidence]").forEach(function (el) { el.remove(); });
+    clone.querySelectorAll(".katex-mathml").forEach(function (el) { el.remove(); });
+    clone.querySelectorAll(".katex").forEach(function (el) {
+      const html = el.querySelector(".katex-html");
+      el.replaceWith(document.createTextNode(html ? html.textContent.replace(/\s+/g, " ").trim() : ""));
+    });
+    const holder = document.createElement("div");
+    holder.style.position = "absolute";
+    holder.style.left = "-10000px";
+    holder.style.top = "0";
+    holder.appendChild(clone);
+    document.body.appendChild(holder);
+    const text = (clone.innerText || clone.textContent || "").replace(/\n{3,}/g, "\n\n").trim();
+    document.body.removeChild(holder);
+    return text;
+  }
+
   // 问答多题卡片按依据状态筛选（全部 / 有依据 / 推断 / 未找到 / 失败）
   document.addEventListener("click", function (event) {
     const copyBtn = event.target.closest("[data-qa-copy-key]");
@@ -396,9 +434,18 @@
       const rows = [];
       for (let i = 0; i < items.length; i += 10) rows.push(items.slice(i, i + 10).join(" "));
       copyPlainText(rows.join("\n"));
-      const label = copyBtn.textContent;
-      copyBtn.textContent = "已复制";
-      setTimeout(function () { copyBtn.textContent = label; }, 1500);
+      flashCopied(copyBtn);
+      return;
+    }
+    // 单题回答与多题里的非选择题卡片：复制这一条的纯净正文（不带 [N1] 上标与出处文字）
+    const copyBody = event.target.closest("[data-qa-copy]");
+    if (copyBody) {
+      event.preventDefault();
+      const body = (copyBody.closest(".qa-item-card") || copyBody.closest(".qa-turn"))
+        .querySelector("[data-qa-copy-body]");
+      if (!body) return;
+      copyPlainText(bodyPlainText(body));
+      flashCopied(copyBody);
       return;
     }
     const chip = event.target.closest(".qa-quick-chip");
@@ -1451,6 +1498,113 @@
     });
   }
 
+  // 考前报告：考点卡片上的勾选同步顶部「已复习 X/N」。报告的进度只统计这份报告的考点，
+  // 所以按页面上已渲染的勾选按钮重新数一遍，不用接口返回的全课进度。
+  function syncReportProgress() {
+    const cards = document.querySelectorAll("[data-report-point]");
+    if (!cards.length) return;
+    let reviewed = 0;
+    let stale = 0;
+    cards.forEach(function (card) {
+      const pressed = card.querySelector('button.check[aria-pressed="true"]');
+      if (!pressed) return;
+      reviewed += 1;
+      if (card.dataset.stale === "1") stale += 1;
+    });
+    document.querySelectorAll("[data-report-progress]").forEach(function (el) {
+      const total = Number(el.dataset.points || 0);
+      const reviewable = Number(el.dataset.reviewable || 0);
+      const days = el.dataset.days || "7";
+      if (reviewable >= total) {
+        el.textContent = "复习进度：已复习 " + reviewed + "/" + total + " 个考点"
+          + (stale ? "（" + stale + " 个超过 " + days + " 天未回顾）" : "");
+      } else {
+        el.textContent = "共 " + total + " 个考点" + (reviewed ? "（已复习 " + reviewed + " 个）" : "");
+      }
+    });
+  }
+
+  // 总复习与考前报告：页内筛选（全部｜重点｜未复习，报告页只有全部｜未复习）与搜索。纯前端过滤已经
+  // 渲染好的卡片，不改后端、不重新请求：「重点」= ★★ 及以上（与服务端 ?focus=1 同一个口径），
+  // 「未复习」看卡片上的勾选状态；报告里只有能勾选的考点（带 data-report-point）参与筛选，
+  // 对不上知识点的旧考点照常显示。命中的知识点在章节/题型/「其余考点」的折叠区里时自动展开，
+  // 整块一张都不剩时把这块收起。
+  function applyReviewFilter() {
+    const nav = document.querySelector("[data-review-filter]");
+    if (!nav) return;
+    const pressed = nav.querySelector('[data-review-scope][aria-pressed="true"]');
+    const scope = pressed ? pressed.dataset.reviewScope : "all";
+    const search = document.querySelector("[data-review-search]");
+    const query = search ? search.value.trim().toLowerCase() : "";
+    const active = scope !== "all" || Boolean(query);
+    let shown = 0;
+    document.querySelectorAll(".review-entry, .report-point[data-report-point]").forEach(function (card) {
+      const pressedCheck = card.querySelector('button.check[aria-pressed="true"]');
+      const reviewed = Boolean(pressedCheck) || card.classList.contains("is-reviewed");
+      let visible = true;
+      if (scope === "focus") visible = Number(card.dataset.kpPriority || 0) >= 2;
+      else if (scope === "unreviewed") visible = !reviewed;
+      if (visible && query) visible = card.textContent.toLowerCase().indexOf(query) >= 0;
+      card.hidden = !visible;
+      if (visible) shown += 1;
+    });
+    document.querySelectorAll("main .block").forEach(function (block) {
+      const cards = block.querySelectorAll(".review-entry, .report-point[data-report-point]");
+      if (!cards.length) return;  // 没有卡片的块（未生成提示、管理区、题型与分值表）不参与筛选
+      // 报告里对不上知识点的旧考点不参与筛选、会一直显示：只要这一块还有一张卡片看得见，整块就不能藏
+      block.hidden = !block.querySelector(".review-entry:not([hidden]), .report-point:not([hidden])");
+    });
+    // 折叠区（本题型其余知识点、本章其余一般知识点、报告里「本题型其余 N 个考点」）：命中的卡片被筛掉时
+    // 连折叠块一起收起，不留一个点开是空的框；「不考的知识点」这类只列名称、没有卡片的折叠块不参与筛选。
+    document.querySelectorAll("details.rest-points").forEach(function (box) {
+      if (!box.querySelector(".review-entry, .report-point[data-report-point]")) return;
+      const hasMatch = Boolean(box.querySelector(".review-entry:not([hidden]), .report-point:not([hidden])"));
+      box.hidden = !hasMatch;
+      if (!hasMatch) return;
+      if (!active) {
+        if (box.dataset.filterOpened) {
+          box.open = false;
+          delete box.dataset.filterOpened;  // 清空筛选后收回自动展开的原样
+        }
+        return;
+      }
+      if (box.open) return;
+      box.open = true;
+      box.dataset.filterOpened = "1";
+    });
+    const empty = document.querySelector("[data-review-empty]");
+    // 页面本来就没有卡片时，服务端已经给出「没有标为重点的知识点」之类的提示，这里不再叠一条；
+    // 报告页里还有对不上知识点的旧考点，它们不参与筛选、会一直显示，所以按页面上所有还看得见的
+    // .report-point 判空：一个都不剩时才提示「都已经复习完了」。
+    const anyVisible = Boolean(document.querySelector(".report-point:not([hidden])"));
+    if (empty) {
+      empty.hidden = !active || shown > 0 || anyVisible || !document.querySelector(".review-entry, .report-point");
+    }
+  }
+
+  (function setupReviewFilter() {
+    const nav = document.querySelector("[data-review-filter]");
+    if (!nav) return;
+    nav.addEventListener("click", function (event) {
+      const button = event.target.closest("[data-review-scope]");
+      if (!button) return;
+      event.preventDefault();
+      // 从 ?focus=1 打开的页面里服务端只渲染了 ★★ 及以上：点「全部」或「未复习」得回到
+      // 不带 focus 的完整页面，否则筛出来的「全部」其实还是裁剪后的内容
+      if (nav.dataset.serverFocus === "1" && nav.dataset.fullUrl && button.dataset.reviewScope !== "focus") {
+        window.location.href = nav.dataset.fullUrl;
+        return;
+      }
+      nav.querySelectorAll("[data-review-scope]").forEach(function (item) {
+        item.setAttribute("aria-pressed", item === button ? "true" : "false");
+      });
+      applyReviewFilter();
+    });
+    const search = document.querySelector("[data-review-search]");
+    if (search) search.addEventListener("input", applyReviewFilter);
+    applyReviewFilter();  // 带 ?focus=1 打开时页面直接落在「重点」
+  })();
+
   document.addEventListener("submit", async function (event) {
     const form = event.target.closest("form.review-toggle");
     if (!form) return;
@@ -1475,11 +1629,13 @@
       button.setAttribute("aria-pressed", on ? "true" : "false");
       button.title = on ? "已复习，点击取消" : "标记为已复习";
       button.setAttribute("aria-label", on ? "取消已复习" : "标记为已复习");
-      const container = form.closest(".kp-row, .review-entry");
+      const container = form.closest(".kp-row, .review-entry, .report-point");
       if (container) container.classList.toggle("is-reviewed", on);
       // 同一个知识点可能出现在多个卡片里（如按题型复习的多个分组），把所有卡片的复习状态同步掉
       document.querySelectorAll('[data-kp-key="' + data.key + '"]').forEach(function (card) {
         card.classList.toggle("is-reviewed", on);
+        // 考前报告的卡片记着「是不是超过 N 天没回顾」：刚勾过的当前不算过期
+        if (card.hasAttribute("data-report-point")) card.dataset.stale = "0";
         const input = card.querySelector('input[name="reviewed"]');
         if (input) input.value = on ? "0" : "1";
         const check = card.querySelector("button.check");
@@ -1490,6 +1646,8 @@
         }
       });
       syncReviewProgress(data);
+      syncReportProgress();
+      applyReviewFilter();  // 正在看「未复习」时，刚勾掉的卡片随即从页面上消失
     } catch (error) {
       // 网络或脚本异常时退回原生表单提交，保证用户操作不丢
       form.submit();
@@ -1500,8 +1658,24 @@
 
   // 总复习与考前报告：自测模式。开启后遮住要点、例题解答和资料答案，点「想一想再看」逐条揭开。
   // 状态按课程存在 localStorage（读写都在 try/catch 里）；无脚本或存储不可用时页面照常显示全部内容。
+  // 单条揭开后上方给「再遮住」，自测开关旁的「全部遮住」可一次重新盖上全页（含被筛选隐藏的卡片）。
   function recallKey(courseId) {
     return "lec.recall." + courseId;
+  }
+
+  // 去掉紧挨在正文前的遮罩 / 再遮住按钮（两种控件都插在 [data-recall] 的正上方）
+  function removeRecallControl(el) {
+    const control = el.previousElementSibling;
+    if (control && (control.classList.contains("recall-cover") || control.classList.contains("recall-rehide"))) {
+      control.remove();
+    }
+  }
+
+  // 「全部遮住」只在「自测开启 + 至少揭开过 1 条」时浮现；两个条件不满足时保持 hidden
+  function syncRecallReset(toggle) {
+    const reset = document.querySelector("[data-recall-reset]");
+    if (!reset) return;
+    reset.hidden = !(toggle && toggle.checked && document.querySelector(".recall-rehide"));
   }
 
   function restoreRecall(el) {
@@ -1510,35 +1684,54 @@
       el.open = el.dataset.recallWasOpen === "1";
       delete el.dataset.recallWasOpen;
     }
-    const button = el.previousElementSibling;
-    if (button && button.classList.contains("recall-cover")) button.remove();
+    removeRecallControl(el);
     delete el.dataset.recallReady;
   }
 
-  function coverRecall(el) {
-    if (el.dataset.recallReady) return;
-    el.dataset.recallReady = "1";
-    if (el.tagName === "DETAILS") el.dataset.recallWasOpen = el.open ? "1" : "0";
+  // 单条揭开后的「再遮住」：插在正文上方，点一下立刻盖回去
+  function addRecallRehide(el, toggle) {
+    removeRecallControl(el);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "recall-rehide no-print";
+    button.textContent = "再遮住";
+    button.addEventListener("click", function () {
+      coverRecall(el, toggle);
+      syncRecallReset(toggle);
+    });
+    el.parentNode.insertBefore(button, el);
+  }
+
+  function coverRecall(el, toggle) {
+    if (el.dataset.recallReady === "covered") return;
+    removeRecallControl(el);  // 已揭开的那条也可以重新盖上
+    if (el.tagName === "DETAILS" && el.dataset.recallWasOpen === undefined) {
+      el.dataset.recallWasOpen = el.open ? "1" : "0";
+    }
+    el.dataset.recallReady = "covered";
+    if (el.tagName === "DETAILS") el.open = false;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "recall-cover";
     button.textContent = el.dataset.recallLabel || "想一想再看";
     button.addEventListener("click", function () {
+      button.remove();
       el.classList.remove("is-recall-hidden");
       if (el.tagName === "DETAILS") el.open = true;
-      button.remove();
-      delete el.dataset.recallReady;
-      delete el.dataset.recallWasOpen;
+      el.dataset.recallReady = "revealed";
+      addRecallRehide(el, toggle);
+      syncRecallReset(toggle);
     });
     el.parentNode.insertBefore(button, el);
     el.classList.add("is-recall-hidden");
   }
 
-  function applyRecall(enabled) {
+  function applyRecall(toggle) {
     document.querySelectorAll("[data-recall]").forEach(function (el) {
-      if (enabled) coverRecall(el);
+      if (toggle.checked) coverRecall(el, toggle);
       else if (el.dataset.recallReady) restoreRecall(el);
     });
+    syncRecallReset(toggle);
   }
 
   function setupRecall() {
@@ -1553,10 +1746,21 @@
       enabled = window.localStorage.getItem(recallKey(courseId)) === "on";
     } catch (error) {}
     toggle.checked = enabled;
-    applyRecall(enabled);
+    applyRecall(toggle);
     document.documentElement.classList.remove("recall-pending");  // 先藏好再取消临时遮挡，避免闪出答案
+    const reset = document.querySelector("[data-recall-reset]");
+    if (reset) {
+      // 全页重置：连当前被筛选 / 搜索隐藏起来的卡片一起盖上，清掉筛选后不会半遮半开
+      reset.addEventListener("click", function () {
+        if (!toggle.checked) return;
+        document.querySelectorAll("[data-recall]").forEach(function (el) {
+          coverRecall(el, toggle);
+        });
+        syncRecallReset(toggle);
+      });
+    }
     toggle.addEventListener("change", function () {
-      applyRecall(toggle.checked);
+      applyRecall(toggle);
       try {
         if (toggle.checked) window.localStorage.setItem(recallKey(courseId), "on");
         else window.localStorage.removeItem(recallKey(courseId));
@@ -1581,6 +1785,19 @@
     if (inp) inp.dataset.userEdited = "1";
   });
 
-  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupRecall);
-  else setupRecall();
+  // 从总复习 / 考前报告卡片上的「提问」跳过来时，提问框带 autofocus 且预填了「关于「××」：」——
+  // Chromium / WebView2 会把光标放在最开头，直接打字就插到预填内容前面，这里把光标移到文字末尾。
+  function setupQuestionPrefill() {
+    const box = document.querySelector('textarea[name="question"][autofocus]');
+    if (!box || !box.value) return;
+    box.setSelectionRange(box.value.length, box.value.length);
+  }
+
+  function onReady() {
+    setupRecall();
+    setupQuestionPrefill();
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", onReady);
+  else onReady();
 })();

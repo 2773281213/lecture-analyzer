@@ -286,6 +286,23 @@ def cer(reference: str, hypothesis: str) -> float:
     return Levenshtein.distance(ref, hyp) / len(ref)
 
 
+# 旧数据回退要点在段首写的讲次前缀（「**第2讲**：1. **底物消耗速率**」）：讲次属于依据，页面与导出都不写
+_LECTURE_PREFIX = re.compile(r"^[ \t]*\*\*第\s*\d+\s*讲\*\*[：:]?[ \t]*")
+
+
+def strip_lecture_prefix(md_text: str) -> str:
+    """去掉模型或旧数据在行首写的讲次前缀（`**第2讲**：`），代码段原样保留。"""
+    if not md_text or "讲" not in md_text:
+        return md_text
+    pieces: list[str] = []
+    for part, is_code in split_code(md_text):
+        if is_code:
+            pieces.append(part)
+            continue
+        pieces.append("".join(_LECTURE_PREFIX.sub("", line) for line in part.splitlines(keepends=True)))
+    return "".join(pieces)
+
+
 def strip_text_sources(text: str) -> str:
     """去掉正文里的文字出处（见 TEXT_SOURCE），连同它前面的空格；代码段原样保留。"""
     if not text:

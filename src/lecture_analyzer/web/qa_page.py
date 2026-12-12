@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 
 from .. import dataflow
 from ..conversations import QAStore, QATurn, ThreadSummary
+from ..docx_render import DOCX_MIME
 from ..job_runner import log_path
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
@@ -40,7 +41,6 @@ router = APIRouter()
 MAX_BULK_REASK = 30
 MAX_HINT_LECTURES = 3
 MAX_REASK_NOTE_CHARS = 300
-_DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 # 证据编号首字母对应的中文类型（与提示词里的证据分区、report_render 的标签一致）
 EVIDENCE_KINDS: tuple[tuple[str, str], ...] = (
     ("N", "笔记"), ("T", "转写"), ("Q", "原话"), ("M", "资料题"),
@@ -223,8 +223,9 @@ def _qa_harness_context(cfg: object, course_id: int, thread: int) -> dict[str, i
 
 
 @router.get("/courses/{course_id}/qa", response_class=HTMLResponse)
-def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0) -> HTMLResponse:
-    """thread 为 0 时是新对话；lecture 为预先选好的提问范围（从讲的页面点「就这一讲提问」）。"""
+def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0, kp: int = 0) -> HTMLResponse:
+    """thread 为 0 时是新对话；lecture 为预先选好的提问范围（从讲的页面点「就这一讲提问」）；
+    kp 是总复习 / 考前报告卡片上「提问」入口带来的知识点编号，只用来预填提问框。"""
     with library_of(request) as library:
         course = library.course_by_id(course_id)
         store = QAStore(library)
@@ -245,6 +246,12 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
                        if job.params.get("answer_style") in ANSWER_STYLE_LABELS), "default")
         )
         ready = _ready_lectures(library, course)
+        # 卡片上的「提问」带着知识点编号过来：只有「有课程记忆 + 查得到本课这个知识点 + 当前是新对话」时
+        # 才预填一句「关于「××」：」并把焦点放进提问框；不自动提交，也不调用模型。
+        prefill = ""
+        if kp and not thread and ready:
+            name = next((point.name for point in CourseMemory(library).tree(course) if point.key == kp), "")
+            prefill = f"关于「{name}」：" if name else ""
         scope = lecture or last_scope or 0
         has_multi_turns = any(bool(turn.result.get("questions")) for turn in turns)
         latest_multi_turn_id = next((turn.id for turn in reversed(turns) if turn.result.get("questions")), 0)
@@ -258,6 +265,7 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0)
             "course": course, "spine": spine_color(course), "threads": _all_threads(library, course), "thread": thread,
             "turns": turns, "pending": pending, "failed": failed, "lectures": library.lectures(course),
             "scope": scope if scope in ready else 0, "ready": ready, "tutor_default": last_tutor,
+            "question_prefill": prefill,
             "course_only_default": last_course_only, "answer_style_default": last_style,
             "ANSWER_STYLE_LABELS": ANSWER_STYLE_LABELS, "has_multi_turns": has_multi_turns,
             "latest_multi_turn_id": latest_multi_turn_id,
@@ -541,7 +549,7 @@ def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0,
     course, data = _export_bundle(request, course_id, thread, turn)
     payload = render_qa_docx(course.name, data, clean=bool(clean))
     filename = _export_filename(course, thread, turn, bool(clean), "docx")
-    return Response(payload, media_type=_DOCX_MIME, headers=attachment_headers(filename))
+    return Response(payload, media_type=DOCX_MIME, headers=attachment_headers(filename))
 
 
 def _new_thread(library: Library, course: Course) -> int:

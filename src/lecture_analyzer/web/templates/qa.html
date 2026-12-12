@@ -22,14 +22,16 @@
 {% endif %}
 {%- endmacro %}
 {% block title %}提问 · {{ course.name }} · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% endblock %}
+{% block head %}{{ katex_head(static_version) }}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
 {% block side %}
 {% call course_side(course, active="qa") %}
 <p class="side-group"><span>对话</span><a href="/courses/{{ course.id }}/qa" title="开始新对话">＋ 新对话</a></p>
 <ol class="side-threads">
   {% for t in threads %}
   <li class="{{ 'is-active' if t.thread == thread }}">
-    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}">{{ t.first_question | truncate(40, true) }}</a>
+    {# 带附件的作业提问常是同一句泛指令：对话标题在 conversations.threads 里补上首个附件的文件名，
+       截断后的全名放进 title，长文件名也能悬停看全 #}
+    <a href="/courses/{{ course.id }}/qa?thread={{ t.thread }}" title="{{ t.title }}">{{ t.title | truncate(40, true) }}</a>
     <span>{% if t.turns %}{{ t.turns }} 问{% else %}未答成 / 进行中{% endif %} · {{ t.updated_at[:10] }}</span>
   </li>
   {% else %}
@@ -40,7 +42,7 @@
 {% endblock %}
 {% block toolbar %}
 <header class="page-toolbar">
-  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 提问</span><h1>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1></div>
+  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 提问</span><h1{% if turns %} class="no-print"{% endif %}>{{ (turns[0].question | truncate(60, true)) if turns else "提问" }}</h1></div>
   <span class="grow"></span>
   {% include "_evidence_toggle.html" %}
   {% if thread and turns %}
@@ -72,21 +74,22 @@
 
     {% for turn in turns %}
     {% set r = turn.result %}
-    <article class="card qa-turn" id="qa-{{ turn.id }}">
+    <article class="card qa-turn{% if r.get("questions") %} qa-turn-multi{% endif %}" id="qa-{{ turn.id }}">
       <p class="qa-question">
         <span class="role">问</span>{{ turn.question }}
-        {% if r.scope %}<a class="chip" href="/lectures/{{ r.scope.lecture_id }}">限第 {{ r.scope.seq }} 讲</a>{% endif %}
-        {% if r.get("tutor") %}<span class="chip">引导思考</span>{% endif %}
-        {% if r.get("multi") %}<span class="chip">逐题作答 · {{ r.question_count }} 题{% if r.get("filtered_from") %}（共 {{ r.filtered_from }} 题）{% endif %}</span>{% endif %}
-        {% if r.get("ocr_multi") %}<span class="chip">图片识别逐题</span>{% endif %}
-        {% if r.get("course_only") %}<span class="chip">{{ "按你的要求：只用课程内容" if r.get("course_only_source") == "question" else "只用课程内容" }}</span>{% endif %}
-        {% if r.get("answer_style") in ANSWER_STYLE_LABELS %}<span class="chip">{{ ANSWER_STYLE_LABELS[r.get("answer_style")] }}</span>{% endif %}
+        {% if r.scope %}<a class="chip no-print" href="/lectures/{{ r.scope.lecture_id }}">限第 {{ r.scope.seq }} 讲</a>{% endif %}
+        {% if r.get("tutor") %}<span class="chip no-print">引导思考</span>{% endif %}
+        {% if r.get("multi") %}<span class="chip no-print">逐题作答 · {{ r.question_count }} 题{% if r.get("filtered_from") %}（共 {{ r.filtered_from }} 题）{% endif %}</span>{% endif %}
+        {% if r.get("ocr_multi") %}<span class="chip no-print">图片识别逐题</span>{% endif %}
+        {% if r.get("course_only") %}<span class="chip no-print">{{ "按你的要求：只用课程内容" if r.get("course_only_source") == "question" else "只用课程内容" }}</span>{% endif %}
+        {% if r.get("answer_style") in ANSWER_STYLE_LABELS %}<span class="chip no-print">{{ ANSWER_STYLE_LABELS[r.get("answer_style")] }}</span>{% endif %}
       </p>
       {{ saved_files(r.get("attachments", []), course.id, r.get("multi")) }}
-      {% if r.get("retrieval_fallback") %}<p class="muted small">检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
-      {% if r.get("note") %}<p class="muted small qa-note">{{ r.get("note").lstrip("；") }}</p>{% endif %}
+      {# 检索回落、技术提示、备用档案都属依据：默认隐藏，打印也不印 #}
+      {% if r.get("retrieval_fallback") %}<p class="muted small no-print" data-evidence>检索模型不可用，已按问题中的知识点名称查找依据。</p>{% endif %}
+      {% if r.get("note") %}<p class="muted small qa-note no-print" data-evidence>{{ r.get("note").lstrip("；") }}</p>{% endif %}
       {% if r.get("fallback") %}
-      <p class="muted small qa-fallback-note">本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
+      <p class="muted small qa-fallback-note no-print" data-evidence>本轮已改用备用档案 {{ r.fallback.to }} 作答{% if r.fallback.get("reason") == "quota" %}（主档案额度已用尽{% if r.fallback.get("reset_at") %}，{{ r.fallback.reset_at | reset_clause }}{% endif %}）{% endif %}。</p>
       {% endif %}
       {% if not r.found %}
       <p class="notice qa-not-found">
@@ -108,7 +111,8 @@
       <div class="qa-multi-summary">
         <p class="muted small">共 {{ r.coverage.total }} 题{% if not all_grounded %}：课程有依据 {{ r.coverage.grounded }} 题，推断 {{ r.coverage.inferred }} 题，未找到 {{ r.coverage.missing }} 题{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} 题{% endif %}{% else %}<span data-evidence>（课程有依据 {{ r.coverage.grounded }} 题）</span>{% endif %}。</p>
         <div class="qa-multi-actions no-print">
-          {% if r.questions | length >= 4 %}
+          {# 筛选条只在真的存在多种依据状态时才有意义：全部有课程依据时不渲染「全部 (N) / 有依据 (N)」 #}
+          {% if not all_grounded and r.questions | length >= 4 %}
           <div class="qa-filter-bar" data-qa-filters role="group" aria-label="按依据状态筛选">
             <button type="button" class="pill is-active" data-qa-filter="all">全部 ({{ r.coverage.total }})</button>
             {% if r.coverage.grounded %}<button type="button" class="pill" data-qa-filter="course">有依据 ({{ r.coverage.grounded }})</button>{% endif %}
@@ -128,7 +132,7 @@
             <button class="button button-quiet small" title="{% if current_unsolved_count > max_bulk_reask %}单次最多重答 {{ max_bulk_reask }} 题（优先失败题），完成后可继续下一批{% else %}重新检索并作答当前仍失败或未找到的题目{% endif %}">重答当前仍失败/未找到的 {{ current_unsolved_count if current_unsolved_count <= max_bulk_reask else max_bulk_reask }} 题{% if current_unsolved_count > max_bulk_reask %}（共 {{ current_unsolved_count }} 题，每次最多 {{ max_bulk_reask }} 题，完成后可继续下一批）{% endif %}</button>
           </form>
           {% endif %}
-          {% if thread %}
+          {% if thread and turns | length > 1 %}
           <span class="qa-turn-export small">
             仅导出本轮：<a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}">Word</a> ·
             <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.md?turn={{ turn.id }}">Markdown</a>
@@ -145,6 +149,14 @@
             {% endfor %}
           </div>
         </details>
+        {% endif %}
+        {# 题号跳转：非选择题的多题作业（或混合卷里没进答案速查的那几题）没有答案可查，给一行紧凑的题号芯片；
+           全部题目都有课程依据时不再逐题挂依据色框，免得整排发绿 #}
+        {% if r.questions | length >= 4 and (not quick or quick | length < r.questions | length) %}
+        <nav class="qa-num-chips no-print" aria-label="题号跳转">
+          <span class="muted small">跳到题目：</span>
+          {% for q in r.questions %}<a class="qa-quick-chip{{ '' if all_grounded else ' qa-basis-' ~ q.basis }}" href="#qa-t{{ turn.id }}-q{{ q.index }}" title="跳到第 {{ q.get('label') or q.index }} 题">{{ q.get('label') or q.index }}</a>{% endfor %}
+        </nav>
         {% endif %}
       </div>
       {% if thread and has_memory and lectures and turn.id in current_homework_turn_ids %}
@@ -166,13 +178,17 @@
         </p>
         <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
-        <div class="prose">{{ demote_headings(q.answer_md, 4) | md | cite(r.evidence) }}</div>
+        {# 题目与答案各占一行；非选择题没有速查条，卡片自带「复制」按钮（只复制正文，不带出处编号） #}
+        <div class="prose" data-qa-copy-body>{{ demote_headings(q.answer_md, 4) | md | mark_subheads | cite(r.evidence) }}</div>
+        {% if not q.choice %}
+        <p class="qa-copy-row no-print"><button type="button" class="pill small" data-qa-copy title="复制这道题的答案正文，不带 [N1] 等出处编号">复制</button></p>
+        {% endif %}
         {% if q.inferred_choice or q.inferred_md or q.supplement_md %}
         <div class="supplement">
           <p class="field-label">推断（不是老师讲的，不要直接背）</p>
           {% if q.inferred_choice %}<p>推断选项：{{ q.inferred_choice }}</p>{% endif %}
-          {% if q.inferred_md %}<div class="prose">{{ strip_inference_prefix(q.inferred_md) | md }}</div>{% endif %}
-          {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md }}</div>{% endif %}
+          {% if q.inferred_md %}<div class="prose">{{ strip_inference_prefix(q.inferred_md) | md | mark_subheads }}</div>{% endif %}
+          {% if q.supplement_md %}<div class="prose">{{ strip_inference_prefix(q.supplement_md) | md | mark_subheads }}</div>{% endif %}
         </div>
         {% endif %}
         {% if thread and has_memory and turn.id in current_homework_turn_ids %}
@@ -202,7 +218,9 @@
       </article>
       {% endfor %}
       {% else %}
-      <div class="prose">{{ demote_headings(r.answer_md, 3) | md | cite(r.evidence) }}</div>
+      <div class="prose" data-qa-copy-body>{{ demote_headings(r.answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
+      {# 单题回答可以一键复制：app.js 先克隆正文、去掉依据（含 [N1] 上标）再取文本 #}
+      <p class="qa-copy-row no-print"><button type="button" class="pill small" data-qa-copy title="复制答案正文，不带 [N1] 等出处编号">复制</button></p>
       {% endif %}
       {% if r.get("citation_ok") is sameas false %}
       <p class="notice">{% if r.get("multi") %}有题目没有引用课程证据，请逐题核对后再使用。{% else %}这条回答没有引用任何课程证据，请结合课程内容核对后再使用。{% endif %}</p>
@@ -210,13 +228,13 @@
       {% if r.get("final_answer_md") %}
       <details class="qa-final-answer">
         <summary>完整答案</summary>
-        <div class="prose">{{ demote_headings(r.final_answer_md, 3) | md | cite(r.evidence) }}</div>
+        <div class="prose">{{ demote_headings(r.final_answer_md, 3) | md | mark_subheads | cite(r.evidence) }}</div>
       </details>
       {% endif %}
       {% if r.supplement_md and not r.get("questions") %}
       <div class="supplement">
         <p class="field-label">课程内容之外的补充（不是老师讲的）</p>
-        <div class="prose">{{ strip_inference_prefix(r.supplement_md) | md }}</div>
+        <div class="prose">{{ strip_inference_prefix(r.supplement_md) | md | mark_subheads }}</div>
       </div>
       {% endif %}
       {% if r.evidence %}
@@ -226,12 +244,13 @@
         <ul class="evidence-list">{% for eid, view in r.evidence.items() %}{{ evidence_item(view) }}{% endfor %}</ul>
       </details>
       {% endif %}
-      <p class="muted small">
+      {# 时间、模型名、相关知识点都属依据：默认隐藏，打印也不印 #}
+      <p class="muted small no-print" data-evidence>
         {{ turn.created_at | replace("T", " ") }}
-        <span data-evidence>· {{ r.models.answer }}{% if r.kps %} · 相关知识点：{% for kp in r.kps %}<a href="{{ kp_url(course.id, kp.key) }}">{{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}{% endif %}</span>
+        <span>· {{ r.models.answer }}{% if r.kps %} · 相关知识点：{% for kp in r.kps %}<a href="{{ kp_url(course.id, kp.key) }}">{{ kp.name }}</a>{{ "、" if not loop.last }}{% endfor %}{% endif %}</span>
       </p>
-      {# 单题对话也给出只导出这一轮的入口（多题对话的入口在逐题卡片区里） #}
-      {% if thread and not r.get("questions") %}
+      {# 只有多轮对话才需要「只导出这一轮」：单轮对话顶部导出就是这一段，不用再重复一次 #}
+      {% if thread and not r.get("questions") and turns | length > 1 %}
       <p class="muted small qa-turn-export no-print">
         仅导出本轮：<a href="/courses/{{ course.id }}/qa/{{ thread }}/export.docx?turn={{ turn.id }}">Word</a> ·
         <a href="/courses/{{ course.id }}/qa/{{ thread }}/export.md?turn={{ turn.id }}">Markdown</a>
@@ -284,15 +303,21 @@
       {{ csrf_field() }}
       {% if thread %}<input type="hidden" name="thread" value="{{ thread }}">{% endif %}
       <label class="field"><span class="field-label">{{ "接着问" if turns or pending or failed else "你的问题" }}</span>
-        <textarea name="question" rows="3" maxlength="{{ max_chars }}" required
-                  placeholder="用什么语言提问都可以；上传整份作业附件时可留空，或写明要求（如：只用课程内容、只要简练标准答案）"></textarea></label>
+        <textarea name="question" rows="3" maxlength="{{ max_chars }}" required{{ " autofocus" if question_prefill }}
+                  placeholder="用什么语言提问都可以；上传整份作业附件时可留空，或写明要求（如：只用课程内容、只要简练标准答案）">{{ question_prefill }}</textarea></label>
 
       <div class="attach-field" data-attach-field>
         <div class="attach-head">
           <span class="field-label">附件（可选）</span>
           <span class="muted small">图片、PDF、Word、PPT、TXT，单个不超过 {{ max_file_size }}，最多 {{ max_files }} 个 · 只用于这一次提问</span>
         </div>
-        <p class="muted small">附件内容会发给问答模型{% if qa_hosts | length > 1 %}：检索模型（{{ qa_hosts[0] }}）和回答模型（{{ qa_hosts[1] }}）{% elif qa_hosts %}：检索与回答模型（{{ qa_hosts[0] }}）{% else %}（检索与回答模型）{% endif %}处理；截图前请遮挡姓名、学号等个人信息。</p>
+        {# 模型与主机属于依据：保留通用隐私提醒，具体模型经哪台主机不收进页面默认视图 #}
+        <p class="muted small">附件内容会发给问答模型处理，截图前请遮挡姓名、学号等个人信息。</p>
+        {# 模型与主机属于依据：主机名自己可能带括号（如「googleapis.com（本机 Antigravity 直连）」），
+           所以不再套一层括号，单独写成一个完整短句，避免半截句和双括号。 #}
+        {% if qa_hosts %}
+        <p class="muted small" data-evidence>{% if qa_hosts | length > 1 %}检索模型由 {{ qa_hosts[0] }} 处理，回答模型由 {{ qa_hosts[1] }} 处理。{% else %}检索模型和回答模型都由 {{ qa_hosts[0] }} 处理。{% endif %}</p>
+        {% endif %}
         <div class="attach-drop" data-attach-drop>
           <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
           <span>把文件拖到这里，或 <button type="button" class="link-button" data-attach-pick>选择文件</button></span>

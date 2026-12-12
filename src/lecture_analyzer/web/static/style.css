@@ -326,7 +326,7 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 }
 .side-threads { list-style: none; margin: 0; padding: 0; }
 .side-threads li { display: flex; flex-direction: column; padding: 5px 8px; border-radius: var(--r-sm); }
-.side-threads li a { color: var(--side-on-fg); font-size: 0.92857rem; }
+.side-threads li a { color: var(--side-on-fg); font-size: 0.92857rem; overflow-wrap: anywhere; }
 .side-threads li span { font-size: 0.82143rem; color: var(--side-muted); }
 .side-threads li.is-active { background: var(--side-on-bg); box-shadow: var(--side-on-shadow); }
 
@@ -349,6 +349,10 @@ html.theme-switching *, html.theme-switching *::before, html.theme-switching *::
 .page-toolbar form { margin: 0; }
 .page-toolbar .inline-form select { max-width: 210px; }
 .course-page, .library, .settings-page { max-width: var(--page-w); margin: 0 auto; padding: 20px 28px 72px; }
+/* 阅读栏宽：总复习 / 考前报告收到 57rem（默认 14px 字号下约 800px，一行约 47 字）；
+   提问页表单控件多，单独用 62rem，保证 1280 下操作栏仍在同一行 */
+.course-page:is(.review-main, .report) { --page-w: 57rem; }
+.course-page.qa-main { --page-w: 62rem; }
 
 /* 右侧详情栏 */
 .insp { grid-area: insp; min-height: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--panel-bg); border-left: 1px solid var(--line); }
@@ -550,6 +554,8 @@ table.signals .quote { font-size: 0.92857rem; color: var(--soft); max-width: 420
 .notice { margin: 18px 0; padding: 12px 16px; background: var(--card-alt); border: 1px dashed var(--line-strong); border-radius: var(--r); }
 .notice > p { margin: 0 0 8px; }
 .notice > p:last-child { margin-bottom: 0; }
+/* 提示条里的说明文字自己换行，按钮留在同一行，不被挤到第二行左端 */
+.notice.form-actions > .notice-text { flex: 1 1 18em; min-width: 0; }
 .qa-not-found { margin: 10px 0 14px; }
 .empty { max-width: 640px; margin: 72px auto; text-align: center; }
 .empty h1 { font: var(--title-w) 1.85714rem/1.4 var(--font-title); }
@@ -608,13 +614,16 @@ table.signals .quote { font-size: 0.92857rem; color: var(--soft); max-width: 420
 .progress span { display: block; height: 100%; background: var(--spine); border-radius: inherit; }
 
 /* ================= 课程页 ================= */
-.page-intro { margin: 0 0 6px; }
+/* 三页首屏都从页头直接进正文：页头只留必要的一两行，间距压到最小 */
+.page-intro { margin: 0 0 4px; }
 .page-intro .meta { margin: 0; color: var(--muted); font-size: 0.92857rem; }
 .head-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0 0; }
 .instructions { margin-top: 10px; }
 .instructions summary { cursor: pointer; color: var(--ac-text); font-weight: 600; font-size: 0.96429rem; }
 .instructions pre { white-space: pre-wrap; }
 .block { margin: 30px 0; scroll-margin-top: 76px; }
+/* 首屏第一块正文紧跟页头：省下 30px 的分段间距，720×480 下才看得到第一张卡片正文 */
+.page-intro + .block, .page-intro ~ .block:first-of-type { margin-top: 14px; }
 .block > h2, .block > summary h2 {
   display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; padding-bottom: 7px;
   font: var(--title-w) 1.35714rem/1.4 var(--font-title); border-bottom: 1px solid var(--line);
@@ -686,6 +695,13 @@ html.recall-pending [data-recall] { visibility: hidden; }
   background: var(--ac-weak); border: 1px dashed color-mix(in srgb, var(--ac) 45%, transparent); border-radius: var(--r);
 }
 .recall-cover:hover { background: color-mix(in srgb, var(--ac-weak) 60%, var(--ac) 12%); }
+/* 自测模式的重测入口：单条揭开后正文上方的「再遮住」，以及自测开关旁的「全部遮住」 */
+.recall-rehide {
+  display: inline-block; margin: 4px 0 2px; padding: 1px 8px; font-size: 0.82143rem; color: var(--muted);
+  background: transparent; border: 1px solid var(--line); border-radius: var(--r-sm); cursor: pointer;
+}
+.recall-rehide:hover { color: var(--ac-text); border-color: color-mix(in srgb, var(--ac) 45%, var(--line)); }
+.page-toolbar .recall-reset { padding: 2px 8px; font-size: 0.85714rem; white-space: nowrap; }
 button.time {
   padding: 0 7px; cursor: pointer; white-space: nowrap; font: 500 0.85714rem/1.75 var(--font-mono); color: var(--ac-text);
   background: var(--ac-weak); border: 1px solid transparent; border-radius: 5px;
@@ -803,6 +819,10 @@ button.time:hover { color: var(--ac-fg); background: var(--ac); }
 .review-entry.is-reviewed { border-left: 3px solid var(--ok); }
 .review-entry.is-reviewed .card-head h3 { color: var(--muted); }
 .review-entry.is-reviewed:target, .review-entry:target { outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
+/* 考前报告的考点卡片复用同一套「已复习」勾选：状态样式与总复习的卡片一致，只弱化左边框与标题 */
+.report-point.is-reviewed { border-left: 3px solid var(--ok); }
+.report-point.is-reviewed .card-head h3 { color: var(--muted); }
+.report-point:target { outline: 2px solid color-mix(in srgb, var(--ac) 45%, transparent); }
 .rest-points { margin: 14px 0 4px; }
 .rest-points > summary { padding: 8px 0; cursor: pointer; color: var(--ac-text); font-weight: 600; }
 .rest-points[open] > summary { margin-bottom: 8px; }
@@ -836,6 +856,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-quick-chip.qa-basis-course { border-color: var(--ac); color: var(--ac-text); }
 .qa-quick-chip.qa-basis-error { border-color: var(--danger); color: var(--danger); }
 .qa-quick-chip.qa-basis-none, .qa-quick-chip.qa-basis-inference { border-style: dashed; }
+/* 非选择题多题作业的题号跳转条：和答案速查的芯片同一套样式，只多一行等距排列 */
+.qa-num-chips { display: flex; flex-wrap: wrap; gap: 5px 6px; margin-top: 8px; }
 .qa-reask { margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--line-soft); }
 .qa-reask summary { cursor: pointer; color: var(--soft); }
 .qa-reask-form { margin-top: 8px; display: flex; flex-direction: column; gap: 6px; }
@@ -844,6 +866,9 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-reask-row input[type="text"] { flex: 1 1 220px; min-width: 160px; }
 .qa-item-card { margin: 12px 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--card-bg); }
 .qa-item-card.qa-basis-none, .qa-item-card.qa-basis-error { border-style: dashed; }
+/* 多题作业：逐题卡片自己带边框，外层不要再来一层重边框和双层内边距 */
+.card.qa-turn-multi { padding: 0; background: none; border: 0; box-shadow: none; }
+.qa-turn-multi > .qa-question, .qa-turn-multi > .qa-multi-summary { padding: 0 4px; }
 .qa-preview { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--r-sm); background: var(--card-alt); }
 .qa-preview[hidden] { display: none; }
 .qa-preview-text { margin: 0; color: var(--ink); }
@@ -855,6 +880,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-ocr-field[hidden] { display: none; }
 .qa-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0 0 6px; font-weight: 600; }
 .qa-item-question summary { cursor: pointer; color: var(--soft); font-size: 0.92857rem; margin-bottom: 6px; }
+/* 一键复制正文：按钮紧跟答案正文，只留一点上方间距 */
+.qa-copy-row { margin: 6px 0 0; }
 .qa-choice { margin: 4px 0 6px; font-weight: 600; color: var(--ac-text); }
 .qa-sources summary { margin-top: 8px; cursor: pointer; color: var(--ac-text); font-size: 0.96429rem; font-weight: 600; }
 .qa-final-answer { margin: 10px 0 4px; padding: 8px 12px; background: var(--card-alt); border: 1px solid var(--line); border-radius: var(--r); }
@@ -886,6 +913,9 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .attach-drop .i { width: 18px; height: 18px; }
 .qa-ask.is-file-dragover { outline: 2px dashed var(--ac); outline-offset: 3px; }
 .qa-ask.is-file-dragover .attach-drop { color: var(--ac-text); border-color: var(--ac); background: var(--ac-weak); }
+/* 提问框用正文字体（等宽字体只留给代码）；范围下拉限宽，操作栏在 720–1280 宽都能排成一行 */
+.qa-ask textarea { font-family: var(--font); }
+.qa-ask select[name="lecture"] { max-width: 210px; }
 .attach-list { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .attach-list[hidden] { display: none; }
 .attach-item {
@@ -1159,21 +1189,38 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
   html, body { height: auto !important; overflow: visible !important; background: #fff !important; color: #000; }
   .app { display: block; height: auto; padding: 0; background: none !important; }
   .rail, .side, .insp, .status, .no-print, .theme-menu, .page-toolbar .head-actions, .solution summary::marker { display: none !important; }
-  /* 依据（老师原话、出处清单、生成信息）和完整要点一律不印 */
-  [data-evidence], .report-full-summary { display: none !important; }
+  /* 依据（老师原话、出处清单、生成信息）一律不印 */
+  [data-evidence] { display: none !important; }
   html.recall-pending [data-recall], .is-recall-hidden { visibility: visible !important; display: block !important; }
-  .recall-cover { display: none !important; }
+  .recall-cover, .recall-rehide { display: none !important; }
   .main { overflow: visible; border: 0 !important; box-shadow: none !important; background: #fff !important; }
   .page-toolbar { position: static; backdrop-filter: none; background: none; border: 0; padding: 0 0 8px; }
+  .page-toolbar .crumb { display: none !important; }
   .course-page, .doc { max-width: none; padding: 0; }
+  /* 纸面字号与行距：只作用于这三页，讲次阅读页和资料页维持原样 */
+  :is(.review-main, .report, .qa-main) .prose { font-size: 10.5pt; line-height: 1.6; }
+  /* 卡片在纸上只留一条分隔底线；已复习的绿色左边框与灰标题属于界面状态，不印 */
+  :is(.review-main, .report, .qa-main) .card,
+  :is(.review-main, .report, .qa-main) .qa-item-card,
+  .review-entry.is-reviewed,
+  .report-point.is-reviewed { padding: 0 0 8px; border: 0; border-bottom: 1px solid #ccc; border-radius: 0; }
+  .review-entry.is-reviewed .card-head h3,
+  .report-point.is-reviewed .card-head h3 { color: inherit; }
+  /* 多题打印：折叠栏的「查看题目 · 摘要」不印，下面完整题干照印 */
+  .qa-item-question > summary { display: none !important; }
   /* 长卡片可以跨页（否则一整章会被推到下一页），只让卡片标题不和正文分开 */
   .card { box-shadow: none; break-inside: auto; }
   .card-head, .card-head h3, .block h2, .report-section { break-after: avoid; }
   .plan-summary { break-inside: auto; }
   a { color: inherit; }
   details { display: block; }
+  /* 折叠区的正文在纸上要完整印出：app.js 的 beforeprint 会先展开，这里再兜一层（支持 ::details-content 的浏览器） */
+  .rest-points::details-content, .qa-item-question::details-content, .type-strategy::details-content {
+    content-visibility: visible; display: block;
+  }
   /* 折叠区的说明在打印时当作普通分隔标题，读者才知道下面这一段是什么 */
   .rest-points > summary { display: block; padding: 6px 0; font-weight: 700; color: inherit; }
+  .prose p.subhead { break-after: avoid; }
   a.kp-name, a.kp-link { text-decoration: none; }
 }
 
@@ -1194,6 +1241,12 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 }
 .type-strategy .prose { margin: 0; }
 .type-strategy .prose + .prose { margin-top: 8px; }
+/* 通用答题要求默认折叠成一行标题：首屏留给下面的题型与知识点（导出仍写在文件开头） */
+.type-strategy > summary { cursor: pointer; color: var(--soft); font-weight: 600; }
+.type-strategy[open] > summary { margin-bottom: 8px; }
+/* 未生成提示压成紧凑单行内联条：提示 + 按钮排一行，不与下面的页签抢首屏 */
+.notice-compact { margin: 8px 0; padding: 6px 12px; font-size: 0.89286rem; }
+.notice-compact .button { padding: 3px 10px; font-size: 0.89286rem; }
 .kp-types { display: inline-flex; flex-wrap: wrap; gap: 4px; }
 .chip.state-pending { color: var(--muted); }
 .type-tabs { display: flex; flex-wrap: wrap; width: fit-content; max-width: 100%; margin: 10px 0 4px; }
@@ -1209,9 +1262,7 @@ dialog::backdrop { background: rgba(20, 16, 12, .45); }
 html:not([data-show-evidence]) [data-evidence] { display: none !important; }
 /* 自测模式：依据和答案一起遮、一起揭开（答案在正文里，依据是它后面的兄弟节点） */
 html.recall-pending [data-recall] ~ [data-evidence],
-[data-recall].is-recall-hidden ~ [data-evidence],
-html.recall-pending [data-recall] ~ .report-full-summary,
-[data-recall].is-recall-hidden ~ .report-full-summary { display: none !important; }
+[data-recall].is-recall-hidden ~ [data-evidence] { display: none !important; }
 
 /* 出处编号：轻量的小号上标，只有打开依据时才看得到 */
 .cite-group { white-space: nowrap; }
@@ -1230,6 +1281,18 @@ a.cite.page-link { font-size: 0.72em; }
 .prose ul, .prose ol { margin: 6px 0; padding-left: 1.4em; }
 .prose li { margin: 2px 0; }
 .prose li > p { margin: 2px 0; }
+/* 行内公式不要比正文大一号；单独成行的公式略大一点即可 */
+.prose .katex { font-size: 1.05em; }
+.prose .katex-display > .katex { font-size: 1.15em; }
+/* 总复习卡片的第一段「核心结论」要比下面的要点更显眼（旧数据第一段是列表，不会被命中） */
+.review-entry > .prose > p:first-child { color: var(--ink); margin-bottom: 8px; }
+/* 多行列表项之间留出气口，只作用于这三页 */
+:is(.review-entry, .report-point, .qa-main) .prose li + li { margin-top: 6px; }
+/* 问答里的「一、二、三」小节标题：和正文一样大，靠标题字体、墨色和段前空隙区分；
+   必须小于卡片标题 1.17857rem，不能抢主次 */
+.prose p.subhead { margin: 16px 0 6px; font: 600 1.07143rem/1.45 var(--font-title); color: var(--ink); }
+.prose > p.subhead:first-child { margin-top: 4px; }
+.prose p.subhead strong { font-weight: inherit; }
 
 /* 宽表格横向滚动，表头用主题里的表头底色，行间细线 */
 .table-wrap { overflow-x: auto; max-width: 100%; margin: 8px 0; }
@@ -1239,7 +1302,7 @@ a.cite.page-link { font-size: 0.72em; }
 .prose tr:last-child td { border-bottom: 0; }
 
 /* 管理区：生成 / 重写 / 删除按钮收在这里，默认折叠。不做整行灰框，只留一行小字折叠标题，不占正文高度 */
-.review-manage { margin: 10px 0 4px; }
+.review-manage { margin: 4px 0 2px; }
 .review-manage > summary { display: inline-block; padding: 2px 0; cursor: pointer; font-size: 0.89286rem; font-weight: 600; color: var(--ac-text); }
 .review-manage[open] > summary { margin-bottom: 4px; }
 .review-manage[open] > .meta { margin: 0 0 4px; }
@@ -1249,11 +1312,32 @@ a.cite.page-link { font-size: 0.72em; }
 .review-manage .manage-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 4px 0; border-top: 1px dashed var(--line); font-size: 0.92857rem; }
 .review-manage .manage-list .chip { align-self: center; }
 .review-manage .button.small { padding: 2px 10px; font-size: 0.89286rem; }
+/* 顶部元信息条：进度行与星级说明并成一行，省掉两行高度（打印时整条不印） */
+.meta-bar { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; margin: 0 0 4px; }
+.meta-bar > .meta { margin: 0; }
+/* 总复习的页内筛选与搜索：和进度行排在同一行，放不下时整组换到第二行（宽屏下不把首屏挤下去） */
+.review-filter { align-self: center; }
+.review-search { display: inline-flex; align-items: center; }
+.review-search input { width: 140px; height: 28px; padding: 2px 8px; font-size: 0.85714rem; }
+.review-search input::placeholder { color: var(--muted); }
+/* 进度句与星级说明合成一组：窄屏时整组换到第二行，筛选 + 搜索占第一行，合计不超过两行 */
+.review-progress { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; }
+.review-progress > .meta { margin: 0; }
+.review-progress > .meta-tip { margin: 0; }
+/* 页内筛选收起整块/整张卡片/整个折叠区用 hidden 属性，别被后面的 display 规则覆盖 */
+main .block[hidden], .review-entry[hidden], details.rest-points[hidden] { display: none; }
+@media (max-width: 768px) {
+  /* 窄屏两行封顶：筛选与搜索占第一行，进度句（连同星级说明）整组换到第二行 */
+  .review-progress { flex-basis: 100%; }
+  .review-search input { width: 8.5em; }
+}
 /* 顶部那行「已复习 …」下面的星级说明：默认折叠的小字，打印时整块不印 */
 .meta-tip { margin: 2px 0 8px; }
+.meta-bar > .meta-tip { margin: 0; }
 .meta-tip > summary { cursor: pointer; font-size: 0.85714rem; color: var(--muted); }
 .meta-tip .meta { margin: 4px 0 0; }
-.meta.hint { margin: 2px 0 8px; }
+/* 低调的单行小灰字提示（旧版讲义格式等）：不要边框、不要底色 */
+.meta.hint { margin: 2px 0 6px; padding: 0; background: none; border: 0; font-size: 0.85714rem; color: var(--muted); }
 
 /* 温和提示用的浅色标记（可用新格式重写）：不影响「待更新」的告警色 */
 .chip.state-hint { color: var(--ac-text); }
@@ -1267,6 +1351,7 @@ a.cite.page-link { font-size: 0.72em; }
 .export-menu[open] > summary { color: var(--ac-text); }
 .export-menu-panel {
   position: absolute; right: 0; top: calc(100% + 6px); z-index: 12; min-width: 190px;
+  max-width: calc(100vw - 80px);  /* 右对齐后不越出视口：窄窗口里菜单照样完整可见 */
   display: flex; flex-direction: column; padding: 6px; gap: 2px;
   background: var(--menu-bg); border: 1px solid var(--line-strong); border-radius: 10px; box-shadow: var(--shadow-pop);
 }
@@ -1276,6 +1361,15 @@ a.cite.page-link { font-size: 0.72em; }
   font: 0.92857rem/1.5 var(--font); text-decoration: none;
 }
 .export-menu-panel .menu-item:hover { background: var(--sel-bg); color: var(--ac-text); }
+/* 导出菜单里的「同行双格式」行：左侧内容标签，右侧并排 Word / MD 两个紧凑链接，
+   免得「内容选项 × 格式」把下拉菜单撑成七八行、在 720×480 的窗口里撞到窗口底边 */
+.export-menu-panel .menu-row { display: flex; align-items: center; gap: 6px; padding: 5px 10px; }
+.export-menu-panel .menu-row .menu-label { flex: 1 1 auto; font: 0.92857rem/1.5 var(--font); color: var(--muted); }
+.export-menu-panel .menu-row .menu-link {
+  flex: none; padding: 1px 6px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  font: 600 0.85714rem/1.6 var(--font); color: var(--ac-text); text-decoration: none; white-space: nowrap;
+}
+.export-menu-panel .menu-row .menu-link:hover { background: var(--sel-bg); border-color: color-mix(in srgb, var(--ac) 45%, var(--line)); }
 
 /* 考前报告：不知道分值时的一行题型条、考点依据区、关于本报告 */
 .plan-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 6px 0 10px; }
@@ -1284,8 +1378,6 @@ a.cite.page-link { font-size: 0.72em; }
 .report-about .info-list { padding: 8px 0 0; font-size: 0.89286rem; }
 .point-evidence { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--line-strong); border-radius: 0 var(--r-sm) var(--r-sm) 0; background: var(--card-alt); }
 .point-evidence .field-label { margin-bottom: 2px; font-size: 0.89286rem; }
-.report-full-summary { margin: 8px 0 0; }
-.report-full-summary > summary { cursor: pointer; font-size: 0.92857rem; color: var(--ac-text); }
 .qa-sources summary { font-weight: 500; }
 
 /* ================= 窄窗口 ================= */
@@ -1310,7 +1402,6 @@ a.cite.page-link { font-size: 0.72em; }
   .card-head { gap: 4px 8px; }
   .prose { font-size: 1rem; line-height: 1.7; }
   .review-manage .manage-list li { align-items: flex-start; }
-  .export-menu-panel { right: auto; left: 0; }
   .qa-item-card { padding: 8px 10px; }
 }
 

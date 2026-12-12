@@ -6,7 +6,7 @@
 {% set row = entry %}
 {% set by_type = type_idx is defined %}
 {% set shown_aliases = display_aliases(entry.aliases, entry.name) %}
-<article id="{{ 't-' ~ type_idx ~ '-k-' ~ entry.key if by_type else 'k-' ~ entry.key }}" data-kp-key="{{ entry.key }}" class="card review-entry{{ ' is-reviewed' if entry.reviewed }}">
+<article id="{{ 't-' ~ type_idx ~ '-k-' ~ entry.key if by_type else 'k-' ~ entry.key }}" data-kp-key="{{ entry.key }}" data-kp-priority="{{ entry.priority }}" class="card review-entry{{ ' is-reviewed' if entry.reviewed }}">
   <header class="card-head">
     <div class="entry-title">
       {% with back = "review", toggle_name = entry.norm_name, toggle_key = entry.key, toggle_reviewed = entry.reviewed,
@@ -26,12 +26,15 @@
       {% if not by_type and entry.question_types %}<span class="kp-types">{% for t in entry.question_types %}<span class="tag">{{ t }}</span>{% endfor %}</span>{% endif %}
     </div>
     <span class="card-meta">
-      {% for s in entry.sources %}<a class="appear" href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
-      {% if by_type %}<a class="appear" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
+      {# 讲次胶囊是出处（依据）：默认不显示，打开顶栏「显示依据」才出现，导出与打印都不出现 #}
+      {% for s in entry.sources %}<a class="appear" data-evidence href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}">第{{ s.seq }}讲{% if s.role %}·{{ s.role }}{% endif %}</a>{% endfor %}
+      {% if by_type %}<a class="appear no-print" href="/courses/{{ course.id }}/review#k-{{ entry.key }}">原知识点</a>{% endif %}
+      {# 追问入口：带着知识点编号到提问页预填，卡住时不用复制知识点名再切页粘贴；桌面版单窗口，不开新标签 #}
+      <a class="appear no-print" href="/courses/{{ course.id }}/qa?kp={{ entry.key }}">提问</a>
     </span>
   </header>
   {% if shown_aliases %}<p class="muted small">又称：{{ shown_aliases | join("、") }}</p>{% endif %}
-  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ demote_headings(entry.answer_md if by_type else entry.summary_md, 4) | md }}</div>
+  <div class="prose" data-recall{% if by_type and recall_label %} data-recall-label="{{ recall_label }}"{% endif %}>{{ demote_headings(entry.answer_md if by_type else entry.summary_md, 4) | md | mark_subheads }}</div>
   {% if entry.quotes %}
   <ul class="quotes" data-evidence>
     {% for q in entry.quotes %}
@@ -45,7 +48,7 @@
   {% endif %}
   {% for ex in entry.examples %}
   <details class="solution">
-    <summary>例题：{{ ex.title }}（第{{ ex.seq }}讲）</summary>
+    <summary>例题：{{ ex.title }}<span data-evidence>（第{{ ex.seq }}讲）</span></summary>
     <div class="prose">{{ demote_headings(ex.problem_md, 4) | md }}</div>
     {% if ex.solution_md %}
     <details class="solution-answer" data-recall>

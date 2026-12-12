@@ -198,10 +198,23 @@ def zh_aliases(aliases: Sequence[str]) -> list[str]:
     return [alias for alias in aliases if _HANZI.search(alias) and not _HANGUL.search(alias)]
 
 
-def display_aliases(aliases: Sequence[str], name: str = "") -> list[str]:
-    """页面上要显示的别名：先按 zh_aliases 过滤，再剔除与知识点名称归一化后相同的项，最后按归一化去重并保持原顺序。
+_ALIAS_PAREN = re.compile(r"[（(][^（）()]*[）)]")  # 别名里的括号说明：（PacBio SMRT技术）
+_ALIAS_PREFIX = re.compile(r"^[^：:]{1,12}[：:]")  # 别名前的引导语：先驱科学家：
 
-    名称本身已经显示在标题里，别名再重复一遍（「阿司匹林（又称：阿司匹林）」）只会让导出更啰嗦。
+
+def _alias_core(alias: str) -> str:
+    """别名里真正用来识别概念的部分：去掉括号说明和「××：」引导语。"""
+    return normalize_zh(_ALIAS_PREFIX.sub("", _ALIAS_PAREN.sub("", alias)))
+
+
+def display_aliases(aliases: Sequence[str], name: str = "") -> list[str]:
+    """页面上要显示的别名：先按 zh_aliases 过滤，再剔除只是标题一部分的项，最后按归一化去重并保持原顺序。
+
+    名称本身已经显示在标题里，别名再重复一遍（「阿司匹林（又称：阿司匹林）」）只会让页面和导出更啰嗦。
+    除了归一化后完全相同，下面三种也算重复：
+    - 别名是标题的子串（「边合成边测序」之于「二代测序的边合成边测序原理与数据分析」）；
+    - 去掉括号说明或「××：」引导语后与标题相同或互相包含（「第三代测序技术（PacBio SMRT技术）的基本原理」）；
+    真正不同的简称（「次世代测序」「乙酰水杨酸」）与标题没有包含关系，照常显示。
     """
     wanted = normalize_zh(name) if name else ""
     shown: list[str] = []
@@ -209,6 +222,9 @@ def display_aliases(aliases: Sequence[str], name: str = "") -> list[str]:
     for alias in zh_aliases(aliases):
         key = normalize_zh(alias)
         if not key or key in seen or key == wanted:
+            continue
+        core = _alias_core(alias)
+        if wanted and (key in wanted or (bool(core) and (core in wanted or wanted in core))):
             continue
         seen.add(key)
         shown.append(alias)

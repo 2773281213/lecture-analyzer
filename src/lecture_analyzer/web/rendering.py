@@ -9,6 +9,7 @@ from typing import Any
 from markdown_it import MarkdownIt
 from markupsafe import Markup, escape
 
+from ..pipeline.qa import DANGLING_LEAD_PREFIXES
 from ..pipeline.report_render import evidence_text
 from ..textnorm import MATH, TEXT_SOURCE, split_code
 
@@ -31,9 +32,29 @@ _CITE_RUN = re.compile(
     rf"(?P<lead>[ \t]*)(?:"
     rf"(?P<open>[（(])[ \t]*(?P<inner>{_CITE_BODY})(?P<tail>[ \t]*)(?P<close>[）)])"
     rf"|(?P<plain>{_CITE_BODY})"
-    rf")"
+    rf")(?P<after>[ \t]+)?"
 )
+# 中文夹缝里的引用组：隐藏后不能留下「代 基本」中间那个空格。左侧是汉字/全角收尾标点、右侧是汉字时才吞。
+_CJK_PUNCT_TAIL = "。！？；，、）】》”…"
 _TABLE = re.compile(r"(<table>.*?</table>)", re.S)
+_TABLE_ROW = re.compile(r"<tr\b[^>]*>.*?</tr>", re.S)
+_TABLE_CELL = re.compile(r"<t([hd])\b([^>]*)>(.*?)</t\1>", re.S)
+_TAG_INNER = re.compile(r"<[^>]+>")
+# 一个单元格里只有整串被隐藏的引用（或干脆是空的）：旧回答表格里专设的「依据」列就是这样。
+# 文字出处（〔第 1 讲 00:01〕）也包成 cite-group cite-text，只写文字出处的依据列同样整列隐藏。
+_PURE_CITES = re.compile(
+    r'(?:\s*<span class="cite-group(?: cite-text)?" data-evidence>.*?</span>)+\s*', re.S)
+# 表格里专设的依据列，单元格只写编号：与 qa_export 的导出清洗同一套表头口径
+_EVIDENCE_HEADERS = {"依据", "出处", "引用", "来源"}
+_CITE_GROUP_OPEN = '<span class="cite-group" data-evidence>'
+# 悬空引导词「见 [N7]。」：编号被隐藏后只剩一个「见」。它紧挨着句末标点、竖线或行尾时，把「见」一起塞进
+# 这一串引用的 cite-group；「可见其作用」「常见于儿童」后面不是引用编号，不会匹配。「见」前面是成词前缀
+# （常见、可见、意见……）时不算悬空引导词，前缀表与导出清洗（pipeline/qa.py）共用同一份。
+_DANGLING_LEAD_GROUP = re.compile(
+    r"((?:详见|参见|另见|(?<![" + DANGLING_LEAD_PREFIXES + r"])见))[ \t]*("
+    + re.escape(_CITE_GROUP_OPEN) + r".*?</span>)"
+    r"(?=[ \t]*(?:[，。；：、！？）》」】｜]|\n|$))"
+)
 
 
 def _fix_leftover_bold(html: str) -> str:
@@ -76,6 +97,41 @@ def render_markdown(text: str | None) -> Markup:
     return Markup(_TABLE.sub(r'<div class="table-wrap">\1</div>', _PLACEHOLDER.sub(restore, html)))
 
 
+_SUBHEAD_P = re.compile(r"<p><strong>([^<]+)</strong></p>")
+_SUBHEAD_BLOCK = re.compile(r"</?(?:ul|ol|li|table|thead|tbody|tr|td|th|blockquote)\b[^>]*>", re.I)
+
+
+def _apply_subheads(segment: str) -> str:
+    def repl(match: re.Match[str]) -> str:
+        label = re.sub(r"\s+", "", match.group(1))
+        # 判定要严：整段只有一个 strong、去掉空白不超过 24 字、结尾不是句末标点。
+        if not label or len(label) > 24 or label[-1] in "。！？；":
+            return match.group(0)
+        return f'<p class="subhead" role="heading" aria-level="4"><strong>{match.group(1)}</strong></p>'
+    return _SUBHEAD_P.sub(repl, segment)
+
+
+def mark_subheads(html: Markup) -> Markup:
+    """把「整段只有一个加粗短语」的段落标成小节标题（如「**一、高频必背定义**」）。
+
+    只在 .prose 的顶层段落生效：列表、表格、引用里的加粗不动；「**核心结论**：…」这种
+    后面还跟着正文的段落也不命中。调用方只把它接在答案/要点正文的 `| md` 之后，不改进
+    `md` 本身，讲次阅读页和导出都不受影响。"""
+    text = str(html)
+    parts: list[str] = []
+    cursor = 0
+    depth = 0
+    for token in _SUBHEAD_BLOCK.finditer(text):
+        segment = text[cursor:token.start()]
+        parts.append(_apply_subheads(segment) if depth == 0 else segment)
+        parts.append(token.group(0))
+        depth += -1 if token.group(0).startswith("</") else 1
+        cursor = token.end()
+    tail = text[cursor:]
+    parts.append(_apply_subheads(tail) if depth == 0 else tail)
+    return Markup("".join(parts))
+
+
 def kp_url(course_id: int, key: int) -> str:
     """知识点的具体内容：总复习里这个知识点的条目（要点、老师原话、例题、相关资料；没生成总复习时是各讲笔记原文）。
     折叠区里的条目打开页面时自动展开（app.js 的 revealHash）。"""
@@ -113,6 +169,52 @@ def _wrap_text_sources(html_fragment: str) -> str:
     return "".join(parts)
 
 
+def _wrap_dangling_lead(fragment: str) -> str:
+    """把紧邻句末标点/竖线/行尾的「见 [N7]」里的「见」挪进 cite-group：关掉依据时不会只剩一个「见」。"""
+    return _DANGLING_LEAD_GROUP.sub(
+        lambda match: f"{_CITE_GROUP_OPEN}{match.group(1)}{match.group(2)[len(_CITE_GROUP_OPEN):]}", fragment)
+
+
+def _cell_is_pure_citations(content: str) -> bool:
+    """单元格里只有被隐藏的引用（或干脆是空的）：这种列整列都是依据。"""
+    text = content.strip()
+    return not text or _PURE_CITES.fullmatch(text) is not None
+
+
+def _mark_evidence_columns(html: str) -> str:
+    """旧回答在表格里专设的「依据」列只放引用编号：给这一列的表头和各单元格加 data-evidence，
+    关掉依据时整列一起隐藏，不会只剩一个「依据」表头和一片空格（口径与导出删列一致）。"""
+    def fix_table(table: str) -> str:
+        row_matches = list(_TABLE_ROW.finditer(table))
+        rows = [list(_TABLE_CELL.finditer(row.group(0))) for row in row_matches]
+        if len(rows) < 2 or len({len(cells) for cells in rows}) != 1 or len(rows[0]) < 2:
+            return table
+        evidence = {index for index, cell in enumerate(rows[0])
+                    if _TAG_INNER.sub("", cell.group(3)).strip() in _EVIDENCE_HEADERS
+                    and all(_cell_is_pure_citations(cells[index].group(3)) for cells in rows[1:])}
+        if not evidence:
+            return table
+        out: list[str] = []
+        cursor = 0
+        for row, cells in zip(row_matches, rows):
+            source = row.group(0)
+            inner: list[str] = []
+            inner_cursor = 0
+            for index, cell in enumerate(cells):
+                if index not in evidence or "data-evidence" in cell.group(2):
+                    continue
+                tag, attrs, content = cell.group(1), cell.group(2), cell.group(3)
+                inner += [source[inner_cursor:cell.start()],
+                          f"<t{tag}{attrs} data-evidence>{content}</t{tag}>"]
+                inner_cursor = cell.end()
+            inner.append(source[inner_cursor:])
+            out += [table[cursor:row.start()], "".join(inner)]
+            cursor = row.end()
+        out.append(table[cursor:])
+        return "".join(out)
+    return _TABLE.sub(lambda match: fix_table(match.group(1)), html)
+
+
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
     （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。
@@ -121,7 +223,8 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     关掉「显示依据」时整串（连同空格、编号之间的顿号/逗号、只包着这一串的外层括号）一起隐藏，
     正文里不会留下悬空空格，也不会留下孤立的「、」「，」或「（）」。
 
-    文字出处（〔第 3 讲 12:34〕等）在这之后再包一层 cite-text，同样随依据开关隐藏。"""
+    文字出处（〔第 3 讲 12:34〕等）在这之后再包一层 cite-text，同样随依据开关隐藏。
+    紧邻句末标点的悬空「见 [N7]」也一起进组，隐藏后不会留下孤零零的「见」字。"""
 
     def link(citation: str, view: dict[str, Any]) -> str:
         css = "cite page-link" if view["id"][0] == "P" else "cite"
@@ -135,8 +238,16 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
         body = match.group("inner") if opened else match.group("plain")
         close = match.group("close") or ""
         tail = match.group("tail") or ""
+        after = match.group("after") or ""
         found = list(_CITATION.finditer(body))
         views = [evidence.get(item.group(1)) for item in found]
+        before = match.string[match.start() - 1] if match.start() > 0 else ""
+        following = match.string[match.end():match.end() + 1]
+        # 中文夹缝：左侧汉字/全角收尾标点，右侧汉字，且整串编号都有效才把尾随空格一起藏掉。
+        keep_after = bool(after) and bool(found) and all(view is not None for view in views) and (
+            before in _CJK_PUNCT_TAIL or "\u4e00" <= before <= "\u9fff"
+        ) and "\u4e00" <= following <= "\u9fff"
+        outside_after = "" if keep_after else after
         if opened and found and all(view is not None for view in views):
             # 整串（含外层括号与分隔符）一起隐藏：关掉依据时不会留下孤立的「（」「）」或「、」「，」
             pieces: list[str] = []
@@ -147,7 +258,7 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
                 cursor = item.end()
             pieces.append(body[cursor:])
             inner = "".join(pieces)
-            return f'<span class="cite-group" data-evidence>{lead}{opened}{inner}{tail}{close}</span>'
+            return f'<span class="cite-group" data-evidence>{lead}{opened}{inner}{tail}{close}{after if keep_after else ""}</span>{outside_after}'
         # 没有外层括号，或有编号不在依据里：按编号逐段成组，括号与无效编号原样留在组外
         pieces: list[str] = []
         group: list[str] = []
@@ -165,8 +276,9 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
             else:
                 group.append(space + link(item.group(1), view))
         if group:
-            pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}</span>')
-        pieces.append(body[cursor:] + tail + close)
+            suffix = after if keep_after else ""
+            pieces.append(f'<span class="cite-group" data-evidence>{"".join(group)}{suffix}</span>')
+        pieces.append(body[cursor:] + tail + close + outside_after)
         return "".join(pieces)
 
     parts = _TAG.split(str(html))
@@ -178,5 +290,5 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
             elif part.startswith("</code"):
                 depth = max(0, depth - 1)
         elif depth == 0:
-            parts[index] = _wrap_text_sources(_CITE_RUN.sub(wrap_run, part))
-    return Markup("".join(parts))
+            parts[index] = _wrap_text_sources(_wrap_dangling_lead(_CITE_RUN.sub(wrap_run, part)))
+    return Markup(_mark_evidence_columns("".join(parts)))

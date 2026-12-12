@@ -22,7 +22,7 @@ from typing import Any
 from ..asr.base import Segment
 from ..config import AppConfig, ConfigError
 from ..conversations import QATurn
-from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_type, plan_block, strip_phantom_other_types
+from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_plan_types, normalize_type, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
@@ -104,7 +104,7 @@ STYLE_INSTRUCTIONS: dict[str, str] = {
         "简答与论述用编号分点直出关键词与核心机制，便于背诵和整理作业。"
     ),
     "detailed": (
-        "【回答风格：详细讲解】先给清晰结论，再结合课程证据展开作用机制、分类对比、临床联系与易错点；"
+        "【回答风格：详细讲解】先给清晰结论，再结合课程证据展开作用机制、分类对比与临床联系；"
         "选择题除说明正确项依据外，对课程里提过的干扰项简述排除理由。"
     ),
 }
@@ -116,18 +116,18 @@ QA_TYPE_FORMAT_GUIDES: dict[str, str] = {
     "judge": "首行写「**答案：对**」或「**答案：错**」，紧跟 1–2 句课程依据（判错时点明错在哪），不画表格。",
     "fill": "直接按空序给出准确填空内容（**加粗**填空词），后附 1 句课程依据。",
     "term": "用 1–2 句给完整标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词；"
-            "有老师强调的扣分点或易混区别时补 1 句，不写成多点简答清单。",
+            "有易混区别时补 1 句，不写成多点简答清单。",
     "short": "紧扣题干各小问编号分点（一般 3–6 点），每点先写**加粗**踩分关键词再用 1 句话说明；"
              "只答题目问到的内容，不堆砌未问到的延伸章节。",
     "essay": "按「**总述** → **分述**（按题干维度分点） → **小结**」组织，层次清楚、紧扣课程机制与老师强调点。",
-    "calculation": "先写核心公式（LaTeX）与已知量代入，再按步骤算出结果并标明单位；有老师强调的易错点时补 1 句。",
+    "calculation": "先写核心公式（LaTeX）与已知量代入，再按步骤算出结果并标明单位。",
     "case": "按「判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项」分点作答。",
     "other": "紧扣题干问题分点给出课程依据与核心要点，不展开题干未问的无关内容。",
 }
 # 只有用户主动选「详细讲解」时才展开干扰项排除与易混对比
 QA_TYPE_FORMAT_GUIDES_DETAILED: dict[str, str] = {
     "choice": "首行写「**答案：X**」，先给 1–2 句核心课程依据，再对课程里提过的易混概念或关键干扰项用 2–3 条短要点排除，无需强行画表。",
-    "judge": "首行写「**答案：对**」或「**答案：错**」，给出课程依据，并补 1 句常见混淆点或易错提醒。",
+    "judge": "首行写「**答案：对**」或「**答案：错**」，给出课程依据，并讲清判断所依据的关键限定条件。",
 }
 DEFAULT_ATTACHMENT_QUESTION = "请依据课程内容回答附件中的问题"
 MAX_OCR_PAGES = 12
@@ -188,8 +188,22 @@ _CITATION = re.compile(r"\[\s*([QMPENTFKqmpentfk]\s*\d+(?:\s*[,，、]\s*[QMPENT
 _SEPARATORS = re.compile(r"[,，、]")
 # 私用区哨兵：标出「整组引用被删掉」的位置，随后据此清掉它前面的多余空格（避免纯净版满篇「 。」「 ：」）
 _STRIP_MARK = "\uE002"
-_STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=[，。；：、！？）》」】\n]|$)")
-# 哨兵两侧原来都有空格时只保留一个空格（「另见 [K4] 和」→「另见 和」而不是「另见  和」）
+# 表格单元格与行尾的收尾符：被删引用后面可能还跟着空格再是竖线/换行
+_TERMINATOR = r"[ \t]*(?:[，。；：、！？）》」】｜|]|\n|$)"
+_STRAY_SPACE = re.compile(r"[ \t]*\uE002+(?=" + _TERMINATOR + r")")
+# 悬空引导词：只在被删引用的紧邻位置去掉「见 / 参见 / 详见」（「重组与重排的区别见 [N7]。」→「……的区别。」）。
+# 后面必须是句末标点、竖线（表格分隔）或行尾；绝不对全篇做盲替换。
+DANGLING_LEAD_PREFIXES = "常可多少罕意显易未预看听遇偏浅起所再会相鲜习屡仅亦得洞成偶不初频均皆"
+# 单字「见」前面是成词前缀时，它是词的一部分（常见、可见、意见、罕见、偶见、不见、初见、频见、均见、皆见……），
+# 不能当成悬空引导词；成词形态（详见 / 参见 / 另见）里的「见」永远是引导词，照常整个去掉。
+# 网页渲染（web/rendering.py）用同一份前缀表。
+_DANGLING_LEAD = re.compile(
+    r"(?:详见|参见|另见|(?<![" + DANGLING_LEAD_PREFIXES + r"])见)[ \t]*\uE002+(?=" + _TERMINATOR + r")")
+# 哨兵两侧都是汉字（左侧是汉字或标点）时直接合并、不留空格（「30～100 代 [N14] 基本一致」→「30～100 代基本一致」）；
+# 中英/数字混排处照旧保留原有的一个空格（「约 250 bp」不动）
+_MARK_BETWEEN_HANZI = re.compile(
+    r"(?<=[\u4e00-\u9fff，。；：、！？）》」】])[ \t]*\uE002+[ \t]*(?=[\u4e00-\u9fff])")
+# 哨兵两侧不是汉字（中英/数字混排）时：原来有空格就压成一个空格（不凭空造空格），没有就直接去掉
 _STRIP_MARK_GAP = re.compile(r"([ \t]*)\uE002+([ \t]*)")
 # 连排引用组：相邻的 [N1] 直接相接，或夹一个顿号/逗号或一段空格（「[N1][N1]」「[N1]、[N1]」「[N1] [N1]」都算同一组）
 _CITE_RUN = re.compile(
@@ -197,7 +211,7 @@ _CITE_RUN = re.compile(
 )
 # 组内逐片匹配：分隔符或一个引用编号（分隔符要保留，只删重复/超出上限的那个编号及其分隔符）
 _CITE_RUN_PIECE = re.compile(r"([ \t]*[,，、][ \t]*|[ \t]+)|\[([QMPENTFK]\d+)\]")
-MAX_CITE_RUN_IDS = 3  # 一组连排里最多保留的编号个数：真实产物最长连排 7 个，正文里挤成一团看不出重点
+MAX_CITE_RUN_IDS = 2  # 一组连排里最多保留的编号个数：正文里挤成一团看不出重点，只留最核心的 1–2 个
 
 
 @dataclass
@@ -1009,7 +1023,7 @@ def _merge_cite_run(match: re.Match[str]) -> str:
     """合并一组连排引用里的重复编号，并只保留前 MAX_CITE_RUN_IDS 个。
 
     「[N1][T1][N1]」→「[N1][T1]」；「[N1]、[N1]」与「[N1] [N1]」→「[N1]」（重复的那个编号连它前面的分隔符一起删）；
-    组里超过 3 个时后面的编号直接去掉（它们若在别处仍被引用，证据照样由别处保留）。
+    组里超过 2 个时后面的编号直接去掉（它们若在别处仍被引用，证据照样由别处保留）。
     """
     out: list[str] = []
     kept: list[str] = []
@@ -1036,8 +1050,10 @@ def clean_citations(
 
     整组引用被删干净时先写入私用区哨兵，随后连同它前面的空格一起清掉：
     「即气道肌张力的问题 [N1][T1]。」→「即气道肌张力的问题。」；行尾引用则连行尾空格一起去掉。
+    哨兵位置上还做两处局部清理（只在这一个位置，不碰正文其它空格与词）：悬空的「见 / 参见 / 详见」整词去掉，
+    两侧都是汉字时不留空格。
 
-    清完之后再收一遍连排组：相邻的重复编号只留一个，一组里最多留 3 个（真实产物出现过 7 个编号连排）。
+    清完之后再收一遍连排组：相邻的重复编号只留一个，一组里最多留 2 个（正文里连堆编号看不出重点）。
     被去掉的编号仍计入返回的引用列表——只要模型标过，它引用的证据就不会因为展示层去重而丢失。
     """
     cited: list[str] = []
@@ -1061,6 +1077,8 @@ def clean_citations(
             continue
         cleaned = _CITATION.sub(replace, part)
         if _STRIP_MARK in cleaned:
+            cleaned = _DANGLING_LEAD.sub("", cleaned)
+            cleaned = _MARK_BETWEEN_HANZI.sub("", cleaned)
             cleaned = _STRAY_SPACE.sub("", cleaned)
             # 剩下的哨兵：左侧原本有空格就压成一个空格，否则直接去掉（不凭空造空格）
             cleaned = _STRIP_MARK_GAP.sub(lambda match: " " if match.group(1) else "", cleaned)
@@ -2581,12 +2599,11 @@ def _excerpt_text(view: dict[str, Any]) -> str:
 
 
 def _active_qa_plan(ctx: QAContext) -> ExamPlan | None:
-    """获取已确认的考试方案并剔除旧版遗留的空白「其他」占位行（不修改总复习/方案表）。"""
+    """获取已确认的考试方案并把题型归一到正式名称（见 normalize_plan_types；不修改总复习/方案表）。"""
     plan = ExamPlanStore(ctx.library).active(ctx.course)
     if plan is None:
         return None
-    cleaned, _removed = strip_phantom_other_types(plan)
-    return cleaned
+    return normalize_plan_types(plan)
 
 
 def _batch_type_guidance(

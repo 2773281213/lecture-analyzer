@@ -2,3 +2,6 @@
 <label class="check-label no-print" title="先遮盖要点和答案，逐条自测">
   <input type="checkbox" data-recall-toggle data-course-id="{{ course.id }}"> 自测模式
 </label>
+{# 「全部遮住」：默认藏起来，自测开启且至少揭开过 1 条时由 app.js 的 syncRecallReset 取消 hidden #}
+<button type="button" class="button button-quiet small no-print recall-reset" data-recall-reset hidden
+        title="把已揭开的要点全部重新遮住">全部遮住</button>

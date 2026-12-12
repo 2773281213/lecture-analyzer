@@ -33,6 +33,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .. import __version__, backup
 from ..books import build_course_book, build_lecture, render_lecture_markdown, report_filename
 from ..config import AppConfig, ConfigError, load_config
+from ..docx_render import DOCX_MIME, markdown_to_docx
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
 from ..jobs import STATE_LABELS as JOB_STATES
@@ -40,7 +41,7 @@ from ..knowledge import CourseMemory
 from ..library import EXAM_PLAN_LABELS, SLIDES_LABELS, Course, Lecture, Library, LibraryError, safe_name
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
-from ..pipeline.report_render import evidence_text, render_report_markdown, type_brief
+from ..pipeline.report_render import REPORT_EXPORT_MODES, evidence_text, render_report_markdown, type_brief
 from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
 from ..pipeline.review_types import render_type_review_markdown, type_review_book
 from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
@@ -51,7 +52,7 @@ from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
 from . import actions, exam_plan_page, manage_courses, manage_lectures, qa_page, settings_page
 from .forms import attachment_headers, inline_headers, take_flash
-from .rendering import cite_links, evidence_url, kp_url, render_markdown
+from .rendering import cite_links, evidence_url, kp_url, mark_subheads, render_markdown
 from .themes import DARK_THEME, THEMES, spine_var, ui_prefs
 from .views import (
     SORTS, course_view, job_view, jobs_view, lecture_manage_state, lecture_state, lecture_view, material_view,
@@ -150,7 +151,8 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
 
 def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
     templates = Jinja2Templates(directory=WEB_DIR / "templates")
-    templates.env.filters.update(md=render_markdown, ts=format_ms, evidence=evidence_text, cite=cite_links)
+    templates.env.filters.update(md=render_markdown, ts=format_ms, evidence=evidence_text, cite=cite_links,
+                                 mark_subheads=mark_subheads)
 
     def active_job_count() -> int:
         """顶栏显示的、还没结束的后台任务数。"""
@@ -251,10 +253,17 @@ def _register_analysis_pages(app: FastAPI, templates: Jinja2Templates, db_path: 
         return templates.TemplateResponse(request, "material.html", context)
 
     @app.get("/reports/{report_id}", response_class=HTMLResponse)
-    def report_page(request: Request, report_id: int) -> HTMLResponse:
+    def report_page(request: Request, report_id: int, view: str | None = None) -> Response:
+        """考前报告页；?view=brief 看考前速记，选择记进 Cookie（旧报告没有速记，不记）。"""
+        requested = view if view in ("full", "brief") else None
+        pref = requested or ui_prefs(request)["report_view"]
         with Library(db_path) as library:
             context = report_view(library, _report_or_404(library, report_id).id)
-        return templates.TemplateResponse(request, "report.html", context)
+        context["report_view"] = "brief" if pref == "brief" and context["has_briefs"] else "full"
+        response = templates.TemplateResponse(request, "report.html", context)
+        if requested is not None and context["has_briefs"]:
+            response.set_cookie("lec_report_view", requested, max_age=31536000, path="/", samesite="lax")
+        return response
 
     @app.get("/jobs", response_class=HTMLResponse)
     def jobs_page(request: Request) -> HTMLResponse:
@@ -282,12 +291,20 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         return FileResponse(path, media_type="image/png")
 
     @app.get("/reports/{report_id}/markdown")
-    def report_markdown(report_id: int) -> Response:
+    def report_markdown(report_id: int, content: str = "full") -> Response:
+        """下载 Markdown：content 选详细版、速记版或「速记 + 详细」，文件名按版本区分防覆盖。"""
         with Library(db_path) as library:
-            report = _report_or_404(library, report_id)
-        return Response(render_report_markdown(report.title, report.result),
-                        media_type="text/markdown; charset=utf-8",
-                        headers=attachment_headers(report_filename(report)))
+            markdown, stem = _report_export(library, report_id, content)
+        return Response(markdown, media_type="text/markdown; charset=utf-8",
+                        headers=attachment_headers(f"{stem}.md"))
+
+    @app.get("/reports/{report_id}/docx")
+    def report_docx(report_id: int, content: str = "full") -> Response:
+        """下载 Word：正文与 Markdown 同源（公式转可读文本），文件名随内容版本区分防覆盖。"""
+        with Library(db_path) as library:
+            markdown, stem = _report_export(library, report_id, content)
+        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+                        headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/lectures/{lecture_id}/markdown")
     def lecture_markdown(lecture_id: int) -> Response:
@@ -332,17 +349,22 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
         return Response(content, media_type="text/vtt; charset=utf-8", headers=inline_headers(filename))
 
     @app.get("/courses/{course_id}/review/markdown")
-    def review_markdown(course_id: int, mode: str = "points") -> Response:
+    def review_markdown(course_id: int, mode: str = "points", focus: int = 0,
+                        question_type: str = Query(default="", alias="type")) -> Response:
+        """下载 Markdown：按章 / 按题型，focus=1 只导 ★★ 及以上的重点。"""
         with Library(db_path) as library:
-            course = _course_or_404(library, course_id)
-            if mode == "types":
-                content = render_type_review_markdown(course, type_review_book(library, course))
-                filename = f"{safe_name(course.name)}-总复习-按题型.md"
-            else:
-                chapters = review_book(library, course)
-                content = render_review_markdown(course, chapters)
-                filename = f"{safe_name(course.name)}-总复习.md"
-        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
+        return Response(markdown, media_type="text/markdown; charset=utf-8",
+                        headers=attachment_headers(f"{stem}.md"))
+
+    @app.get("/courses/{course_id}/review/docx")
+    def review_docx(course_id: int, mode: str = "points", focus: int = 0,
+                    question_type: str = Query(default="", alias="type")) -> Response:
+        """下载 Word：与 Markdown 同源同筛选（公式转可读文本），文件名按内容区分。"""
+        with Library(db_path) as library:
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
+        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+                        headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/api/jobs")
     def jobs_json() -> dict[str, Any]:
@@ -426,3 +448,40 @@ def _course_or_404(library: Library, course_id: int) -> Course:
         return library.course_by_id(course_id)
     except LibraryError:
         raise HTTPException(404, "没有这门课") from None
+
+
+def _report_export(library: Library, report_id: int, content: str) -> tuple[str, str]:
+    """考前报告导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用。
+
+    content 选详细 / 速记 / 速记 + 详细；没有速记的旧报告一律按详细版，文件名也不加后缀，
+    免得凭空多出一个空的速记文件。
+    """
+    mode = content if content in REPORT_EXPORT_MODES else "full"
+    report = _report_or_404(library, report_id)
+    stem = report_filename(report).removesuffix(".md")
+    has_briefs = any(str(point.get("brief_md") or "").strip() for point in report.result.get("points") or [])
+    if has_briefs and mode != "full":
+        stem += "-速记" if mode == "brief" else "-速记与详细"
+    return render_report_markdown(report.title, report.result, content=mode), stem
+
+
+def _review_export(library: Library, course_id: int, mode: str, focus: bool,
+                   question_type: str) -> tuple[str, str]:
+    """总复习导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用同一套筛选。
+
+    mode 为 types 时按题型导出；question_type 命中某个题型时只导这一组（未命中回退全部题型）；
+    focus 只导 ★★ 及以上的重点。书库磁盘上的 总复习.md / 总复习-按题型.md 始终是全量（books.export_course）。
+    """
+    course = _course_or_404(library, course_id)
+    stem = f"{safe_name(course.name)}-总复习"
+    if mode == "types":
+        book = type_review_book(library, course)
+        wanted = question_type.strip()
+        wanted = wanted if any(group.question_type == wanted for group in book.groups) else ""
+        markdown = render_type_review_markdown(course, book, focus_only=focus, question_type=wanted)
+        stem += f"-{safe_name(wanted)}" if wanted else "-按题型"
+    else:
+        markdown = render_review_markdown(course, review_book(library, course), focus_only=focus)
+    if focus:
+        stem += "-重点"
+    return markdown, stem

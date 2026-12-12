@@ -23,7 +23,9 @@ from typing import Any, Callable, Protocol, Sequence, TypeVar
 from pydantic import BaseModel
 
 from ..config import AppConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, normalize_type, plan_block
+from ..exam_plans import (
+    ExamPlan, ExamPlanStore, legacy_review_plan_block, normalize_type, plan_block, plan_fingerprint_text,
+)
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import Course, Library
 from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider
@@ -55,7 +57,7 @@ MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过�
 REVIEW_OUTPUT_RATIO = 0.45  # 结合 Claude Opus 真实样本校准（模式一 4 次加权 0.460、模式二 0.438，合并 0.448）
 CLASSIFY_OUTPUT_RATIO = 0.18  # 归类只输出 1–3 个题型名短 JSON（实测 0.157，理论 0.14–0.20，留余量）
 
-CURRENT_REVIEW_FORMAT_VERSION = 2  # 2：材料指纹 + 正文不再用 #/##/### 标题；1（字段默认值）是 v0.6.0 及更早的记录
+CURRENT_REVIEW_FORMAT_VERSION = 3  # 3：按星级安排详略（不压条数、不列易错点）的骨架 + strategy_md 置空；2：材料指纹 + 正文不用 #/##/### 标题
 REVIEW_TITLE_LEVEL = 4  # 复习正文里的 Markdown 标题最高到 ####：页面卡片标题是 ###，导出的大纲也靠它分级
 
 # v0.6.0（提示词精炼之前）的 prompts/review.md 全文，冻结在这里只用于算旧记录的指纹：
@@ -308,12 +310,15 @@ class CourseMaterial(LectureCache):
         return result
 
     def fallback_summary(self, kp: KnowledgePoint) -> str:
-        """模型没写时的要点：单讲直接用笔记原文，不加讲次前缀；多讲按讲次列出。"""
+        """模型没写时的要点：单讲直接用笔记原文，不加讲次前缀；多讲按讲次顺序直接拼接。
+
+        不再拼「**第N讲**」：它既泄露讲次，又会破坏 Markdown 有序列表的解析。
+        """
         parts = [(a.seq, note.summary_md.strip()) for a in kp.appearances
                  if (note := self.note_kp(a.lecture_id, a.note_index)) is not None and note.summary_md.strip()]
         if len(parts) == 1:
             return parts[0][1]
-        return "\n\n".join(f"**第{seq}讲**\n\n{text}" for seq, text in parts)
+        return "\n\n".join(text for _, text in parts)
 
 
 def nearest_kp(segment_ids: Sequence[int], notes: LectureNotes) -> int | None:
@@ -516,11 +521,26 @@ def legacy_system_prompt(library: Library, course: Course) -> str:
     模板按文本读入（换行统一成 \\n），所以工作副本是 LF 还是 CRLF 都算出同一个指纹。
     """
     return _render_template(_LEGACY_REVIEW_MD, course,
-                            plan_block(ExamPlanStore(library).active(course), "review"))
+                            legacy_review_plan_block(ExamPlanStore(library).active(course)))
+
+
+def legacy_fingerprints(chapter: ChapterInput, course: Course, legacy_system: str,
+                        legacy_plan: str) -> tuple[str, ...]:
+    """旧版算法算出的章节指纹，只用来把旧记录认成 upgradable：
+
+    - v0.7.0 的材料指纹（考试方案部分带旧的用法句）；
+    - v0.6.0 的提示词指纹（含冻结的旧总复习提示词全文）。
+    没有考试方案时旧材料指纹与现行指纹相同，不重复收集。
+    """
+    values = [chapter.fingerprint(legacy_system)]
+    if legacy_plan:
+        values.insert(0, chapter.material_fingerprint(course, legacy_plan))
+    return tuple(value for value in values if value)
 
 
 def build_system_prompt(course: Course, exam_plan: str = "") -> str:
-    """exam_plan 为已确认的考试方案（没有时为空，提示词不变）；它也进入各章的材料指纹，方案变了相关章节标为待更新。"""
+    """exam_plan 为已确认的考试方案（没有时为空，提示词不变）；方案内容另经 plan_fingerprint_text 进入各章的
+    材料指纹，方案变了相关章节标为待更新。"""
     settings = course.settings
     return load_prompt(
         "review",
@@ -553,14 +573,16 @@ def plan_review(library: Library, course: Course, regenerate_all: bool = False) 
     """
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(plan, "review")
+    exam_plan = plan_fingerprint_text(plan)
+    legacy_plan = legacy_review_plan_block(plan)
     legacy_system = legacy_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
     planned = []
     for chapter in chapter_inputs(material, plan):
         fingerprint = chapter.material_fingerprint(course, exam_plan)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, fingerprint, chapter.fingerprint(legacy_system))
+        state = chapter_state(record, fingerprint, legacy_fingerprints(
+            chapter, course, legacy_system, legacy_plan))
         planned.append(PlannedChapter(chapter, fingerprint, regenerate_all or state in ("missing", "stale")))
     return planned
 
@@ -878,7 +900,8 @@ def review_book_with_plan(
     """一次构造整本书的展示讲义、章节规划与系统提示词，供总复习页同时渲染与算预估（避免重复读库）。"""
     material = CourseMaterial(library, course)
     plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(plan, "review")
+    exam_plan = plan_fingerprint_text(plan)
+    legacy_plan = legacy_review_plan_block(plan)
     system = course_system_prompt(library, course)
     legacy_system = legacy_system_prompt(library, course)
     stored = CourseMemory(library).reviews(course.id)
@@ -889,7 +912,8 @@ def review_book_with_plan(
     for chapter in chapter_inputs(material, plan, include_batches=False):
         fingerprint = chapter.material_fingerprint(course, exam_plan)
         record = stored.get(chapter.chapter)
-        state = chapter_state(record, fingerprint, chapter.fingerprint(legacy_system))
+        state = chapter_state(record, fingerprint, legacy_fingerprints(
+            chapter, course, legacy_system, legacy_plan))
         planned.append(PlannedChapter(chapter, fingerprint, state in ("missing", "stale")))
         # 旧格式（upgradable）的讲义材料没变，照常使用；只有材料真的变了的 stale 才回退笔记原文
         data = (StoredChapter.model_validate_json(record.result_json)
@@ -924,19 +948,23 @@ def stored_format_version(result_json: str) -> int:
     return version if isinstance(version, int) else 1
 
 
-def chapter_state(record: Any, fingerprint: str, legacy_fingerprint: str = "") -> str:
+def chapter_state(record: Any, fingerprint: str,
+                  legacy_fingerprint: str | Sequence[str] = "") -> str:
     """记录相对当前材料指纹的状态（StoredReview 与 StoredTypeReview 通用）：
 
     - missing：还没有生成；
     - ready：材料与格式都是最新的；
-    - upgradable：材料没变，但讲义是旧格式（v0.6.0 的旧提示词算出的指纹，或格式版本低于当前）；
+    - upgradable：材料没变，但讲义是旧格式（旧版提示词/旧版方案用法句算出的指纹，或格式版本低于当前）；
     - stale：材料、课程说明或考试方案确实变了，需要重新生成。
+
+    legacy_fingerprint 可以给一个旧指纹，也可以给一组（旧版各算法算出的指纹），命中任一个都算 upgradable。
     """
     if record is None:
         return "missing"
     if record.fingerprint == fingerprint:
         return "ready" if stored_format_version(record.result_json) >= CURRENT_REVIEW_FORMAT_VERSION else "upgradable"
-    if legacy_fingerprint and record.fingerprint == legacy_fingerprint:
+    legacy = (legacy_fingerprint,) if isinstance(legacy_fingerprint, str) else tuple(legacy_fingerprint or ())
+    if any(value and record.fingerprint == value for value in legacy):
         return "upgradable"
     return "stale"
 
@@ -1040,19 +1068,37 @@ def format_quote_line(quote: dict[str, Any]) -> str:
     return f"- {quote['label']}（第{quote['seq']}讲{when}）：{quote_html(quote['quote'], quote.get('meaning', ''))}"
 
 
-def render_review_markdown(course: Course, chapters: Sequence[ChapterView]) -> str:
-    """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。"""
-    lines = [f"# {course.name} · 总复习", "",
-             "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。"]
+def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
+                           focus_only: bool = False) -> str:
+    """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。
+
+    老师或考试通知明确说不考的知识点不展开，统一在文末「不考的知识点」里只列名称，与页面一致。
+    focus_only 为真时只导出 ★★ 及以上的重点（页面「只看重点」口径），文末也不再列不考的知识点；
+    书库磁盘上的 总复习.md 始终是全量（books.export_course 不传这个参数）。
+    """
+    title = "总复习（重点）" if focus_only else "总复习"
+    legend = ("重要程度：★★★ 必考重点 · ★★ 次重点（已过滤 ★ 与不考）。" if focus_only
+              else "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。")
+    lines = [f"# {course.name} · {title}", "", legend]
+    excluded: list[str] = []
     for chapter in chapters:
+        entries = [entry for entry in chapter.entries
+                   if entry.priority > 0 and (entry.priority >= 2 or not focus_only)]
+        if not focus_only:
+            excluded += [entry.name for entry in chapter.entries if entry.priority == 0]
+        if not entries and (focus_only or not chapter.overview_md):
+            # 全量导出仍照旧保留「只有导语、没有可展开条目」的章；仅重点时无条目的章一律跳过
+            continue  # 整章都是不考（仅重点时还包括都是 ★）的知识点：不导出空章节标题
         lines += ["", f"## {chapter.chapter}"]
         if chapter.overview_md:
             lines += ["", demote_headings(chapter.overview_md, REVIEW_TITLE_LEVEL)]
-        for entry in chapter.entries:
-            stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
+        for entry in entries:
+            stars = "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
                       demote_headings(entry.summary_md, REVIEW_TITLE_LEVEL), *entry_detail_lines(entry)]
+    if excluded:
+        lines += ["", "## 不考的知识点", ""] + [f"- {name}" for name in excluded]
     return "\n".join(lines) + "\n"
 
 

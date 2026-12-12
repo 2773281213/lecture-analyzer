@@ -19,7 +19,7 @@ from lecture_analyzer.schemas import WorkedExample
 from lecture_analyzer.textnorm import normalize_zh
 from lecture_analyzer.web import create_app
 
-from .conftest import RoutingProvider
+from .conftest import REPO_ROOT, RoutingProvider
 from .test_pipeline_run import _run
 from .test_report import REVIEW, _fake_models, _prepare
 from .test_web_analysis import InlineRunner
@@ -87,8 +87,25 @@ def test_review_and_report_have_recall_mode(m1_env, monkeypatch):
         assert f"lec.recall.{m1_env.course_id}" in page  # 按课程记住开关状态
         assert "data-recall>" in page
         assert "recall-pending" in page  # 刷新前先按开关藏好，避免闪出答案
+        # 「全部遮住」：紧跟在自测开关后面，默认隐藏，只有揭开过要点时才由脚本显示
+        assert "全部遮住" in page and "data-recall-reset" in page
+        assert 'class="button button-quiet small no-print recall-reset" data-recall-reset hidden' in page
     review_page = client.get(f"/courses/{m1_env.course_id}/review").text
     assert review_page.count("data-recall>") >= 1
+
+
+def test_recall_rehide_is_print_safe_and_qa_page_free(m1_env):
+    """自测重测入口只在总复习与考前报告：提问页不加开关；「再遮住」「全部遮住」都不打印。"""
+    _run(m1_env)
+    client = _client(m1_env)
+    qa_page = client.get(f"/courses/{m1_env.course_id}/qa").text
+    assert "data-recall-toggle" not in qa_page and "data-recall-reset" not in qa_page
+
+    css = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "style.css").read_text(encoding="utf-8")
+    print_section = css.split("@media print", 1)[1]
+    assert ".recall-cover, .recall-rehide { display: none !important; }" in print_section
+    # 单条「再遮住」是轻量行内小按钮，顶栏「全部遮住」单独收窄，不撑开 720 宽顶栏
+    assert ".recall-rehide {" in css and ".page-toolbar .recall-reset {" in css
 
 
 def test_reviewed_times_drive_stale_hint(m1_env):

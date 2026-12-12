@@ -36,7 +36,7 @@ from ..pipeline.report_render import plan_has_numbers, plan_rows, visible_groups
 from ..reports import ReportStore
 from ..render import RELATION_LABELS, ROLE_LABELS, SIGNAL_LABELS, display_aliases, first_time, group_by_chapter, signal_stats
 from ..schemas import LectureNotes, Signal
-from ..textnorm import demote_headings, normalize_zh
+from ..textnorm import demote_headings, normalize_zh, strip_lecture_prefix
 from .exam_plan_page import plan_context
 
 # 书脊颜色：按课程编号轮换，和样式表里的配色一致
@@ -250,9 +250,9 @@ def _kp_row(kp: KnowledgePoint, stats: dict[str, Any], state: KPState, data: Lec
 # 按题型自测时的遮罩提示语（按 exam_plans.QUESTION_TYPES 代码映射，统一收口在一处）
 TYPE_RECALL_LABELS: dict[str, str] = {
     "term": "想一想定义再看",
-    "choice": "想一想易考数值与易混点再看",
-    "fill": "想一想易考数值与易混点再看",
-    "judge": "想一想易错说法与正确结论再看",
+    "choice": "想一想关键结论与相近概念的区别再看",
+    "fill": "想一想必背关键词与数值再看",
+    "judge": "想一想关键限定条件与正确结论再看",
     "short": "想一想分点答案再看",
     "essay": "想一想答题提纲再看",
     "calculation": "想一想公式和步骤再看",
@@ -687,8 +687,19 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
     points = report.result.get("points", [])
-    statuses = [review_state(kp, reviewed, reviewed_times)
-                for point in points if (kp := point_kp(point)) is not None]
+    statuses: list[tuple[bool, int | None, bool]] = []
+    # 每个考点自己的「已复习」状态：报告页在卡片上复用总复习的勾选控件，只给能在当前课程记忆里
+    # 找到知识点的考点（找不到的旧知识没有可勾的对象，页面也不渲染控件）
+    point_review: dict[Any, dict[str, Any]] = {}
+    for point in points:
+        kp = point_kp(point)
+        if kp is None:
+            continue
+        state, days, stale = review_state(kp, reviewed, reviewed_times)
+        statuses.append((state, days, stale))
+        if point.get("key") is not None:
+            point_review[point["key"]] = {"key": kp.key, "name": normalize_zh(kp.name),
+                                          "reviewed": state, "stale": stale}
     review_progress = {
         "reviewed": sum(1 for state, _, _ in statuses if state),
         "total": len(statuses),
@@ -699,14 +710,17 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
     groups = visible_groups(report.result)
     return {"course": course, "report": report, "result": report.result, "spine": spine_color(course),
             "legacy": report.result.get("version", 1) < 2,
-            "review_progress": review_progress, "demote_headings": demote_headings,
+            # 分母口径：points_total 是本报告的全部考点；review_progress 只统计当前课程记忆里还能对上的考点，
+            # 两者不一致时页面写「共 N 个考点」，避免出现 0/1 这种与下方考点数自相矛盾的进度
+            "review_progress": review_progress, "points_total": len(points), "point_review": point_review,
+            "demote_headings": demote_headings, "strip_lecture_prefix": strip_lecture_prefix,
             # 页面展示用：旧报告里空白的「其他」行、空的「其他」组在这里就去掉，导出与页面口径一致
             "display_plan_table": plan_table, "plan_has_numbers": plan_has_numbers(plan_table),
             "display_groups": groups,
             # 题型条与方案表的锚点按组名映射（g-1、g-2…），不能用方案表的行号：方案里的题型不一定都排进了报告
             "group_anchor_map": {str(group["type"]): f"g-{index}"
                                  for index, group in enumerate(groups, start=1)},
-            # 有考前速记（新版报告）时每组全部展开；旧报告没有速记，每组只默认展开前 3 个考点
+            # 有考前速记（新版报告）时顶栏才有「详细｜速记」切换；旧报告没有速记，只能看完整要点
             "has_briefs": any(str(point.get("brief_md") or "").strip() for point in points),
             "point_evidence": point_evidence(library, course, points, point_kp),
             "student_warnings": student_warnings, "technical_warnings": technical_warnings}

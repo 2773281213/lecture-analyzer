@@ -53,7 +53,7 @@ def test_answer_with_evidence_and_citations(m1_env, monkeypatch):
         result = answer_question(m1_env.cfg, library, course, "  三段剂量分别是什么？ ", None, history,
                                  report=lambda _: None)
         costs = {row["step"] for row in library.cost_summary(course)}
-    assert result["answer_md"] == "小于 75 mg 抗血凝 [N1][T1][Q1]，老师说期末会考"  # 不存在的编号去掉
+    assert result["answer_md"] == "小于 75 mg 抗血凝 [N1][T1]，老师说期末会考"  # 不存在的编号去掉，连排最多留 2 个
     assert result["supplement_md"] == "大剂量还可以解热镇痛"  # 补充部分不写证据编号
     assert result["found"] and result["kps"] == [{"key": 1, "name": "阿司匹林的剂量分段"}]
     assert result["lectures"] == [3] and result["scope"] is None and result["question"] == "三段剂量分别是什么？"

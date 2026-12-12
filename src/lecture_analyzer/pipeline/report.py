@@ -4,12 +4,12 @@
   理由、分数、名次和证据都不写进报告。
 - 报告里每个考点只有：名称、星级（与课程页、总复习同一规则）、可能题型、知识点要点（中文）。要点取自总复习：
   生成报告时先更新这些考点所在章节的复习讲义（没变的章节不重新生成），再把要点复制进报告保存，
-  之后总复习更新不影响已生成的报告。
+  之后总复习更新不影响已生成的报告。正文默认是总复习里的完整要点，可切到考前速记视图。
 - 考点数不超过 top_n：Borda 取的是各模型结果的并集，再由报告这边截到 top_n，篇幅不随模型数膨胀。
 - 可能题型按名次加权合并（模型给的第 1 个权重 2、第 2 个权重 1，其后不计），最多 2 个，避免通用小题型
   压过各模型的首选。
-- 考前速记（v0.7）：再调用一次模型，把每个考点的要点提炼成 3–5 条速记（brief_md）；失败不影响报告，
-  正文回退到完整要点。
+- 考前速记（v0.7）：再调用一次模型，把每个考点的要点提炼成 3–4 条速记（brief_md），页面顶栏可在「详细｜速记」
+  之间整页切换（默认详细），导出分详细 / 速记 / 速记 + 详细三种；失败不影响报告，正文回退到完整要点。
 - 某个模型失败时用其余模型的结果，并在报告里注明；更新总复习失败时暂用各讲笔记原文并注明。
 - 有已确认的考试方案时（version 3）：排名的提示词附上方案，要求每种题型都给出候选，排名个数按题数放大
   （effective_top_n）；考点的可能题型归到方案的题型名称（模型没给时用笔记里标注的题型），报告按题型分组，
@@ -29,7 +29,7 @@ from typing import Any
 
 from ..books import export_course, export_report
 from ..config import AppConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, plan_block, strip_phantom_other_types
+from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types, plan_block
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
     HarnessChannel, LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider,
@@ -203,15 +203,16 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:
-    """去掉旧版本留下的空白「其他」题型行；方案整个为空时按无方案处理。
+    """把方案题型归一到正式名称（见 normalize_plan_types）；方案整个为空时按无方案处理。
 
-    空白行会让 effective_top_n 按「每种题型算 3 个」虚增排名个数，也会让所有考点的可能题型变成「其他」。
-    清理后即使没有有效题型，方案里的考试范围、「不考」说明和答题要求仍要交给排名模型，所以方案保留；
+    空白「其他」行会让 effective_top_n 按「每种题型算 3 个」虚增排名个数，也会让所有考点的可能题型变成「其他」；
+    名称还写着「其他」、题型代码有效的行则是用户真实选中的题型，要还原成「名词解释/填空题/选择题」。
+    归一后即使没有有效题型，方案里的考试范围、「不考」说明和答题要求仍要交给排名模型，所以方案保留；
     没有题型时 effective_top_n 不放大、assemble_report 也不按题型分组（两处都判断 question_types）。
     """
     if plan is None:
         return None
-    plan, _removed = strip_phantom_other_types(plan)
+    plan = normalize_plan_types(plan)
     return None if plan.is_empty else plan
 
 
@@ -332,7 +333,7 @@ def borda(rankings: dict[str, list[int]], top_n: int, tiebreak: dict[int, float]
 def _distill_report_briefs(ctx: ReportContext, library: Library, entries: dict[int, EntryView],
                            warnings: list[str], report: Report = print,
                            stop: Callable[[], bool] | None = None) -> dict[int, str]:
-    """把本次报告各考点的要点提炼成 3–5 条考前速记（一次结构化调用），返回 {K 编号: 速记}。
+    """把本次报告各考点的要点提炼成 3–4 条考前速记（一次结构化调用），返回 {K 编号: 速记}。
 
     复用 [steps] review 的档案和推理强度（不用另加配置项），用量记到步骤 report。
     任何异常（暂停、取消等停止信号除外）都不能让报告失败：写一条 warning 并返回空字典，
@@ -418,8 +419,10 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
         "generated_at": datetime.now().isoformat(timespec="seconds"),
         "models": [{"profile": run.name, "model": run.model, "error": run.error, "note": run.note} for run in runs],
         "scope": {"lectures": plan.lecture_seqs, "materials": plan.material_titles},
+        # 先过滤掉没有条目的共识项再编号：旧数据里缺条目时不能留下 1 → 13 这样的跳号
         "points": [_point(ctx, by_key[key], position, entries[key], briefs)
-                   for position, (key, _) in enumerate(ctx.consensus, start=1) if key in entries],
+                   for position, key in enumerate(
+                       (key for key, _score in ctx.consensus if key in entries), start=1)],
         "excluded": [{"key": item.kp.key, "name": item.kp.name} for item in ctx.scoring.excluded],
         "warnings": list(warnings),
     }
@@ -433,9 +436,9 @@ def plan_sections(plan: ExamPlan, points: list[dict[str, Any]], scoring: Scoring
 
     groups 里的 candidates 是当前范围里还没进入报告、笔记标注为这种题型的知识点数；
     assigned_elsewhere 是已进入报告、但归到别的题型组的同题型知识点数。两者供页面说明空组原因。
-    旧版本留下的空白「其他」行先清理掉，不写进分值表，也不建空组。
+    旧版本留下的空白「其他」行先清理掉、名称还是「其他」的行还原成正式题型名，不写进分值表，也不建空组。
     """
-    plan, _removed = strip_phantom_other_types(plan)
+    plan = normalize_plan_types(plan)
     names = plan.type_names()
     in_report = {point.get("key") for point in points}
     # candidates：还没进本次报告的候选；assigned_elsewhere：已在报告里、但归到别的题型组的考点。

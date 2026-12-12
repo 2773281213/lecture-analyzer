@@ -208,8 +208,9 @@ def test_report_gives_points_themselves(m1_env, monkeypatch):
     assert stored.models == ["claude", "gemini"] and path.name.startswith("考前报告-")
     markdown = path.read_text(encoding="utf-8")
     assert "## 1. 阿司匹林的剂量分段 ★★★" in markdown and "可能题型：简答题" in markdown
-    # 导出只写考前速记：完整要点留给页面展开
-    assert "**小剂量**：抗血凝" in markdown and "小于 75 mg 抗血凝；大剂量解热镇痛" not in markdown
+    # 书库里的导出是详细版（完整要点）；速记留给页面切换与导出菜单
+    assert "小于 75 mg 抗血凝；大剂量解热镇痛" in markdown and "考前速记" not in markdown
+    assert "- **小剂量**：抗血凝" not in markdown
     assert "这个期末一定会考" not in markdown and "理由" not in markdown
     # 导出不带依据与过程信息：没有模型档案名、warnings、星级图例
     assert "fake-model" not in markdown and "模型：" not in markdown and "注意：" not in markdown

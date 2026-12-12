@@ -160,6 +160,22 @@ def test_mode_types_page_single_tab_recall_label_and_generic_notice(m1_env, monk
     assert "知识点2" in page2 and "全部 2 种题型的复习讲义已是最新" in page2
 
 
+def test_single_type_page_hides_type_tabs_and_keeps_range_toggle_in_meta_bar(m1_env, monkeypatch):
+    """只有一种题型时不显示题型页签；「全部｜只看重点」只剩一份，并和进度排在同一行。"""
+    book = TypeReviewBook(
+        groups=[_group("简答题", "short", [_type_entry(1, 3)])],
+        generic=False, classified=0, unclassified_pending=0, single_type_hint=True,
+    )
+    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types&type={quote('简答题')}",
+                 type_review_book_with_plan=lambda library, course: (book, None, None, []))
+    assert 'aria-label="选择题型"' not in page
+    assert page.count('aria-label="显示范围"') == 1
+    start = page.index('<div class="meta-bar no-print">')
+    bar = page[start:page.index("</div>", start)]
+    assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
+    assert "wide-only" not in page and "narrow-only" not in page
+
+
 def test_mode_types_tab_fallback_and_focus_behavior(m1_env, monkeypatch):
     """无效 ?type= 回退到第一个有效题型；?focus=1 时优先回退到有重点条目的题型，且不丢总题型计数。"""
     book = TypeReviewBook(
@@ -478,8 +494,8 @@ def test_upgradable_chapter_counts_as_generated_and_offers_rewrite(m1_env):
     assert "有新版精炼格式，可以按新格式重写本章" not in page
     assert 'name="all" value="1"' in page  # 单章重写按钮带 all=1，后台才不会判成「已是最新」
     assert "生成剩余 / 更新章节" not in page  # upgradable 不计入待更新
-    # 管理区不再自相矛盾：有 upgradable 时不写「已是最新」，改写「都已生成，其中 M 章可用新版精炼格式重写」
-    assert "全部 1 章都已生成，其中 1 章可用新版精炼格式重写（不影响现在使用）" in page
+    # 管理区不再自相矛盾：有 upgradable 时不写「已是最新」，改写「都已生成，其中 M 章可用新版格式重写」
+    assert "全部 1 章都已生成，其中 1 章可用新版格式重写（不影响现在使用）" in page
     assert "全部 1 章复习讲义已是最新" not in page
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:

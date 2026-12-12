@@ -78,7 +78,7 @@ class KPRanking(BaseModel):
 
 class ReportBriefItem(BaseModel):
     kp: str = Field(description="课程知识点编号，如 K3；只能填输入里给出的编号")
-    brief_md: str = Field(description="考前速记：3–5 条 Markdown 无序列表，突出得分关键词与数值，不写标题和出处")
+    brief_md: str = Field(description="考前速记：3–4 条 Markdown 无序列表，突出得分关键词与数值，不写标题、出处和易错点")
 
 
 class ReportBrief(BaseModel):
@@ -278,7 +278,7 @@ class TypeReviewEntry(BaseModel):
 
 
 class TypeReviewGroup(BaseModel):
-    strategy_md: str = Field(description="本题型的总体答题思路与备考提醒（2–3 句话）")
+    strategy_md: str = Field(description="固定输出空字符串：答题要求只来自考试方案，不写通用备考套话")
     entries: list[TypeReviewEntry]
 
 

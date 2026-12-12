@@ -235,8 +235,8 @@ def test_r9_2_clean_citations_no_stray_space_and_docx_tables_headings():
     assert clean_citations("并富集 [N20][P26]\n下一行", set(), strip_only={"N20", "P26"})[0] == "并富集\n下一行"
     assert clean_citations("分类按病因 [P4]：", set(), strip_only={"P4"})[0] == "分类按病因："
     assert clean_citations("正文 [N1]，后句", set(), strip_only={"N1"})[0] == "正文，后句"
-    # 复核修复：哨兵前后都有空格时只保留一个（不再出现「另见  和」）
-    assert clean_citations("另见 [K4] 和", set(), strip_only={"K4"})[0] == "另见 和"
+    # 复核修复：被删引用两侧都是汉字时直接合并（不再留下「另见  和」「……见 」这类半截话）
+    assert clean_citations("另见 [K4] 和", set(), strip_only={"K4"})[0] == "另见和"
     assert clean_citations("，[K4] 和", set(), strip_only={"K4"})[0] == "，和"  # 左侧本来没空格就不凭空加
     # 原有行为不变：不误删 [M1]/[T1] 等学科术语，[M5] 前的空格压成一个
     assert clean_citations("见 [n1]、[T2，Q3] 和 [K4] [M 5][x]", {"N1", "T2", "M5"})[0] == "见 [N1]、[T2] 和 [M5][x]"
@@ -673,8 +673,9 @@ def test_r9_8_web_stem_snippet_copy_key_and_turn_clean_docx(m1_env):
     assert "qa-q-snippet" in html and "单选题第1题" in html
     assert "data-qa-copy-key" in html and "复制全部答案" in html
     assert 'data-qa-key-item="1.A"' in html and 'data-qa-key-item="100.A"' in html
-    # 页面上的导出入口只剩纯净版：不再出现带 clean 参数的链接（默认就是干净的）
-    assert f"export.docx?turn={tid}" in html and "clean=1" not in html
+    # 页面上的导出入口只剩顶栏纯净版：不出现带 clean 参数的链接（默认就是干净的）；
+    # 单轮对话的顶栏导出就是这一轮，卡片里不再重复「仅导出本轮」
+    assert "export.docx" in html and f"?turn={tid}" not in html and "clean=1" not in html
 
     resp = client.get(f"/courses/{cid}/qa/1/export.docx?turn={tid}&clean=1")
     assert resp.status_code == 200

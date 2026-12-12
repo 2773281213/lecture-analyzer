@@ -18,7 +18,10 @@ from typing import Any, Callable, Sequence
 from pydantic import BaseModel
 
 from ..config import AppConfig, ScoringConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, normalize_type, plan_block
+from ..exam_plans import (
+    SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, legacy_review_plan_block, normalize_plan_types,
+    normalize_type, plan_fingerprint_text,
+)
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
@@ -76,17 +79,19 @@ _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term"
 TYPE_FORMAT_GUIDES = {
     "term": "只从输入中提取真正适合考名词解释的核心术语（若原知识点包含大段药物分类、临床应用、适应证/禁忌或多项药效/不良反应清单，一律舍弃，留给简答或选择题，不要搬进名词解释；★★★/★★ 也只需把所有适合考名词解释的术语定义写完整、不漏关键限定词）。"
             "每条术语固定按「**术语名**：1–2 句标准定义（本质属性 + 核心特征、机制或意义），**加粗**必答关键词。」排版，"
-            "必要时紧跟一句易混区别或老师强调的扣分点；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单；"
+            "需要时可补充一句与相近概念的核心区别，不要单列「易错点」条目；不要自创「标准定义（可直接默写）」「要点补充」等小标题，也不要写成多点展开的简答清单；"
             "不要写成 Markdown 标题。",
-    "choice": "写 1–3 条高频结论与关键数值（剂量、比例、首选药物、界限值等），必要时附一个不超过 3 列的小对比表区分易混概念，"
-              "再写 1–2 条最常见的干扰项与易错点，合计约 120–200 字；"
-              "不要分成「高频考点结论」「易混对比」「典型干扰项」这样的三段式小标题，也不要写成 Markdown 标题。",
-    "fill": "用紧凑短句列出可能被挖空的关键词、数值、代表药物或菌种或部位，**加粗**最可能挖空的词，合计约 100–150 字；"
-            "不要写成 Markdown 标题。",
-    "judge": "列出容易出成正误判断的说法（偷换概念、绝对化表述），写清正确结论和常见错误说法；不要写成 Markdown 标题。",
-    "short": "编号分点 3–6 点，每点先写**加粗**的踩分关键词，再用一句话解释，合计约 150–250 字；不要写成 Markdown 标题。",
-    "essay": "用「总—分—总」提纲：**总述**（1–2 句界定概念或核心地位）→ **分述**（机制、分类对比、应用、影响因素，按材料分点展开，无素材的维度不硬凑）→ **小结**（1–2 句点明核心区分、适用边界或决策结论，不重复上文清单、不写「紧扣设问作答」之类考试要求套话）；全文约 300–450 字；不要写成 Markdown 标题。",
-    "calculation": "核心公式（LaTeX）→ 符号含义与单位 → 解题步骤 → 易错点；输入里有例题时点明解题套路；不要写成 Markdown 标题。",
+    "choice": "分条整理高频考点，每条以「**考点词**：准确结论、条件或数值」展开，把判断标准和关键限定词讲清楚（不限条数）；"
+              "涉及相近概念需要区分时，直接用「**概念 A 与概念 B 的区别**」写清知识差异，或用不超过 3 列的小表格对比（用表格时不再用列表重复）；"
+              "不要单列「易错点」「易混/干扰」标签，不要分成多级小标题，也不要写成 Markdown 标题。",
+    "fill": "分条列出最可能被挖空的关键词、数值、代表药物、菌种或部位及其完整结论（不限条数）；每条只**加粗**真正会挖空的 1–2 个词，不要整句加粗；"
+            "不要单列「易错点」，不要写成 Markdown 标题。",
+    "judge": "分条写清容易被偷换概念或绝对化的准确知识结论与限定条件（如范围词、因果方向、关键阈值），**加粗**核心限定词；不要单列「易错点」，不要写成 Markdown 标题。",
+    "short": "按这一题型的常见设问方式与踩分顺序编号分条组织：每条以「**得分词**：详细说明」起头，把判分需要的原理、步骤、条件、关键数值与必要举例讲清楚（每条可写多句，不设条数和字数上限），"
+             "开头可用 1 句点出常见问法（如「简述……的过程」「为什么……」「比较……与……」），让人一眼看出答什么；每条只讲一个子维度，尽量 1–3 句讲透，超过 3 句就拆成下一条或二级小点；"
+             "各条之间不要重复，正文克制加粗，不要单列「易错点」，不要写成 Markdown 标题。",
+    "essay": "用「总—分—总」结构：**总述**（界定概念或核心地位）→ **分述**（按材料涵盖的机制、分类对比、应用、影响因素等维度充分展开，无素材的维度不硬凑）→ **小结**（点明适用边界或核心结论，不重复上文、不写考试套话）；不要单列「易错点」，不要写成 Markdown 标题。",
+    "calculation": "按 3 块组织：**公式**（LaTeX，写清适用条件，不再用中文版重复改写）→ **符号**（分号并列写清含义与单位）→ **步骤**（分步讲清推导、代入与单位换算流程，输入里有例题时讲透解题套路）；不要单列「易错」块，不要写成 Markdown 标题。",
     "case": "判断或诊断依据 → 机制分析 → 首选处理或用药及依据 → 禁忌与注意事项；不要写成 Markdown 标题。",
     "other": "结合考试方案对这种题型的说明和答题要求，写出结构化的答题要点；不要写成 Markdown 标题。",
 }
@@ -105,6 +110,7 @@ class TargetType:
     key: str  # 归一化题型代码，见 exam_plans.QUESTION_TYPES
     plan_row: dict[str, Any] | None  # 方案题型行；通用题型时为 None
     rules: tuple[str, ...]  # 适用于本题型的答题要求（含全局要求）
+    scope: tuple[str, ...] = ()  # 方案里的考试范围条目（要考/不考/重点）：提示词据此略去标为「不考」的细节
 
 
 @dataclass
@@ -154,6 +160,7 @@ class PlannedTypeGroup:
     input: TypeGroupInput
     fingerprint: str
     needed: bool  # 需要（重新）生成
+    legacy_fingerprint: str = ""  # v0.7.0 用旧方案用法句算出的指纹（材料没变时算 upgradable）
 
 
 class StoredTypeEntry(BaseModel):
@@ -251,22 +258,36 @@ def global_answer_rules(plan: ExamPlan | None) -> tuple[str, ...]:
     ))
 
 
+def _scope_lines(plan: ExamPlan | None) -> tuple[str, ...]:
+    """方案里的考试范围条目（要考 / 不考 / 重点）：按题型的提示词据此略去标为「不考」的细节。"""
+    if plan is None:
+        return ()
+    return tuple(f"{SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope)
+
+
 def _generic_targets(plan: ExamPlan | None) -> list[TargetType]:
-    return [TargetType(name, key, None, _rules_for(plan, name, key)) for name, key in _TYPE_KEYS.items()]
+    """回退到通用 6 题型时同样带上方案里的考试范围（与 resolve_target_types 同一口径）：
+    否则方案里写明「不考」，按题型的系统提示词里也不会有这一条。"""
+    scope = _scope_lines(plan)
+    return [TargetType(name, key, None, _rules_for(plan, name, key), scope) for name, key in _TYPE_KEYS.items()]
 
 
 def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]:
-    """方案里的有效题型（跳过空白「其他」占位行并按名称去重）；为空时回退通用 6 题型。"""
+    """方案里的有效题型（与报告、打分共用 normalize_plan_types 的口径）；为空时回退通用 6 题型。
+
+    normalize_plan_types 已经跳过空白「其他」占位行、按题型代码还原了名称还是「其他」的行并按名称去重；
+    这里只再挡一次「其他」这种不成题型的行，然后照旧带上方案表行、答题要求与考试范围。
+    """
     if plan is None:
         return (_generic_targets(plan), True)
-    seen: set[str] = set()
     targets: list[TargetType] = []
-    for item in plan.question_types:
+    scope = _scope_lines(plan)
+    for item in normalize_plan_types(plan).question_types:
         name = item.name.strip()
-        if not name or (item.key == "other" and name == "其他") or name in seen:
+        if not name or (item.key == "other" and name == "其他"):
             continue
-        seen.add(name)
-        targets.append(TargetType(name, item.key, _plan_row(item), _rules_for(plan, name, item.key)))
+        targets.append(TargetType(name, item.key, {**_plan_row(item), "name": name},
+                                  _rules_for(plan, name, item.key), scope))
     if not targets:
         return (_generic_targets(plan), True)
     return (targets, False)
@@ -303,6 +324,7 @@ def build_type_system_prompt(course: Course, target: TargetType) -> str:
     """按题型整理答题内容的系统提示词；提示词变了指纹也要变。"""
     settings = course.settings
     rules = "\n".join(f"- {rule}" for rule in target.rules) if target.rules else "无"
+    scope = "\n".join(f"- {item}" for item in target.scope) if target.scope else "（方案没有单列考试范围）"
     return load_prompt(
         "review_by_type",
         subject=settings.subject,
@@ -313,6 +335,7 @@ def build_type_system_prompt(course: Course, target: TargetType) -> str:
         question_type=target.name,
         type_guide=TYPE_FORMAT_GUIDES.get(target.key, TYPE_FORMAT_GUIDES["other"]),
         answer_rules=rules,
+        exam_scope=scope,
     )
 
 
@@ -496,7 +519,8 @@ def plan_type_review(
     """
     material = material or CourseMaterial(library, course)
     active_plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_block(active_plan, "review")
+    exam_plan = plan_fingerprint_text(active_plan)
+    legacy_plan = legacy_review_plan_block(active_plan)
     if assignments is None:
         plan = build_assignment_plan(library, course, material)
         stored = CourseMemory(library).type_map(course.id)
@@ -529,10 +553,12 @@ def plan_type_review(
             data.batches = [_type_group_input(material, target, chunk)
                             for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
         fingerprint = data.material_fingerprint(course, exam_plan)
+        legacy_fp = data.material_fingerprint(course, legacy_plan) if legacy_plan else ""
         record = stored.get(target.name)
-        state = chapter_state(record, fingerprint)
+        # v0.7.0 的按题型记录用旧的方案用法句算指纹：材料没变时同样只算「可用新版格式重写」，不变红
+        state = chapter_state(record, fingerprint, legacy_fp)
         needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
-        planned.append(PlannedTypeGroup(data, fingerprint, needed))
+        planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp))
     return planned
 
 
@@ -829,7 +855,7 @@ def type_review_book_with_plan(
         record = stored_reviews.get(target.name)
         if assign_plan.generic and not p.input.primary and not p.input.extra and record is None:
             continue  # 没有考试方案时跳过既无候选也无历史记录的空题型
-        state = chapter_state(record, p.fingerprint)
+        state = chapter_state(record, p.fingerprint, p.legacy_fingerprint)
         if record is not None and unclassified_pending > 0:
             state = "stale"  # 归类缓存已过期或有新未归类知识点：已生成题型需随新归类更新
         data = StoredTypeGroup.model_validate_json(record.result_json) if record else None
@@ -862,33 +888,46 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     return book
 
 
-def render_type_review_markdown(course: Course, book: TypeReviewBook) -> str:
+def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
+                                focus_only: bool = False, question_type: str = "") -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
 
     导出里不写过程提示（待重新生成、由模型归类）也不贴老师原话：依据只在页面上可选展示。
+    答题要求只来自考试方案；模型自由发挥的 strategy_md 不导出（它写出来全是放之四海皆准的套话）。
+    question_type 命中某个题型时只导出这一组（未命中回退全部组，不报错）；focus_only 只留 ★★ 及以上
+    并清空「其余候选知识点」。书库磁盘上的 总复习-按题型.md 始终是全量。
     """
-    lines = [f"# {course.name} · 总复习（按题型）", ""]
+    wanted = question_type.strip()
+    groups = [group for group in book.groups if group.question_type == wanted] if wanted else list(book.groups)
+    if not groups:
+        groups, wanted = list(book.groups), ""
+    heading = f"总复习（{wanted}）" if wanted else "总复习（按题型）"
+    if focus_only:
+        heading = heading[:-1] + " · 重点）"
+    lines = [f"# {course.name} · {heading}", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
-    for group in book.groups:
+    for group in groups:
+        entries = [entry for entry in group.entries if entry.priority >= 2] if focus_only else group.entries
+        extras = [] if focus_only else group.extra_entries
+        if not entries and not extras:
+            continue  # 方案里有这个题型但当前没有候选知识点：不导出空标题
         brief = type_brief(group.plan_row) if group.plan_row else ""
         lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
         rules = [rule for rule in group.rules if rule not in global_rules]
         if rules:
             lines += ["", "**本题答题要求**", ""] + [f"- {rule}" for rule in rules]
-        if group.strategy_md:
-            lines += ["", demote_headings(group.strategy_md, REVIEW_TITLE_LEVEL)]
-        for entry in group.entries:
+        for entry in entries:
             stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
             lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
                       demote_headings(entry.answer_md, REVIEW_TITLE_LEVEL),
                       *entry_detail_lines(entry, include_examples=False)]
-        if group.extra_entries:
+        if extras:
             lines += ["", "#### 其余候选知识点", ""]
             lines += [f"- {entry.name} {'（不考）' if entry.priority == 0 else '★' * entry.priority}"
-                      for entry in group.extra_entries]
-    return "\n".join(lines) + "\n"
+                      for entry in extras]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)) + "\n"

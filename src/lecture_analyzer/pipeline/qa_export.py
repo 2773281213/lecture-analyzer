@@ -9,42 +9,33 @@
 
 from __future__ import annotations
 
-import io
 import re
-import zipfile
 from collections.abc import Sequence
 from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..conversations import QATurn
+from ..docx_render import add_markdown_blocks, add_paragraph, add_table, new_document, pack_docx
 from ..textnorm import demote_headings, split_code, strip_text_sources
 from .qa import clean_citations, has_choice_prefix
 from .report_render import evidence_text
 
-_W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
-_W = f"{{{_W_NS}}}"
-_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
-_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ufffe\uffff]")
 _CITE_ID = re.compile(r"\[([QMPENTF]\d+)\]")
-_BOLD_PART = re.compile(r"(\*\*[^*\n]+?\*\*)")
-_INLINE_CODE = re.compile(r"`([^`\n]*)`")
-_DOCX_TEXT_WIDTH = 9360  # A4 纵向、左右各 2.54cm 页边距时的正文宽度（twips）
-# 回答正文里常见的 Markdown 行（导出与网页渲染共用同一套识别）
-_HEADING_LINE = re.compile(r"^(#{1,6})\s+(.*\S)\s*$")
+# 表格分隔行：Markdown 纯净版删空依据列时要用（Word 侧的同名规则在 docx_render 里）
 _TABLE_SEP_LINE = re.compile(r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$")
-_HRULE_LINE = re.compile(r"^\s*[-*_]{3,}\s*$")
-_QUOTE_LINE = re.compile(r"^>\s?(.*)$")
-_BULLET_LINE = re.compile(r"^[-*•]\s+")
 # 中文标点前不该有的悬空空格（纯净版导出统一去掉，含历史记录里已存在的）
 _STRAY_PUNCT_SPACE = re.compile(r"[ \t]+(?=[，。；：、！？）》」】])")
 # 删编号后残留的空括号（括号里只剩半角空白；全角空格留给填空题干，不删）
 _EMPTY_PARENS = re.compile(r"[（(][ \t]*[）)]")
 # 连排引用整组删掉后只剩分隔符的括号（「见（[N1]、[T2]）」→「见（、）」）：连括号一起去掉
 _ORPHAN_SEP_PARENS = re.compile(r"[（(][ \t]*(?:[、，,；;][ \t]*)+[）)]")
-# 只剩分隔符的位置（「依据 [N1]，[T2]。」→「依据 ，。」）：分隔符后面紧跟另一个分隔符、句末标点或右括号时去掉它
-_ORPHAN_SEP = re.compile(r"[、，,；;](?=[、，,；;。！？：）)】]|$)")
+# 只剩分隔符的位置（「依据 [N1]，[T2]。」→「依据 ，。」）：分隔符后面紧跟另一个分隔符、句末标点、右括号
+# 或表格竖线（「| DNA | [N1]、[N2] |」）时去掉它，整列才会变空、被当作空依据列删掉
+_ORPHAN_SEP = re.compile(r"[、，,；;](?=[、，,；;。！？：）)】]|[ \t]*[｜|]|$)")
 # 连续 3 个以上换行（两个以上空行）压成 2 个：纯净版里列表与标题之间常被模型塞满空行
 _BLANK_LINES = re.compile(r"\n{3,}")
+# 旧回答在表格里专设的依据列（「| 依据 |」）：单元格里只写编号，剥掉编号后整列为空，纯净版连这一列一起去掉
+_EVIDENCE_HEADERS = {"依据", "出处", "引用", "来源"}
 
 _BASIS_LABELS = {
     "course": "课程有依据",
@@ -52,55 +43,6 @@ _BASIS_LABELS = {
     "none": "课程中没有找到依据",
     "error": "回答失败",
 }
-
-_CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
-  <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>
-  <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
-  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
-</Types>"""
-
-_ROOT_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
-</Relationships>"""
-
-_DOC_RELS_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
-  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
-</Relationships>"""
-
-_STYLES_XML = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-  <w:docDefaults>
-    <w:rPrDefault><w:rPr>
-      <w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="微软雅黑"/>
-      <w:sz w:val="21"/><w:szCs w:val="21"/>
-    </w:rPr></w:rPrDefault>
-    <w:pPrDefault><w:pPr><w:spacing w:after="100" w:line="276" w:lineRule="auto"/></w:pPr></w:pPrDefault>
-  </w:docDefaults>
-  <w:style w:type="paragraph" w:styleId="Heading1">
-    <w:name w:val="heading 1"/>
-    <w:pPr><w:spacing w:before="200" w:after="120"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="32"/><w:szCs w:val="32"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading2">
-    <w:name w:val="heading 2"/>
-    <w:pPr><w:spacing w:before="200" w:after="80"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="26"/><w:szCs w:val="26"/></w:rPr>
-  </w:style>
-  <w:style w:type="paragraph" w:styleId="Heading3">
-    <w:name w:val="heading 3"/>
-    <w:pPr><w:spacing w:before="140" w:after="60"/></w:pPr>
-    <w:rPr><w:b/><w:sz w:val="23"/><w:szCs w:val="23"/></w:rPr>
-  </w:style>
-</w:styles>"""
-
-
-def _xml_safe(text: str) -> str:
-    """去掉 XML 1.0 非法控制字符，避免生成的 .docx 被 Word 报损坏。"""
-    return _ILLEGAL_XML.sub("", text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
 # 模型在推断区里重复写的「以下为通用知识，不是老师讲的：」声明；外层已有提示框时只保留外层。
@@ -265,11 +207,13 @@ def merge_thread_questions(turns: Sequence[QATurn], turn_id: int | None = None) 
 
 
 def _strip_citations(text: str, evidence: dict[str, Any]) -> str:
-    """纯净版：去掉证据编号，再去掉文字出处（「〔第 3 讲 12:34〕」等），并清掉留下的孤立分隔符与空括号。"""
+    """纯净版：去掉证据编号，再去掉文字出处（「〔第 3 讲 12:34〕」等），并清掉留下的孤立分隔符、空括号
+    与整列为空的「依据」列。"""
     if not text:
         return ""
     valid_ids = set(evidence)
-    cleaned = clean_citations(text, set(), strip_only=valid_ids)[0].strip() if valid_ids else text.strip()
+    # 没有 evidence 时也按通用编号正则剥掉孤立编号：旧回答里 evidence 为空、正文却仍带 [N1] 的情况
+    cleaned = clean_citations(text, set(), strip_only=valid_ids or None)[0].strip()
     cleaned = strip_text_sources(cleaned)
     cleaned = _ORPHAN_SEP_PARENS.sub("", cleaned)
     while True:  # 叠在一起的分隔符要清到不再变化（「甲、，。乙」→「甲。乙」）
@@ -279,7 +223,44 @@ def _strip_citations(text: str, evidence: dict[str, Any]) -> str:
         cleaned = shrunk
     cleaned = _STRAY_PUNCT_SPACE.sub("", cleaned)
     # 删掉编号后可能只剩一对空括号（模型爱写「（[N1]）」）：连括号一起去掉，别让纯净版满篇「（）」
-    return _EMPTY_PARENS.sub("", cleaned)
+    return _drop_empty_evidence_columns(_EMPTY_PARENS.sub("", cleaned))
+
+
+def _drop_empty_evidence_columns(text: str) -> str:
+    """表格里专设的「依据」列剥掉编号后整列变空：连表头和这一列一起去掉（只动整列为空的列）。"""
+    if "|" not in text:
+        return text
+    result: list[str] = []
+    block: list[str] = []
+
+    def flush() -> None:
+        if block:
+            result.extend(_drop_columns(block) if len(block) >= 2 and _TABLE_SEP_LINE.match(block[1].strip())
+                          else block)
+            block.clear()
+
+    for line in text.split("\n"):
+        if line.strip().startswith("|"):
+            block.append(line)
+        else:
+            flush()
+            result.append(line)
+    flush()
+    return "\n".join(result)
+
+
+def _drop_columns(block: Sequence[str]) -> list[str]:
+    """一个 Markdown 表格块：整列都空、且表头是依据类字样的列去掉；表头对齐的行、列数不一致的表不动。"""
+    rows = [line.strip().strip("|").split("|") for line in block]
+    width = len(rows[0])
+    if width < 2 or any(len(row) != width for row in rows):
+        return block
+    keep = [index for index, head in enumerate(rows[0])
+            if not (head.strip() in _EVIDENCE_HEADERS
+                    and all(row[index].strip() == "" for row in rows[2:]))]
+    if len(keep) == width:
+        return block
+    return ["|" + "|".join(row[index] for index in keep) + "|" for row in rows]
 
 
 def _item_title(item: dict[str, Any]) -> str:
@@ -381,8 +362,6 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
         text = _render_single_markdown(course_name, data, evidence, clean=clean)
         return _tidy_markdown(text) if clean else text
     lines = [f"# {course_name} · 逐题作答", "", _coverage_line(data, clean=clean)]
-    if data.get("created_at"):
-        lines.append(f"时间：{str(data['created_at']).replace('T', ' ')}")
     choice_rows = _choice_key_rows(questions)
     if choice_rows:
         lines += ["", "## 答案速查表", ""]
@@ -485,146 +464,6 @@ def _inference_text(item: dict[str, Any]) -> str:
     return "\n".join(part for part in parts if part)
 
 
-# ---------- 纯标准库 Word（.docx）生成 ----------
-
-
-def _docx_run(parent: ET.Element, text: str, *, bold: bool = False) -> None:
-    """写一段文字：换行一律写成 <w:br/>，不把原始换行塞进 <w:t>（Word 会把 <w:t> 里的换行折叠成空格）。"""
-    run = ET.SubElement(parent, f"{_W}r")
-    if bold:
-        rpr = ET.SubElement(run, f"{_W}rPr")
-        ET.SubElement(rpr, f"{_W}b")
-    for index, line in enumerate(_xml_safe(text).split("\n")):
-        if index:
-            ET.SubElement(run, f"{_W}br")
-        if not line:
-            continue
-        node = ET.SubElement(run, f"{_W}t")
-        if line.startswith(" ") or line.endswith(" "):
-            node.set(_XML_SPACE, "preserve")
-        node.text = line
-
-
-def _docx_text_runs(parent: ET.Element, text: str) -> None:
-    """写一行文字：**加粗** 转成加粗 run，行内代码去掉反引号只保留内容。"""
-    plain = _INLINE_CODE.sub(r"\1", text)
-    for part in _BOLD_PART.split(plain):
-        if not part:
-            continue
-        if part.startswith("**") and part.endswith("**") and len(part) > 4:
-            _docx_run(parent, part[2:-2], bold=True)
-        else:
-            _docx_run(parent, part, bold=False)
-
-
-def _docx_paragraph(
-    body: ET.Element, text: str = "", *, style: str = "", bold_prefix: str = "", indent: int = 0,
-) -> ET.Element:
-    p = ET.SubElement(body, f"{_W}p")
-    if style or indent:
-        ppr = ET.SubElement(p, f"{_W}pPr")
-        if style:
-            ET.SubElement(ppr, f"{_W}pStyle", {f"{_W}val": style})
-        if indent:
-            ET.SubElement(ppr, f"{_W}ind", {f"{_W}left": str(indent)})
-    if bold_prefix:
-        _docx_run(p, bold_prefix, bold=True)
-    if text:
-        _docx_text_runs(p, text)
-    return p
-
-
-def _table_cells(line: str) -> list[str]:
-    """把一行 Markdown 表格按 | 切成单元格（去掉首尾竖线）。"""
-    text = line.strip()
-    if text.startswith("|"):
-        text = text[1:]
-    if text.endswith("|"):
-        text = text[:-1]
-    return [cell.strip() for cell in text.split("|")]
-
-
-def _docx_table(body: ET.Element, headers: Sequence[str], rows: Sequence[Sequence[str]]) -> None:
-    """写一张标准 OOXML 表格：表头加粗、单元格支持 **加粗**，列宽均分正文宽度。"""
-    cols = max(len(headers), 1)
-    cell_width = _DOCX_TEXT_WIDTH // cols
-    tbl = ET.SubElement(body, f"{_W}tbl")
-    tbl_pr = ET.SubElement(tbl, f"{_W}tblPr")
-    borders = ET.SubElement(tbl_pr, f"{_W}tblBorders")
-    for side in ("top", "left", "bottom", "right", "insideH", "insideV"):
-        ET.SubElement(borders, f"{_W}{side}",
-                      {f"{_W}val": "single", f"{_W}sz": "4", f"{_W}space": "0", f"{_W}color": "CCCCCC"})
-    # ECMA-376 的 CT_Tbl 要求 tblPr 之后必须有 tblGrid，每列一个 gridCol
-    grid = ET.SubElement(tbl, f"{_W}tblGrid")
-    for _ in range(cols):
-        ET.SubElement(grid, f"{_W}gridCol", {f"{_W}w": str(cell_width)})
-
-    def add_row(cells: Sequence[str], *, header: bool = False) -> None:
-        tr = ET.SubElement(tbl, f"{_W}tr")
-        for cell_text in cells:
-            tc = ET.SubElement(tr, f"{_W}tc")
-            p = ET.SubElement(tc, f"{_W}p")
-            if header:
-                _docx_run(p, cell_text, bold=True)
-            else:
-                _docx_text_runs(p, cell_text)
-
-    add_row(list(headers)[:cols], header=True)
-    for row in rows:
-        add_row([*(list(row) + [""] * cols)[:cols]])
-
-
-def _docx_markdown_blocks(body: ET.Element, md_text: str, *, base_heading: int = 3) -> None:
-    """把常见 Markdown（标题、列表、引用、表格、分隔线、加粗、行内代码）写成 Word 段落与表格；公式保留可读文本。"""
-    lines = _xml_safe(md_text).splitlines()
-    i = 0
-    while i < len(lines):
-        raw_line = lines[i]
-        line = raw_line.strip()
-        if not line:
-            i += 1
-            continue
-        # 表格：本行含 |，下一行是 | --- | 分隔行
-        if "|" in line and i + 1 < len(lines) and _TABLE_SEP_LINE.match(lines[i + 1].strip()):
-            headers = _table_cells(line)
-            i += 2
-            rows: list[list[str]] = []
-            while i < len(lines) and "|" in lines[i] and lines[i].strip():
-                rows.append(_table_cells(lines[i]))
-                i += 1
-            if headers:
-                _docx_table(body, headers, rows)
-            continue
-        if _HRULE_LINE.match(line):
-            i += 1
-            continue
-        heading = _HEADING_LINE.match(line)
-        if heading is not None:
-            level = max(len(heading.group(1)), base_heading)
-            title = heading.group(2).strip()
-            if level <= 2:
-                _docx_paragraph(body, title, style="Heading2")
-            elif level == 3:
-                _docx_paragraph(body, title, style="Heading3")
-            else:  # 四级及以下没有定义 Heading4：整段加粗，不当纯文本漏出 ####
-                _docx_paragraph(body, "", bold_prefix=title)
-            i += 1
-            continue
-        quote = _QUOTE_LINE.match(line)
-        if quote is not None:
-            _docx_paragraph(body, quote.group(1).strip(), indent=360)
-            i += 1
-            continue
-        leading = len(raw_line) - len(raw_line.lstrip(" \t"))
-        indent = 360 if leading >= 2 else 0
-        bullet = _BULLET_LINE.match(line)
-        if bullet is not None:
-            _docx_paragraph(body, "• " + line[bullet.end():].strip(), indent=indent)
-        else:
-            _docx_paragraph(body, line, indent=indent)
-        i += 1
-
-
 def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_row: int = 5) -> None:
     cols = min(per_row, len(rows))
     flat_rows: list[list[str]] = []
@@ -633,15 +472,15 @@ def _docx_choice_table(body: ET.Element, rows: Sequence[tuple[str, str]], per_ro
         while len(chunk) < cols:
             chunk.append(("", ""))
         flat_rows.append([val for pair in chunk for val in pair])
-    _docx_table(body, ["题号", "答案"] * cols, flat_rows)
+    add_table(body, ["题号", "答案"] * cols, flat_rows)
 
 
 def _docx_evidence(body: ET.Element, evidence: dict[str, Any]) -> None:
     """带出处版文末的「参考出处」清单（Word）。"""
-    _docx_paragraph(body, "参考出处", style="Heading2")
+    add_paragraph(body, "参考出处", style="Heading2")
     for eid, view in evidence.items():
         if isinstance(view, dict):
-            _docx_paragraph(body, evidence_text(view), bold_prefix=f"[{eid}] ")
+            add_paragraph(body, evidence_text(view), bold_prefix=f"[{eid}] ")
 
 
 def _docx_thread(
@@ -649,85 +488,75 @@ def _docx_thread(
     turns: Sequence[dict[str, Any]], *, clean: bool,
 ) -> None:
     """单题多轮：每题一段「第 N 问」，逐轮导出回答；带出处版在文末给合并后的「参考出处」。"""
-    _docx_paragraph(body, f"{course_name} · 问答记录", style="Heading1")
+    add_paragraph(body, f"{course_name} · 问答记录", style="Heading1")
     for number, turn in enumerate(turns, start=1):
-        _docx_paragraph(body, f"第 {number} 问：{turn.get('question', '')}", style="Heading2")
+        add_paragraph(body, f"第 {number} 问：{turn.get('question', '')}", style="Heading2")
         answer = str(turn.get("answer_md") or "").strip()
-        _docx_markdown_blocks(body, demote_headings(_strip_citations(answer, evidence) if clean else answer, 3),
-                              base_heading=3)
+        add_markdown_blocks(body, demote_headings(_strip_citations(answer, evidence) if clean else answer, 3),
+            base_heading=3)
         if turn.get("final_answer_md"):
-            _docx_paragraph(body, "完整答案", style="Heading3")
+            add_paragraph(body, "完整答案", style="Heading3")
             final = str(turn["final_answer_md"]).strip()
-            _docx_markdown_blocks(body, demote_headings(_strip_citations(final, evidence) if clean else final, 3),
-                                  base_heading=3)
+            add_markdown_blocks(body, demote_headings(_strip_citations(final, evidence) if clean else final, 3),
+                base_heading=3)
         if turn.get("supplement_md"):
-            _docx_paragraph(body, "课程内容之外的补充（不是老师讲的）", style="Heading3")
-            _docx_markdown_blocks(body, demote_headings(strip_inference_prefix(str(turn["supplement_md"])), 3),
-                                  base_heading=3)
+            add_paragraph(body, "课程内容之外的补充（不是老师讲的）", style="Heading3")
+            add_markdown_blocks(body, demote_headings(strip_inference_prefix(str(turn["supplement_md"])), 3),
+                base_heading=3)
     if not clean and evidence:
         _docx_evidence(body, evidence)
 
 
 def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True) -> bytes:
     """把问答结果导出为标准 OOXML Word 文档（.docx 字节流），不依赖第三方库；默认纯净版。"""
-    ET.register_namespace("w", _W_NS)
-    document = ET.Element(f"{_W}document")
-    body = ET.SubElement(document, f"{_W}body")
+    document, body = new_document()
     evidence = data.get("evidence") or {}
     questions = data.get("questions") or []
     if not questions:
         if data.get("turns"):
             _docx_thread(body, course_name, evidence, data["turns"], clean=clean)
         else:
-            _docx_paragraph(body, f"{course_name} · 问答记录", style="Heading1")
-            _docx_paragraph(body, str(data.get("question") or ""), bold_prefix="问题：")
+            add_paragraph(body, f"{course_name} · 问答记录", style="Heading1")
+            add_paragraph(body, str(data.get("question") or ""), bold_prefix="问题：")
             answer = str(data.get("answer_md") or "").strip()
-            _docx_markdown_blocks(body, demote_headings(_strip_citations(answer, evidence) if clean else answer, 3),
-                                  base_heading=3)
+            add_markdown_blocks(body, demote_headings(_strip_citations(answer, evidence) if clean else answer, 3),
+                base_heading=3)
             if data.get("final_answer_md"):
-                _docx_paragraph(body, "完整答案", style="Heading2")
+                add_paragraph(body, "完整答案", style="Heading2")
                 final = str(data["final_answer_md"]).strip()
-                _docx_markdown_blocks(body, demote_headings(_strip_citations(final, evidence) if clean else final, 3),
-                                      base_heading=3)
+                add_markdown_blocks(body, demote_headings(_strip_citations(final, evidence) if clean else final, 3),
+                    base_heading=3)
             if data.get("supplement_md"):
-                _docx_paragraph(body, "课程内容之外的补充（不是老师讲的）", style="Heading2")
-                _docx_markdown_blocks(body, demote_headings(strip_inference_prefix(str(data["supplement_md"])), 3),
-                                      base_heading=3)
+                add_paragraph(body, "课程内容之外的补充（不是老师讲的）", style="Heading2")
+                add_markdown_blocks(body, demote_headings(strip_inference_prefix(str(data["supplement_md"])), 3),
+                    base_heading=3)
     else:
-        _docx_paragraph(body, f"{course_name} · 逐题作答", style="Heading1")
-        _docx_paragraph(body, _coverage_line(data, clean=clean))
+        add_paragraph(body, f"{course_name} · 逐题作答", style="Heading1")
+        add_paragraph(body, _coverage_line(data, clean=clean))
         choice_rows = _choice_key_rows(questions)
         if choice_rows:
-            _docx_paragraph(body, "答案速查表", style="Heading2")
+            add_paragraph(body, "答案速查表", style="Heading2")
             _docx_choice_table(body, choice_rows)
         seen_shared: set[str] = set()
         for item in questions:
             shared = str(item.get("shared") or "").strip()
             if shared and shared not in seen_shared:
                 seen_shared.add(shared)
-                _docx_paragraph(body, "共用材料", style="Heading2")
-                _docx_markdown_blocks(body, shared)
+                add_paragraph(body, "共用材料", style="Heading2")
+                add_markdown_blocks(body, shared)
             status = _status_label(item, clean=clean)
-            _docx_paragraph(body, f"{_item_title(item)}{status}", style="Heading2")
-            _docx_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
+            add_paragraph(body, f"{_item_title(item)}{status}", style="Heading2")
+            add_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
             text = demote_headings(_answer_body(item, evidence, clean=clean), 3)
             if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(text, str(item["choice"])):
-                _docx_paragraph(body, str(item["choice"]), bold_prefix="答案：")
-            _docx_markdown_blocks(body, text)
+                add_paragraph(body, str(item["choice"]), bold_prefix="答案：")
+            add_markdown_blocks(body, text)
             extra = _inference_text(item)
             if extra:
-                _docx_paragraph(body, extra, bold_prefix="推断（不是老师讲的，不要直接背）：")
+                add_paragraph(body, extra, bold_prefix="推断（不是老师讲的，不要直接背）：")
             if not clean and item.get("kps"):
                 kp_names = "、".join(f"K{kp['key']} {kp['name']}" for kp in item["kps"])
-                _docx_paragraph(body, f"相关知识点：{kp_names}")
+                add_paragraph(body, f"相关知识点：{kp_names}")
     if not clean and evidence:
         _docx_evidence(body, evidence)
-    doc_xml = ET.tostring(document, encoding="utf-8", xml_declaration=True)
-    buf = io.BytesIO()
-    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("[Content_Types].xml", _CONTENT_TYPES_XML.encode("utf-8"))
-        archive.writestr("_rels/.rels", _ROOT_RELS_XML.encode("utf-8"))
-        archive.writestr("word/_rels/document.xml.rels", _DOC_RELS_XML.encode("utf-8"))
-        archive.writestr("word/styles.xml", _STYLES_XML.encode("utf-8"))
-        archive.writestr("word/document.xml", doc_xml)
-    return buf.getvalue()
+    return pack_docx(document)
