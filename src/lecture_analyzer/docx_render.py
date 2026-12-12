@@ -222,9 +222,8 @@ def _unwrap(text: str, command: str) -> str:
             out.append(text[index])
             index += 1
             continue
-        if content[0].isalpha() and _COMMAND_TAIL.search("".join(out)):
-            out.append(_UNWRAP_SEP)
-        out.append(content)
+        # 空花括号（模型偶发的 `\text{}`）不能按下标取首字符；同类嵌套（`\text{a \text{b}}`）递归剥干净
+        _append_part(out, _unwrap(content, command))
         index = after
     return "".join(out)
 

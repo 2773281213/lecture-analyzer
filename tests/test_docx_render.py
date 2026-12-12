@@ -136,3 +136,13 @@ def test_empty_block_math_does_not_swallow_the_rest_of_the_document():
     with zipfile.ZipFile(io.BytesIO(payload)) as archive:
         document = archive.read("word/document.xml").decode("utf-8")
     assert 'w:val="Heading2"' in document  # 空块没有把后面的 `## 后面一章` 一起吞掉
+
+
+def test_empty_and_nested_unwrap_commands():
+    r"""模型偶发的空排版命令不能让导出报错；同类嵌套的 \text 要一层层剥干净。"""
+    assert latex_to_readable(r"$\text{}x$") == "x"
+    assert "\\" not in latex_to_readable(r"前文 $\mathrm{}$ 后文")
+    assert latex_to_readable(r"$\text{a \text{b}}$") == "a b"
+    payload = markdown_to_docx("# 课程 · 总复习\n\n浓度 $\\text{}10^{-3}\\mathrm{}$ mol/L\n")
+    text = docx_text(payload)
+    assert "浓度 10⁻³ mol/L" in text and "\\" not in text
