@@ -62,6 +62,8 @@ _UNIT_WORDS = frozenset({
     "cells", "ppm", "ppb", "kda", "bp", "kb", "mb", "gb", "hz", "khz", "mhz", "lux", "bar",
     "atm", "abs", "od",
 })
+_TECHNICAL_ASIDES = frozenset({"vvm", "kla"})
+_SCIENTIFIC_NAME_ASIDES = frozenset({"e. coli", "escherichia coli", "saccharomyces cerevisiae"})
 
 
 def strip_foreign_asides(text: str) -> str:
@@ -69,6 +71,7 @@ def strip_foreign_asides(text: str) -> str:
     去掉其中只有外语的条目（如「（又称痘疮、마마）」→「（又称痘疮）」）。
 
     DNA、mRNA、HDV、AmpC 这类缩写，单个字母的选项，带数字、公式、链接或中文的括号都保留；
+    发酵工程符号（kLa、vvm）和常用菌种学名（E. coli、Saccharomyces cerevisiae）也保留；
     单个首字母大写的专有名词（Linux、Docker、Softmax、Gag、Ras、PyTorch）和带连字符的专有名词
     （Kaplan-Meier）也保留；但带「英文：」「原文：」等语言标签的括注一律删除。
     多个单词组成的普通短语（Receptor desensitization、cell membrane）照旧删除。"""
@@ -253,6 +256,10 @@ def _is_measure_unit(inner: str) -> bool:
 
 def _foreign_aside(inner: str) -> bool:
     if _is_measure_unit(inner):  # 「浓度（mol/L）」「时间（min）」这类单位括号要原样保留
+        return False
+    if inner.strip().casefold() in _TECHNICAL_ASIDES:
+        return False
+    if inner.strip().casefold() in _SCIENTIFIC_NAME_ASIDES:  # 拉丁学名是专业术语，不是外语旁注
         return False
     if _HANGUL.search(inner):
         return not _HANZI.search(inner)

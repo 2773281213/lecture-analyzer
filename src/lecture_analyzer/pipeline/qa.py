@@ -48,7 +48,15 @@ from .extract import instructions_block
 from .integrate import parse_key
 from .materials import MaterialHit, material_hits
 from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
-from .qa_questions import IMAGE_PLACEHOLDER, Question, _section_prefix, detect_homework, split_homework_questions
+from .qa_questions import (
+    IMAGE_PLACEHOLDER,
+    Question,
+    _section_prefix,
+    detect_homework,
+    detect_topic_outline,
+    split_homework_questions,
+    topic_title,
+)
 from .report import normalize_id
 from .report_input import Evidence, build_evidence, build_multi_evidence, evidence_items, evidence_sections
 from .review import kp_priority
@@ -95,6 +103,19 @@ SCOPED_WORKSPACE_HINT = """本会话限定只用第 {seq} 讲，可在课程工�
 """
 COURSE_ONLY_INSTRUCTIONS = """【只用课程内容】学生要求所有内容必须来自课程记忆：不要使用通用知识或推断；supplement_md 必须为空；
 课程内容里没有依据时直接说明「课程中没有找到依据」，不要编造。"""
+# 复习要点清单（学生把一份「1. …2. …」的要点表当附件，并要求总结/整理知识点）：
+# 逐条检索、逐条作答，但措辞按「条」而不是「题」；某条没检索到依据时只说这一条没找到，
+# 不能断言整门课没讲过——检索范围有限，而要点表里的条目常常散在各讲里。
+TOPIC_NOT_FOUND_TEXT = "这一条在本次给出的证据里没有找到依据"
+TOPIC_RETRIEVE_RULE = """这是一份学生自己整理的复习要点清单，不是作业题：输入里每条以 T 开头编号（如 T3 是第 3 条），questions 里的 index 填那个整数；每一条都是一个知识点，逐条判断回答它需要哪些课程知识点（可以复用同一个知识点），不要因为它不是问句就留空；只有确实与这门课无关的条目才留空。"""
+TOPIC_ANSWER_RULE = """【逐条整理要点】这是一份学生自己整理的复习要点清单（不是作业题），输入里每条以「### 第 N 条」开头，answers 里的 index 仍填那个整数 N：
+- 每条只答这一条要点本身：先一句话给出结论，再按需用 2–3 个短要点展开；不合并条目、不调整顺序、不补没列出来的条目；
+- 每条独立成段，不要写「课程中没有找到依据」这种对整门课的判断：只在给定的证据里找不到这一条的依据时写「这一条在本次给出的证据里没有找到依据」，并说明它可能只是这次没检索到；
+- 需要分组时用不超过 8 个字的加粗短语单独成行，不要写 #、##、### 标题；
+- 证据编号写在句末，只用该条「本条可引用编号」里的编号。"""
+TOPIC_COURSE_ONLY_INSTRUCTIONS = """【只用课程内容】学生要求所有内容必须来自课程记忆：不要使用通用知识或推断；supplement_md 必须为空；
+某一条在给定证据里没有依据时只说明「这一条在本次给出的证据里没有找到依据」，不要断言整门课没讲过，也不要编造。"""
+
 ANSWER_STYLES = ("default", "concise", "detailed")
 ANSWER_STYLE_LABELS = {"concise": "简练标准答案", "detailed": "详细讲解"}
 STYLE_INSTRUCTIONS: dict[str, str] = {
@@ -451,12 +472,29 @@ def answer_question(
             extra_attachments=extra, question_images=_placeholder_images(ctx, consumed, selected),
             stop=stop, workers=workers, filtered_from=filtered_from, ocr_multi=ocr_used,
         )
+    # 附件是一份「1. …2. …」的复习要点清单，且学生要求总结/整理知识点：逐条检索、逐条作答。
+    # 这类附件没有作业页头和选项，按作业题识别会被判掉，落到单题路径后一次只能取 8 个知识点，
+    # 26 条要点里大半会被判成「课程中没有找到依据」；逐条走多题链路才每条都单独检索。
+    if ctx.attachments and multi is not False:
+        topics, topic_consumed = detect_topic_outline(
+            [content.text for content in ctx.attachments], ctx.question)
+        if topics:
+            selected, subset_note, filtered_from = _filter_detected_questions(
+                topics, ctx.question, question_range)
+            extra = [content for index, content in enumerate(ctx.attachments) if index not in topic_consumed]
+            return _answer_multi(
+                ctx, tree, selected, report, tutor=tutor, reask=False, followup_note=subset_note,
+                extra_attachments=extra,
+                question_images=_placeholder_images(ctx, topic_consumed, selected),
+                stop=stop, workers=workers, topic_outline=True, filtered_from=filtered_from,
+            )
     # 没有新的多题附件时，才按题号追问上一轮的作业
     followup, followup_note = _followup_questions(ctx, reask_indices, question_range=question_range)
     if followup and multi is not False:
         return _answer_multi(
             ctx, tree, followup, report, tutor=tutor, reask=True, followup_note=followup_note,
             extra_attachments=list(ctx.attachments), stop=stop, workers=workers,
+            topic_outline=_topic_mode(followup),
         )
     detected_question = split_homework_questions(ctx.question, require_header=True) if multi is not False else []
     if multi is True and not detected_question:
@@ -848,12 +886,16 @@ def _harness_conc(profile: ModelProfile | None) -> int | None:
 
 def preview_homework(
     cfg: AppConfig, attachments: Sequence[StoredAttachment], question_range: str = "",
-    answer_style: str = "default",
+    answer_style: str = "default", question: str = "",
 ) -> dict[str, Any]:
     """提交前只读预览：本机拆题、计算预计调用批次数与粗略费用，不调用任何模型。"""
     if not attachments:
         return {"mode": "single", "question_count": 0}
     contents, detected, _consumed = _load_homework_attachments(cfg, attachments, lambda _msg: None)
+    topics, _topic_consumed = detect_topic_outline([content.text for content in contents], question)
+    topic_outline = bool(topics) and not detected
+    if topic_outline:
+        detected = topics
     retrieve_profile = _profile_safe(cfg, "qa_retrieve")
     answer_profile = _profile_safe(cfg, "qa")
     truncated = any(content.truncated for content in contents)
@@ -877,6 +919,7 @@ def preview_homework(
             retrieve_profile, answer_profile, retrieve_calls, batches, answer_style=answer_style)
         return {
             "mode": "multi",
+            "topic_outline": topic_outline,
             "question_count": len(detected),
             "selected_count": len(selected),
             "choice_count": choice_count,
@@ -1004,7 +1047,8 @@ def _followup_questions(
     questions = [
         Question(index=int(item["index"]), text=str(item.get("question", "")),
                  is_choice=bool(item.get("is_choice", False)), label=str(item.get("label") or ""),
-                 shared=str(item.get("shared") or ""), question_type=str(item.get("question_type") or ""))
+                 shared=str(item.get("shared") or ""), question_type=str(item.get("question_type") or ""),
+                 topic=bool(item.get("topic", False)))
         for item in unique
     ]
     return questions, note
@@ -1406,7 +1450,16 @@ def _collect(
 
 
 def _question_query(question: Question) -> str:
+    # 复习要点：用这一条自己的文字去选课件页与题目证据，不用「按这个总结知识点」这类通用问题
+    if question.topic:
+        return question.text
     return f"{question.shared}\n{question.text}" if question.shared else question.text
+
+
+def _topic_mode(questions: Sequence[Question]) -> bool:
+    """这一批是不是复习要点清单（逐条整理知识点）：只要有一条不是要点就按作业题处理。"""
+    return bool(questions) and all(question.topic for question in questions)
+
 
 
 def _collect_multi(
@@ -1570,12 +1623,17 @@ def _prepare_retrieve(
     attachment_numbers: Sequence[int], exam_plan_block: str | None = None,
 ) -> _PreparedRetrieve:
     """主线程组装一批检索输入：提示词、目录、大纲、附件都在这里取完。"""
-    batch_text = "\n".join(f"Q{question.index}：{question.text}" for question in batch)
+    topics = _topic_mode(batch)
+    batch_text = "\n".join(f"{'T' if topics else 'Q'}{question.index}：{question.text}" for question in batch)
     # 共用材料（病例、阅读材料）也参与目录裁剪和知识点匹配；追问里的「第八讲」等线索优先保留目录条目
     shared_text = "\n".join(dict.fromkeys(question.shared for question in batch if question.shared))
     query_text = "\n".join(part for part in (ctx.question, shared_text, batch_text) if part)
-    system = _prompt_batch(ctx, "qa_retrieve_batch", count=len(batch), exam_plan_block=exam_plan_block)
-    ask = f"学生的问题：{ctx.question}\n请为以上 {len(batch)} 道题分别选择知识点。"
+    system = _prompt_batch(
+        ctx, "qa_retrieve_batch", count=len(batch), exam_plan_block=exam_plan_block,
+        topic_rule=TOPIC_RETRIEVE_RULE if topics else "",
+    )
+    ask = (f"学生的问题：{ctx.question}\n请为以上 {len(batch)} 条复习要点分别选择知识点。" if topics
+           else f"学生的问题：{ctx.question}\n请为以上 {len(batch)} 道题分别选择知识点。")
     # 静态课程目录与大纲放在变化的本批题目之前，对支持自动前缀缓存的接口更友好
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
@@ -1600,7 +1658,7 @@ def _prepare_retrieve(
                                 _attachment_items(attachments, full=False, vision=profile.vision,
                                                   numbers=attachment_numbers),
                                 trim_rank=3))
-    sections.append(Section("本批题目", [Item(batch_text)]))
+    sections.append(Section("本批复习要点" if topics else "本批题目", [Item(batch_text)]))
     assembled = assemble(sections, _attachment_budget(profile, attachments), profile,
                          fixed_chars=len(system) + len(ask))
     return _PreparedRetrieve(
@@ -1696,13 +1754,14 @@ def _answer_multi(
     extra_attachments: Sequence[AttachmentContent] = (),
     question_images: dict[int, AttachmentContent] | None = None,
     stop: Callable[[], bool] | None = None, workers: int | None = None,
-    filtered_from: int | None = None, ocr_multi: bool = False,
+    filtered_from: int | None = None, ocr_multi: bool = False, topic_outline: bool = False,
 ) -> dict[str, Any]:
     """多题作业：一次建全局证据，按题型分批回答，逐题校验后合并。
 
     extra_attachments 是没被拆成题目的补充附件（追问截图、参考表等），会按单题方式进入
     检索和回答输入；已拆成题目的作业附件不重复发送，只有纯图占位题所在页的图片按题附带。
     各批回答互不依赖：读库、组装输入在主线程，线程里只调模型，记账和进度在 on_done。
+    topic_outline=True 表示这是复习要点清单（逐条整理知识点）：题目文字本身就是要查的要点。
     """
     images = question_images or {}
 
@@ -1723,8 +1782,9 @@ def _answer_multi(
         seqs = [ctx.lecture.seq]
     seqs = seqs[:MAX_LECTURES]
     hint_seqs = set(_lecture_seqs_in_question(ctx.question)) if reask else set()
-    # 即使检索全空，讲次线索、补充附件和纯图题图片也要让 _collect_multi 建出可引用证据
-    if all_keys or hint_seqs or extra_attachments or images:
+    # 即使检索全空，讲次线索、补充附件、纯图题图片和复习要点清单也要建出可引用证据：
+    # 复习要点按条检索，一条都选不中知识点时仍要用全课程件兜底选页，否则「课件上写着」的条目会变成没有依据
+    if all_keys or hint_seqs or extra_attachments or images or topic_outline:
         evidence, pages_by_q, extra_ids_by_q, kps = _collect_multi(
             ctx, questions, keys_by_q, hint_seqs=hint_seqs)
     else:
@@ -1732,8 +1792,10 @@ def _answer_multi(
     kps_by_key = {kp.key: kp for kp in kps}
 
     def answerable(question: Question) -> bool:
+        # 有课件页证据（P 编号）的题也要作答：只按课件正文就能答的题，不能因为没选中知识点就提前判成「没有依据」
         return bool(
             keys_by_q[question.index]
+            or pages_by_q.get(question.index)
             or extra_ids_by_q.get(question.index)
             or extra_attachments
             or question.index in images
@@ -1814,6 +1876,7 @@ def _answer_multi(
         ctx, questions, items, evidence, kps, keys_by_q, seqs, retrieve_model, answer_model, notes,
         retrieval_fallback, tutor=tutor, reask=reask, followup_note=followup_note,
         filtered_from=filtered_from, ocr_multi=ocr_multi, answer_fallback=answer_fallback,
+        topic_outline=topic_outline,
     )
 
 
@@ -1852,10 +1915,11 @@ def _question_block(
     question: Question, ids: Sequence[str], keys_by_q: dict[int, list[int]],
     kps_by_key: dict[int, KnowledgePoint], attachment_ids: Sequence[str],
 ) -> Item:
-    """回答输入里的「每题一个小块」：题干、本题知识点、本题可引用编号。"""
-    title = f"### 第 {question.index} 题"
+    """回答输入里的「每题一个小块」：题干、本题知识点、本题可引用编号（复习要点按「条」）。"""
+    unit = "条" if question.topic else "题"
+    title = f"### 第 {question.index} {unit}"
     if question.label and question.label != str(question.index):
-        title += f"（原题号：{question.label}）"
+        title += f"（原编号：{question.label}）" if question.topic else f"（原题号：{question.label}）"
     kps = "、".join(
         f"K{key} {kps_by_key[key].name}" if key in kps_by_key else f"K{key}"
         for key in keys_by_q.get(question.index, [])
@@ -1864,10 +1928,15 @@ def _question_block(
     lines = [title]
     if question.question_type:
         lines.append(f"题型：{QUESTION_TYPES.get(question.question_type, question.question_type)}")
-    lines += [f"题干：{question.text}", f"本题知识点：{kps}", f"本题可引用编号：{allowed}"]
+    lines += [
+        f"{'要点' if question.topic else '题干'}：{question.text}",
+        f"本{unit}知识点：{kps}",
+        f"本{unit}可引用编号：{allowed}",
+    ]
     if attachment_ids:
         lines.append("本轮补充附件（不算课程依据）：" + "".join(f"[{number}]" for number in attachment_ids))
     return Item("\n".join(lines))
+
 
 
 @dataclass
@@ -1923,12 +1992,18 @@ def _prepare_answer(
 ) -> _PreparedAnswer:
     """主线程组装一批回答输入：本批题目、本题可引用编号、证据正文都在这里取完。"""
     profile = ctx.cfg.profile_for_step("qa")
+    topics = _topic_mode(questions)
     style_text = STYLE_INSTRUCTIONS.get(ctx.answer_style, "")
+    course_only_rule = ""
+    if course_only:
+        # 复习要点：没有依据时只说这一条没检索到，不说整门课没有
+        course_only_rule = (TOPIC_COURSE_ONLY_INSTRUCTIONS if topics else COURSE_ONLY_INSTRUCTIONS) + "\n"
     system = _prompt_batch(
         ctx, "qa_answer_batch", count=len(questions),
-        course_only_rule=(COURSE_ONLY_INSTRUCTIONS + "\n") if course_only else "",
+        course_only_rule=course_only_rule,
         style_rule=(style_text + "\n") if style_text else "",
         exam_plan_block=exam_plan_block,
+        topic_rule=TOPIC_ANSWER_RULE if topics else "",
     )
     ids_by_q = {
         question.index: _question_course_ids(
@@ -1941,7 +2016,8 @@ def _prepare_answer(
     batch_kps = [kps_by_key[key] for question in questions for key in keys_by_q.get(question.index, [])
                  if key in kps_by_key]
     batch_kps = list({kp.key: kp for kp in batch_kps}.values())
-    ask = f"学生的问题：{ctx.question}\n请逐题回答本批 {len(questions)} 道题。"
+    ask = (f"学生的问题：{ctx.question}\n请逐条整理本批 {len(questions)} 条复习要点的知识点。" if topics
+           else f"学生的问题：{ctx.question}\n请逐题回答本批 {len(questions)} 道题。")
     sections = [
         Section("提问范围", [Item(_scope_text(ctx))]),
         Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2),
@@ -1956,9 +2032,11 @@ def _prepare_answer(
     if type_guidance:
         sections.append(Section("本批题型作答要求", [Item(type_guidance)]))
     sections += [
-        Section("本批题目（每题只能引用各自「本题可引用编号」中的证据）",
-                [_question_block(question, ids_by_q[question.index], keys_by_q, kps_by_key, attachment_ids)
-                 for question in questions]),
+        Section(
+            "本批复习要点（每条只能引用各自「本条可引用编号」中的证据）" if topics
+            else "本批题目（每题只能引用各自「本题可引用编号」中的证据）",
+            [_question_block(question, ids_by_q[question.index], keys_by_q, kps_by_key, attachment_ids)
+             for question in questions]),
         Section("相关知识点", [Item(_kp_line(kp), short="") for kp in batch_kps], trim_rank=4,
                 empty_text="（没有找到相关的知识点）", trim_note="（另有 {count} 个相关知识点未列出）"),
         Section("各讲大纲", list(outlines) if outlines is not None else [
@@ -1981,6 +2059,24 @@ _JUDGE_WORD = re.compile(r"判断")
 _NOT_FOUND_TEXT = "课程中没有找到依据"
 # 回答开头的 Markdown 标记（空白、** / > / # / 列表符号、1. 之类编号），剥掉后才判断是不是「没有找到依据」开头
 _MD_LEADING = re.compile(r"^(?:[\s>*#_`~+\-•·]+|\d{1,3}[.、)）]\s*)*")
+_HEADING_LINE = re.compile(r"^[ \t]{0,3}(#{1,6})[ \t]*(.+?)[ \t]*#*[ \t]*$", re.MULTILINE)
+
+
+def _not_found_line(question: Question) -> str:
+    """没有证据时写给学生的那一句：作业题说这门课没有依据；复习要点只说这一条这次没检索到。"""
+    if question.topic:
+        return f"{TOPIC_NOT_FOUND_TEXT}（可能只是这次没检索到，可以在这一条上点「重答」并提示讲次）。"
+    return f"{_NOT_FOUND_TEXT}。"
+
+
+def _topic_md(text: str) -> str:
+    """复习要点正文：模型若写了 Markdown 标题，压成整行加粗，避免标题层级与页面卡片打架。"""
+    if not text or "#" not in text:
+        return text
+    return "".join(
+        part if is_code else _HEADING_LINE.sub(lambda match: f"**{match.group(2).strip()}**", part)
+        for part, is_code in split_code(text)
+    )
 
 
 def _leading_not_found(text: str) -> str | None:
@@ -1990,9 +2086,10 @@ def _leading_not_found(text: str) -> str | None:
     句号后面的闭合 `**` 等标记要一起剥掉，否则推断区会留下孤立的 `**`。
     """
     stripped = _MD_LEADING.sub("", str(text or "")).lstrip()
-    if not stripped.startswith(_NOT_FOUND_TEXT):
+    marker = next((hint for hint in (_NOT_FOUND_TEXT, TOPIC_NOT_FOUND_TEXT) if stripped.startswith(hint)), None)
+    if marker is None:
         return None
-    remainder = stripped[len(_NOT_FOUND_TEXT):]
+    remainder = stripped[len(marker):]
     for _ in range(4):  # 交替剥标点与 Markdown 标记，直到不再变化
         cleaned = _MD_LEADING.sub("", remainder).lstrip("。：:，,；;").strip()
         if cleaned == remainder:
@@ -2071,9 +2168,9 @@ def _validate_item(
         cleaned = clean_citations(answer_text, set(), strip_only=all_ids)[0].strip()
         if moved_md:
             inferred_md = moved_md
-        elif cleaned and _NOT_FOUND_TEXT not in cleaned:
+        elif cleaned and _NOT_FOUND_TEXT not in cleaned and TOPIC_NOT_FOUND_TEXT not in cleaned:
             inferred_md = cleaned
-        answer_text = "课程中没有找到依据。"
+        answer_text = _not_found_line(question)
         inferred_choice = choice
         choice = ""
     elif basis == "inference":
@@ -2086,12 +2183,16 @@ def _validate_item(
         inferred_md = ""
         inferred_choice = ""
         supplement = ""
+    if question.topic:  # 复习要点：标题压成加粗行，逐条卡片的小节层级才一致
+        answer_text = _topic_md(answer_text)
+        inferred_md = _topic_md(inferred_md)
     kept = [eid for eid in dict.fromkeys(cited) if basis == "course"]
     item: dict[str, Any] = {
         "index": question.index,
         "question": question.text,
         "label": question.label,
         "shared": question.shared,
+        "topic": question.topic,
         "is_choice": question.is_choice,
         "kps": [],  # _merge_multi 按 keys_by_q 统一填写
         "answer_md": answer_text.strip(),
@@ -2112,8 +2213,8 @@ def _validate_item(
 def _missing_item(question: Question, *, degraded: bool = False) -> dict[str, Any]:
     item: dict[str, Any] = {
         "index": question.index, "question": question.text, "label": question.label,
-        "shared": question.shared, "is_choice": question.is_choice, "kps": [],
-        "answer_md": "课程中没有找到依据。", "supplement_md": "", "choice": "", "inferred_choice": "",
+        "shared": question.shared, "topic": question.topic, "is_choice": question.is_choice, "kps": [],
+        "answer_md": _not_found_line(question), "supplement_md": "", "choice": "", "inferred_choice": "",
         "inferred_md": "", "basis": "none", "evidence": [], "citation_ok": not degraded,
         "degraded": degraded,
     }
@@ -2125,7 +2226,7 @@ def _missing_item(question: Question, *, degraded: bool = False) -> dict[str, An
 def _error_item(question: Question) -> dict[str, Any]:
     item: dict[str, Any] = {
         "index": question.index, "question": question.text, "label": question.label,
-        "shared": question.shared, "is_choice": question.is_choice, "kps": [],
+        "shared": question.shared, "topic": question.topic, "is_choice": question.is_choice, "kps": [],
         "answer_md": "这道题回答失败，可以稍后重新提问。", "supplement_md": "", "choice": "",
         "inferred_choice": "", "inferred_md": "", "basis": "error", "evidence": [], "citation_ok": False,
         "degraded": False,
@@ -2136,6 +2237,9 @@ def _error_item(question: Question) -> dict[str, Any]:
 
 
 def _item_heading(item: dict[str, Any]) -> str:
+    if item.get("topic"):
+        # 复习要点：标题就是这一条的编号与名字（原文太长时截断），不占用正文层级
+        return f"### {item.get('label') or item['index']}. {topic_title(str(item.get('question') or ''))}"
     heading = f"### 第 {item['index']} 题"
     label = str(item.get("label") or "")
     if label and label != str(item["index"]):
@@ -2148,7 +2252,7 @@ def _merge_multi(
     kps: Sequence[KnowledgePoint], keys_by_q: dict[int, list[int]], seqs: Sequence[int], retrieve_model: str,
     answer_model: str, notes: Sequence[str], retrieval_fallback: bool, *, tutor: bool, reask: bool,
     followup_note: str, filtered_from: int | None = None, ocr_multi: bool = False,
-    answer_fallback: dict[str, str] | None = None,
+    answer_fallback: dict[str, str] | None = None, topic_outline: bool = False,
 ) -> dict[str, Any]:
     """把逐题结果合并成完整 answer_md、逐题 questions[] 和 coverage。"""
     kps_by_key = {kp.key: kp for kp in kps}
@@ -2168,7 +2272,8 @@ def _merge_multi(
     supplement_parts: list[str] = []
     for item in ordered:
         lines.append(f"\n{_item_heading(item)}")
-        lines.append(f"**题目**：{item['question']}")
+        if not item.get("topic"):  # 复习要点的小标题已经是这一条本身，不再重复一行「题目」
+            lines.append(f"**题目**：{item['question']}")
         if item["basis"] == "course":
             if item.get("choice") and not has_choice_prefix(item["answer_md"], str(item["choice"])):
                 lines.append(f"**答案：{item['choice']}**")
@@ -2184,7 +2289,7 @@ def _merge_multi(
         elif item["basis"] == "error":
             lines.append(item["answer_md"])
         else:
-            lines.append("课程中没有找到依据。")
+            lines.append(item["answer_md"])  # 无依据：作业题是「课程中没有找到依据。」，复习要点只说这一条没检索到
         # 推断区：无依据题的推断选项与说明统一放进「推断，不是老师讲的」汇总
         infer_chunks: list[str] = []
         if item["basis"] == "none" and item.get("inferred_choice"):
@@ -2214,6 +2319,8 @@ def _merge_multi(
         "coverage": {"total": len(questions), "grounded": grounded, "inferred": inferred,
                      "missing": missing, "failed": failed},
     }
+    if topic_outline:  # 复习要点清单：页面与导出按「条」显示，不当作业题
+        result["topic_outline"] = True
     if retrieval_fallback:
         result["retrieval_fallback"] = True
     if answer_fallback:
@@ -2654,16 +2761,17 @@ def _prompt(ctx: QAContext, name: str) -> str:
 
 def _prompt_batch(
     ctx: QAContext, name: str, *, count: int, course_only_rule: str = "",
-    style_rule: str = "", exam_plan_block: str | None = None,
+    style_rule: str = "", exam_plan_block: str | None = None, topic_rule: str = "",
 ) -> str:
     """多题提示词：额外传入本批题数、只用课程内容与回答风格规则；额外占位符对不用的模板无害。
 
     exam_plan_block 由调用方在批次循环外算好，避免每批重复查考试方案。
+    topic_rule 只在复习要点清单（逐条整理知识点）时非空，作业题批次传入空串，提示词保持原样。
     """
     settings = ctx.course.settings
     exam_plan = exam_plan_block if exam_plan_block is not None else plan_block(_active_qa_plan(ctx), "qa_multi")
     return load_prompt(name, subject=settings.subject or ctx.course.name, teaching=settings.teaching_description,
                        note_language=settings.note_language_name, term_rule=settings.term_rule,
                        instructions=instructions_block(ctx.course.instructions),
-                       exam_plan=exam_plan,
+                       exam_plan=exam_plan, topic_rule=topic_rule,
                        count=str(count), course_only_rule=course_only_rule, style_rule=style_rule)

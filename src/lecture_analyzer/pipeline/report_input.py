@@ -113,6 +113,8 @@ def build_evidence(
                     kp_refs[key] = all_pages
         unique_candidates = list(dict.fromkeys(ref for refs in kp_refs.values() for ref in refs))
         digests = store.page_digests(unique_candidates)
+        # 重新导入课件后，笔记里记的旧页码可能已经不存在：查不到快照的页不能当证据，先剔掉
+        kp_refs = _live_refs(kp_refs, digests)
         # 只按重合度做稳定排序：零重合、同分时保持笔记标注的原顺序
         kp_refs = {
             key: _rank_page_refs(refs, page_question, digests, page_limit,
@@ -158,6 +160,9 @@ def build_multi_evidence(
     all_pages = _all_slide_pages(store, course)
     candidates = list(dict.fromkeys([ref for refs in kp_refs.values() for ref in refs] + all_pages))
     digests = store.page_digests(candidates)
+    # 重新导入课件后，笔记里记的旧页码可能已经不存在：查不到快照的页不能当证据，先剔掉；
+    # 剩下的页为空时仍会走全课件兜底检索，所以「课件上写着」的题不会因为旧对应关系而失去依据
+    kp_refs = _live_refs(kp_refs, digests)
     index = _PageIndex(digests)
     for item in all_items:
         _add_kp_evidence(evidence, cache, item, examples)
@@ -235,6 +240,11 @@ def _all_slide_pages(store: MaterialStore, course: Course) -> list[PageRef]:
     for material in store.list(course, SLIDE_KINDS):
         refs.extend(PageRef(material.id, digest.page_no) for digest in store.pages(material.id))
     return refs
+
+
+def _live_refs(kp_refs: dict[int, list[PageRef]], digests: dict[PageRef, PageDigest]) -> dict[int, list[PageRef]]:
+    """只留仍有页面快照的课件页：课件重新导入后，笔记里记的旧页码可能已经不存在。"""
+    return {key: [ref for ref in refs if ref in digests] for key, refs in kp_refs.items()}
 
 
 def _bigrams(text: str) -> frozenset[str]:
@@ -744,15 +754,18 @@ def evidence_items(
     for key, numbers in evidence.by_kp.items():
         for number in numbers:
             owners.setdefault(number, []).append(key)
+    selected = [
+        (number, view) for number, view in evidence.views.items()
+        if number.startswith(prefix) and (only is None or number in only)
+    ]
     items = []
-    for number, view in evidence.views.items():
-        if not number.startswith(prefix):
-            continue
-        if only is not None and number not in only:
-            continue
+    for index, (number, view) in enumerate(selected):
         keys = "、".join(f"K{key}" for key in owners.get(number, []))
         text = f"[{number}] {keys} · {render(view)}" if keys else f"[{number}] {render(view)}"
-        items.append(Item(text, "", keep=view.get("strength", 0)))
+        # 同一部分内强度越高越该保留；同强度时证据按相关度从高到低编号，故让较早编号更晚裁剪。
+        strength = view.get("strength", 0)
+        keep = strength * (len(selected) + 1) + len(selected) - index
+        items.append(Item(text, "", keep=keep))
     return items
 
 

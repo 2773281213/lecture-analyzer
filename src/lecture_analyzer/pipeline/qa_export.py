@@ -18,6 +18,7 @@ from ..conversations import QATurn
 from ..docx_render import add_markdown_blocks, add_paragraph, add_table, new_document, pack_docx
 from ..textnorm import demote_headings, split_code, strip_text_sources
 from .qa import clean_citations, has_choice_prefix
+from .qa_questions import topic_title
 from .report_render import evidence_text
 
 _CITE_ID = re.compile(r"\[([QMPENTF]\d+)\]")
@@ -264,6 +265,9 @@ def _drop_columns(block: Sequence[str]) -> list[str]:
 
 
 def _item_title(item: dict[str, Any]) -> str:
+    if item.get("topic"):  # 复习要点：标题用原编号 + 这一条的名字，不写成「第 N 题」
+        label = str(item.get("label") or item.get("index") or "")
+        return f"{label}. {topic_title(str(item.get('question') or ''), limit=40)}"
     index = item.get("index", "")
     label = str(item.get("label") or "")
     extra = f"（{label}）" if label and label != str(index) else ""
@@ -308,16 +312,17 @@ def _choice_key_rows(questions: Sequence[dict[str, Any]]) -> list[tuple[str, str
 
 def _coverage_line(data: dict[str, Any], *, clean: bool = False) -> str:
     cov = data.get("coverage") or {}
+    unit = "条" if data.get("topic_outline") else "题"  # 复习要点按「条」计数
     total = cov.get("total", len(data.get("questions") or []))
     grounded = cov.get("grounded", 0)
     parts = [
-        f"共 {total} 题",
-        f"课程有依据 {grounded} 题",
-        f"推断 {cov.get('inferred', 0)} 题",
-        f"未找到 {cov.get('missing', 0)} 题",
+        f"共 {total} {unit}",
+        f"课程有依据 {grounded} {unit}",
+        f"推断 {cov.get('inferred', 0)} {unit}",
+        f"未找到 {cov.get('missing', 0)} {unit}",
     ]
     if cov.get("failed"):
-        parts.append(f"回答失败 {cov['failed']} 题")
+        parts.append(f"回答失败 {cov['failed']} {unit}")
     if clean and not any(cov.get(key) for key in ("inferred", "missing", "failed")):
         line = parts[0]  # 全部题都有课程依据：纯净版不再逐项罗列，只写题数
     else:
@@ -337,6 +342,8 @@ def _status_label(item: dict[str, Any], *, clean: bool) -> str:
     basis = str(item.get("basis") or "none")
     if clean and basis == "course":
         return ""
+    if basis == "none" and item.get("topic"):  # 复习要点：只说这一条没检索到，不说整门课没有
+        return "（这一条在本次给出的证据里没有找到依据）"
     return f"（{_BASIS_LABELS.get(basis, '课程中没有找到依据')}）"
 
 
@@ -361,7 +368,8 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
     if not questions:
         text = _render_single_markdown(course_name, data, evidence, clean=clean)
         return _tidy_markdown(text) if clean else text
-    lines = [f"# {course_name} · 逐题作答", "", _coverage_line(data, clean=clean)]
+    lines = [f"# {course_name} · 逐题作答" if not data.get("topic_outline")
+             else f"# {course_name} · 复习要点逐条整理", "", _coverage_line(data, clean=clean)]
     choice_rows = _choice_key_rows(questions)
     if choice_rows:
         lines += ["", "## 答案速查表", ""]
@@ -372,8 +380,11 @@ def render_qa_markdown(course_name: str, data: dict[str, Any], *, clean: bool = 
         if shared and shared not in seen_shared:
             seen_shared.add(shared)
             lines += ["", "## 共用材料", "", shared]
-        lines += ["", f"## {_item_title(item)}{_status_label(item, clean=clean)}",
-                  "", f"**题目**：{item.get('question', '')}"]
+        title = f"## {_item_title(item)}{_status_label(item, clean=clean)}"
+        if item.get("topic"):  # 要点标题已经带着这一条本身，不再重复一行「题目」
+            lines += ["", title]
+        else:
+            lines += ["", title, "", f"**题目**：{item.get('question', '')}"]
         body = demote_headings(_answer_body(item, evidence, clean=clean), 3)
         if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(body, str(item["choice"])):
             lines += ["", f"**答案**：{item['choice']}"]
@@ -531,7 +542,8 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True
                 add_markdown_blocks(body, demote_headings(strip_inference_prefix(str(data["supplement_md"])), 3),
                     base_heading=3)
     else:
-        add_paragraph(body, f"{course_name} · 逐题作答", style="Heading1")
+        add_paragraph(body, f"{course_name} · 复习要点逐条整理" if data.get("topic_outline")
+                      else f"{course_name} · 逐题作答", style="Heading1")
         add_paragraph(body, _coverage_line(data, clean=clean))
         choice_rows = _choice_key_rows(questions)
         if choice_rows:
@@ -546,7 +558,8 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True
                 add_markdown_blocks(body, shared)
             status = _status_label(item, clean=clean)
             add_paragraph(body, f"{_item_title(item)}{status}", style="Heading2")
-            add_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
+            if not item.get("topic"):  # 要点标题已经带着这一条本身，不再重复一行「题目」
+                add_paragraph(body, str(item.get("question") or ""), bold_prefix="题目：")
             text = demote_headings(_answer_body(item, evidence, clean=clean), 3)
             if item.get("basis") == "course" and item.get("choice") and not has_choice_prefix(text, str(item["choice"])):
                 add_paragraph(body, str(item["choice"]), bold_prefix="答案：")

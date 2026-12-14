@@ -3,6 +3,7 @@ import pytest
 from lecture_analyzer.pipeline.memory import (
     BudgetError, Item, Section, Window, assemble, input_budget, merge_notes, plan_windows, trimmed_note,
 )
+from lecture_analyzer.pipeline.report_input import Evidence, evidence_items
 from lecture_analyzer.schemas import LectureNotes
 
 from .conftest import make_profile
@@ -73,3 +74,17 @@ def test_assemble_trims_in_rank_and_keep_order():
     assert "最近几讲 2 条、知识点 1 条" in trimmed_note(harder.trimmed)
     with pytest.raises(BudgetError, match="超出模型档案"):
         assemble(sections, budget=100, profile=_profile())
+
+
+def test_evidence_budget_trimming_preserves_earlier_higher_ranked_evidence():
+    evidence = Evidence(views={
+        "N1": {"text": "highest relevance " + "A" * 60},
+        "N2": {"text": "middle relevance " + "B" * 60},
+        "N3": {"text": "lowest relevance " + "C" * 60},
+    })
+    items = evidence_items(evidence, "N", lambda view: view["text"])
+    result = assemble([Section("笔记", items, trim_rank=1)], budget=190, profile=_profile())
+
+    assert "[N1]" in result.text
+    assert "[N2]" in result.text
+    assert "[N3]" not in result.text

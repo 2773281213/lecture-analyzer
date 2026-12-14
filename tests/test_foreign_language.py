@@ -72,7 +72,7 @@ def test_foreign_asides_are_stripped():
         "病毒（virus）是分子寄生物": "病毒是分子寄生物", "天花（두창）": "天花",
         # 第四轮 S-1：单个首字母大写的专有名词保留（Prion 是蛋白名称，不再按普通外语词删除）
         # 修改的是旧断言，旧行为与仓库所有者「保留括号中的外语专有名词」的决定冲突。
-        "大肠杆菌（E. coli）": "大肠杆菌", "人类免疫缺陷病毒（Human Immunodeficiency Virus, HIV）": "人类免疫缺陷病毒",
+        "大肠杆菌（E. coli）": "大肠杆菌（E. coli）", "人类免疫缺陷病毒（Human Immunodeficiency Virus, HIV）": "人类免疫缺陷病毒",
         "DNA 聚合酶（DNA pol）": "DNA 聚合酶",
         # 中外文混排的括号去掉外语条目（M4 验收：清理后仍有「（又称痘疮、마마）」「（类似日食，称 eclipse）」）
         "天花病毒（又称痘疮、마마）": "天花病毒（又称痘疮）", "核衣壳（nucleocapsid，也有人称核蛋白）": "核衣壳（也有人称核蛋白）",
@@ -94,6 +94,14 @@ def test_foreign_asides_are_stripped():
     "算例：浓度（mol/L）随时间（min）变化，转速（rpm）与剂量（mg/kg）都要换算。",
 ])
 def test_measure_unit_asides_are_kept(text):
+    assert strip_foreign_asides(text) == text
+
+
+@pytest.mark.parametrize("text", [
+    "通气速率（vvm）", "体积传质系数（kLa）", "菌株（E. coli）",
+    "菌株（Escherichia coli）", "菌株（Saccharomyces cerevisiae）",
+])
+def test_fermentation_terms_and_scientific_names_are_kept(text):
     assert strip_foreign_asides(text) == text
 
 

@@ -879,6 +879,8 @@ a.kp-name:hover, a.kp-link:hover { color: var(--ac-text); text-decoration-style:
 .qa-ocr-field { display: flex; align-items: center; gap: 6px; margin-top: 6px; }
 .qa-ocr-field[hidden] { display: none; }
 .qa-item-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0 0 6px; font-weight: 600; }
+/* 复习要点清单的卡片：编号之后是这一条的名字，宽度够时与状态胶囊同排，不够时自然换行 */
+.qa-item-head .qa-topic-title { flex: 1 1 12rem; min-width: 0; }
 .qa-item-question summary { cursor: pointer; color: var(--soft); font-size: 0.92857rem; margin-bottom: 6px; }
 /* 一键复制正文：按钮紧跟答案正文，只留一点上方间距 */
 .qa-copy-row { margin: 6px 0 0; }

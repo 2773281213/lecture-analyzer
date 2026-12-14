@@ -861,11 +861,13 @@
   const previewBox = form.querySelector("[data-qa-preview]");
   const previewText = form.querySelector("[data-qa-preview-text]");
   const rangeWrap = form.querySelector("[data-qa-range-wrap]");
+  const rangeLabel = form.querySelector("[data-qa-range-label]");
   const rangeInput = form.querySelector("[data-qa-range]");
   const ocrWrap = form.querySelector("[data-qa-ocr-wrap]");
   const ocrBox = form.querySelector("[data-qa-ocr]");
   const ocrLabel = form.querySelector("[data-qa-ocr-label]");
   const styleSelect = form.querySelector('select[name="answer_style"]');
+  const questionInput = form.querySelector('textarea[name="question"]');
   const submit = form.querySelector("[data-ask-submit]");
   const csrf = form.querySelector('input[name="csrf"]').value;
   const uploadUrl = form.dataset.uploadUrl;
@@ -891,16 +893,18 @@
 
   function formatPreview(p) {
     if (p.mode === "multi") {
+      const topicOutline = Boolean(p.topic_outline);
+      const unit = topicOutline ? "条" : "题";
       const kinds = [];
-      if (p.choice_count) kinds.push(p.choice_count + " 道客观题");
-      if (p.free_count) kinds.push(p.free_count + " 道问答题");
+      if (!topicOutline && p.choice_count) kinds.push(p.choice_count + " 道客观题");
+      if (!topicOutline && p.free_count) kinds.push(p.free_count + " 道问答题");
       const countText = p.selected_count < p.question_count
-        ? "共识别 " + p.question_count + " 题，本次将答 " + p.selected_count + " 题"
-        : "已识别 " + p.question_count + " 题";
+        ? "共识别 " + p.question_count + " " + unit + "，本次将答 " + p.selected_count + " " + unit
+        : "已识别 " + p.question_count + " " + unit;
       const rModel = p.retrieve_model ? "（" + p.retrieve_model + "）" : "";
       const aModel = p.answer_model ? "（" + p.answer_model + "）" : "";
       let text = countText + (kinds.length ? "（" + kinds.join("、") + "）" : "") +
-        " · 将进入逐题作答：预计 " + p.retrieve_calls + " 次检索" + rModel +
+        (topicOutline ? " · 将逐条整理：预计 " : " · 将进入逐题作答：预计 ") + p.retrieve_calls + " 次检索" + rModel +
         " + " + p.answer_calls + " 次回答" + aModel;
       const priced = p.cost_low_usd !== null && p.cost_low_usd !== undefined;
       const scope = p.cost_scope || "";
@@ -941,6 +945,7 @@
   function resetRangeField() {
     // 不是逐题模式时清空并禁用题号范围，避免残留的 question_range 跟着提交
     if (rangeWrap) rangeWrap.hidden = true;
+    if (rangeLabel) rangeLabel.textContent = "只答部分题（留空答全部）";
     if (rangeInput) {
       rangeInput.value = "";
       rangeInput.disabled = true;
@@ -971,6 +976,7 @@
         headers: { "X-CSRF": csrf, "Content-Type": "application/json" },
         body: JSON.stringify({
           attachments: ids,
+          question: questionInput ? questionInput.value.trim() : "",
           question_range: rangeInput ? rangeInput.value.trim() : "",
           answer_style: styleSelect ? styleSelect.value : "default",
         }),
@@ -988,6 +994,8 @@
       if (p.mode === "multi") {
         if (rangeWrap) rangeWrap.hidden = false;
         if (rangeInput) rangeInput.disabled = false;
+        if (rangeLabel) rangeLabel.textContent = p.topic_outline
+          ? "只答部分要点（留空答全部）" : "只答部分题（留空答全部）";
       } else {
         resetRangeField();
       }
@@ -1211,8 +1219,12 @@
   }
 
   // 问答输入框支持 Ctrl+Enter / Cmd+Enter 快捷发送
-  const questionInput = form.querySelector('textarea[name="question"]');
   if (questionInput) {
+    questionInput.addEventListener("input", function () {
+      if (!attachmentIds().length) return;
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(refreshPreview, 250);
+    });
     questionInput.addEventListener("keydown", function (event) {
       if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
         if (pending || (!questionInput.value.trim() && added === 0)) return;

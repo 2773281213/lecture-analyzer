@@ -79,7 +79,7 @@
         <span class="role">问</span>{{ turn.question }}
         {% if r.scope %}<a class="chip no-print" href="/lectures/{{ r.scope.lecture_id }}">限第 {{ r.scope.seq }} 讲</a>{% endif %}
         {% if r.get("tutor") %}<span class="chip no-print">引导思考</span>{% endif %}
-        {% if r.get("multi") %}<span class="chip no-print">逐题作答 · {{ r.question_count }} 题{% if r.get("filtered_from") %}（共 {{ r.filtered_from }} 题）{% endif %}</span>{% endif %}
+        {% if r.get("multi") %}<span class="chip no-print">{% if r.get("topic_outline") %}逐条整理复习要点{% else %}逐题作答{% endif %} · {{ r.question_count }} {% if r.get("topic_outline") %}条{% else %}题{% endif %}{% if r.get("filtered_from") %}（共 {{ r.filtered_from }} 题）{% endif %}</span>{% endif %}
         {% if r.get("ocr_multi") %}<span class="chip no-print">图片识别逐题</span>{% endif %}
         {% if r.get("course_only") %}<span class="chip no-print">{{ "按你的要求：只用课程内容" if r.get("course_only_source") == "question" else "只用课程内容" }}</span>{% endif %}
         {% if r.get("answer_style") in ANSWER_STYLE_LABELS %}<span class="chip no-print">{{ ANSWER_STYLE_LABELS[r.get("answer_style")] }}</span>{% endif %}
@@ -103,13 +103,15 @@
       </p>
       {% endif %}
       {% if r.get("questions") %}
+      {% set topic_turn = r.get("topic_outline") %}
+      {% set unit = "条" if topic_turn else "题" %}
       {# 本轮所有题目都有课程依据时，「课程有依据」胶囊与统计细分都挂 data-evidence：关掉依据和打印时不刷屏，
          顶部统计只留「共 N 题」；推断 / 未找到 / 失败仍照常显示 #}
       {% set all_grounded = r.coverage.inferred == 0 and r.coverage.missing == 0 and not r.coverage.failed %}
       {% if r.get("tutor_skipped") %}<p class="muted small qa-multi-hint">逐题作答暂不支持引导思考，已直接给出逐题答案。</p>{% endif %}
       {% if r.get("followup_note") %}<p class="muted small qa-followup-note">{{ r.followup_note }}</p>{% endif %}
       <div class="qa-multi-summary">
-        <p class="muted small">共 {{ r.coverage.total }} 题{% if not all_grounded %}：课程有依据 {{ r.coverage.grounded }} 题，推断 {{ r.coverage.inferred }} 题，未找到 {{ r.coverage.missing }} 题{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} 题{% endif %}{% else %}<span data-evidence>（课程有依据 {{ r.coverage.grounded }} 题）</span>{% endif %}。</p>
+        <p class="muted small">共 {{ r.coverage.total }} {{ unit }}{% if not all_grounded %}：课程有依据 {{ r.coverage.grounded }} {{ unit }}，推断 {{ r.coverage.inferred }} {{ unit }}，未找到 {{ r.coverage.missing }} {{ unit }}{% if r.coverage.failed %}，回答失败 {{ r.coverage.failed }} {{ unit }}{% endif %}{% else %}<span data-evidence>（课程有依据 {{ r.coverage.grounded }} {{ unit }}）</span>{% endif %}。</p>
         <div class="qa-multi-actions no-print">
           {# 筛选条只在真的存在多种依据状态时才有意义：全部有课程依据时不渲染「全部 (N) / 有依据 (N)」 #}
           {% if not all_grounded and r.questions | length >= 4 %}
@@ -153,9 +155,9 @@
         {# 题号跳转：非选择题的多题作业（或混合卷里没进答案速查的那几题）没有答案可查，给一行紧凑的题号芯片；
            全部题目都有课程依据时不再逐题挂依据色框，免得整排发绿 #}
         {% if r.questions | length >= 4 and (not quick or quick | length < r.questions | length) %}
-        <nav class="qa-num-chips no-print" aria-label="题号跳转">
-          <span class="muted small">跳到题目：</span>
-          {% for q in r.questions %}<a class="qa-quick-chip{{ '' if all_grounded else ' qa-basis-' ~ q.basis }}" href="#qa-t{{ turn.id }}-q{{ q.index }}" title="跳到第 {{ q.get('label') or q.index }} 题">{{ q.get('label') or q.index }}</a>{% endfor %}
+        <nav class="qa-num-chips no-print" aria-label="{% if topic_turn %}跳到要点{% else %}题号跳转{% endif %}">
+          <span class="muted small">跳到{% if topic_turn %}要点{% else %}题目{% endif %}：</span>
+          {% for q in r.questions %}<a class="qa-quick-chip{{ '' if all_grounded else ' qa-basis-' ~ q.basis }}" href="#qa-t{{ turn.id }}-q{{ q.index }}" title="跳到{% if topic_turn %}第 {{ q.get('label') or q.index }} 条{% else %}第 {{ q.get('label') or q.index }} 题{% endif %}">{{ q.get('label') or q.index }}</a>{% endfor %}
         </nav>
         {% endif %}
       </div>
@@ -170,13 +172,23 @@
       {% for q in r.questions %}
       <article class="qa-item-card qa-basis-{{ q.basis }}" id="qa-t{{ turn.id }}-q{{ q.index }}" data-qa-basis="{{ q.basis }}">
         <p class="qa-item-head">
+          {% if topic_turn %}
+          {# 复习要点：编号 + 这一条的名字，标题固定在一行内，长条目收进下面的「查看要点原文」 #}
+          <span class="role">{{ q.get("label") or q.index }}</span><span class="qa-topic-title">{{ q.question | replace('\n', ' ') | truncate(24, true) }}</span>
+          {% else %}
           <span class="role">第 {{ q.index }} 题{% if q.get("label") and q.get("label") != (q.index|string) %}（{{ q.get("label") }}）{% endif %}</span>
+          {% endif %}
           {% if q.basis == "course" %}<span class="chip"{% if all_grounded %} data-evidence{% endif %}>课程有依据</span>
           {% elif q.basis == "inference" %}<span class="chip">推断（不是老师讲的）</span>
           {% elif q.basis == "error" %}<span class="chip state-failed">回答失败</span>
+          {% elif topic_turn %}<span class="chip">这一条未找到依据</span>
           {% else %}<span class="chip">课程中没有找到依据</span>{% endif %}
         </p>
+        {% if topic_turn %}
+        <details class="qa-item-question"><summary>查看要点原文</summary><div class="prose">{{ q.question | md }}</div></details>
+        {% else %}
         <details class="qa-item-question"><summary>查看题目<span class="qa-q-snippet muted"> · {{ q.question | replace('\n', ' ') | truncate(40, true) }}</span></summary><div class="prose">{{ q.question | md }}</div></details>
+        {% endif %}
         {% if q.basis == "course" and q.choice and not has_choice_prefix(q.answer_md, q.choice) %}<p class="qa-choice">答案：{{ q.choice }}</p>{% endif %}
         {# 题目与答案各占一行；非选择题没有速查条，卡片自带「复制」按钮（只复制正文，不带出处编号） #}
         <div class="prose" data-qa-copy-body>{{ demote_headings(q.answer_md, 4) | md | mark_subheads | cite(r.evidence) }}</div>
@@ -329,7 +341,7 @@
         <div class="qa-preview" data-qa-preview hidden>
           <p class="qa-preview-text small" data-qa-preview-text></p>
           <label class="qa-range-field small" data-qa-range-wrap hidden>
-            <span>只答部分题（留空答全部）</span>
+            <span data-qa-range-label>只答部分题（留空答全部）</span>
             <input type="text" name="question_range" maxlength="200" placeholder="如 1-20、25 或 二、1-5" data-qa-range>
           </label>
           <label class="check-label small qa-ocr-field" data-qa-ocr-wrap hidden>

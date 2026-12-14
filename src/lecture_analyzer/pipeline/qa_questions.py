@@ -5,6 +5,11 @@
 小数（2.5、0.9%）和题块里的数字都留在题干里。第一题之前的说明性文字作为共用材料，附在
 每道题的检索和回答输入里。
 
+同一套拆题结果还有第二种用法：学生把一份「1. …2. …」的复习要点清单当附件、并明确要求
+「总结/整理知识点」时，这些短条目是**知识点条目**而不是作业题（`detect_topic_outline`）。
+两者共用拆题状态机，但进入条件相反：作业题要够长、像问句、可能有选项；要点清单要短、
+条数多、基本不是问句，而且问题里必须有总结/复习/知识点的意图，否则一律按原来的单题路径。
+
 拆题是纯代码、不调模型：先把超星分页导航这类「全局递增数字链」清掉，再用一个小状态机
 按行解析。状态机的每一步都拆成独立的小函数，避免一个巨型循环里同时维护六七种状态。
 """
@@ -13,7 +18,7 @@ from __future__ import annotations
 
 import re
 import statistics
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..exam_plans import normalize_type
 
@@ -75,7 +80,8 @@ class Question:
 
     index 是全文按顺序的全局序号（内部用，从 1 起）；label 是原始显示编号（如「3」「二、3」）；
     shared 是第一题之前的共用材料（病例、阅读材料等），每道题都带同一份；
-    question_type 是题型代码（与 exam_plans.QUESTION_TYPES 一致），不确定时为空串。
+    question_type 是题型代码（与 exam_plans.QUESTION_TYPES 一致），不确定时为空串；
+    topic=True 表示这是复习要点清单里的一条知识点（不是作业题），见 detect_topic_outline。
     """
 
     index: int
@@ -84,6 +90,7 @@ class Question:
     label: str = ""
     shared: str = ""
     question_type: str = ""
+    topic: bool = False
 
 
 @dataclass(frozen=True)
@@ -636,3 +643,86 @@ def detect_questions(attachment_texts: list[str], question: str) -> list[Questio
     if found:
         return found
     return split_homework_questions(question, require_header=True)
+
+
+# ---------- 复习要点清单（短条目，不是作业题） ----------
+
+# 学生要「总结/整理知识点」时才把短条目当要点清单；只写「1. …2. …」而没有这个意图时，
+# 仍按原来的单题路径处理（一条一条改作业的提问不能因为格式像清单就被拆成 26 道题）。
+_TOPIC_INTENT = re.compile(
+    r"总结|小结|归纳|概括|复习|整理|梳理|提纲|框架|知识点|考点|重点|串讲|回顾|清单|要点"
+)
+TOPIC_MIN_ITEMS = 5  # 少于这个条数按补充材料处理，不逐条检索
+TOPIC_MAX_ITEMS = 200
+TOPIC_ITEM_CHARS = 60  # 单条上限：作业题一般比这长
+TOPIC_ITEM_MEDIAN = 40  # 单条长度中位数上限
+TOPIC_ITEM_SHORT_SHARE = 0.8  # 至少这么多条不超过 TOPIC_ITEM_CHARS
+TOPIC_QUESTION_SHARE = 0.5  # 带问句/设问词的条目占比上限：超过就是一份题库，不是要点清单
+TOPIC_TITLE_CHARS = 24  # 网页卡片与导出标题里保留的字数
+
+
+def topic_title(text: str, limit: int = TOPIC_TITLE_CHARS) -> str:
+    """复习要点条目在标题里显示的文字：压成一行并截断，避免长标题撑破卡片层级。"""
+    flat = " ".join(str(text or "").split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
+
+
+def _topic_like(items: list[Question], shared: str) -> bool:
+    """条目是否像「复习要点清单」：条数多、每条短、基本不是问句、没有选项、不是病例小问。"""
+    if not TOPIC_MIN_ITEMS <= len(items) <= TOPIC_MAX_ITEMS:
+        return False
+    if any(item.is_choice for item in items):
+        return False
+    if _case_like(items, shared):
+        return False
+    sizes = [len(" ".join(item.text.split())) for item in items]
+    if statistics.median(sizes) > TOPIC_ITEM_MEDIAN:
+        return False
+    short = sum(1 for size in sizes if size <= TOPIC_ITEM_CHARS)
+    if short / len(sizes) < TOPIC_ITEM_SHORT_SHARE:
+        return False
+    asks = sum(
+        1 for item in items
+        if _QUESTION_WORDS.search(item.text) or item.text.rstrip().endswith(("？", "?"))
+    )
+    return asks / len(items) < TOPIC_QUESTION_SHARE
+
+
+def _topic_items(text: str) -> list[Question]:
+    """一份附件里的要点条目；不像要点清单时返回空列表（作业页头、选项、长题干都会挡掉）。"""
+    if not text or len(text.strip()) < 60 or _HEADER_SIGNAL.search(text) or _looks_like_choice(text):
+        return []
+    blocks, before_first, restarted = _Parser(_clean_lines(text)).parse()
+    shared = _shared_text(before_first)
+    items = [
+        replace(_to_question(block, position, shared, restarted), topic=True)
+        for position, block in enumerate(blocks, start=1)
+    ]
+    return items if _topic_like(items, shared) else []
+
+
+def detect_topic_outline(
+    attachment_texts: list[str], question: str,
+) -> tuple[list[Question], list[int]]:
+    """把「总结/整理这份要点」类附件识别成复习要点清单条目；返回（条目，被拆成条目的附件下标）。
+
+    只在问题里有总结/复习/知识点这类意图时才识别：同样的「1. …2. …」在没有这个意图时
+    一律返回空列表，走原来的单题路径，避免把真正的多题作业或题内小问误拆。
+    条目按原文顺序编号，显示编号沿用附件里的原编号（多份附件时带附件前缀）。
+    """
+    if not _TOPIC_INTENT.search(str(question or "")):
+        return [], []
+    texts = list(attachment_texts)
+    found: list[Question] = []
+    consumed: list[int] = []
+    for index, text in enumerate(texts):
+        items = _topic_items(text)
+        if not items:
+            continue
+        consumed.append(index)
+        prefix = f"{index + 1}-" if len(texts) > 1 else ""
+        for item in items:
+            found.append(replace(item, index=len(found) + 1, label=f"{prefix}{item.label}"))
+    if len(found) < TOPIC_MIN_ITEMS:
+        return [], []
+    return found, consumed

@@ -188,6 +188,7 @@ async def preview_attachments(request: Request, course_id: int) -> Response:
         return JSONResponse({"error": "附件列表格式不正确"}, status_code=400)
     question_range = str(payload.get("question_range") or "").strip()[:200]
     answer_style = str(payload.get("answer_style") or "").strip()
+    question = str(payload.get("question") or "").strip()[:MAX_QUESTION_CHARS]
     if answer_style not in ANSWER_STYLES:
         answer_style = "default"
     if not tokens:
@@ -195,7 +196,8 @@ async def preview_attachments(request: Request, course_id: int) -> Response:
     try:
         attachments = resolve_attachments(request.app.state.cfg.data_dir, course_id, [str(t) for t in tokens])
         summary = preview_homework(
-            request.app.state.cfg, attachments, question_range=question_range, answer_style=answer_style)
+            request.app.state.cfg, attachments, question_range=question_range, answer_style=answer_style,
+            question=question)
     except (AttachmentError, LibraryError) as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     return JSONResponse({"preview": summary})
