@@ -372,6 +372,7 @@ def _normalize_harness_values(values: dict) -> dict:
         "max_context", "max_output", "tokens_per_char", "timeout_s", "session_mode", "workspace_access",
         "fallback", "fallback_on_quota", "pool_max_processes", "idle_timeout_s", "extract_session",
         "cleanup_conversation", "env", "max_concurrency", "max_retries", "ignore_user_config", "stream_idle_s",
+        "isolate_user_config",
     }
     result = {key: value for key, value in values.items() if key in known}
     if "workspace_access" not in result:

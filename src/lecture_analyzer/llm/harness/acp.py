@@ -56,25 +56,11 @@ from . import (
     truncated_error,
 )
 from .discovery import ResolvedCommand
+from .guards import harness_guard
 from .process import popen_command, run_cli_process
 
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh")
 _EFFORT_SUFFIX = re.compile(r"^(?P<base>.+)-(?P<effort>low|medium|high|xhigh)$")
-_NO_TOOL_GUARD = "重要：请勿调用任何工具、命令、文件读取或网络搜索，仅依据本消息中提供的全部内容直接作答。"
-_AUDIO_NO_TOOL_GUARD = (
-    "重要：本消息附带了待处理的本地音频文件。请先调用 read_file 工具读取本消息中列出的全部音频文件，"
-    "然后仅依据读取到的音频内容与本消息直接作答；严禁读取其他文件、写文件、执行命令或联网搜索。"
-)
-# 显式开启课程工作区时：允许按需 Read/Glob/Grep 查工作区，但仍禁写文件/执行命令/联网
-_WORKSPACE_GUARD = (
-    "本会话带只读课程工作区：可以用 Read / Glob / Grep 按需查阅工作区文件（先看 INDEX.md）。"
-    "严禁写文件、执行命令或联网搜索；从工作区查到的内容用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」注明。"
-)
-_AUDIO_WORKSPACE_GUARD = (
-    "本会话带只读课程工作区，且本消息附带了待处理的本地音频文件：请先调用 read_file 工具读取本消息中列出的全部音频文件，"
-    "也可按需用 Read / Glob / Grep 查阅工作区文件（先看 INDEX.md）。"
-    "严禁写文件、执行命令或联网搜索；从工作区查到的内容用「（第 X 讲 HH:MM）」或「（《资料名》第 P 页）」注明。"
-)
 _AUDIO_EXT = {
     "audio/mp3": ".mp3",
     "audio/mpeg": ".mp3",
@@ -90,14 +76,28 @@ _AUDIO_EXT = {
     "audio/aac": ".aac",
     "audio/webm": ".webm",
 }
-# agy acp 会把执行器告警/错误包装成以 ⚠ 开头的 agent_message_chunk 下发；含下列特征的视为失败而非提示
+# agy acp 会把执行器告警/提示包装成以 ⚠ 开头的 agent_message_chunk 下发。
+# 收窄后只认执行器特有短语；裸的 error / code 404 / quota / exhausted 可能是正文里的提醒文字，不能据此判失败。
 _EXECUTOR_ERROR_HINT = re.compile(
-    r"\berror\b|resource_exhausted|\bcode\s+\d{3}\b|quota|exhausted|insufficient balance",
+    r"resource[_ ]exhausted|quota\s+(?:has\s+been\s+)?(?:exceeded|reached)|insufficient[_ ]balance",
+    re.IGNORECASE,
+)
+# 信息性执行器提示（如「精简上下文模式」「Model fallback」）：从正文移除并记 debug 日志，不判失败
+_EXECUTOR_INFO_HINT = re.compile(
+    r"精简上下文|model\s+fallback",
     re.IGNORECASE,
 )
 
 _CLEANUP_LOCK = threading.Lock()
 _CLEANUP_TIMEOUT_S = 15.0
+
+
+@dataclass(frozen=True)
+class AcpChunk:
+    """流式 agent_message_chunk 的原始分块与告警标记；保留分块边界，避免先拼接再用正则猜。"""
+
+    text: str
+    warning: bool = False
 
 
 def _is_executor_error_warning(text: str) -> bool:
@@ -107,6 +107,76 @@ def _is_executor_error_warning(text: str) -> bool:
         or _AUTH_PATTERNS.search(text)
         or _QUOTA_PATTERNS.search(text)
     )
+
+
+def _normalize_chunks(chunks: Any) -> list[tuple[str, bool]]:
+    """把分块列表规整成 (文本, 是否 ⚠ 开头)；兼容旧的纯字符串返回值（按单块正文处理）。"""
+    if isinstance(chunks, str):
+        return [(chunks, False)]
+    normalized: list[tuple[str, bool]] = []
+    for chunk in chunks or ():
+        if isinstance(chunk, AcpChunk):
+            normalized.append((chunk.text, chunk.warning))
+        elif isinstance(chunk, str):
+            normalized.append((chunk, chunk.lstrip().startswith("⚠")))
+        elif isinstance(chunk, (tuple, list)) and len(chunk) == 2:
+            normalized.append((str(chunk[0]), bool(chunk[1])))
+    return normalized
+
+
+def _split_executor_warnings_detail(
+    chunks: Any,
+) -> tuple[str, list[str], list[str], bool]:
+    """按原始分块边界区分执行器错误、信息性提示与正文。
+
+    返回（正文, 错误列表, 信息提示列表, 最后一块是否为执行器错误）。
+    候选只含开头连续的 ⚠ 块，以及前面正文为空或以换行结尾的最后一块；
+    其余位置（如 JSON 字符串跨块出现的 ⚠）一律算正文。
+    """
+    items = _normalize_chunks(chunks)
+    if not items:
+        return "", [], [], False
+    count = len(items)
+    candidates: set[int] = set()
+    index = 0
+    while index < count and items[index][1]:
+        candidates.add(index)
+        index += 1
+    last = count - 1
+    if last not in candidates and items[last][1]:
+        before = "".join(
+            text for idx, (text, _warn) in enumerate(items[:last]) if idx not in candidates
+        )
+        if (
+            not before.strip()
+            or before.endswith("\n")
+            or _EXECUTOR_INFO_HINT.search(items[last][0])
+        ):
+            candidates.add(last)
+
+    body_parts: list[str] = []
+    errors: list[str] = []
+    infos: list[str] = []
+    last_error = False
+    for idx, (text, warn) in enumerate(items):
+        if idx in candidates and warn:
+            stripped = text.strip()
+            if _is_executor_error_warning(text):
+                errors.append(stripped)
+                if idx == last:
+                    last_error = True
+                continue
+            if _EXECUTOR_INFO_HINT.search(text):
+                infos.append(stripped)
+                continue
+        body_parts.append(text)
+    return "".join(body_parts), errors, infos, last_error
+
+
+def split_executor_warnings(chunks: Any) -> tuple[str, list[str], list[str]]:
+    """纯函数：把 ACP 原始分块分为（正文, 执行器错误, 信息性执行器提示）。"""
+    body, errors, infos, _last_error = _split_executor_warnings_detail(chunks)
+    return body, errors, infos
 
 
 @dataclass(frozen=True)
@@ -293,7 +363,11 @@ class AcpDriver:
                 _cleanup_native(resolved, self.spec, session_ref[0], env)
 
     def list_models(
-        self, resolved: ResolvedCommand, timeout_s: float, env: Mapping[str, str]
+        self,
+        resolved: ResolvedCommand,
+        timeout_s: float,
+        env: Mapping[str, str],
+        profile: Any = None,
     ) -> list[str]:
         if not self.spec.models_command:
             raise NotImplementedError(
@@ -511,11 +585,9 @@ def _build_prompt_blocks(
     prefix_parts: list[str] = []
     if request.system and request.system.strip():
         prefix_parts.append(f"<system_instructions>\n{request.system.strip()}\n</system_instructions>")
-    # 工作区规则只在驱动确实以课程工作区为 cwd 时注入（由驱动显式传入，不再看档案开关）
-    if has_workspace:
-        prefix_parts.append(_AUDIO_WORKSPACE_GUARD if has_audio else _WORKSPACE_GUARD)
-    else:
-        prefix_parts.append(_AUDIO_NO_TOOL_GUARD if has_audio else _NO_TOOL_GUARD)
+    # 三种互斥模式按本轮实际情况三选一；带音频且挂载工作区时按 audio 处理
+    mode = "audio" if has_audio else ("workspace" if has_workspace else "none")
+    prefix_parts.append(harness_guard(mode))
     if request.schema is not None:
         prefix_parts.append(schema_instruction(request.schema))
 
@@ -630,11 +702,10 @@ class _AcpClient:
         params: dict[str, Any],
         *,
         collect_text: bool = False,
-        warnings_out: list[str] | None = None,
         timeout_s: float | None = None,
         cancel_event: threading.Event | None = None,
         cancel_grace_s: float = 5.0,
-    ) -> tuple[dict[str, Any], str]:
+    ) -> tuple[dict[str, Any], list[AcpChunk]]:
         self._next_id += 1
         req_id = self._next_id
         self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
@@ -643,7 +714,7 @@ class _AcpClient:
         deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.timeout_s)
         cancel_at: float | None = None
         last_data = time.monotonic()
-        chunks: list[str] = []
+        chunks: list[AcpChunk] = []
         while True:
             now = time.monotonic()
             remaining = deadline - now
@@ -687,7 +758,7 @@ class _AcpClient:
                 continue
 
             if msg.get("id") == req_id and ("result" in msg or "error" in msg):
-                return msg, "".join(chunks)
+                return msg, chunks
 
             msg_method = msg.get("method")
             if msg_method == "session/update" and collect_text:
@@ -696,11 +767,11 @@ class _AcpClient:
                     content = update.get("content") or {}
                     chunk_text = content.get("text")
                     if content.get("type") == "text" and isinstance(chunk_text, str):
-                        if self.warning_prefix and chunk_text.lstrip().startswith(self.warning_prefix):
-                            if warnings_out is not None:
-                                warnings_out.append(chunk_text.strip())
-                        else:
-                            chunks.append(chunk_text)
+                        warning = bool(
+                            self.warning_prefix
+                            and chunk_text.lstrip().startswith(self.warning_prefix)
+                        )
+                        chunks.append(AcpChunk(chunk_text, warning))
             elif "id" in msg and isinstance(msg_method, str):
                 # 严格拒绝所有权限申请与交互提问，防止代理修改文件、执行命令或挂起等待用户输入
                 if "elicitation" in msg_method:
@@ -786,29 +857,31 @@ def _run_acp_turn(
                 )
                 _check_rpc_error(thought_resp, profile, client.stderr_text)
 
-        warnings: list[str] = []
         # 无状态 ACP 的 cwd 永远是空临时目录：即使档案勾了 workspace_access 也不注入工作区规则
         with _prepare_prompt_blocks(request, parent_dir=cwd, has_workspace=False) as prompt_blocks:
-            prompt_resp, text = client.call(
+            prompt_resp, raw_chunks = client.call(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},
                 collect_text=True,
-                warnings_out=warnings,
             )
         _check_rpc_error(prompt_resp, profile, client.stderr_text)
 
         result = prompt_resp.get("result") or {}
         usage = _parse_acp_usage(result.get("usage"))
         stop_reason = str(result.get("stopReason") or "")
-
-        error_warnings: list[str] = []
-        for warning in warnings:
-            if spec.warning_error_filter is not None and spec.warning_error_filter(warning):
-                error_warnings.append(warning)
-            else:
-                logger.debug("%s ACP 执行器提示：%s", spec.display_name, short_detail(warning))
-        if error_warnings:
+        text, error_warnings, info_warnings, last_error = _split_executor_warnings_detail(
+            raw_chunks
+        )
+        for warning in info_warnings:
+            logger.debug("%s ACP 执行器提示：%s", spec.display_name, short_detail(warning))
+        if error_warnings and (not text.strip() or last_error):
             raise classify_cli_error(profile, "\n".join(error_warnings), usage=usage)
+        for warning in error_warnings:
+            logger.warning(
+                "%s ACP 执行器错误提示（正文有效，未判失败）：%s",
+                spec.display_name,
+                short_detail(warning),
+            )
 
         if stop_reason == "refusal":
             raise RefusalError(f"模型档案「{profile.name}」拒绝了这次请求", usage, "refusal")

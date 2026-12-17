@@ -118,7 +118,8 @@ audio = true
 """)
     client = _client_for(example_config)
     page = client.get("/settings").text
-    assert "安全提示：仅 Claude Code 具备 --restricted 工具沙箱" in page
+    assert "工作区风险：高 — 文件工具不经权限确认、不受工作区目录限制" in page
+    assert "安全提示：仅 Claude Code 具备 --restricted 工具沙箱" not in page
     res = _post(client, "/settings/harnesses/agy_test", model="gemini-4-carbon", fallback="claude",
                 session_mode="stateless", workspace_access_present="1", workspace_access="1",
                 audio_present="1", audio="1")
@@ -682,6 +683,410 @@ model = "gemini-4-neon"
     data_dir = load_config(example_config).data_dir
     assert calls == [(data_dir, "agy_reset")]
     assert "已清理 4 个关联会话" in client.get(res.headers["location"]).text
+
+
+def _harness_card(html: str, name: str) -> str:
+    start = html.index(f'id="harness-{name}"')
+    return html[start:html.index("</article>", start)]
+
+
+def _append_harnesses(example_config: Path, blocks: list[str]) -> None:
+    _append(example_config, "\n" + "\n".join(blocks))
+
+
+def _isolated_env_note(example_config: Path, tmp_path: Path, monkeypatch, blocks: list[str]):
+    from lecture_analyzer.llm.harness import discovery
+
+    monkeypatch.setattr(discovery, "resolve_harness_command", lambda kind, explicit="": None)
+    _append_harnesses(example_config, blocks)
+    return _client_for(example_config)
+
+
+def test_harness_isolation_controls_and_status_lines(example_config: Path, tmp_path: Path, monkeypatch):
+    """U-11：Codex 隔离开关与预检状态；其他渠道只读显示隔离状态行。"""
+    source = tmp_path / "codex_with_auth"
+    source.mkdir()
+    (source / "auth.json").write_text('{"token": "x"}', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    blocks = [
+        """
+[harnesses.codex_on]
+harness = "codex"
+model = "gpt-5"
+isolate_user_config = true
+ignore_user_config = true
+""",
+        """
+[harnesses.codex_off]
+harness = "codex"
+model = "gpt-5"
+ignore_user_config = true
+""",
+        """
+[harnesses.cc]
+harness = "claude-code"
+model = "opus"
+""",
+        """
+[harnesses.ag]
+harness = "antigravity"
+model = "gemini-4-neon"
+""",
+        """
+[harnesses.ds]
+harness = "deepseek-harness"
+model = "deepseek-flash"
+""",
+        """
+[harnesses.cu]
+harness = "custom-acp"
+command = "gemini"
+model = "m"
+""",
+    ]
+    client = _isolated_env_note(example_config, tmp_path, monkeypatch, blocks)
+    page = client.get("/settings").text
+
+    card_on = _harness_card(page, "codex_on")
+    assert 'name="isolate_user_config_present"' in card_on
+    assert 'name="isolate_user_config"' in card_on
+    assert "隔离本机 Codex 配置（推荐）" in card_on
+    assert "隔离状态：已隔离（独立 CODEX_HOME）" in card_on
+    assert "隔离未生效" not in card_on
+
+    card_off = _harness_card(page, "codex_off")
+    assert "隔离状态：会读取你的 ~/.codex 配置和 AGENTS.md" in card_off
+
+    assert "隔离状态：已隔离（--safe-mode、--strict-mcp-config）" in _harness_card(page, "cc")
+    assert "隔离状态：部分隔离（--include-default-customizations=false，作用域待实测）" in _harness_card(page, "ag")
+    assert "隔离状态：取决于 CLI" in _harness_card(page, "ds")
+    assert "隔离状态：取决于 CLI" in _harness_card(page, "cu")
+    assert 'name="isolate_user_config"' not in _harness_card(page, "ag")
+
+    # 取消勾选保存：isolate=false，ignore_user_config 保持不变，页面显示风险提示
+    res = _post(
+        client, "/settings/harnesses/codex_on", model="gpt-5",
+        isolate_user_config_present="1",
+    )
+    assert res.status_code == 303
+    saved = load_config(example_config)
+    assert saved.channel("codex_on").isolate_user_config is False
+    assert saved.channel("codex_on").ignore_user_config is True
+    assert "会读取你的 ~/.codex 配置和 AGENTS.md" in client.get(res.headers["location"]).text
+
+    # 再勾选保存：恢复隔离并把 ignore_user_config 原样保留
+    res2 = _post(
+        client, "/settings/harnesses/codex_on", model="gpt-5",
+        isolate_user_config_present="1", isolate_user_config="1",
+    )
+    assert res2.status_code == 303
+    saved2 = load_config(example_config)
+    assert saved2.channel("codex_on").isolate_user_config is True
+    assert saved2.channel("codex_on").ignore_user_config is True
+    assert "已隔离（独立 CODEX_HOME）" in client.get(res2.headers["location"]).text
+
+
+def test_codex_isolation_preflight_failure_shows_not_effective_on_card(
+    example_config: Path, tmp_path: Path, monkeypatch
+):
+    """U-11：开启隔离但源目录没有 auth.json，卡片显示「隔离未生效」，不能显示「已隔离」。"""
+    empty = tmp_path / "codex_empty"
+    empty.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(empty))
+    client = _isolated_env_note(example_config, tmp_path, monkeypatch, ["""
+[harnesses.codex_bad]
+harness = "codex"
+model = "gpt-5"
+isolate_user_config = true
+"""])
+    card = _harness_card(client.get("/settings").text, "codex_bad")
+    assert "隔离未生效" in card
+    assert "codex login" in card
+    assert "已隔离（独立 CODEX_HOME）" not in card
+
+
+def test_codex_isolation_bad_source_config_shows_not_effective_on_card(
+    example_config: Path, tmp_path: Path, monkeypatch
+):
+    """U-11/H-2：源 config.toml 损坏时预检返回原因，卡片显示「隔离未生效」。"""
+    source = tmp_path / "codex_bad_toml"
+    source.mkdir()
+    (source / "auth.json").write_text("{}", encoding="utf-8")
+    (source / "config.toml").write_text("broken = [\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    client = _isolated_env_note(example_config, tmp_path, monkeypatch, ["""
+[harnesses.codex_bad_toml]
+harness = "codex"
+model = "gpt-5"
+isolate_user_config = true
+"""])
+    card = _harness_card(client.get("/settings").text, "codex_bad_toml")
+    assert "隔离未生效" in card
+    assert "请修复 config.toml" in card and "隔离本机 Codex 配置" in card
+    assert "已隔离（独立 CODEX_HOME）" not in card
+
+
+def test_codex_isolation_ignore_user_config_bad_source_config_card_still_isolated(
+    example_config: Path, tmp_path: Path, monkeypatch
+):
+    """H-2/U-11：ignore_user_config=true 时源 config.toml 损坏不触发预检失败。"""
+    source = tmp_path / "codex_bad_ignored"
+    source.mkdir()
+    (source / "auth.json").write_text("{}", encoding="utf-8")
+    (source / "config.toml").write_text("broken = [\n", encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(source))
+    client = _isolated_env_note(example_config, tmp_path, monkeypatch, ["""
+[harnesses.codex_ignore_bad]
+harness = "codex"
+model = "gpt-5"
+isolate_user_config = true
+ignore_user_config = true
+"""])
+    card = _harness_card(client.get("/settings").text, "codex_ignore_bad")
+    assert "隔离未生效" not in card
+    assert "隔离状态：已隔离（独立 CODEX_HOME）" in card
+
+
+def test_quick_steps_rejects_only_unknown_steps(example_config: Path, monkeypatch):
+    """U-7：require_one=True 的快速配置对规范化后的步骤再次判空，全是未知步骤也报错且不写盘。"""
+    _mock_dsh_codex(monkeypatch)
+    client = _client_for(example_config)
+    before = example_config.read_text(encoding="utf-8")
+    res = _post(
+        client, "/settings/steps/quick", profile="claude",
+        steps_present="1", steps=["not_a_real_step", "another_unknown"],
+    )
+    assert res.status_code == 303
+    page = client.get(res.headers["location"]).text
+    assert "flash flash-error" in page and "请至少勾选一个步骤" in page
+    assert example_config.read_text(encoding="utf-8") == before
+
+
+def test_workspace_risk_grades_stateless_disabling_and_high_risk_confirm(
+    example_config: Path, tmp_path: Path, monkeypatch
+):
+    """U-10：工作区风险分级、stateless 联动禁用 present 隐藏域、高风险仅新勾选确认。"""
+    import re
+
+    blocks = [
+        """
+[harnesses.cc]
+harness = "claude-code"
+model = "opus"
+""",
+        """
+[harnesses.ag]
+harness = "antigravity"
+model = "gemini-4-neon"
+workspace_access = true
+""",
+        """
+[harnesses.ds]
+harness = "deepseek-harness"
+model = "deepseek-flash"
+""",
+        """
+[harnesses.cu]
+harness = "custom-acp"
+command = "gemini"
+model = "m"
+""",
+        """
+[harnesses.cx]
+harness = "codex"
+model = "gpt-5"
+""",
+        """
+[harnesses.ds_stateless]
+harness = "deepseek-harness"
+model = "deepseek-flash"
+session_mode = "stateless"
+workspace_access = true
+""",
+    ]
+    client = _isolated_env_note(example_config, tmp_path, monkeypatch, blocks)
+    page = client.get("/settings").text
+    assert "工作区风险：低 — --restricted 只读沙箱，只能用 Read / Glob / Grep" in _harness_card(page, "cc")
+    ag = _harness_card(page, "ag")
+    assert "工作区风险：高 — 文件工具不经权限确认、不受工作区目录限制" in ag
+    for name in ("ds", "cu"):
+        assert "工作区风险：未验证 — 客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现" in _harness_card(page, name)
+    assert "工作区风险：" not in _harness_card(page, "cx")
+
+    # 高风险 agy：复选框带切换标记与确认文案；保存表单本身不写死 data-confirm
+    assert "data-workspace-toggle" in ag
+    assert "data-workspace-confirm=" in ag and "文件工具" in ag
+    save_form = re.search(r'<form[^>]*action="/settings/harnesses/ag"[^>]*>', ag)
+    assert save_form is not None and "data-confirm" not in save_form.group(0)
+
+    # stateless：提示可见，复选框和 present 隐藏域都由服务端禁用（不提交）
+    stateless = _harness_card(page, "ds_stateless")
+    assert re.search(r'<span[^>]*data-workspace-stateless-note>当前为无状态模式，工作区不会生效</span>', stateless)
+    assert re.search(r'<input type="hidden" name="workspace_access_present" value="1" disabled>', stateless)
+    assert re.search(
+        r'<input type="checkbox" name="workspace_access" value="1" checked disabled[^>]*>', stateless
+    )
+    persistent = _harness_card(page, "ds")
+    assert re.search(r'<span[^>]*data-workspace-stateless-note hidden>当前为无状态模式，工作区不会生效</span>', persistent)
+
+    # 模拟 stateless 模式下复选框和 present 都没提交的保存请求：原 workspace_access=true 保持不变
+    res = _post(
+        client, "/settings/harnesses/ds_stateless", model="deepseek-flash",
+        session_mode="stateless",
+    )
+    assert res.status_code == 303
+    saved = load_config(example_config).channel("ds_stateless")
+    assert saved.session_mode == "stateless" and saved.workspace_access is True
+
+
+def test_add_harness_steps_checklist_writes_selected_and_skips_incompatible(
+    example_config: Path, monkeypatch
+):
+    """U-7：一键添加 Harness 勾选 5 步；不兼容步骤跳过并提示；旧 apply_steps=1 仍映射 extract+qa。"""
+    _mock_dsh_codex(monkeypatch)
+    client = _client_for(example_config)
+    page = client.get("/settings").text
+    assert "data-steps-checklist" in page and 'name="steps_present"' in page
+    assert "data-steps-all hidden" in page and "data-steps-none hidden" in page
+    assert "本机冷启动约 2–5 秒/次" in page
+    assert 'data-usable="' in page
+
+    selected = ["extract", "integrate", "qa_retrieve", "qa", "report"]
+    res = _post(
+        client, "/settings/harnesses/add",
+        harness="deepseek-harness", model="deepseek-flash", fallback="",
+        steps_present="1", steps=selected,
+    )
+    assert res.status_code == 303
+    cfg = load_config(example_config)
+    assert cfg.steps["extract"] == "harness:dsh_deepseek"
+    for step in selected:
+        assert cfg.steps[step] == "harness:dsh_deepseek"
+    # exam_plan 未显式写时由 load_config 跟随 extract，这里不做“未改”断言
+    untouched = {"page_digest", "match", "review", "material"}
+    assert all(cfg.steps[s] != "harness:dsh_deepseek" for s in untouched)
+
+    # 勾选了能力不满足的 page_digest（dsh 不能看图）：跳过并在 flash 列出
+    res2 = _post(
+        client, "/settings/harnesses/add",
+        harness="deepseek-harness", model="deepseek-flash",
+        steps_present="1", steps=["page_digest", "extract"],
+    )
+    assert res2.status_code == 303
+    flash_text = client.get(res2.headers["location"]).text
+    assert "因模型能力不满足跳过" in flash_text and "课件和资料逐页识别" in flash_text
+    cfg2 = load_config(example_config)
+    assert cfg2.channel("dsh_deepseek_2").model == "deepseek-flash"
+    assert cfg2.steps["page_digest"] != "harness:dsh_deepseek_2"
+    assert cfg2.steps["extract"] == "harness:dsh_deepseek_2"
+
+    # 旧的 apply_steps=1（无 steps_present）仍然只切 extract + qa
+    res3 = _post(
+        client, "/settings/harnesses/add",
+        harness="deepseek-harness", model="deepseek-flash", apply_steps="1",
+    )
+    assert res3.status_code == 303
+    cfg3 = load_config(example_config)
+    assert cfg3.steps["extract"] == "harness:dsh_deepseek_3"
+    assert cfg3.steps["qa"] == "harness:dsh_deepseek_3"
+    assert cfg3.steps["integrate"] != "harness:dsh_deepseek_3"
+
+    # 带 steps_present 但一个都没勾：只新增渠道，不修改任何步骤映射
+    before_steps = dict(load_config(example_config).steps)
+    res4 = _post(
+        client, "/settings/harnesses/add",
+        harness="deepseek-harness", model="deepseek-flash", steps_present="1",
+    )
+    assert res4.status_code == 303
+    page4 = client.get(res4.headers["location"]).text
+    assert "已添加本机 Harness 档案「dsh_deepseek_4」" in page4
+    assert "flash-error" not in page4
+    cfg4 = load_config(example_config)
+    assert "dsh_deepseek_4" in cfg4.harnesses and cfg4.steps == before_steps
+
+
+def test_add_harness_empty_steps_checklist_still_adds_without_mapping_changes(
+    example_config: Path, monkeypatch
+):
+    """U-7：一键添加 Harness / 自定义 ACP 空勾选可继续建档，步骤映射保持不变；快速配置仍要求至少一项。"""
+    _mock_dsh_codex(monkeypatch)
+    client = _client_for(example_config)
+    before = dict(load_config(example_config).steps)
+
+    res = _post(
+        client, "/settings/harnesses/add",
+        harness="deepseek-harness", model="deepseek-flash", steps_present="1",
+    )
+    assert res.status_code == 303
+    page = client.get(res.headers["location"]).text
+    assert "已添加本机 Harness 档案「dsh_deepseek」" in page and "flash-error" not in page
+    cfg = load_config(example_config)
+    assert "dsh_deepseek" in cfg.harnesses and cfg.steps == before
+
+    res2 = _post(
+        client, "/settings/harnesses/add-custom",
+        command="gemini", model="m", args="", steps_present="1",
+    )
+    assert res2.status_code == 303
+    page2 = client.get(res2.headers["location"]).text
+    assert "已添加自定义 ACP 渠道「custom_acp」" in page2 and "flash-error" not in page2
+    cfg2 = load_config(example_config)
+    assert "custom_acp" in cfg2.harnesses and cfg2.steps == before
+
+
+def test_add_custom_acp_and_quick_steps_checklist(example_config: Path, monkeypatch):
+    """U-7：自定义 ACP 勾选清单；单模型快速配置支持所选步骤/空提交拒绝/全部步骤不 400。"""
+    _mock_dsh_codex(monkeypatch)
+    client = _client_for(example_config)
+    # 添加自定义 ACP 并勾取允许的步骤
+    res = _post(
+        client, "/settings/harnesses/add-custom",
+        command="gemini", model="gemini-4-neon", args="--acp",
+        steps_present="1", steps=["page_digest", "extract"],
+    )
+    assert res.status_code == 303
+    cfg = load_config(example_config)
+    assert cfg.steps["extract"] == "harness:custom_acp"
+    assert cfg.steps["page_digest"] != "harness:custom_acp"  # custom-acp 预设不支持看图
+    flash_text = client.get(res.headers["location"]).text
+    assert "因模型能力不满足跳过" in flash_text
+
+    # 快速配置不带 steps_present：保持旧行为（全部兼容步骤）
+    res_old = _post(client, "/settings/steps/quick", profile="claude")
+    assert res_old.status_code == 303
+    assert all(value == "claude" for value in load_config(example_config).steps.values())
+
+    # 带 steps_present 只改勾选的步骤
+    res_subset = _post(
+        client, "/settings/steps/quick", profile="claude",
+        steps_present="1", steps=["extract", "qa_retrieve"],
+    )
+    assert res_subset.status_code == 303
+    cfg_subset = load_config(example_config)
+    assert cfg_subset.steps["extract"] == "claude" and cfg_subset.steps["qa_retrieve"] == "claude"
+
+    # 带 steps_present 但空列表：错误提示、不写盘
+    before = example_config.read_text(encoding="utf-8")
+    res_empty = _post(client, "/settings/steps/quick", profile="deepseek", steps_present="1")
+    assert res_empty.status_code == 303
+    assert "请至少勾选一个步骤" in client.get(res_empty.headers["location"]).text
+    assert example_config.read_text(encoding="utf-8") == before
+
+    # 全选 10 个步骤（字段数接近上限）：不应 400；快速配置下拉 option 带 data-usable
+    all_steps = ["page_digest", "match", "exam_plan", "extract", "integrate", "review",
+                 "material", "report", "qa_retrieve", "qa"]
+    res_all = _post(
+        client, "/settings/steps/quick", profile="claude",
+        steps_present="1", steps=all_steps,
+    )
+    assert res_all.status_code == 303
+    cfg_all = load_config(example_config)
+    assert all(value == "claude" for value in cfg_all.steps.values())
+    page = client.get("/settings").text
+    assert "data-usable=" in page
+    assert "data-steps-checklist" in page
+    assert 'data-need-checked="steps"' in page
+    assert "data-confirm=\"将把选中的 {n} 个步骤改为所选档案" in page
 
 
 def test_delete_target_inline_table_falls_back_to_plain_delete(tmp_path: Path):

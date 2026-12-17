@@ -1,7 +1,7 @@
 from types import SimpleNamespace
 
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from lecture_analyzer.llm import (
     AudioPart, ContentBlockedError, EmptyResponseError, ImagePart, LLMError, StructuredOutputError, TextPart,
@@ -55,6 +55,27 @@ def test_json_object_mode_puts_schema_in_system_prompt():
     assert system["role"] == "system" and system["content"].startswith("你是助教") and "JSON Schema" in system["content"]
     assert kwargs["messages"][1]["content"] == "问题"  # 纯文本拼成字符串
     assert result.output.answer == "x"
+
+
+class DescribedAnswer(BaseModel):
+    answer: str = Field(description="逐字引用的关键结论")
+
+
+@pytest.mark.parametrize("structured", ["json_object", "prompt"])
+def test_schema_description_survives_in_system_prompt_for_prompt_modes(structured: str):
+    """H-3：API 适配器真实 _request_kwargs 路径下，json_object/prompt 模式的 system 保留字段 description。"""
+    provider, completions = _provider(structured=structured)
+    result = provider.generate_structured([TextPart("问题")], DescribedAnswer, system="你是助教")
+    assert result.output.answer == "x"
+    _, kwargs = completions.calls[0]
+    system = kwargs["messages"][0]
+    assert system["role"] == "system"
+    assert "逐字引用的关键结论" in system["content"]
+    assert '"description":"逐字引用的关键结论"' in system["content"]  # 紧凑 schema 序列化
+    if structured == "json_object":
+        assert kwargs["response_format"] == {"type": "json_object"}
+    else:
+        assert "response_format" not in kwargs
 
 
 def test_json_schema_mode_sends_strict_schema_without_schema_prompt():

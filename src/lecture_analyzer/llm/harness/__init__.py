@@ -106,7 +106,11 @@ class HarnessDriver(Protocol):
     ) -> HarnessResponse: ...
 
     def list_models(
-        self, resolved: ResolvedCommand, timeout_s: float, env: Mapping[str, str]
+        self,
+        resolved: ResolvedCommand,
+        timeout_s: float,
+        env: Mapping[str, str],
+        profile: ModelProfile | HarnessChannel | None = None,
     ) -> list[str]: ...
 
 
@@ -144,7 +148,8 @@ _AUTH_PATTERNS = re.compile(
 )
 
 _QUOTA_PATTERNS = re.compile(
-    r"hit your (?:usage |)limit|usage[_ ]?limit[_ ]?reached|quota(?: has been)? (?:exceeded|reached)"
+    r"resource[_ ]?exhausted|hit your (?:usage |)limit|usage[_ ]?limit[_ ]?reached"
+    r"|quota(?: has been)? (?:exceeded|reached)"
     r"|weekly limit|five[- ]?hour limit|out of (?:credits|quota|usage)"
     r"|insufficient[_ ]?(?:quota|balance)|plan limit|subscription limit|exhausted.*quota"
     r"|额度(已用尽|不足)|余额不足",

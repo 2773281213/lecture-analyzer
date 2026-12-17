@@ -75,7 +75,8 @@ def test_generate_structured_retries_once_with_error_hint():
     assert result.output.score == 3
     assert result.usage == Usage(20, 10)
     retry_parts = provider.calls[1]["parts"]
-    assert len(retry_parts) == 2 and "没有通过格式校验" in retry_parts[-1].text
+    assert len(retry_parts) == 2 and "没有通过 Answer 校验" in retry_parts[-1].text
+    assert "请重新完成同样的任务" in retry_parts[-1].text
 
 
 def test_generate_structured_gives_up_after_two_failures():

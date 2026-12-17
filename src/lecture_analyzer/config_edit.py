@@ -16,6 +16,7 @@ import shlex
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import tomlkit
@@ -504,11 +505,41 @@ def _ref_for(cfg: AppConfig, name: str) -> str:
     return f"harness:{target.name}" if isinstance(target, HarnessChannel) else target.name
 
 
-def apply_single_model(
-    cfg: AppConfig, name: str, *, include_asr: bool = False
-) -> tuple[AppConfig, list[str], list[str]]:
-    """单模型快速配置：把所有能力兼容的步骤一键切换到指定目标，保留 config.toml 原有注释。
+def normalize_step_selection(steps: list[str] | None) -> list[str]:
+    """把表单勾选的步骤键规范成 STEP_LABELS 顺序的已知步骤（去重，忽略未知键）。"""
+    if not steps:
+        return []
+    wanted = {str(step).strip() for step in steps}
+    return [step for step in STEP_LABELS if step in wanted]
 
+
+def _requirement_reason(caps: tuple[str, ...]) -> str:
+    labels = {"vision": "需要看图", "audio": "需要听音频"}
+    return "、".join(labels.get(cap, f"需要 {cap}") for cap in caps)
+
+
+def step_requirement_reason(step: str) -> str:
+    """步骤能力要求的界面提示（例如 page_digest 需要看图）。"""
+    from .config import STEP_REQUIREMENTS
+
+    return _requirement_reason(STEP_REQUIREMENTS.get(step, ()))
+
+
+def harness_preset_step_problem(kind: str, step: str) -> str | None:
+    """按 Harness 预设能力检查某步骤能否使用；兼容返回 None，否则返回不可用原因。"""
+    preset = harness_preset(kind)
+    missing = _missing_capabilities(step, SimpleNamespace(**preset))
+    if not missing:
+        return None
+    return _requirement_reason(tuple(missing))
+
+
+def apply_single_model(
+    cfg: AppConfig, name: str, *, include_asr: bool = False, steps: list[str] | None = None
+) -> tuple[AppConfig, list[str], list[str]]:
+    """单模型快速配置：把所选（默认全部）能力兼容的步骤切换到指定目标，保留 config.toml 注释。
+
+    steps=None 保持旧行为（全部步骤）；传入列表时只处理勾选的步骤，不兼容的跳过。
     返回（新配置，已更新的步骤键列表，因能力不满足而跳过的步骤键列表）。
     """
     target = cfg.resolve_target(name)
@@ -520,7 +551,8 @@ def apply_single_model(
     changes: dict[tuple[str, ...], Any] = {}
     applied: list[str] = []
     skipped: list[str] = []
-    for step in STEP_LABELS:
+    wanted_steps = list(STEP_LABELS) if steps is None else normalize_step_selection(steps)
+    for step in wanted_steps:
         try:
             cfg.profile_for_step(step, name)
         except ConfigError:
@@ -672,12 +704,14 @@ def add_harness_profile(
     fallback: str = "",
     *,
     apply_steps: bool = False,
+    steps: list[str] | None = None,
     command: str = "",
     args: list[str] | None = None,
 ) -> tuple[AppConfig, str]:
     """往 config.toml 原子添加一个本机 Harness 渠道（写入 [harnesses.<name>]，保留注释，重名自动加序号）。
 
     返回（新配置，渠道名）。custom-acp 必须填 command。
+    steps 传入勾选清单（不兼容的步骤跳过）；未传时兼容旧的 apply_steps=1（extract + qa）。
     """
     preset = harness_preset(kind)
     chosen_model = clean_value(model) or str(preset["default_model"])
@@ -720,9 +754,15 @@ def add_harness_profile(
         changes[("harnesses", name, "args")] = chosen_args
     if chosen_fallback:
         changes[("harnesses", name, "fallback")] = chosen_fallback
-    if apply_steps:
-        changes[("steps", "extract")] = f"harness:{name}"
-        changes[("steps", "qa")] = f"harness:{name}"
+    if steps is not None:
+        chosen_steps = normalize_step_selection(steps)
+    elif apply_steps:
+        chosen_steps = ["extract", "qa"]
+    else:
+        chosen_steps = []
+    for step in chosen_steps:
+        if harness_preset_step_problem(kind, step) is None:
+            changes[("steps", step)] = f"harness:{name}"
     return update_config(cfg, changes), name
 
 
@@ -773,14 +813,17 @@ def set_harness_channel(
     audio: bool | None = None,
     session_mode: str | None = None,
     workspace_access: bool | None = None,
+    isolate_user_config: bool | None = None,
     fallback: str | None = None,
     command: str | None = None,
     args: list[str] | None = None,
 ) -> AppConfig:
-    """保存 [harnesses.<name>] 的型号与会话/工作区设置；全部校验通过后才落盘。"""
+    """保存 [harnesses.<name>] 的型号与会话/工作区/隔离设置；全部校验通过后才落盘。"""
     channel = cfg.channel(name)
     model_value = clean_value(model)
     changes: dict[tuple[str, ...], Any] = {("harnesses", name, "model"): model_value}
+    if isolate_user_config is not None:
+        changes[("harnesses", name, "isolate_user_config")] = bool(isolate_user_config)
     if audio is not None and channel.supports_audio_transport:
         changes[("harnesses", name, "audio")] = bool(audio)
     elif channel.harness_kind == "antigravity":

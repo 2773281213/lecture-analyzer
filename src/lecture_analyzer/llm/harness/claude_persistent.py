@@ -22,8 +22,9 @@ from typing import Any
 from ...proc import kill_tree
 from ..base import LLMError, TextPart, Usage, schema_instruction
 from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost, classify_cli_error
-from .claude_code import _DEFAULT_SYSTEM, _build_stdin_message, _parse_stream_output
+from .claude_code import _build_stdin_message, _parse_stream_output
 from .discovery import ResolvedCommand
+from .guards import harness_guard
 from .process import popen_command
 
 _MAX_INLINE_SCHEMA_CHARS = 8_000
@@ -167,14 +168,22 @@ class ClaudePersistentSession:
         threading.Thread(target=self._pump_stderr, daemon=True).start()
 
     def _current_system(self) -> str:
-        system = self._system if getattr(self, "_system", None) else _DEFAULT_SYSTEM
+        has_workspace = self.workspace_dir is not None and self.workspace_dir.is_dir()
+        guard = harness_guard(
+            "workspace" if has_workspace else "none",
+            "StructuredOutput" if self._use_native else None,
+        )
+        system = guard
+        saved = getattr(self, "_system", None)
+        if saved and saved.strip():
+            system = f"{system}\n\n{saved.strip()}"
         if self._schema is not None and not self._use_native:
             system = f"{system}\n\n{schema_instruction(self._schema)}"
         return system
 
     def set_turn_params(self, system: str | None, effort: str | None, max_tokens: int) -> None:
         """每轮更新 system/effort/max_tokens；system 只在进程启动时生效（Claude 会快照首轮系统提示词）。"""
-        self._system = (system or "").strip() or _DEFAULT_SYSTEM
+        self._system = (system or "").strip()
         self._effort = effort
         if max_tokens > 0:
             self._env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)

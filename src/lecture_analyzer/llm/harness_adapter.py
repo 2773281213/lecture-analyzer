@@ -212,4 +212,6 @@ class HarnessProvider(LLMProvider):
         return response.text, response.usage
 
     def list_remote_models(self) -> list[str]:
-        return self._driver.list_models(self._resolved, self.profile.timeout_s, self._clean_env())
+        return self._driver.list_models(
+            self._resolved, self.profile.timeout_s, self._clean_env(), profile=self.profile
+        )

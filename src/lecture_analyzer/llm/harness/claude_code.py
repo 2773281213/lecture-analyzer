@@ -34,11 +34,11 @@ from ..base import (
 )
 from . import HarnessRequest, HarnessResponse, classify_cli_error, quota_error, truncated_error
 from .discovery import ResolvedCommand
+from .guards import harness_guard
 from .process import run_cli_process
 
 # 内联 --json-schema 的安全长度上限（字符）；超过时自动退回 prompt 注入，规避 Windows 命令行长度限制
 _MAX_INLINE_SCHEMA_CHARS = 8_000
-_DEFAULT_SYSTEM = "你是一个严谨的文本与图像分析助手，直接给出准确结果，不要调用任何工具。"
 
 
 class ClaudeCodeDriver:
@@ -57,7 +57,12 @@ class ClaudeCodeDriver:
             # 经 cmd.exe 包装的自定义 .cmd 受 8191 字符命令行上限约束（转义后还会膨胀），仅原生可执行文件内联 --json-schema
             use_native_schema = (not resolved.is_batch) and len(schema_json) <= _MAX_INLINE_SCHEMA_CHARS
 
-        system_text = (request.system or "").strip() or _DEFAULT_SYSTEM
+        guard = harness_guard(
+            "none", "StructuredOutput" if use_native_schema else None
+        )
+        system_text = guard
+        if request.system and request.system.strip():
+            system_text = f"{system_text}\n\n{request.system.strip()}"
         if request.schema is not None and not use_native_schema:
             system_text = f"{system_text}\n\n{schema_instruction(request.schema)}"
 
@@ -114,7 +119,11 @@ class ClaudeCodeDriver:
         return _parse_stream_output(proc.stdout, proc.stderr, proc.returncode, request)
 
     def list_models(
-        self, resolved: ResolvedCommand, timeout_s: float, env: Mapping[str, str]
+        self,
+        resolved: ResolvedCommand,
+        timeout_s: float,
+        env: Mapping[str, str],
+        profile: Any = None,
     ) -> list[str]:
         raise NotImplementedError(
             "Claude Code CLI 暂不支持免推理查询可用型号，请直接填写 opus / sonnet / haiku 或完整型号名"

@@ -97,6 +97,21 @@ STUB = "x"
     assert cfg.resolve_target("dsh") is channel
 
 
+def test_isolate_user_config_is_known_harness_field(tmp_path: Path):
+    """H-2：isolate_user_config 进入 HarnessChannel 字段表与 options，不落入 extra_options。"""
+    cfg = load_config(_write_config(tmp_path, """
+[harnesses.codex]
+harness = "codex"
+model = "m"
+isolate_user_config = true
+ignore_user_config = true
+"""))
+    channel = cfg.channel("codex")
+    assert channel.isolate_user_config is True and channel.ignore_user_config is True
+    assert channel.extra_options == {}
+    assert channel.options["isolate_user_config"] is True
+
+
 def test_workspace_access_defaults_only_claude_code(tmp_path: Path):
     cfg = load_config(_write_config(tmp_path, """
 [harnesses.claude_local]
@@ -132,7 +147,7 @@ def _full_harness_channel() -> HarnessChannel:
         session_mode="stateless", workspace_access=True, fallback="api", fallback_on_quota=False,
         pool_max_processes=7, idle_timeout_s=123.0, extract_session="course",
         cleanup_conversation=False, env={"A": "B"}, max_concurrency=3, max_retries=2,
-        ignore_user_config=True, stream_idle_s=900.0, extra_options={"foo": "bar"},
+        ignore_user_config=True, isolate_user_config=True, stream_idle_s=900.0, extra_options={"foo": "bar"},
     )
 
 
@@ -639,6 +654,65 @@ api_key_env = "LEC_TEST_KEY"
     updated = delete_target(cfg, "api")
     assert "api" not in updated.models
     assert "[models.api]" not in tmp_path.joinpath("config.toml").read_text(encoding="utf-8")
+
+
+def test_executor_error_hint_is_narrowed_to_specific_phrases():
+    """H-10：裸 quota / exhausted / error / 404 不再判为执行器错误。"""
+    from lecture_analyzer.llm.harness.acp import _is_executor_error_warning
+
+    for text in ("⚠ quota", "⚠ exhausted", "⚠ HTTP error 404", "⚠ 注意：青霉素禁忌"):
+        assert _is_executor_error_warning(text) is False
+    for text in (
+        "⚠ RESOURCE_EXHAUSTED (code 429)",
+        "⚠ individual quota reached",
+        "⚠ quota exceeded",
+        "⚠ insufficient balance",
+    ):
+        assert _is_executor_error_warning(text) is True
+
+
+def test_split_executor_warnings_preserves_original_chunk_boundaries():
+    """H-10：纯函数按原始分块三分类，候选之外的 ⚠ 块一律算正文。"""
+    from lecture_analyzer.llm.harness.acp import AcpChunk, split_executor_warnings
+
+    body, errors, infos = split_executor_warnings([
+        AcpChunk("⚠ 注意：青霉素禁忌", True),
+        AcpChunk("正文尾巴", False),
+    ])
+    assert body == "⚠ 注意：青霉素禁忌正文尾巴" and not errors and not infos
+
+    body, errors, infos = split_executor_warnings([
+        AcpChunk('{"note": "', False),
+        AcpChunk('⚠ HTTP error 404"}', True),
+    ])
+    assert body == '{"note": "⚠ HTTP error 404"}' and not errors and not infos
+
+    body, errors, infos = split_executor_warnings([
+        AcpChunk("⚠ Model fallback to backup", True),
+        AcpChunk('{"ok": true}', False),
+    ])
+    assert body == '{"ok": true}' and len(infos) == 1 and not errors
+
+    body, errors, infos = split_executor_warnings([
+        AcpChunk("正文\n", False),
+        AcpChunk("⚠ RESOURCE_EXHAUSTED (code 429)", True),
+    ])
+    assert body == "正文\n" and len(errors) == 1 and not infos
+
+    # 既有信息提示语义：正文后紧跟的提示块（即使正文未以换行结尾）被移除
+    body, errors, infos = split_executor_warnings([
+        AcpChunk("正常回答", False),
+        AcpChunk("  ⚠ 提示：当前已启用精简上下文模式\n", True),
+    ])
+    assert body == "正常回答" and len(infos) == 1 and not errors
+
+    # 正文中间的 ⚠ 块不走候选，不参与分类
+    body, errors, infos = split_executor_warnings([
+        AcpChunk("开头", False),
+        AcpChunk("⚠ RESOURCE_EXHAUSTED (code 429)", True),
+        AcpChunk("结尾", False),
+    ])
+    assert body == "开头⚠ RESOURCE_EXHAUSTED (code 429)结尾" and not errors and not infos
 
 
 # ---------- 3. ACP 规格（DSH 分组 / custom-acp / 配额） ----------

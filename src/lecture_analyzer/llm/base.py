@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
@@ -318,7 +318,8 @@ class HarnessChannel(BaseModel):
     env: dict[str, str] = {}
     max_concurrency: int = 2
     max_retries: int | None = None
-    ignore_user_config: bool = False  # 仅 codex：屏蔽 ~/.codex/config.toml
+    ignore_user_config: bool = False  # 仅 codex：屏蔽 ~/.codex/config.toml（与隔离共存）
+    isolate_user_config: bool = False  # 仅 codex：每次调用使用独立 CODEX_HOME，只复用登录与 provider
     stream_idle_override: float | None = Field(default=None, alias="stream_idle_s")
     extra_options: dict[str, Any] = {}  # 兼容旧 options 里未能扁平化的其余项
     fallback_profile: ModelProfile | HarnessChannel | None = None
@@ -422,6 +423,7 @@ class HarnessChannel(BaseModel):
             "max_concurrency": self.max_concurrency,
             "max_retries": self.max_retries,
             "ignore_user_config": self.ignore_user_config,
+            "isolate_user_config": self.isolate_user_config,
             "stream_idle_s": self.stream_idle_override,
             **self.extra_options,
         }
@@ -713,10 +715,18 @@ def retry_transient(
 
 def schema_instruction(schema: type[BaseModel]) -> str:
     """给不支持原生结构化输出的模型用：把 JSON Schema 写进提示词。"""
-    schema_json = json.dumps(schema.model_json_schema(), ensure_ascii=False)
+    schema_json = json.dumps(
+        schema.model_json_schema(), ensure_ascii=False, separators=(",", ":")
+    )
     return (
-        "只输出一个 JSON 对象，不要输出解释、前后缀或代码块标记。"
-        f"该 JSON 必须符合下面的 JSON Schema：\n{schema_json}"
+        "输出格式：只输出一个 JSON 对象，以 { 开头、以 } 结尾；"
+        "不加代码块标记，JSON 前后不要有任何文字。\n"
+        "字段名、类型和必填项以下面的 JSON Schema 为准，不要添加 Schema 里没有的字段。\n"
+        "字符串里的英文双引号、反斜杠和换行要按 JSON 规则转义，"
+        "例如 LaTeX 的 \\frac 写成 \\\\frac。\n"
+        "<output_schema>\n"
+        f"{schema_json}\n"
+        "</output_schema>"
     )
 
 
@@ -772,13 +782,37 @@ def parse_structured(text: str, schema: type[SchemaT]) -> SchemaT:
     return schema.model_validate_json(extract_json_text(text))
 
 
-def _repair_hint(error: Exception) -> str:
-    detail = str(error)
-    if len(detail) > 1500:
-        detail = detail[:1500] + "……"
+def _format_validation_error(error: Exception) -> str:
+    """把校验失败压成最多 8 行、1200 字的短说明；不回显模型原始输入值。"""
+    if isinstance(error, ValidationError):
+        lines: list[str] = []
+        for item in error.errors(include_input=False, include_url=False)[:8]:
+            loc = ".".join(str(part) for part in (item.get("loc") or ())) or "（根）"
+            msg = str(item.get("msg") or "校验失败")
+            lines.append(f"- {loc}: {msg}")
+        detail = "\n".join(lines)
+    else:
+        detail = str(error)[:300]
+    return detail[:1200]
+
+
+def _repair_hint(error: Exception, schema: type[BaseModel] | None = None) -> str:
+    schema_name = schema.__name__ if schema is not None else "JSON"
     return (
-        f"上一次的输出没有通过格式校验，错误如下：\n{detail}\n"
-        "请重新完成同样的任务，只输出完整、合法、符合要求结构的 JSON。"
+        f"上一次输出没有通过 {schema_name} 校验，问题如下：\n"
+        f"{_format_validation_error(error)}\n"
+        "请重新完成同样的任务，输出完整、合法的 JSON 对象，并避开上述问题。"
+    )
+
+
+def _repair_hint_persistent(error: Exception, schema: type[BaseModel] | None = None) -> str:
+    """持久会话版纠错提示：只让模型修正上一轮 JSON，不重发资料（H-7 使用）。"""
+    schema_name = schema.__name__ if schema is not None else "JSON"
+    return (
+        f"你上一条回复没有通过 {schema_name} 校验，问题如下：\n"
+        f"{_format_validation_error(error)}\n"
+        "请只修正这些问题，重新输出完整的 JSON 对象。"
+        "内容沿用上一条，不要重新分析资料，不要道歉或解释，不加代码块标记。"
     )
 
 
@@ -856,7 +890,7 @@ class LLMProvider(ABC):
                 raise
             except ValueError as error:  # 含 pydantic.ValidationError
                 failure = error
-                attempt_parts = [*parts, TextPart(_repair_hint(error))]
+                attempt_parts = [*parts, TextPart(_repair_hint(error, schema))]
         raise StructuredOutputError(
             f"模型档案「{self.profile.name}」两次输出都不符合 {schema.__name__}：{failure}", usage
         ) from failure

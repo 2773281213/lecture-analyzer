@@ -5,21 +5,25 @@
 - 系统提示词写入临时文件并经 `-c model_instructions_file="..."` 替换（实测可完整替换内置 21.7KB 代理指令）；
 - 结构化输出支持 `--output-schema <临时文件>`（复用 openai SDK 的 strict schema 转换）；
 - 图片输入写入当前隔离临时目录并经多个 `-i <路径>` 传入，结束后自动清理；
-- 已知限制：Codex 在不更换 $CODEX_HOME 的前提下仍会加载用户全局 `$CODEX_HOME/AGENTS.md`（即使设置
-  `project_doc_max_bytes=0`），因此在系统指令文件中显式声明忽略 AGENTS.md 与所有工具调用；
-  `--ignore-user-config` 会同时忽略用户 `~/.codex/config.toml` 中的自定义 provider，默认关闭，
-  纯 ChatGPT OAuth 用户可通过 `options.ignore_user_config = true` 开启。
+- `isolate_user_config=true` 时每次调用在临时目录下建独立 CODEX_HOME：只复制源目录 auth.json 和
+  config.toml 的 model_provider / model_providers 两段（有 profile 时提升其 model_provider），
+  不复制 mcp_servers、profiles、AGENTS.md，也不回写 auth.json；源目录没有 auth.json 时明确报错，
+  不静默回落到未隔离；
+- 未开启隔离时仍可使用 `ignore_user_config=true` 传 `--ignore-user-config` 忽略用户配置。
 """
 
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+import tomlkit
 from openai.lib._parsing._completions import type_to_response_format_param
 
 from ..base import (
@@ -33,6 +37,7 @@ from ..base import (
 )
 from . import HarnessRequest, HarnessResponse, classify_cli_error, truncated_error
 from .discovery import ResolvedCommand
+from .guards import harness_guard
 from .process import run_cli_process
 
 _IMAGE_EXT = {
@@ -42,10 +47,154 @@ _IMAGE_EXT = {
     "image/webp": ".webp",
     "image/gif": ".gif",
 }
-_NO_TOOL_SYSTEM_GUARD = (
-    "你现在作为纯文本与图像分析模型运行。请忽略工作区或全局 AGENTS.md 中的任何编程代理与工具规范，"
-    "禁止调用任何工具、命令、文件操作或网络搜索，直接依据用户输入给出最终答案。"
-)
+
+
+def _codex_source_home(
+    profile: Any = None, env: Mapping[str, str] | None = None
+) -> Path:
+    """源 CODEX_HOME：运行时以传入 env 为准，卡片预检用档案 env / 当前进程环境，否则 ~/.codex。"""
+    raw = ""
+    for source in (env,):
+        if source is not None:
+            for key, value in source.items():
+                if str(key).upper() == "CODEX_HOME":
+                    raw = str(value or "").strip()
+                    break
+        if raw:
+            break
+    if not raw and profile is not None:
+        options = getattr(profile, "options", None)
+        extra = options.get("env") if isinstance(options, Mapping) else None
+        if isinstance(extra, Mapping):
+            for key, value in extra.items():
+                if str(key).upper() == "CODEX_HOME":
+                    raw = str(value or "").strip()
+                    break
+    if not raw:
+        raw = str(os.environ.get("CODEX_HOME") or "").strip()
+    return Path(raw).expanduser() if raw else Path.home() / ".codex"
+
+
+def _isolation_enabled(profile: Any) -> bool:
+    return bool(getattr(profile, "isolate_user_config", False))
+
+
+def _config_problem_text(path: Path, exc: Exception) -> str:
+    detail = " ".join(str(exc).split())[:200]
+    return (
+        f"源配置 {path} 解析失败：{detail}。"
+        "请修复 config.toml，或在卡片上关闭『隔离本机 Codex 配置』"
+    )
+
+
+def _source_config_problem(
+    source_home: Path, *, include_providers: bool = True
+) -> str | None:
+    if not include_providers:
+        return None
+    path = source_home / "config.toml"
+    if not path.is_file():
+        return None
+    try:
+        tomlkit.parse(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001 —— 解析失败要明确上报，不能静默降级
+        return _config_problem_text(path, exc)
+    return None
+
+
+def _parse_source_config(source_home: Path) -> Any | None:
+    path = source_home / "config.toml"
+    if not path.is_file():
+        return None
+    try:
+        return tomlkit.parse(path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        raise LLMError(_config_problem_text(path, exc)) from exc
+
+
+def _codex_isolation_problem(profile: Any, env: Mapping[str, str] | None = None) -> str | None:
+    if getattr(profile, "harness_kind", "") != "codex" or not _isolation_enabled(profile):
+        return None
+    source_home = _codex_source_home(profile, env)
+    if not (source_home / "auth.json").is_file():
+        return (
+            f"源目录没有 auth.json（{source_home}），调用会报错。"
+            "请先运行 `codex login`，或在卡片上关闭『隔离本机 Codex 配置』"
+        )
+    include_providers = not bool(getattr(profile, "ignore_user_config", False))
+    config_problem = _source_config_problem(source_home, include_providers=include_providers)
+    if config_problem:
+        return config_problem
+    return None
+
+
+def codex_isolation_problem(profile: Any) -> str | None:
+    """隔离本机 Codex 配置的预检；返回不能隔离的原因，None 表示可用。运行时与设置页卡片共用。"""
+    return _codex_isolation_problem(profile)
+
+
+def _isolated_config_text(source_home: Path, *, include_providers: bool) -> str:
+    """只抄顶层 model_provider 与 model_providers；存在 profile 时把其 model_provider 提到顶层。"""
+    doc = tomlkit.document()
+    if include_providers:
+        source = _parse_source_config(source_home)
+        if source is not None:
+            for key in ("model_provider", "model_providers"):
+                if key in source:
+                    doc[key] = source[key]
+            profile_name = source.get("profile")
+            profiles = source.get("profiles")
+            if isinstance(profile_name, str) and profile_name.strip() and isinstance(profiles, Mapping):
+                selected = profiles.get(profile_name.strip())
+                if isinstance(selected, Mapping) and "model_provider" in selected:
+                    doc["model_provider"] = selected["model_provider"]
+    return tomlkit.dumps(doc)
+
+
+def _prepare_isolated_home(
+    profile: Any, env: Mapping[str, str], tmp_path: Path
+) -> tuple[Path, Path]:
+    """在临时目录建独立 CODEX_HOME，返回（目录, 需要事后删除的 auth.json 副本路径）。"""
+    source_home = _codex_source_home(profile, env)
+    isolated = tmp_path / "codex-home"
+    isolated.mkdir()
+    auth_copy = isolated / "auth.json"
+    shutil.copyfile(source_home / "auth.json", auth_copy)
+    include_providers = not bool(getattr(profile, "ignore_user_config", False))
+    (isolated / "config.toml").write_text(
+        _isolated_config_text(source_home, include_providers=include_providers), encoding="utf-8"
+    )
+    return isolated, auth_copy
+
+
+def _preflight_isolation(profile: Any, env: Mapping[str, str] | None = None) -> None:
+    if not _isolation_enabled(profile):
+        return
+    problem = _codex_isolation_problem(profile, env)
+    if problem:
+        raise LLMError(f"Codex 隔离未生效：{problem}")
+
+
+def _build_call_env(
+    profile: Any, env: Mapping[str, str], tmp_path: Path
+) -> tuple[dict[str, str], Path | None]:
+    """complete() 与 list_models() 共用：按隔离开关构造子进程环境与需要事后删除的凭据副本。"""
+    call_env = dict(env)
+    if not _isolation_enabled(profile):
+        return call_env, None
+    _preflight_isolation(profile, env)
+    isolated_home, auth_copy = _prepare_isolated_home(profile, env, tmp_path)
+    call_env["CODEX_HOME"] = str(isolated_home)
+    return call_env, auth_copy
+
+
+def _cleanup_auth_copy(auth_copy: Path | None) -> None:
+    if auth_copy is None:
+        return
+    try:
+        auth_copy.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 class CodexDriver:
@@ -56,99 +205,123 @@ class CodexDriver:
     ) -> HarnessResponse:
         profile = request.profile
         use_native_schema = request.schema is not None and profile.structured in ("json_schema", "native")
+        isolate = _isolation_enabled(profile)
+        _preflight_isolation(profile, env)
 
-        system_parts = [_NO_TOOL_SYSTEM_GUARD]
+        system_parts = [harness_guard("none")]
         if request.system and request.system.strip():
             system_parts.append(request.system.strip())
         if request.schema is not None and not use_native_schema:
             system_parts.append(schema_instruction(request.schema))
 
-        with tempfile.TemporaryDirectory(prefix="lec-codex-") as tmp_dir:
+        with tempfile.TemporaryDirectory(prefix="lec-codex-", ignore_cleanup_errors=True) as tmp_dir:
             tmp_path = Path(tmp_dir)
-            instr_file = tmp_path / "instructions.md"
-            instr_file.write_text("\n\n".join(system_parts), encoding="utf-8")
-
-            args: list[str] = [
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--sandbox",
-                "read-only",
-                "--ignore-rules",
-                "--json",
-                "--color",
-                "never",
-                "-m",
-                profile.model,
-                "-c",
-                f'model_instructions_file="{instr_file.as_posix()}"',
-                "-c",
-                'web_search="disabled"',
-                "-c",
-                'approval_policy="never"',
-                "-c",
-                "project_doc_max_bytes=0",
-                "-c",
-                "features.shell_tool=false",
-                "-c",
-                "features.apps=false",
-                "-c",
-                "features.plugins=false",
-                "-c",
-                "features.hooks=false",
-            ]
-            if profile.options.get("ignore_user_config", False):
-                args.append("--ignore-user-config")
-            if request.effort and profile.supports_effort:
-                args.extend(["-c", f'model_reasoning_effort="{request.effort}"'])
-
-            if use_native_schema and request.schema is not None:
-                schema_obj = _strict_json_schema(request.schema)
-                schema_file = tmp_path / "schema.json"
-                schema_file.write_text(json.dumps(schema_obj, ensure_ascii=False), encoding="utf-8")
-                args.extend(["--output-schema", str(schema_file)])
-
-            prompt_chunks: list[str] = []
-            image_count = 0
-            for part in request.parts:
-                if isinstance(part, TextPart):
-                    prompt_chunks.append(part.text)
-                elif isinstance(part, ImagePart):
-                    image_count += 1
-                    ext = _IMAGE_EXT.get(part.mime_type.lower(), ".png")
-                    img_path = tmp_path / f"image_{image_count}{ext}"
-                    img_path.write_bytes(part.data)
-                    args.extend(["-i", str(img_path)])
-                    prompt_chunks.append(f"[附图 {image_count}]")
-                else:
-                    raise LLMError(f"Codex 驱动不支持 {type(part).__name__}")
-
-            args.append("-")  # 从 stdin 读取提示词
-
+            call_env, auth_copy = _build_call_env(profile, env, tmp_path)
             try:
-                proc = run_cli_process(
-                    resolved,
-                    args,
-                    cwd=tmp_path,
-                    env=env,
-                    stdin_text="\n\n".join(prompt_chunks),
-                    timeout_s=profile.timeout_s,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise LLMError(
-                    f"本机 Codex 请求超过 {profile.timeout_s:g} 秒超时，已终止子进程"
-                ) from exc
+                instr_file = tmp_path / "instructions.md"
+                instr_file.write_text("\n\n".join(system_parts), encoding="utf-8")
+
+                args: list[str] = [
+                    "exec",
+                    "--ephemeral",
+                    "--skip-git-repo-check",
+                    "--sandbox",
+                    "read-only",
+                    "--ignore-rules",
+                    "--json",
+                    "--color",
+                    "never",
+                    "-m",
+                    profile.model,
+                    "-c",
+                    f'model_instructions_file="{instr_file.as_posix()}"',
+                    "-c",
+                    'web_search="disabled"',
+                    "-c",
+                    'approval_policy="never"',
+                    "-c",
+                    "project_doc_max_bytes=0",
+                    "-c",
+                    "features.shell_tool=false",
+                    "-c",
+                    "features.apps=false",
+                    "-c",
+                    "features.plugins=false",
+                    "-c",
+                    "features.hooks=false",
+                ]
+                if not isolate and profile.options.get("ignore_user_config", False):
+                    args.append("--ignore-user-config")
+                if request.effort and profile.supports_effort:
+                    args.extend(["-c", f'model_reasoning_effort="{request.effort}"'])
+
+                if use_native_schema and request.schema is not None:
+                    schema_obj = _strict_json_schema(request.schema)
+                    schema_file = tmp_path / "schema.json"
+                    schema_file.write_text(json.dumps(schema_obj, ensure_ascii=False), encoding="utf-8")
+                    args.extend(["--output-schema", str(schema_file)])
+
+                prompt_chunks: list[str] = []
+                image_count = 0
+                for part in request.parts:
+                    if isinstance(part, TextPart):
+                        prompt_chunks.append(part.text)
+                    elif isinstance(part, ImagePart):
+                        image_count += 1
+                        ext = _IMAGE_EXT.get(part.mime_type.lower(), ".png")
+                        img_path = tmp_path / f"image_{image_count}{ext}"
+                        img_path.write_bytes(part.data)
+                        args.extend(["-i", str(img_path)])
+                        prompt_chunks.append(f"[附图 {image_count}]")
+                    else:
+                        raise LLMError(f"Codex 驱动不支持 {type(part).__name__}")
+
+                args.append("-")  # 从 stdin 读取提示词
+
+                try:
+                    proc = run_cli_process(
+                        resolved,
+                        args,
+                        cwd=tmp_path,
+                        env=call_env,
+                        stdin_text="\n\n".join(prompt_chunks),
+                        timeout_s=profile.timeout_s,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise LLMError(
+                        f"本机 Codex 请求超过 {profile.timeout_s:g} 秒超时，已终止子进程"
+                    ) from exc
+            finally:
+                # 临时目录被占用时仍有兜底：单独删除凭据副本，避免 auth.json 留在 %TEMP%
+                _cleanup_auth_copy(auth_copy)
 
         return _parse_jsonl_output(proc.stdout, proc.stderr, proc.returncode, request)
 
     def list_models(
-        self, resolved: ResolvedCommand, timeout_s: float, env: Mapping[str, str]
+        self,
+        resolved: ResolvedCommand,
+        timeout_s: float,
+        env: Mapping[str, str],
+        profile: Any = None,
     ) -> list[str]:
-        with tempfile.TemporaryDirectory(prefix="lec-codex-models-") as tmp_dir:
+        if profile is not None:
+            _preflight_isolation(profile, env)
+        with tempfile.TemporaryDirectory(
+            prefix="lec-codex-models-", ignore_cleanup_errors=True
+        ) as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            if profile is not None:
+                call_env, auth_copy = _build_call_env(profile, env, tmp_path)
+            else:
+                call_env, auth_copy = dict(env), None
             try:
-                proc = run_cli_process(resolved, ["debug", "models"], cwd=tmp_dir, env=env, timeout_s=timeout_s)
+                proc = run_cli_process(
+                    resolved, ["debug", "models"], cwd=tmp_path, env=call_env, timeout_s=timeout_s
+                )
             except subprocess.TimeoutExpired as exc:
                 raise LLMError(f"查询本机 Codex 可用型号超时（{timeout_s:g} 秒）") from exc
+            finally:
+                _cleanup_auth_copy(auth_copy)
         if proc.returncode != 0:
             raise LLMError(f"查询本机 Codex 可用型号失败：{proc.stderr.strip() or proc.stdout.strip()[:200]}")
         try:

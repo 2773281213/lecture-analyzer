@@ -103,7 +103,7 @@
   // ---------- 表单：确认、防重复提交、记下有没有改动 ----------
   // data-need-checked 为批量操作的复选框名：一个都没勾时提示 data-empty；确认文字里的 {n} 换成勾选的个数
   function checkedCount(form) {
-    return form.querySelectorAll('input[type=checkbox][name="' + form.dataset.needChecked + '"]:checked').length;
+    return form.querySelectorAll('input[type=checkbox][name="' + form.dataset.needChecked + '"]:checked:not(:disabled)').length;
   }
 
   document.addEventListener("submit", function (event) {
@@ -1264,20 +1264,74 @@
     return data;
   }
 
-  // 单模型快速配置：切换所选档案时动态更新确认文案里的覆盖步骤数
-  document.addEventListener("DOMContentLoaded", function () {
-    const quickForm = document.getElementById("quick-single-model");
-    const quickSelect = quickForm && quickForm.querySelector('select[name="profile"]');
-    if (!quickForm || !quickSelect) return;
-    const syncQuickConfirm = function () {
-      const opt = quickSelect.selectedOptions && quickSelect.selectedOptions[0];
-      const count = opt && opt.dataset.steps;
-      quickForm.dataset.confirm = count
-        ? "将把 " + count + " 个步骤改为「" + quickSelect.value + "」，原来的分步骤设置会被覆盖，确定继续？"
-        : "将覆盖原来的分步骤设置，确定继续？";
-    };
-    syncQuickConfirm();
-    quickSelect.addEventListener("change", syncQuickConfirm);
+  // 设置页：步骤勾选清单、无状态模式联动与高风险工作区二次确认
+  function syncStepAvailability(select) {
+    const form = select && select.closest("form");
+    const opt = select && select.selectedOptions && select.selectedOptions[0];
+    if (!form || !opt) return;
+    const allowed = new Set((opt.dataset.usable || "").split(",").filter(Boolean));
+    form.querySelectorAll('[data-steps-checklist] input[type=checkbox][name="steps"]').forEach(function (box) {
+      box.disabled = !allowed.has(box.value);
+    });
+  }
+
+  function syncWorkspaceMode(form) {
+    if (!form) return;
+    const select = form.querySelector("[data-workspace-mode]");
+    const field = form.querySelector("[data-workspace-field]");
+    if (!select || !field) return;
+    const stateless = select.value === "stateless";
+    const box = field.querySelector('input[name="workspace_access"]');
+    const present = field.querySelector('input[name="workspace_access_present"]');
+    const note = field.querySelector("[data-workspace-stateless-note]");
+    if (box) box.disabled = stateless;
+    if (present) present.disabled = stateless;
+    if (note) note.hidden = !stateless;
+  }
+
+  function setupSettingsEnhancements() {
+    document.querySelectorAll("[data-steps-checklist]").forEach(function (list) {
+      list.querySelectorAll("[data-steps-all], [data-steps-none]").forEach(function (button) {
+        button.hidden = false;
+      });
+      const all = list.querySelector("[data-steps-all]");
+      const none = list.querySelector("[data-steps-none]");
+      if (all) all.addEventListener("click", function () {
+        list.querySelectorAll('input[type=checkbox][name="steps"]').forEach(function (box) {
+          if (!box.disabled) box.checked = true;
+        });
+      });
+      if (none) none.addEventListener("click", function () {
+        list.querySelectorAll('input[type=checkbox][name="steps"]').forEach(function (box) {
+          if (!box.disabled) box.checked = false;
+        });
+      });
+    });
+    document.querySelectorAll("select[data-steps-select]").forEach(syncStepAvailability);
+    document.querySelectorAll("form [data-workspace-mode]").forEach(function (select) {
+      syncWorkspaceMode(select.closest("form"));
+    });
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupSettingsEnhancements);
+  else setupSettingsEnhancements();
+
+  document.addEventListener("change", function (event) {
+    const select = event.target.closest("select[data-steps-select]");
+    if (select) syncStepAvailability(select);
+    const mode = event.target.closest("select[data-workspace-mode]");
+    if (mode) syncWorkspaceMode(mode.closest("form"));
+    const toggle = event.target.closest("[data-workspace-toggle]");
+    if (toggle) {
+      const form = toggle.closest("form");
+      if (form) {
+        if (toggle.checked) {
+          form.dataset.confirm = toggle.dataset.workspaceConfirm || "确定开启只读工作区？";
+        } else {
+          delete form.dataset.confirm;
+        }
+      }
+    }
   });
 
   document.addEventListener("submit", async function (event) {

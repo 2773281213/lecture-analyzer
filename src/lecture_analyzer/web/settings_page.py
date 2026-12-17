@@ -34,6 +34,98 @@ router = APIRouter()
 SETTINGS_FORM_BYTES = 8 * 1024
 MAX_KEY_CHARS = 400
 _SLOW_HARNESS_STEPS = ("page_digest", "match", "qa_retrieve")
+# 工作区访问风险分级（按 Harness 渠道类型；Codex 无状态、不显示）
+_WORKSPACE_RISK = {
+    "claude-code": ("低", "--restricted 只读沙箱，只能用 Read / Glob / Grep"),
+    "antigravity": ("高", "文件工具不经权限确认、不受工作区目录限制"),
+    "deepseek-harness": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现"),
+    "custom-acp": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现"),
+}
+# 各渠道只读隔离状态行（Codex 由隔离开关动态生成）
+_ISOLATION_STATUS = {
+    "claude-code": "已隔离（--safe-mode、--strict-mcp-config）",
+    "antigravity": "部分隔离（--include-default-customizations=false，作用域待实测）",
+    "deepseek-harness": "取决于 CLI",
+    "custom-acp": "取决于 CLI",
+}
+
+
+def _preset_usable_steps(kind: str) -> list[str]:
+    """按 Harness 预设能力列出可兼容的步骤键。"""
+    return [
+        step
+        for step in config_edit.STEP_LABELS
+        if config_edit.harness_preset_step_problem(kind, step) is None
+    ]
+
+
+def _steps_checklist_items(
+    cfg: AppConfig,
+    *,
+    usable_steps: set[str],
+    default_checked: str = "unconfigured",
+    slow_harness: bool = False,
+) -> list[dict[str, Any]]:
+    """构造步骤勾选清单的渲染项：不兼容步骤禁用并写明原因；默认按用途勾选。"""
+    items: list[dict[str, Any]] = []
+    for step, label in config_edit.STEP_LABELS.items():
+        base = label.split("（")[0]
+        reason = config_edit.step_requirement_reason(step)
+        compatible = step in usable_steps
+        checked = False
+        if compatible:
+            if default_checked == "all":
+                checked = True
+            else:
+                current = cfg.steps.get(step, "")
+                target = cfg._resolve_optional_target(current) if current else None
+                checked = target is None or not target.is_configured
+        text = base
+        if reason:
+            text += f"（{reason}）"
+        if slow_harness and step in _SLOW_HARNESS_STEPS:
+            text += "（本机冷启动约 2–5 秒/次）"
+        items.append({
+            "value": step,
+            "label": text,
+            "checked": checked,
+            "disabled": not compatible,
+        })
+    return items
+
+
+def _step_labels(steps: list[str]) -> str:
+    return "、".join(config_edit.STEP_LABELS[s].split("（")[0] for s in steps)
+
+
+def _step_selection_from_form(
+    form: Any, *, require_one: bool = True
+) -> tuple[list[str] | None, str | None]:
+    """读取步骤勾选清单：无 steps_present 走旧客户端行为；空勾选按 require_one 决定报错或 []。"""
+    if form.get("steps_present") != "1":
+        return None, None
+    raw = form.getlist("steps")
+    selected = config_edit.normalize_step_selection(raw)
+    if require_one and not selected:
+        return None, "请至少勾选一个步骤"
+    return selected, None
+
+
+def _applied_steps_for_harness(
+    kind: str, steps_arg: list[str] | None, apply_steps: bool
+) -> tuple[list[str], list[str]]:
+    """一键添加后实际切换/因能力跳过的步骤（兼容旧 apply_steps=1 的 extract + qa）。"""
+    if steps_arg is not None:
+        requested = steps_arg
+    elif apply_steps:
+        requested = ["extract", "qa"]
+    else:
+        requested = []
+    skipped = [
+        step for step in requested if config_edit.harness_preset_step_problem(kind, step)
+    ]
+    applied = [step for step in requested if step not in skipped]
+    return applied, skipped
 
 
 def _wants_json(request: Request) -> bool:
@@ -63,6 +155,7 @@ def _harness_cli_status() -> list[dict[str, Any]]:
             "found": resolved is not None,
             "cli": resolved.filename if resolved else "",
             "default_model": str(preset["default_model"]),
+            "usable_steps": ",".join(_preset_usable_steps(kind)),
             "login_hint": spec.login_hint,
         })
     return items
@@ -110,13 +203,41 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     ready_rows = [row for row in rows if row["ready"]]
     # 已就绪/已配置的目标下拉：API 用裸名，Harness 用 harness:<name>（添加表单与卡片 fallback 共用）
     fallback_refs = {row["ref"] for row in rows if row["ready"] or row["model"]}
+    # 每个目标可用的步骤清单（供单模型快速配置的下拉 data-usable 与勾选清单默认值）
+    usable_steps_by_ref = {
+        row["ref"]: [step for step, _, _, usable in steps if row["ref"] in usable] for row in rows
+    }
     # 全站 <optgroup> 分组下拉：只在这里构造两组选项与规范选中值，模板只做循环渲染。
     quick_default = ready_rows[0] if ready_rows else (rows[0] if rows else None)
+    quick_ref = quick_default["ref"] if quick_default else ""
     quick_groups = profile_option_groups(
         cfg,
-        quick_default["ref"] if quick_default else "",
+        quick_ref,
         allowed={row["ref"] for row in rows},
-        attrs={row["ref"]: {"data_steps": str(row["compatible_steps"])} for row in rows},
+        attrs={
+            row["ref"]: {"data": {"usable": ",".join(usable_steps_by_ref[row["ref"]])}}
+            for row in rows
+        },
+    )
+    quick_steps = _steps_checklist_items(
+        cfg,
+        usable_steps=set(usable_steps_by_ref.get(quick_ref, [])),
+        default_checked="all",
+        slow_harness=bool(quick_default and quick_default.get("is_harness")),
+    )
+    detected = _detected_harnesses(harness_status)
+    first_kind = detected[0]["kind"] if detected else "claude-code"
+    add_harness_steps = _steps_checklist_items(
+        cfg,
+        usable_steps=set(_preset_usable_steps(first_kind)),
+        default_checked="unconfigured",
+        slow_harness=True,
+    )
+    add_custom_steps = _steps_checklist_items(
+        cfg,
+        usable_steps=set(_preset_usable_steps("custom-acp")),
+        default_checked="unconfigured",
+        slow_harness=True,
     )
     step_groups = {
         step: profile_option_groups(cfg, current, allowed=set(usable))
@@ -139,10 +260,13 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "ready_profiles": ready_rows,
         "quick_default": quick_default,
         "quick_groups": quick_groups,
+        "quick_steps": quick_steps,
+        "add_harness_steps": add_harness_steps,
+        "add_custom_steps": add_custom_steps,
         "step_groups": step_groups,
         "asr_llm_groups": asr_llm_groups,
         "fallback_groups": fallback_groups,
-        "detected_harnesses": _detected_harnesses(harness_status),
+        "detected_harnesses": detected,
         "harness_status": harness_status,
         "api_profiles": list(cfg.models),
         "harness_names": list(cfg.harnesses),
@@ -236,6 +360,27 @@ def _harness_row(
     resolved = channel.harness_resolved()
     auth_issue = channel.auth_issue() or ""
     kind_stats = pool_stats.get(channel.harness_kind, {}) if pool_stats is not None else {}
+    risk_level, risk_text = _WORKSPACE_RISK.get(channel.harness_kind, ("", ""))
+    isolation_problem = ""
+    if channel.harness_kind == "codex":
+        from ..llm.harness.codex import codex_isolation_problem
+
+        isolation_problem = codex_isolation_problem(channel) or ""
+        if channel.isolate_user_config:
+            if isolation_problem:
+                isolation_status = f"隔离未生效：{isolation_problem}"
+            else:
+                isolation_status = "已隔离（独立 CODEX_HOME）"
+        else:
+            isolation_status = "会读取你的 ~/.codex 配置和 AGENTS.md"
+    else:
+        isolation_status = _ISOLATION_STATUS.get(channel.harness_kind, "取决于 CLI")
+    workspace_confirm = ""
+    if risk_level == "高":
+        workspace_confirm = (
+            f"开启只读工作区后，{spec.display_name if spec else channel.harness_kind} "
+            "的文件工具可能不经权限确认且不受工作区目录限制，确定继续？"
+        )
     return {
         "name": name, "adapter": channel.adapter, "model": channel.model, "base_url": "",
         "model_place": "config.toml", "url_place": "config.toml",
@@ -262,6 +407,13 @@ def _harness_row(
         "is_codex": channel.harness_kind == "codex",
         "is_dsh": channel.harness_kind == "deepseek-harness",
         "is_antigravity": channel.harness_kind == "antigravity",
+        "is_stateless": channel.session_mode == "stateless",
+        "isolate_user_config": channel.isolate_user_config,
+        "isolation_problem": isolation_problem,
+        "isolation_status": isolation_status,
+        "workspace_risk_level": risk_level,
+        "workspace_risk_text": risk_text,
+        "workspace_confirm": workspace_confirm,
         "supports_audio_transport": channel.supports_audio_transport,
         "command": channel.command,
         "args": shlex.join(channel.args),
@@ -359,22 +511,30 @@ async def add_harness(request: Request) -> RedirectResponse:
     from .app import set_app_cfg, sync_cfg_from_disk
 
     sync_cfg_from_disk(request.app)
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     kind = form.get("harness", "").strip()
     model = form.get("model", "")
     fallback = form.get("fallback", "").strip()
-    apply_steps = form.get("apply_steps") == "1"
+    steps_arg, steps_error = _step_selection_from_form(form, require_one=False)
+    if steps_error:
+        flash(request, steps_error, "error")
+        return redirect("/settings#harnesses")
+    apply_steps = form.get("apply_steps") == "1" if steps_arg is None else False
     try:
         updated, name = config_edit.add_harness_profile(
-            request.app.state.cfg, kind, model, fallback, apply_steps=apply_steps
+            request.app.state.cfg, kind, model, fallback,
+            apply_steps=apply_steps, steps=steps_arg,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
+    applied, skipped = _applied_steps_for_harness(kind, steps_arg, apply_steps)
     msg = f"已添加本机 Harness 档案「{name}」"
-    if apply_steps:
-        msg += "，并将整理笔记与问答回答切换到该档案"
+    if applied:
+        msg += f"，并已将步骤切换到此渠道：{_step_labels(applied)}"
+    if skipped:
+        msg += f"（因模型能力不满足跳过：{_step_labels(skipped)}）"
     flash(request, msg)
     return redirect(f"/settings#harness-{name}")
 
@@ -385,22 +545,32 @@ async def add_custom_acp(request: Request) -> RedirectResponse:
     from .app import set_app_cfg, sync_cfg_from_disk
 
     sync_cfg_from_disk(request.app)
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     command = form.get("command", "")
     model = form.get("model", "")
     fallback = form.get("fallback", "").strip()
-    apply_steps = form.get("apply_steps") == "1"
+    steps_arg, steps_error = _step_selection_from_form(form, require_one=False)
+    if steps_error:
+        flash(request, steps_error, "error")
+        return redirect("/settings#harnesses")
+    apply_steps = form.get("apply_steps") == "1" if steps_arg is None else False
     try:
         args = config_edit.parse_custom_acp_args(form.get("args", ""))
         updated, name = config_edit.add_harness_profile(
             request.app.state.cfg, "custom-acp", model, fallback,
-            apply_steps=apply_steps, command=command, args=args,
+            apply_steps=apply_steps, steps=steps_arg, command=command, args=args,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
-    flash(request, f"已添加自定义 ACP 渠道「{name}」")
+    applied, skipped = _applied_steps_for_harness("custom-acp", steps_arg, apply_steps)
+    msg = f"已添加自定义 ACP 渠道「{name}」"
+    if applied:
+        msg += f"，并已将步骤切换到此渠道：{_step_labels(applied)}"
+    if skipped:
+        msg += f"（因模型能力不满足跳过：{_step_labels(skipped)}）"
+    flash(request, msg)
     return redirect(f"/settings#harness-{name}")
 
 
@@ -536,6 +706,10 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
     name = _harness_name(request, name)
     audio = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     workspace_access = (form.get("workspace_access") == "1") if form.get("workspace_access_present") == "1" else None
+    isolate_user_config = (
+        (form.get("isolate_user_config") == "1")
+        if form.get("isolate_user_config_present") == "1" else None
+    )
     session_mode = form.get("session_mode", "").strip() or None
     fallback = form.get("fallback", "").strip()
     command = form.get("command")
@@ -549,6 +723,7 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
             audio=audio,
             session_mode=session_mode,
             workspace_access=workspace_access,
+            isolate_user_config=isolate_user_config,
             fallback=fallback,
             command=command,
             args=args,
@@ -782,18 +957,24 @@ async def move_keys(request: Request) -> RedirectResponse:
 
 @router.post("/settings/steps/quick")
 async def quick_steps(request: Request) -> RedirectResponse:
-    """单模型快速配置：选一个已配置档案（或本机 Harness 渠道），一键套用到所有能力兼容的步骤。"""
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    """单模型快速配置：选一个已配置档案（或本机 Harness 渠道），套用所选/全部能力兼容的步骤。"""
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     name = form.get("profile", "").strip()
     try:
         request.app.state.cfg.resolve_target(name)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     include_asr = form.get("use_for_asr") == "1"
+    chosen_steps, steps_error = _step_selection_from_form(form, require_one=True)
+    if steps_error:
+        flash(request, steps_error, "error")
+        return redirect("/settings#steps")
 
     def change(cfg: AppConfig) -> tuple[AppConfig, str]:
         previous = dict(cfg.steps)
-        updated, applied, skipped = config_edit.apply_single_model(cfg, name, include_asr=include_asr)
+        updated, applied, skipped = config_edit.apply_single_model(
+            cfg, name, include_asr=include_asr, steps=chosen_steps
+        )
         msg = f"已将 {len(applied)} 个步骤设为「{name}」"
         if include_asr and cfg.resolve_target(name).can_transcribe_audio:
             msg += "，并启用大模型转写"

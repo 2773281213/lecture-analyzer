@@ -1842,9 +1842,10 @@ def test_workspace_prompt_rule_matrix(
 ):
     """H-8 验证矩阵：prompt 里有工作区规则，当且仅当工作区真的挂载且 cwd 就是该工作区。"""
     from lecture_analyzer.llm.harness import workspace as ws_mod
-    from lecture_analyzer.llm.harness.acp import AGY_SPEC, _NO_TOOL_GUARD, _WORKSPACE_GUARD, _build_prompt_blocks
+    from lecture_analyzer.llm.harness.acp import AGY_SPEC, _build_prompt_blocks
     from lecture_analyzer.llm.harness.acp_persistent import AcpPersistentSession
     from lecture_analyzer.llm.harness.discovery import ResolvedCommand
+    from lecture_analyzer.llm.harness.guards import harness_guard
 
     root = tmp_path / "workspace"
     root.mkdir()
@@ -1870,8 +1871,8 @@ def test_workspace_prompt_rule_matrix(
     )
     blocks = _build_prompt_blocks(request, has_workspace=has_workspace)
     prompt_text = "\n".join(str(block.get("text", "")) for block in blocks if block.get("type") == "text")
-    assert (_WORKSPACE_GUARD in prompt_text) is has_workspace
-    assert (_NO_TOOL_GUARD in prompt_text) is (not has_workspace)
+    assert (harness_guard("workspace") in prompt_text) is has_workspace
+    assert (harness_guard("none") in prompt_text) is (not has_workspace)
     assert (session._cwd() == str(root)) is has_workspace
 
 
@@ -1904,7 +1905,9 @@ def test_broker_workspace_sync_failure_strips_workspace_hints(tmp_path: Path, mo
             result = provider.generate_text([TextPart(ask)], system="BASE系统提示" + wrap_workspace_hint(WORKSPACE_HINT))
         assert result.output == "收到"
     captured = json.loads(dump.read_text(encoding="utf-8"))
-    assert captured["system_text"].strip() == "BASE系统提示"
+    from lecture_analyzer.llm.harness.guards import harness_guard
+
+    assert captured["system_text"].strip() == f"{harness_guard('none')}\n\nBASE系统提示"
     stdin_text = stdin_log.read_text(encoding="utf-8")
     assert WORKSPACE_CANDIDATES_NOTE not in stdin_text
     assert "本会话可在课程工作区中按需查阅资料" not in stdin_text
@@ -1933,7 +1936,9 @@ def test_broker_stateless_path_strips_workspace_hints(tmp_path: Path, monkeypatc
             )
         assert result.output == "MARKER_OK"
     captured = json.loads(dump.read_text(encoding="utf-8"))
-    assert captured["system_text"].strip() == "BASE无状态提示"
+    from lecture_analyzer.llm.harness.guards import harness_guard
+
+    assert captured["system_text"].strip() == f"{harness_guard('none')}\n\nBASE无状态提示"
     stdin_text = "\n".join(
         block.get("text", "")
         for block in captured["stdin"]["message"]["content"]

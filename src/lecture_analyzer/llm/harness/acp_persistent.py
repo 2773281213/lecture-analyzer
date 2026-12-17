@@ -39,6 +39,7 @@ from .acp import (
     _plan_model_switch,
     _prepare_prompt_blocks,
     _set_session_model,
+    _split_executor_warnings_detail,
 )
 from .discovery import ResolvedCommand
 from .process import popen_command
@@ -292,7 +293,6 @@ class AcpPersistentSession:
         with self._lock:
             self._cancel_event.clear()
             self._cancel_since = None
-            warnings: list[str] = []
             try:
                 started_now = self._proc is None or self._proc.poll() is not None
                 if started_now:
@@ -311,11 +311,10 @@ class AcpPersistentSession:
                 with _prepare_prompt_blocks(
                     request, parent_dir=audio_parent, has_workspace=self._has_workspace()
                 ) as prompt_blocks:
-                    prompt_resp, text = self._client.call(
+                    prompt_resp, raw_chunks = self._client.call(
                         "session/prompt",
                         {"sessionId": self.session_id, "prompt": prompt_blocks},
                         collect_text=True,
-                        warnings_out=warnings,
                         cancel_event=self._cancel_event,
                         cancel_grace_s=_CANCEL_GRACE_S,
                     )
@@ -342,15 +341,21 @@ class AcpPersistentSession:
             result = prompt_resp.get("result") or {}
             usage = _parse_acp_usage(result.get("usage"))
             stop_reason = str(result.get("stopReason") or "")
-
-            error_warnings = [
-                w for w in warnings
-                if self._spec.warning_error_filter is not None and self._spec.warning_error_filter(w)
-            ]
-            if error_warnings:
+            text, error_warnings, info_warnings, last_error = _split_executor_warnings_detail(
+                raw_chunks
+            )
+            for warning in info_warnings:
+                _LOG.debug("%s ACP 执行器提示：%s", self._spec.display_name, warning)
+            if error_warnings and (not text.strip() or last_error):
                 if not self.ready:
                     self._close_proc()
                 raise classify_cli_error(self._profile, "\n".join(error_warnings), usage=usage)
+            for warning in error_warnings:
+                _LOG.warning(
+                    "%s ACP 执行器错误提示（正文有效，未判失败）：%s",
+                    self._spec.display_name,
+                    warning,
+                )
 
             if stop_reason == "refusal":
                 if not self.ready:

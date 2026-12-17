@@ -320,7 +320,8 @@ def test_strip_workspace_hints_only_removes_marked_suffix():
 def test_acp_prompt_workspace_guard_only_when_has_workspace():
     """H-8：ACP 的工作区规则由驱动显式传入 has_workspace 决定，不再只看档案里的 workspace_access。"""
     from lecture_analyzer.llm.harness import HarnessRequest
-    from lecture_analyzer.llm.harness.acp import _NO_TOOL_GUARD, _WORKSPACE_GUARD, _build_prompt_blocks
+    from lecture_analyzer.llm.harness.acp import _build_prompt_blocks
+    from lecture_analyzer.llm.harness.guards import harness_guard
 
     profile = HarnessChannel(name="a", harness="antigravity", model="m", workspace_access=True)
     request = HarnessRequest(profile=profile, parts=[TextPart("hi")], system=None, schema=None, effort=None,
@@ -332,8 +333,10 @@ def test_acp_prompt_workspace_guard_only_when_has_workspace():
 
     with_guard = prompt_text(True)
     without_guard = prompt_text(False)
-    assert _WORKSPACE_GUARD in with_guard and _WORKSPACE_GUARD not in without_guard
-    assert _NO_TOOL_GUARD in without_guard and _NO_TOOL_GUARD not in with_guard
+    workspace_guard = harness_guard("workspace")
+    none_guard = harness_guard("none")
+    assert workspace_guard in with_guard and workspace_guard not in without_guard
+    assert none_guard in without_guard and none_guard not in with_guard
 
 
 def test_persistent_acp_workspace_flag_matches_cwd(tmp_path: Path):
@@ -524,7 +527,12 @@ def test_claude_driver_locks_argv_env_isolation_long_prompt_and_image(tmp_path: 
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--permission-prompts") + 1] == "none"
     assert argv[argv.index("--effort") + 1] == "high"
-    assert captured["system_text"] == "请携带自定义系统指令"
+    from lecture_analyzer.llm.harness.guards import HEADER, harness_guard
+
+    assert captured["system_text"].startswith(HEADER)
+    assert captured["system_text"].startswith(harness_guard("none", "StructuredOutput"))
+    assert captured["system_text"].endswith("请携带自定义系统指令")
+    assert "请携带自定义系统指令" in captured["system_text"]
     assert captured["env_anthropic_base"] is None
     assert captured["env_proxy"] == "http://127.0.0.1:7890"
     assert captured["env_max_out"] == "3000"
@@ -696,6 +704,11 @@ for line in sys.stdin:
             warn_text = os.environ.get("STUB_WARNING", "")
             send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": warn_text}}}})
             send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100995, "outputTokens": 0, "cachedReadTokens": 0, "cachedWriteTokens": 0}}})
+        elif mode == "warning_sequence":
+            chunks = json.loads(os.environ.get("STUB_CHUNKS", "[]"))
+            for chunk in chunks:
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": SID, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": chunk}}}})
+            send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 10, "outputTokens": 1}}})
         elif mode == "prompt_timeout":
             import time
             time.sleep(5)
@@ -742,7 +755,7 @@ def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_a
 
 def test_stateless_agy_never_injects_workspace_guard(tmp_path: Path, monkeypatch):
     """H-8：无状态 ACP 的 cwd 永远是空临时目录，即使勾了 workspace_access 也不得注入工作区规则。"""
-    from lecture_analyzer.llm.harness.acp import _WORKSPACE_GUARD
+    from lecture_analyzer.llm.harness.guards import harness_guard
 
     log_path = tmp_path / "agy.jsonl"
     provider = _agy_provider(tmp_path, monkeypatch, stub_mode="permission_and_ok", log_path=log_path,
@@ -750,8 +763,10 @@ def test_stateless_agy_never_injects_workspace_guard(tmp_path: Path, monkeypatch
     provider.generate_text([TextPart("hi")])
     records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
     prompt_text = next(r["prompt_text"] for r in records if "prompt_text" in r)
-    assert _WORKSPACE_GUARD not in prompt_text and "本会话带只读课程工作区" not in prompt_text
-    assert "请勿调用任何工具" in prompt_text
+    assert harness_guard("workspace") not in prompt_text
+    assert harness_guard("none") in prompt_text
+    assert "本会话带只读课程工作区" not in prompt_text
+    assert "不调用任何工具" in prompt_text
 
 
 def test_agy_acp_full_handshake_permission_reject_effort_clamp_and_cleanup(tmp_path: Path, monkeypatch):
@@ -825,7 +840,7 @@ def test_agy_models_parsing_and_error_mapping(tmp_path: Path, monkeypatch):
         ),
     ],
 )
-@pytest.mark.parametrize("partial_text", ["", "部分正文片段"])
+@pytest.mark.parametrize("partial_text", ["", "部分正文片段\n"])
 def test_agy_executor_error_warning_chunks_are_classified_and_not_returned_as_answer(
     tmp_path: Path, monkeypatch, warning_text: str, expected_exc: type[LLMError], expected_reset: str, partial_text: str
 ):
@@ -860,6 +875,45 @@ def test_agy_informational_warning_chunk_is_ignored_and_logged(tmp_path: Path, m
     assert res.output == "正常回答"
     assert "⚠" not in res.output
     assert "Antigravity ACP 执行器提示" in caplog.text
+
+
+def test_agy_warning_sequence_keeps_body_and_classifies_only_candidates(tmp_path: Path, monkeypatch, caplog):
+    """H-10：按原始分块边界区分执行器错误、信息提示与正文，不吞正文里的 ⚠ 提醒。"""
+
+    def run(chunks: list[str]) -> str:
+        provider = _agy_provider(
+            tmp_path,
+            monkeypatch,
+            stub_mode="warning_sequence",
+            cleanup=False,
+            extra_env={"STUB_CHUNKS": json.dumps(chunks, ensure_ascii=False)},
+        )
+        return provider.generate_text([TextPart("hi")]).output
+
+    # 首块正文看起来像 ⚠ 提示，但不是执行器错误或已知信息提示：保留
+    assert run(["⚠ 注意：青霉素禁忌", "后续正文"]) == "⚠ 注意：青霉素禁忌后续正文"
+    assert run(["⚠ 注意：HTTP error 404 表示资源不存在", "正文"]) == "⚠ 注意：HTTP error 404 表示资源不存在正文"
+    # JSON 字符串跨块出现 ⚠：不当作执行器消息，整段保留
+    assert run(['{"note": "', '⚠ HTTP error 404"}']) == '{"note": "⚠ HTTP error 404"}'
+
+    # 单独的 RESOURCE_EXHAUSTED 且正文为空：判为额度错误
+    with pytest.raises(QuotaExhaustedError):
+        run(["⚠ RESOURCE_EXHAUSTED (code 429)"])
+
+    # 开头的信息性提示移除并记日志，后面正文照常返回
+    with caplog.at_level("DEBUG", logger="lecture_analyzer.llm.harness.antigravity"):
+        assert run(["⚠ Model fallback to backup model", '{"ok": true}']) == '{"ok": true}'
+    assert "ACP 执行器提示" in caplog.text
+
+    # 开头执行器错误但正文非空且错误不是最后一块：只记日志，答案照常有效
+    caplog.clear()
+    with caplog.at_level("WARNING", logger="lecture_analyzer.llm.harness.antigravity"):
+        assert run(["⚠ RESOURCE_EXHAUSTED (code 429)", "正常回答"]) == "正常回答"
+    assert "未判失败" in caplog.text
+
+    # 错误是最后一块（前面正文以换行结束）：仍判失败
+    with pytest.raises(QuotaExhaustedError):
+        run(["前面的正文\n", "⚠ RESOURCE_EXHAUSTED (code 429)"])
 
 
 def test_agy_cleans_up_conversation_on_failure_after_session_created(tmp_path: Path, monkeypatch):
@@ -911,6 +965,16 @@ args = sys.argv[1:]
 mode = os.environ.get("STUB_MODE", "ok")
 
 if args[:2] == ["debug", "models"]:
+    dump = os.environ.get("STUB_DUMP")
+    if dump:
+        codex_home = os.environ.get("CODEX_HOME") or ""
+        home_path = pathlib.Path(codex_home) if codex_home else None
+        files = sorted(p.name for p in home_path.iterdir()) if home_path and home_path.is_dir() else []
+        pathlib.Path(dump).write_text(json.dumps({
+            "args": args,
+            "codex_home": codex_home,
+            "codex_home_files": files,
+        }, ensure_ascii=False), encoding="utf-8")
     print(json.dumps({"models": [
         {"slug": "gpt-6.2-sol", "visibility": "list"},
         {"slug": "gpt-6-astra", "visibility": "list"},
@@ -927,6 +991,12 @@ if dump:
     for i, a in enumerate(args):
         if a == "-c" and args[i + 1].startswith("model_instructions_file="):
             instr_path = args[i + 1].split("=", 1)[1].strip('"')
+    codex_home = os.environ.get("CODEX_HOME") or ""
+    home_path = pathlib.Path(codex_home) if codex_home else None
+    home_files = sorted(p.name for p in home_path.iterdir()) if home_path and home_path.is_dir() else []
+    home_config = ""
+    if home_path and (home_path / "config.toml").is_file():
+        home_config = (home_path / "config.toml").read_text("utf-8")
     pathlib.Path(dump).write_text(json.dumps({
         "args": args,
         "stdin": raw_stdin,
@@ -934,7 +1004,12 @@ if dump:
         "image_paths": img_paths,
         "schema_text": pathlib.Path(schema_path).read_text("utf-8") if schema_path else "",
         "instr_text": pathlib.Path(instr_path).read_text("utf-8") if instr_path else "",
+        "codex_home": codex_home,
+        "codex_home_files": home_files,
+        "codex_config": home_config,
     }, ensure_ascii=False), encoding="utf-8")
+    if os.environ.get("STUB_MUTATE_AUTH") and home_path and (home_path / "auth.json").is_file():
+        (home_path / "auth.json").write_text('{"mutated": true}', encoding="utf-8")
 
 if mode == "ok":
     print(json.dumps({"type": "thread.started", "thread_id": "t-1"}))
@@ -1009,6 +1084,209 @@ def test_codex_driver_stdin_schema_image_cleanup_and_models(tmp_path: Path, monk
         _codex_provider(tmp_path, monkeypatch, stub_mode="quota").generate_text([TextPart("hi")])
     with pytest.raises(LLMError, match="codex login"):
         _codex_provider(tmp_path, monkeypatch, stub_mode="auth").generate_text([TextPart("hi")])
+
+
+def _codex_isolation_source(tmp_path: Path) -> Path:
+    source = tmp_path / "source_codex"
+    source.mkdir()
+    (source / "auth.json").write_text('{"token": "source-secret"}', encoding="utf-8")
+    (source / "config.toml").write_text(
+        'model_provider = "base"\n'
+        'profile = "work"\n\n'
+        "[model_providers.base]\n"
+        'name = "Base"\n\n'
+        "[model_providers.work]\n"
+        'name = "Work"\n\n'
+        "[mcp_servers.fast]\n"
+        'command = "node"\n\n'
+        "[profiles.work]\n"
+        'model_provider = "work"\n',
+        encoding="utf-8",
+    )
+    (source / "AGENTS.md").write_text("用户全局工具指南", encoding="utf-8")
+    return source
+
+
+def test_codex_isolation_private_home_only_auth_and_providers(tmp_path: Path, monkeypatch):
+    """H-2：独立 CODEX_HOME 只复制 auth.json 与 provider 两段，不回写源 auth，不带 MCP/AGENTS。"""
+    import tomlkit
+
+    source = _codex_isolation_source(tmp_path)
+    auth = source / "auth.json"
+    before_text = auth.read_text(encoding="utf-8")
+    before_mtime = auth.stat().st_mtime_ns
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True},
+        extra_env={
+            "CODEX_HOME": str(source),
+            "STUB_DUMP": str(dump),
+            "STUB_MUTATE_AUTH": "1",
+        },
+    )
+    result = provider.generate_structured([TextPart("hi")], _SampleSchema, system="系统说明")
+    assert result.output == _SampleSchema(ok=True, answer="codex")
+
+    captured = json.loads(dump.read_text("utf-8"))
+    assert captured["codex_home"] != str(source)
+    assert captured["codex_home_files"] == ["auth.json", "config.toml"]
+    assert "AGENTS.md" not in captured["codex_home_files"]
+    doc = tomlkit.parse(captured["codex_config"])
+    assert doc["model_provider"] == "work"  # profiles.work.model_provider 被提到顶层
+    assert "base" in doc["model_providers"] and "work" in doc["model_providers"]
+    assert "mcp_servers" not in doc and "profiles" not in doc and "profile" not in doc
+    assert "--ignore-user-config" not in captured["args"]
+    # 副本被 stub 改写后，源文件内容与 mtime 都不变（不回写）
+    assert auth.read_text(encoding="utf-8") == before_text
+    assert auth.stat().st_mtime_ns == before_mtime
+    # 指令文件首段是公共 HEADER
+    from lecture_analyzer.llm.harness.guards import HEADER
+
+    assert captured["instr_text"].startswith(HEADER)
+
+
+def test_codex_isolation_missing_auth_errors_without_starting_cli(tmp_path: Path, monkeypatch):
+    """H-2：开启隔离但源目录没有 auth.json 时明确报错，不回落未隔离，也不启动子进程。"""
+    from lecture_analyzer.llm.harness.codex import codex_isolation_problem
+
+    source = tmp_path / "codex_no_auth"
+    source.mkdir()
+    (source / "config.toml").write_text("", encoding="utf-8")
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    problem = codex_isolation_problem(provider.profile)
+    assert problem is not None and "codex login" in problem
+    assert "隔离本机 Codex 配置" in problem
+    with pytest.raises(LLMError, match="codex login"):
+        provider.generate_text([TextPart("hi")])
+    assert not dump.exists()
+
+
+def test_codex_isolation_disabled_keeps_source_home_and_ignore_flag(tmp_path: Path, monkeypatch):
+    """H-2：未开启隔离时保持原行为（沿用源 CODEX_HOME，ignore_user_config 仍传 --ignore-user-config）。"""
+    source = _codex_isolation_source(tmp_path)
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"ignore_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    provider.generate_text([TextPart("hi")])
+    captured = json.loads(dump.read_text("utf-8"))
+    assert captured["codex_home"] == str(source)
+    assert "--ignore-user-config" in captured["args"]
+
+
+def test_codex_isolation_with_ignore_user_config_skips_provider_copy(tmp_path: Path, monkeypatch):
+    """H-2：隔离开启时 ignore_user_config 只表示不抄 provider，且不再传会被生效配置无视的 --ignore-user-config。"""
+    import tomlkit
+
+    source = _codex_isolation_source(tmp_path)
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True, "ignore_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    provider.generate_text([TextPart("hi")])
+    captured = json.loads(dump.read_text("utf-8"))
+    assert captured["codex_home"] != str(source)
+    assert "--ignore-user-config" not in captured["args"]
+    doc = tomlkit.parse(captured["codex_config"])
+    assert "model_provider" not in doc and "model_providers" not in doc
+
+
+def test_codex_isolation_malformed_config_errors_without_starting_cli(tmp_path: Path, monkeypatch):
+    """H-2：源 config.toml 存在但解析失败时明确报错，不静默降级；列表查询同样预检。"""
+    from lecture_analyzer.llm.harness.codex import codex_isolation_problem
+
+    source = tmp_path / "codex_bad_toml"
+    source.mkdir()
+    (source / "auth.json").write_text('{"token": "x"}', encoding="utf-8")
+    config = source / "config.toml"
+    config.write_text("model_provider = [broken\n", encoding="utf-8")
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    problem = codex_isolation_problem(provider.profile)
+    assert problem is not None
+    assert str(config) in problem
+    assert "请修复 config.toml，或在卡片上关闭『隔离本机 Codex 配置』" in problem
+
+    with pytest.raises(LLMError) as info:
+        provider.generate_text([TextPart("hi")])
+    message = str(info.value)
+    assert str(config) in message and "请修复 config.toml" in message
+    assert "隔离本机 Codex 配置" in message
+    assert not dump.exists()  # 子进程没有启动
+
+    with pytest.raises(LLMError, match="config.toml"):
+        provider.list_remote_models()
+    assert not dump.exists()
+
+
+def test_codex_isolation_ignore_user_config_skips_malformed_source_config(
+    tmp_path: Path, monkeypatch
+):
+    """H-2：ignore_user_config=true 不拷贝 provider，源 config.toml 损坏不影响隔离调用。"""
+    import tomlkit
+
+    from lecture_analyzer.llm.harness.codex import codex_isolation_problem
+
+    source = tmp_path / "codex_bad_ignored"
+    source.mkdir()
+    (source / "auth.json").write_text('{"token": "x"}', encoding="utf-8")
+    (source / "config.toml").write_text("broken = [\n", encoding="utf-8")
+    dump = tmp_path / "codex_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True, "ignore_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    assert codex_isolation_problem(provider.profile) is None
+
+    result = provider.generate_text([TextPart("hi")])
+    assert "codex" in result.output
+    captured = json.loads(dump.read_text("utf-8"))
+    assert captured["codex_home"] != str(source)
+    assert captured["codex_home_files"] == ["auth.json", "config.toml"]
+    assert "--ignore-user-config" not in captured["args"]
+    doc = tomlkit.parse(captured["codex_config"])
+    assert "model_provider" not in doc and "model_providers" not in doc
+
+
+def test_codex_list_models_uses_isolated_temp_home(tmp_path: Path, monkeypatch):
+    """H-2：isolate_user_config=true 时 list_models() 也使用共享逻辑构造的临时 CODEX_HOME。"""
+    source = _codex_isolation_source(tmp_path)
+    dump = tmp_path / "models_dump.json"
+    provider = _codex_provider(
+        tmp_path,
+        monkeypatch,
+        extra_opts={"isolate_user_config": True},
+        extra_env={"CODEX_HOME": str(source), "STUB_DUMP": str(dump)},
+    )
+    assert provider.list_remote_models() == ["gpt-6-astra", "gpt-6.2-sol"]
+    captured = json.loads(dump.read_text("utf-8"))
+    assert captured["args"] == ["debug", "models"]
+    assert captured["codex_home"] != str(source)
+    home_path = Path(captured["codex_home"])
+    assert home_path.name == "codex-home"
+    assert not home_path.exists()  # 临时目录已清理
+    assert captured["codex_home_files"] == ["auth.json", "config.toml"]
 
 
 # ---------- 6. 超时强杀进程树 & 进程内并发信号量 ----------

@@ -458,7 +458,7 @@ def test_r6_quick_single_model_form_has_confirm_with_step_count(m1_env):
     tag = match.group(0)
     confirm = re.search(r'data-confirm="([^"]+)"', tag)
     assert confirm is not None, "单模型快速配置表单缺少 data-confirm"
-    assert re.search(r"\d+\s*个步骤", confirm.group(1)), f"确认文案应写明覆盖几个步骤：{confirm.group(1)}"
+    assert re.search(r"(?:\d+|\{n\})\s*个步骤", confirm.group(1)), f"确认文案应写明覆盖几个步骤：{confirm.group(1)}"
 
 
 # ---------- R7 & R8：CSS [hidden] 规则不被 .line / .pill 覆盖 ----------
