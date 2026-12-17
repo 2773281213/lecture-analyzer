@@ -304,6 +304,7 @@ max_tokens_param = "max_tokens"
 # workspace_access = false       # 默认关闭
 # max_concurrency = 2
 # ignore_user_config = false     # 纯 ChatGPT OAuth 登录时可设为 true 以屏蔽 ~/.codex/config.toml
+# isolate_user_config = false    # 隔离本机 Codex 配置：不加载 ~/.codex 下的 MCP 服务器和 AGENTS.md，只复用登录；默认关闭，开启前需存在 ~/.codex/auth.json
 # fallback = "gpt"
 # fallback_on_quota = true
 #

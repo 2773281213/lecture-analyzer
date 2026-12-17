@@ -202,6 +202,11 @@ def test_doctor_report_covers_all_required_items(example_config: Path) -> None:
     assert "不会自动发送" in text
 
 
+def test_doctor_default_key_envs_include_new_and_old_zhipu_names():
+    assert "ZHIPUAI_API_KEY" in doctor._DEFAULT_KEY_ENVS
+    assert "ZHIPU_API_KEY" in doctor._DEFAULT_KEY_ENVS
+
+
 def test_bundle_doctor_report_is_redacted(tmp_path: Path) -> None:
     home = str(Path.home())
     report = doctor.DoctorReport(

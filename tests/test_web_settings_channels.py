@@ -914,7 +914,8 @@ model = "m"
     card_on = _harness_card(page, "codex_on")
     assert 'name="isolate_user_config_present"' in card_on
     assert 'name="isolate_user_config"' in card_on
-    assert "隔离本机 Codex 配置（推荐）" in card_on
+    assert "隔离本机 Codex 配置" in card_on
+    assert "隔离本机 Codex 配置（推荐）" not in card_on
     assert "隔离状态：已隔离（独立 CODEX_HOME）" in card_on
     assert "隔离未生效" not in card_on
 
