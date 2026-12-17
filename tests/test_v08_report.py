@@ -22,7 +22,7 @@ from lecture_analyzer.config import ScoringConfig
 from lecture_analyzer.docx_render import DOCX_MIME
 from lecture_analyzer.exam_plans import ExamPlanStore
 from lecture_analyzer.library import Library
-from lecture_analyzer.pipeline.report import ModelRun, assemble_report, clean_exam_plan, plan_sections
+from lecture_analyzer.pipeline.report import ModelRun, clean_exam_plan, plan_sections
 from lecture_analyzer.pipeline.report_render import render_report_markdown
 from lecture_analyzer.pipeline.scoring import score_course
 from lecture_analyzer.reports import ReportStore

@@ -15,7 +15,7 @@ import pymupdf
 import pytest
 from fastapi.testclient import TestClient
 
-from lecture_analyzer.conversations import QAStore, QATurn
+from lecture_analyzer.conversations import QAStore
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, PlanRule
 from lecture_analyzer.jobs import JobStore
@@ -30,7 +30,6 @@ from lecture_analyzer.pipeline.qa import (
 from lecture_analyzer.pipeline.qa_export import merge_thread_questions, render_qa_docx, render_qa_markdown
 from lecture_analyzer.pipeline.qa_questions import split_homework_questions
 from lecture_analyzer.qa_attachments import StoredAttachment, read_attachments, save_attachment
-from lecture_analyzer.web import create_app
 
 from .conftest import RoutingProvider, make_profile
 from .test_pipeline_run import _run

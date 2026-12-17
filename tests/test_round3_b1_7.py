@@ -12,20 +12,17 @@ import pytest
 from lecture_analyzer import media
 from lecture_analyzer.asr import models as asr_models
 from lecture_analyzer.asr.base import Segment
-from lecture_analyzer.asr.qwen3_backend import Qwen3ASRBackend
 from lecture_analyzer.config import ScoringConfig, load_config
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType
-from lecture_analyzer.knowledge import CourseMemory, LectureCache
+from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType
+from lecture_analyzer.knowledge import CourseMemory
 from lecture_analyzer.library import Library, LibraryError, PageRef
 from lecture_analyzer.llm import LLMError, ModelProfile, TextPart, Usage
 from lecture_analyzer.materials import MaterialStore, NewItem
-from lecture_analyzer.pipeline import exam_plan as exam_plan_module
 from lecture_analyzer.pipeline import extract as extract_module
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline import report as report_module
 from lecture_analyzer.pipeline import report_input as report_input_module
-from lecture_analyzer.pipeline import review as review_module
 from lecture_analyzer.pipeline.exam_plan import AwaitingExamPlan, ensure_exam_plan, transcript_excerpt
 from lecture_analyzer.pipeline.report import (
     ModelRun, ReportContext, ReportPlan, assemble_report, resolve_ranking,
@@ -33,7 +30,7 @@ from lecture_analyzer.pipeline.report import (
 from lecture_analyzer.pipeline.review import EntryView
 from lecture_analyzer.pipeline.scoring import KPScore, Scope, Scoring, score_course
 from lecture_analyzer.qa_attachments import save_attachment
-from lecture_analyzer.schemas import KPRanking, LectureNotes, PageDigest
+from lecture_analyzer.schemas import KPRanking, PageDigest
 from lecture_analyzer.web.exam_plan_page import plan_context
 
 from .conftest import LECTURE_NOTES, FakeProvider, RoutingProvider, make_profile, make_wav

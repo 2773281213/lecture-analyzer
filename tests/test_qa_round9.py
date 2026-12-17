@@ -9,8 +9,6 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
-import pytest
-
 from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.conversations import QAStore, QATurn
 from lecture_analyzer.course import CourseSettings

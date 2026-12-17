@@ -16,7 +16,7 @@ from xml.etree import ElementTree as ET
 
 from ..conversations import QATurn
 from ..docx_render import add_markdown_blocks, add_paragraph, add_table, new_document, pack_docx
-from ..textnorm import demote_headings, split_code, strip_text_sources
+from ..textnorm import demote_headings, strip_text_sources
 from .qa import clean_citations, has_choice_prefix
 from .qa_questions import topic_title
 from .report_render import evidence_text

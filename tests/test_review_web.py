@@ -291,7 +291,7 @@ def test_review_page_renders_estimates_single_buttons_and_classify_only(m1_env):
     """真实课程数据渲染总复习双模式预估、单章/单题型试看按钮、仅自动归类按钮与按钮级确认文案。"""
     from lecture_analyzer.knowledge import CourseMemory
     from lecture_analyzer.pipeline.review import (
-        CURRENT_REVIEW_FORMAT_VERSION, CourseMaterial, StoredChapter, course_system_prompt, plan_review,
+        CURRENT_REVIEW_FORMAT_VERSION, CourseMaterial, StoredChapter, plan_review,
     )
     from lecture_analyzer.pipeline.review_types import (
         StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review,

@@ -20,7 +20,7 @@ from .asr import language_problem
 from .config import AppConfig, ConfigError
 from .course import CourseSettings, build_settings
 from .library import SLIDES_LABELS, Course, Library, LibraryError
-from .llm import HarnessChannel, LLMError, ModelProfile, create_provider
+from .llm import HarnessChannel, LLMError, ModelProfile
 from .timecode import format_ms
 
 app = typer.Typer(help="课程录音分析与考点预测工具", no_args_is_help=True, add_completion=False)

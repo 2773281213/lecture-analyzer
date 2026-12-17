@@ -15,8 +15,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-from fastapi.testclient import TestClient
-
 from lecture_analyzer.conversations import QAStore
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.library import Library

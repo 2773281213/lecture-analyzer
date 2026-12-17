@@ -13,7 +13,7 @@ from lecture_analyzer.pipeline.slides import (
 )
 from lecture_analyzer.schemas import PageDigest, PageRange
 
-from .conftest import FakeProvider, make_profile
+from .conftest import FakeProvider
 
 
 def _material(material_id: int, title: str, pages: int, kind: str = "slides") -> Material:

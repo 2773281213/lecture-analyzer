@@ -20,7 +20,6 @@ from lecture_analyzer.job_runner import JobRunner
 from lecture_analyzer.jobs import JobStore
 from lecture_analyzer.library import Library
 from lecture_analyzer.library_schema import MIGRATIONS
-from lecture_analyzer.pipeline import exam_plan as exam_plan_module
 from lecture_analyzer.pipeline import extract, review
 from lecture_analyzer.pipeline.exam_plan import AwaitingExamPlan, to_plan, transcript_excerpt
 from lecture_analyzer.pipeline.materials import ITEM_TYPES

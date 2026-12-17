@@ -12,16 +12,14 @@
 from __future__ import annotations
 
 import io
-import json
 import zipfile
 from pathlib import Path
 from urllib.parse import unquote
 
 from lecture_analyzer.conversations import QAStore
 from lecture_analyzer.library import Library
-from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.qa import clean_citations
-from lecture_analyzer.pipeline.qa_export import render_qa_docx, render_qa_markdown
+from lecture_analyzer.pipeline.qa_export import render_qa_markdown
 from lecture_analyzer.web.qa_page import evidence_summary
 
 from .test_qa_multi import DynamicMultiProvider, _attachment, _run_answer, _seed_course
