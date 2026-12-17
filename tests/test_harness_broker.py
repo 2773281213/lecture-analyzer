@@ -74,7 +74,7 @@ def _courseware_session_fields(profile: HarnessChannel, prefix_hash: str, runtim
 
 
 _AGY_MULTI_STUB = """
-import json, os, pathlib, sys
+import json, os, pathlib, sys, time
 
 state_dir = pathlib.Path(os.environ["STUB_STATE_DIR"])
 memory = {}
@@ -155,6 +155,9 @@ while True:
                     send({"jsonrpc": "2.0", "id": cancel_msg["id"],
                           "error": {"code": -32601, "message": "session/cancel must be a notification"}})
                     continue
+                delay = float(os.environ.get("STUB_CANCEL_DELAY_S", "0") or "0")
+                if delay > 0:
+                    time.sleep(delay)
                 cancel_handled = True
                 send({"jsonrpc": "2.0", "id": rid,
                       "result": {"stopReason": "cancelled", "usage": {"inputTokens": 10, "outputTokens": 0}}})
@@ -1461,11 +1464,209 @@ def test_stateless_acp_cancel_returns_immediately_and_kills_proc(tmp_path: Path,
         elapsed = time.monotonic() - started
         assert not thread.is_alive()
         assert elapsed < 3
-        assert isinstance(holder.get("exc"), LLMError) and "取消" in str(holder["exc"])
+        assert isinstance(holder.get("exc"), HarnessCancelled) and "取消" in str(holder["exc"])
         deadline = time.time() + 5
         while time.time() < deadline and job.pid_alive(pid):
             time.sleep(0.1)
         assert not job.pid_alive(pid)
+
+
+def test_persistent_acp_cancel_during_initialize_does_not_send_prompt(tmp_path: Path, monkeypatch):
+    """常驻 ACP 在 initialize 握手期间取消：立即终止本轮，不发送 session/prompt，也不写成功映射。"""
+    marker = tmp_path / "handshake.ready"
+    method_log = tmp_path / "handshake.methods"
+    stub = f"""
+import json, os, pathlib, sys
+
+marker = pathlib.Path({str(marker)!r})
+method_log = pathlib.Path({str(method_log)!r})
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    method = str(msg.get("method") or "")
+    with method_log.open("a", encoding="utf-8") as fh:
+        fh.write(method + "\\n")
+    if method == "initialize":
+        marker.write_text(str(os.getpid()), encoding="utf-8")
+    # 故意不回应握手 RPC；开始取消后主线程关闭 stdin，本轮 stub 退出。
+"""
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_handshake_hang.py", stub)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    profile = HarnessChannel(
+        name="agy_handshake", harness="antigravity", model="gemini-4-neon", vision=True,
+        structured="prompt", supports_effort=True, session_mode="persistent", timeout_s=30,
+    )
+    holder: dict[str, Exception] = {}
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+
+        def run() -> None:
+            try:
+                with broker.harness_scope(7, "qa:1"):
+                    provider.generate_structured([TextPart("hi")], _SampleSchema, system="只返回 JSON")
+            except Exception as exc:  # noqa: BLE001 - 期望 HarnessCancelled
+                holder["exc"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline and not marker.is_file():
+                time.sleep(0.05)
+            assert marker.is_file(), "initialize 没有发出"
+            assert server.cancel_scope(7, "qa:1") >= 1
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert isinstance(holder.get("exc"), HarnessCancelled)
+            methods = method_log.read_text(encoding="utf-8").splitlines()
+            assert "initialize" in methods
+            assert "session/prompt" not in methods
+            assert server._store.get(7, "qa:1") is None
+        finally:
+            if thread.is_alive():
+                server.cancel_scope(7, "qa:1")
+                thread.join(timeout=5)
+
+
+def test_agy_persistent_session_refreshes_timeout_and_idle_on_reuse(tmp_path: Path, monkeypatch):
+    """复用常驻 ACP 会话时每轮按当前档案刷新 timeout_s/stream_idle_s，缩短和延长都生效。"""
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_multi_timeout.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    base = _agy_persistent_profile(tmp_path / "states")
+    with start_temp_broker(tmp_path / "data") as server:
+        session_obj = None
+        pid_first = None
+        for timeout_s, idle_s in ((6.0, 5.0), (1.0, 0.8), (10.0, 9.0)):
+            profile = base.model_copy(update={
+                "timeout_s": timeout_s, "stream_idle_override": idle_s,
+            })
+            with broker.harness_scope(7, "qa:1"):
+                result = HarnessProvider(profile).generate_structured(
+                    [TextPart("hi")], _SampleSchema, system="只返回 JSON"
+                )
+            assert result.output.ok is True
+            session_obj = next(iter(server._pool._sessions.values()))
+            if pid_first is None:
+                pid_first = session_obj._proc.pid
+            assert session_obj._proc.pid == pid_first
+            assert session_obj._profile.timeout_s == timeout_s
+            assert session_obj._profile.stream_idle_s == idle_s
+            assert session_obj._client.timeout_s == timeout_s
+            assert session_obj._client.idle_s == idle_s
+
+
+def test_persistent_acp_cancel_after_begin_turn_before_turn_does_not_send_prompt(
+    tmp_path: Path, monkeypatch
+):
+    """窗口 A：begin_turn() 之后、turn() 之前取消，请求事件不能被 turn() 清掉。"""
+    from lecture_analyzer.llm.harness.acp_persistent import AcpPersistentSession
+
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_window_a.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    log_path = tmp_path / "window_a_prompts.jsonl"
+    base = _agy_persistent_profile(tmp_path / "states")
+    profile = base.model_copy(update={"env": {**base.env, "STUB_LOG": str(log_path)}})
+    entered = threading.Event()
+    release = threading.Event()
+    original_turn = AcpPersistentSession.turn
+
+    def delayed_turn(self, request):
+        entered.set()
+        assert release.wait(5)
+        return original_turn(self, request)
+
+    monkeypatch.setattr(AcpPersistentSession, "turn", delayed_turn)
+    holder: dict[str, Exception] = {}
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+
+        def run() -> None:
+            try:
+                with broker.harness_scope(8, "qa:1"):
+                    provider.generate_structured([TextPart("hi")], _SampleSchema, system="只返回 JSON")
+            except Exception as exc:  # noqa: BLE001
+                holder["exc"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            assert server.cancel_scope(8, "qa:1") >= 1
+            release.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert isinstance(holder.get("exc"), HarnessCancelled)
+            assert not log_path.exists() or log_path.stat().st_size == 0  # 专属日志只记录收到的 prompt
+            assert server._store.get(8, "qa:1") is None
+        finally:
+            release.set()
+            if thread.is_alive():
+                server.cancel_scope(8, "qa:1")
+                thread.join(timeout=5)
+
+
+def test_persistent_acp_cancel_after_precheck_before_send_lock_does_not_send_prompt(
+    tmp_path: Path, monkeypatch
+):
+    """窗口 B：call() 检查取消后、真正拿发送锁前取消，锁内复查必须阻止写入 prompt。"""
+    from lecture_analyzer.llm.harness.acp import _AcpClient
+
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_window_b.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    log_path = tmp_path / "window_b_prompts.jsonl"
+    base = _agy_persistent_profile(tmp_path / "states")
+    profile = base.model_copy(update={"env": {**base.env, "STUB_LOG": str(log_path)}})
+    entered = threading.Event()
+    release = threading.Event()
+    original_send = _AcpClient.send
+
+    def send_barrier(self, payload, **kwargs):
+        if payload.get("method") == "session/prompt":
+            entered.set()
+            assert release.wait(5)
+        return original_send(self, payload, **kwargs)
+
+    monkeypatch.setattr(_AcpClient, "send", send_barrier)
+    holder: dict[str, Exception] = {}
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+
+        def run() -> None:
+            try:
+                with broker.harness_scope(8, "qa:1"):
+                    provider.generate_structured([TextPart("hi")], _SampleSchema, system="只返回 JSON")
+            except Exception as exc:  # noqa: BLE001
+                holder["exc"] = exc
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        try:
+            assert entered.wait(10)
+            assert server.cancel_scope(8, "qa:1") >= 1
+            release.set()
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert isinstance(holder.get("exc"), HarnessCancelled)
+            assert not log_path.exists() or log_path.stat().st_size == 0  # 专属日志只记录收到的 prompt
+            assert server._store.get(8, "qa:1") is None
+        finally:
+            release.set()
+            if thread.is_alive():
+                server.cancel_scope(8, "qa:1")
+                thread.join(timeout=5)
 
 
 def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
@@ -1498,14 +1699,15 @@ def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
         while time.time() < deadline:
             with server._pool._inflight_lock:
                 inflight = bool(server._pool._scope_requests.get((7, "qa:1")))
-            if inflight:
+            # 等 session/prompt 已真正发出再取消，验证的是已发 prompt 的 5 秒宽限路径。
+            if inflight and pid_file.is_file():
                 break
             time.sleep(0.05)
+        assert pid_file.is_file()
         assert server.cancel_scope(7, "qa:1") >= 1
         thread.join(timeout=15)
         assert not thread.is_alive()
-        assert isinstance(holder.get("exc"), LLMError)
-        assert "取消" in str(holder["exc"])
+        assert isinstance(holder.get("exc"), HarnessCancelled) and "取消" in str(holder["exc"])
         assert pid_file.is_file()
         pid = int(pid_file.read_text(encoding="utf-8"))
         deadline = time.time() + 10
@@ -1560,6 +1762,61 @@ def test_agy_cancel_is_notification_and_keeps_session_proc(tmp_path: Path, monke
         pid = int(pid_file.read_text(encoding="utf-8"))
         assert job.pid_alive(pid)  # 通知被正确收尾，没有走 5 秒宽限强杀进程
         # 同一轮之后不重建进程也能继续问答，且原生会话里的记忆仍在
+        with broker.harness_scope(7, "qa:1"):
+            third = provider.generate_structured([TextPart("我刚才说什么？")], _SampleSchema)
+        assert third.output == _SampleSchema(ok=True, answer="红色")
+        assert job.pid_alive(pid)
+
+
+def test_agy_cancel_grace_waits_for_delayed_cancel_response_and_keeps_session(tmp_path: Path, monkeypatch):
+    """取消后 stub 约 1 秒才返回 stopReason=cancelled：5 秒宽限期必须覆盖等待并保留可复用进程。"""
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_multi.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    pid_file = tmp_path / "agy-delayed-cancel.pid"
+    base = _agy_persistent_profile(tmp_path / "states")
+    profile = base.model_copy(update={"env": {
+        **base.env,
+        "STUB_MODE": "cancelable",
+        "STUB_PID_FILE": str(pid_file),
+        "STUB_CANCEL_DELAY_S": "1.0",
+    }})
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            first = provider.generate_structured([TextPart("记住：红色")], _SampleSchema)
+        assert first.output == _SampleSchema(ok=True, answer="OK")
+
+        holder: dict[str, Exception] = {}
+
+        def slow_call() -> None:
+            try:
+                with broker.harness_scope(7, "qa:1"):
+                    provider.generate_structured([TextPart("请挂起本轮")], _SampleSchema)
+            except Exception as exc:  # noqa: BLE001
+                holder["exc"] = exc
+
+        thread = threading.Thread(target=slow_call)
+        thread.start()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with server._pool._inflight_lock:
+                inflight = bool(server._pool._scope_requests.get((7, "qa:1")))
+            if inflight and pid_file.is_file():
+                break
+            time.sleep(0.05)
+        assert pid_file.is_file()
+        started = time.monotonic()
+        assert server.cancel_scope(7, "qa:1") >= 1
+        thread.join(timeout=5)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed >= 0.7  # 确实等到延迟取消响应，而不是 0 秒宽限立即强杀
+        assert isinstance(holder.get("exc"), HarnessCancelled)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        assert job.pid_alive(pid)
         with broker.harness_scope(7, "qa:1"):
             third = provider.generate_structured([TextPart("我刚才说什么？")], _SampleSchema)
         assert third.output == _SampleSchema(ok=True, answer="红色")
@@ -3136,9 +3393,13 @@ def test_pool_scope_queue_cancel_raises_cancelled(tmp_path: Path):
         deadline = time.monotonic() + 2
         while time.monotonic() < deadline:
             with pool._inflight_lock:
-                if 42 in pool._job_requests:
-                    break
+                registered = 42 in pool._job_requests
+            with pool._scope_cond:
+                refs = pool._scope_lock_refs.get((3, "qa:1"), 0)
+            if registered and refs >= 2:  # 持有者 1 + 排队请求提前加的 1
+                break
             time.sleep(0.01)
+        assert refs == 2
         assert pool.cancel_job(42) == 1
         thread.join(timeout=2)
         assert not thread.is_alive()

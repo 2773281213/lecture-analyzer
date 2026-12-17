@@ -835,6 +835,61 @@ def _parse_acp_usage(raw: Any) -> Usage:
     return Usage(input_tokens=base_in + cached_read + cached_write, output_tokens=out, cache_read_tokens=cached_read)
 
 
+_ACP_SEND_WATCHDOG_POLL_S = 0.05
+_ACP_SEND_WATCHDOG_JOIN_S = 2.0
+
+
+class _AcpSendWatchdog:
+    """仅用于 ACP 阻塞写入：取消或截止时间到达时结束进程树，不因直接子进程先退出而停表。"""
+
+    def __init__(
+        self, proc: subprocess.Popen[bytes], *, deadline: float | None,
+        cancel: threading.Event | None, poll_s: float = _ACP_SEND_WATCHDOG_POLL_S,
+    ) -> None:
+        self.proc = proc
+        self.deadline = deadline
+        self.cancel = cancel
+        self.reason: str | None = None
+        self._poll_s = max(float(poll_s), 0.01)
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> "_AcpSendWatchdog":
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run, name="lec-acp-send-watchdog", daemon=True
+            )
+            self._thread.start()
+        return self
+
+    def stop(self) -> str | None:
+        self._stop.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=_ACP_SEND_WATCHDOG_JOIN_S)
+        return self.reason
+
+    def _run(self) -> None:
+        while True:
+            # 不用 proc.poll() 提前结束：后代可能继承管道并在直接子进程退出后仍阻塞写入。
+            if self.cancel is not None and self.cancel.is_set():
+                self.reason = "cancelled"
+                self._kill()
+                return
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                self.reason = "timeout"
+                self._kill()
+                return
+            if self._stop.wait(self._poll_s):
+                return
+
+    def _kill(self) -> None:
+        try:
+            kill_tree(self.proc)
+        except Exception:  # noqa: BLE001 —— 写入路径仍有上层进程清理兜底
+            _LOG_ACP.debug("ACP 写入 watchdog 终止进程树失败", exc_info=True)
+
+
 class _AcpClient:
     """面向单次请求的极简 ACP JSON-RPC 2.0 同步客户端（Windows 管道安全超时）。"""
 
@@ -887,17 +942,48 @@ class _AcpClient:
     def stderr_text(self) -> str:
         return "".join(self._stderr_chunks).strip()
 
-    def send(self, payload: dict[str, Any]) -> None:
+    def send(
+        self, payload: dict[str, Any], *, deadline: float | None = None,
+        cancel: threading.Event | None = None, check_cancel: bool = False,
+    ) -> None:
         assert self.proc.stdin is not None
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
-        try:
+
+        def write() -> None:
             with self._send_lock:
-                self.proc.stdin.write(data)
-                self.proc.stdin.flush()
-        except OSError as exc:
-            raise LLMError(
-                f"本机 {self.label} ACP 管道写入失败：{exc}（{self.stderr_text[:200]}）"
-            ) from exc
+                # 取消检查必须在持有发送锁之后、真正写管道之前；window B 在这里关闭。
+                if check_cancel and cancel is not None and cancel.is_set():
+                    raise HarnessCancelled(f"{self.label} ACP 调用在发送前请求已取消")
+                try:
+                    self.proc.stdin.write(data)
+                    self.proc.stdin.flush()
+                except OSError as exc:
+                    raise LLMError(
+                        f"本机 {self.label} ACP 管道写入失败：{exc}（{self.stderr_text[:200]}）"
+                    ) from exc
+
+        if deadline is None and cancel is None:
+            write()
+            return
+        watchdog = _AcpSendWatchdog(self.proc, deadline=deadline, cancel=cancel).start()
+        try:
+            try:
+                write()
+            except BaseException:
+                reason = watchdog.stop()
+                if reason == "cancelled":
+                    raise HarnessCancelled(f"{self.label} ACP 写入请求时已取消") from None
+                if reason == "timeout":
+                    raise TimeoutError(f"{self.label} ACP 写入请求超时") from None
+                raise
+            reason = watchdog.stop()
+            if reason == "cancelled":
+                raise HarnessCancelled(f"{self.label} ACP 写入请求时已取消")
+            if reason == "timeout":
+                raise TimeoutError(f"{self.label} ACP 写入请求超时")
+        finally:
+            # 写入期间由 watchdog 兜底；这里再确保监控线程不会遗留。
+            watchdog.stop()
 
     def call(
         self,
@@ -915,12 +1001,16 @@ class _AcpClient:
             cancel_event = getattr(self, "default_cancel_event", None)
         if cancel_grace_s is None:
             cancel_grace_s = float(getattr(self, "cancel_grace_s", 5.0))
+        if cancel_event is not None and cancel_event.is_set():
+            raise HarnessCancelled(f"{self.label} ACP 调用 {method} 前请求已取消")
+        # 每次调用独立计时，常驻会话可复用同一个客户端连续多轮；发送大段输入也受同一截止时间/取消监控。
+        deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.timeout_s)
         self._next_id += 1
         req_id = self._next_id
-        self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
-
-        # 每次调用独立计时，常驻会话可复用同一个客户端连续多轮
-        deadline = time.monotonic() + (timeout_s if timeout_s is not None else self.timeout_s)
+        self.send(
+            {"jsonrpc": "2.0", "id": req_id, "method": method, "params": params},
+            deadline=deadline, cancel=cancel_event, check_cancel=True,
+        )
         cancel_at: float | None = None
         last_data = time.monotonic()
         chunks: list[AcpChunk] = []

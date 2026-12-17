@@ -34,7 +34,7 @@ from lecture_analyzer.llm import (
     TruncatedOutputError,
     Usage,
 )
-from lecture_analyzer.llm.harness import HarnessCancelled, HarnessTransientError, broker, discovery, harness_slot
+from lecture_analyzer.llm.harness import HarnessCancelled, HarnessTransientError, broker, discovery, harness_slot, job
 from lecture_analyzer.llm.harness.discovery import ResolvedCommand, clear_discovery_cache, resolve_harness_command
 from lecture_analyzer.llm.harness.process import build_clean_env, clear_configured_env_vars, run_cli_process
 from lecture_analyzer.llm.harness_adapter import HarnessProvider
@@ -915,7 +915,7 @@ def test_agy_cleans_up_conversation_on_failure_after_session_created(tmp_path: P
         ("refusal", RefusalError, 600.0),
         ("quota_rpc_error", QuotaExhaustedError, 600.0),
         ("warning_chunk", ContentBlockedError, 600.0),
-        ("prompt_timeout", LLMError, 0.5),
+        ("prompt_timeout", LLMError, 1.5),  # 留足握手余量，确保超时发生在已建会话之后
     ]):
         log_path = tmp_path / f"fail_{idx}.jsonl"
         extra = {"STUB_WARNING": "⚠ agent executor error: blocked by content safety filters"} if mode == "warning_chunk" else {}
@@ -1332,6 +1332,265 @@ time.sleep(60)
                 break
             time.sleep(0.2)
         assert str(grandchild_pid) not in out
+
+
+def _slow_stdin_sleeper(tmp_path: Path, name: str):
+    pid_file = tmp_path / f"{name}.pid"
+    stub_code = f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(2.4)
+"""
+    _, resolved = _write_py_stub(tmp_path, f"{name}.py", stub_code)
+    return resolved, pid_file
+
+
+def test_run_cli_process_large_stdin_timeout_not_blocked(tmp_path: Path):
+    """256 KiB 输入、子进程不读 stdin：超时仍由 watchdog 及时终止并释放并发槽。"""
+    import subprocess
+
+    kind = "large_stdin_timeout_test"
+    resolved, pid_file = _slow_stdin_sleeper(tmp_path, "large_timeout")
+    workload = "x" * (256 * 1024)
+    started = time.monotonic()
+    with harness_slot(kind, 1, timeout_s=1):
+        with pytest.raises(subprocess.TimeoutExpired):
+            run_cli_process(
+                resolved, [], cwd=tmp_path, env=build_clean_env(),
+                stdin_text=workload, timeout_s=0.5,
+            )
+    elapsed = time.monotonic() - started
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    assert 0.35 <= elapsed < 1.5
+    assert not job.pid_alive(pid)
+    with harness_slot(kind, 1, timeout_s=0.5):
+        pass
+
+
+def test_run_cli_process_large_stdin_cancel_not_blocked(tmp_path: Path):
+    """256 KiB 输入、子进程不读 stdin：取消不被同步写阻塞，进程退出且并发槽释放。"""
+    from lecture_analyzer.llm.harness import job as harness_job
+
+    kind = "large_stdin_cancel_test"
+    resolved, pid_file = _slow_stdin_sleeper(tmp_path, "large_cancel")
+    workload = "x" * (256 * 1024)
+    cancel = threading.Event()
+    holder: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            with harness_slot(kind, 1, timeout_s=1):
+                holder["result"] = run_cli_process(
+                    resolved, [], cwd=tmp_path, env=build_clean_env(),
+                    stdin_text=workload, timeout_s=30, cancel=cancel,
+                )
+        except BaseException as exc:  # noqa: BLE001 - 由断言检查异常类型
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not pid_file.is_file():
+        time.sleep(0.05)
+    assert pid_file.is_file()
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    started = time.monotonic()
+    cancel.set()
+    thread.join(timeout=2)
+    elapsed = time.monotonic() - started
+    assert not thread.is_alive()
+    assert elapsed < 1.5
+    assert isinstance(holder.get("exc"), HarnessCancelled)
+    assert not harness_job.pid_alive(pid)
+    with harness_slot(kind, 1, timeout_s=0.5):
+        pass
+
+
+def test_acp_send_large_input_timeout_and_cancel_not_blocked(tmp_path: Path):
+    """ACP 同步写大输入时同样由 watchdog 在超时/取消时结束进程树。"""
+    import subprocess
+
+    from lecture_analyzer.llm.harness.acp import _AcpClient
+    from lecture_analyzer.llm.harness.process import popen_command
+    from lecture_analyzer.proc import kill_tree
+
+    def new_client(name: str):
+        resolved, pid_file = _slow_stdin_sleeper(tmp_path, name)
+        proc = popen_command(
+            resolved, [], cwd=tmp_path, env=build_clean_env(), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        client = _AcpClient(proc, timeout_s=30, idle_s=30, label="stub")
+        return proc, client, pid_file
+
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "session/prompt",
+               "params": {"prompt": "x" * (256 * 1024)}}
+    proc, client, pid_file = new_client("acp_large_timeout")
+    try:
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            client.send(payload, deadline=time.monotonic() + 0.5)
+        assert time.monotonic() - started < 1.5
+        assert not job.pid_alive(int(pid_file.read_text(encoding="utf-8")))
+    finally:
+        kill_tree(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+    proc, client, pid_file = new_client("acp_large_cancel")
+    cancel = threading.Event()
+    holder: dict[str, object] = {}
+
+    def send() -> None:
+        try:
+            client.send(payload, deadline=time.monotonic() + 30, cancel=cancel)
+        except BaseException as exc:  # noqa: BLE001
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=send)
+    try:
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not pid_file.is_file():
+            time.sleep(0.05)
+        assert pid_file.is_file()
+        start = time.monotonic()
+        cancel.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert time.monotonic() - start < 1.5
+        assert isinstance(holder.get("exc"), HarnessCancelled)
+        assert not job.pid_alive(int(pid_file.read_text(encoding="utf-8")))
+    finally:
+        cancel.set()
+        kill_tree(proc)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def _stdout_holding_descendant(tmp_path: Path, name: str):
+    """父进程拉起继承 stdout/stderr 的后代后立即退出；后代持有管道约 9 秒（明显超过 7 秒的验收上限）。"""
+    pid_file = tmp_path / f"{name}.pid"
+    stub_code = f"""
+import os, pathlib, subprocess, sys, time
+if "--hold" in sys.argv:
+    pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+    time.sleep(9)
+    sys.exit(0)
+subprocess.Popen([sys.executable, __file__, "--hold"], stdout=sys.stdout, stderr=sys.stderr,
+                 stdin=subprocess.DEVNULL)
+sys.exit(0)
+"""
+    _, resolved = _write_py_stub(tmp_path, f"{name}.py", stub_code)
+    return resolved, pid_file
+
+
+def test_run_cli_process_timeout_survives_parent_exit_with_descendant_holding_stdout(tmp_path: Path):
+    """直接子进程先退出、后代仍持有 stdout 管道时，超时仍在有界回收时间内返回。"""
+    import subprocess
+
+    kind = "descendant_stdout_timeout_test"
+    resolved, pid_file = _stdout_holding_descendant(tmp_path, "descendant_timeout")
+    started = time.monotonic()
+    try:
+        with harness_slot(kind, 1, timeout_s=2):
+            with pytest.raises(subprocess.TimeoutExpired):
+                run_cli_process(
+                    resolved, [], cwd=tmp_path, env=build_clean_env(), timeout_s=1.0,
+                )
+        elapsed = time.monotonic() - started
+        assert elapsed < 7.0  # 1 秒截止时间 + 有界回收（join 5 秒）内
+        with harness_slot(kind, 1, timeout_s=0.5):
+            pass
+    finally:
+        deadline = time.monotonic() + 12
+        pid = int(pid_file.read_text(encoding="utf-8")) if pid_file.is_file() else 0
+        while pid and time.monotonic() < deadline and job.pid_alive(pid):
+            time.sleep(0.1)
+
+
+def test_run_cli_process_cancel_survives_parent_exit_with_descendant_holding_stdout(tmp_path: Path):
+    """第 1 秒取消时，即使直接子进程已退出、后代仍持有管道，也在有界回收时间内抛 HarnessCancelled。"""
+    kind = "descendant_stdout_cancel_test"
+    resolved, pid_file = _stdout_holding_descendant(tmp_path, "descendant_cancel")
+    cancel = threading.Event()
+    holder: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            with harness_slot(kind, 1, timeout_s=2):
+                holder["result"] = run_cli_process(
+                    resolved, [], cwd=tmp_path, env=build_clean_env(),
+                    timeout_s=30, cancel=cancel,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    try:
+        started = time.monotonic()
+        thread.start()
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not pid_file.is_file():
+            time.sleep(0.02)
+        assert pid_file.is_file()
+        remaining = 1.0 - (time.monotonic() - started)
+        if remaining > 0:
+            time.sleep(remaining)
+        cancel.set()
+        thread.join(timeout=6)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 7.0
+        assert isinstance(holder.get("exc"), HarnessCancelled)
+        with harness_slot(kind, 1, timeout_s=0.5):
+            pass
+    finally:
+        cancel.set()
+        thread.join(timeout=1)
+        deadline = time.monotonic() + 12
+        pid = int(pid_file.read_text(encoding="utf-8")) if pid_file.is_file() else 0
+        while pid and time.monotonic() < deadline and job.pid_alive(pid):
+            time.sleep(0.1)
+
+
+def test_run_cli_process_normal_exit_vs_cancel_has_no_mixed_state(tmp_path: Path):
+    """正常退出与取消同时发生时，结果只能是正常完成或 HarnessCancelled，不能是退出码 0 再报超时/取消。"""
+    pid_file = tmp_path / "fast_exit.pid"
+    stub_code = f"""
+import os, pathlib, sys
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+sys.stdout.write("OK\\n")
+sys.stdout.flush()
+"""
+    _, resolved = _write_py_stub(tmp_path, "fast_exit.py", stub_code)
+    cancel = threading.Event()
+    holder: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = run_cli_process(
+                resolved, [], cwd=tmp_path, env=build_clean_env(), timeout_s=5, cancel=cancel,
+            )
+        except BaseException as exc:  # noqa: BLE001
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and not pid_file.is_file():
+        time.sleep(0.005)
+    cancel.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    if "exc" in holder:
+        assert isinstance(holder["exc"], HarnessCancelled)
+    else:
+        result = holder.get("result")
+        assert result is not None and result.returncode == 0
+        assert "OK" in result.stdout
 
 
 def test_run_cli_process_cancel_kills_process(tmp_path: Path):

@@ -1124,6 +1124,64 @@ def test_concurrent_answers_match_serial_order(m1_env, monkeypatch):
     assert _answer_fingerprint(serial) == _answer_fingerprint(concurrent)
 
 
+def test_multi_answers_stay_unscoped_keep_job_id_and_overlap(m1_env, monkeypatch):
+    """真实多题入口 + 已有 thread + 默认持久档案 + 假 Broker：不设 qa 作用域，job_id 传播且批次并发。"""
+    from lecture_analyzer.llm.harness import broker
+
+    profile = HarnessChannel(
+        name="qa_persistent_broker", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="persistent",
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, profile.name: profile},
+        "steps": {
+            **m1_env.cfg.steps,
+            "qa": f"harness:{profile.name}",
+            "qa_retrieve": f"harness:{profile.name}",
+        },
+    })
+    seen: list[tuple[str, dict | None, int | None]] = []
+    lock = threading.Lock()
+    overlap = threading.Barrier(2, timeout=5)
+    helper = DynamicMultiProvider({index: [51] for index in range(1, 11)}, check_transaction=False)
+
+    class FakeBrokerClient:
+        def complete(self, broker_profile, parts, *, system, schema, effort, max_tokens,
+                     scope=None, stateless_parts=None):
+            schema_name = schema.__name__ if schema is not None else ""
+            with lock:
+                seen.append((schema_name, scope, broker.current_job_id()))
+            if schema_name == "QAAnswerBatch":
+                overlap.wait()
+            return helper._complete(
+                parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens
+            )
+
+    monkeypatch.setattr(broker, "client_from_env", lambda **kwargs: FakeBrokerClient())
+    broker.clear_broker_env()
+    job_token = broker.set_job_id(77)
+    thread_token = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(cfg.data_dir / "lecture.db") as library:
+            course = _seed_course(library, m1_env.media)
+            attachment = _attachment(m1_env.tmp_path / "pharm_multi.txt", course.id,
+                                     "制药工程平时作业\n" + "\n".join(PHARM_QUESTIONS))
+            result = answer_question(
+                cfg, library, library.course_by_id(course.id), "回答附件里的 10 道题",
+                attachments=[attachment], workers=2, report=lambda _: None,
+            )
+    finally:
+        qa_module._QA_THREAD.reset(thread_token)
+        broker.JOB_VAR.reset(job_token)
+
+    assert result["coverage"]["failed"] == 0
+    answer_seen = [row for row in seen if row[0] == "QAAnswerBatch"]
+    assert len(answer_seen) >= 2 and helper.answer_calls == len(answer_seen)
+    assert all(not (scope or {}).get("purpose") for _, scope, _ in answer_seen)
+    assert all(job_id == 77 for _, _, job_id in answer_seen)
+    assert all(scope is None or scope.get("course_id") is None for _, scope, _ in seen)
+
+
 def test_concurrent_one_batch_failure_keeps_other_batches(m1_env, monkeypatch):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = _seed_course(library, m1_env.media)
@@ -2283,8 +2341,6 @@ for line in sys.stdin:
         qa_module, "create_provider",
         lambda profile: HarnessProvider(profile) if isinstance(profile, HarnessChannel) else retrieval,
     )
-    history = [QATurn(1, 1, None, 1, "上一轮的问题", {"answer_md": "上一轮的回答"}, ["opus"],
-                      "2026-12-01T00:00:00")]
     broker_mod.clear_broker_env()
     tok = qa_module._QA_THREAD.set(1)
     try:
@@ -2294,12 +2350,17 @@ for line in sys.stdin:
             with Library(cfg_a.data_dir / "lecture.db") as library:
                 first = answer_question(cfg_a, library, library.course_by_id(course.id), "第一轮问题",
                                         report=lambda _: None)
-            assert first["found"]
+            assert first["found"] and first["answer_md"]
             ack = broker_mod.pop_last_ack()
             assert ack and ack.get("request_id")
             client = broker_mod.client_from_env()
             assert client is not None
             assert client.ack_session(course.id, "qa:1", ack["request_id"], 1)
+            # 直接用第一轮实际产生的问答作为第二轮历史，不另造历史内容。
+            history = [QATurn(
+                1, 1, None, 1, "第一轮问题", first, [profile_a.model],
+                "2026-12-01T00:00:00",
+            )]
             with Library(cfg_b.data_dir / "lecture.db") as library:
                 second = answer_question(cfg_b, library, library.course_by_id(course.id), "追问",
                                          history=history, report=lambda _: None)
@@ -2315,7 +2376,9 @@ for line in sys.stdin:
     assert user_lines
     b_text = "\n".join(block.get("text", "") for block in user_lines[0]["message"]["content"]
                        if block.get("type") == "text")
-    assert "之前的对话" in b_text and "上一轮的问题" in b_text
+    assert "之前的对话" in b_text
+    assert "第一轮问题" in b_text
+    assert first["answer_md"] in b_text
 
 
 def test_qa_persistent_harness_fallback_api_receives_full_history(m1_env, monkeypatch):

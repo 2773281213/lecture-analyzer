@@ -95,8 +95,6 @@ class AcpPersistentSession:
         self._proc: subprocess.Popen[bytes] | None = None
         self._client: _AcpClient | None = None
         self._tmp_dir: tempfile.TemporaryDirectory[str] | None = None
-        self._cancel_event = threading.Event()
-        self._cancel_since: float | None = None
         self._needs_rebuild = False  # 首轮未成功即被取消/失败：通知池侧清理映射并重建
         self._session_created = False  # 本轮是否刚经 session/new 新建过真实服务端会话
         self._available_thoughts: list[str] = []
@@ -134,6 +132,8 @@ class AcpPersistentSession:
             proc, timeout_s=self._profile.timeout_s, idle_s=self._profile.stream_idle_s,
             label=self._spec.display_name, warning_prefix=self._spec.warning_prefix,
             tool_call_policy=self._spec.tool_call_policy, cancel_method=self._spec.cancel_method,
+            # 握手/配置阶段的取消立即生效；已经发出的 prompt 由 turn() 显式传 5 秒宽限期。
+            cancel_event=request.cancel, cancel_grace_s=0.0,
         )
         self._client = client
         try:
@@ -273,9 +273,9 @@ class AcpPersistentSession:
         """无锁打断在途 turn：写 session/cancel 通知；进程保持存活，本轮以 stopReason=cancelled 收尾。
 
         按 ACP 规范 session/cancel 是通知，不带 id（带 id 会被严格实现当成未知请求）。
+        取消状态只由请求级事件 HarnessRequest.cancel 提供；这里只负责发送通知，不维护/清空独立事件。
         若 5 秒内没有收尾（无响应/无 result），由 _AcpClient.call 抛 HarnessCancelled，turn() 强杀进程兜底。
         """
-        self._cancel_event.set()
         client = self._client
         if client is not None and self.session_id:
             try:
@@ -292,9 +292,18 @@ class AcpPersistentSession:
         _cleanup_native(self._resolved, self._spec, self.session_id, self._env)
 
     def turn(self, request: HarnessRequest) -> HarnessResponse:
+        cancel_event = request.cancel
         with self._lock:
-            self._cancel_event.clear()
-            self._cancel_since = None
+            # timeout_s / stream_idle_s 是调度字段，不参与 C-12 会话身份；每轮按当前档案刷新，
+            # 复用已有客户端以及之后重新握手新建客户端都使用本轮设置。
+            self._profile = request.profile
+            if self._client is not None:
+                self._client.timeout_s = float(self._profile.timeout_s)
+                self._client.idle_s = float(self._profile.stream_idle_s)
+                self._client.default_cancel_event = cancel_event
+            # 池在 begin_turn() 之后、进入 turn() 之前的取消已经写入请求事件，绝不能被本轮清掉。
+            if cancel_event is not None and cancel_event.is_set():
+                raise HarnessCancelled("持久 ACP 请求在进入本轮前已取消")
             try:
                 started_now = self._proc is None or self._proc.poll() is not None
                 if started_now:
@@ -320,7 +329,7 @@ class AcpPersistentSession:
                         "session/prompt",
                         {"sessionId": self.session_id, "prompt": prompt_blocks},
                         collect_text=True,
-                        cancel_event=self._cancel_event,
+                        cancel_event=cancel_event,
                         cancel_grace_s=_CANCEL_GRACE_S,
                         tool_guard=guard_ref[0] if guard_ref else None,
                     )

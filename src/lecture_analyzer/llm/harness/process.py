@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import subprocess
@@ -206,7 +207,11 @@ class ProcessResult:
     stderr: str
 
 
-_CLI_POLL_INTERVAL_S = 0.2  # 轮询取消标志与总截止时间的间隔
+_CLI_COMM_JOIN_INTERVAL_S = 0.2  # 调用线程检查通信完成/取消/截止时间的间隔
+_CLI_COMM_RECLAIM_TIMEOUT_S = 5.0  # 触发取消或超时后等待通信线程结束的有界时间
+
+
+_LOG = logging.getLogger(__name__)
 
 
 def _close_process_streams(proc: subprocess.Popen[bytes]) -> None:
@@ -228,10 +233,15 @@ def run_cli_process(
     timeout_s: float = 600.0,
     cancel: threading.Event | None = None,
 ) -> ProcessResult:
-    """运行一次性 CLI 子进程（无弹窗、UTF-8 管道），超时或取消时强制终止整棵子进程树。
+    """运行一次性 CLI 子进程（无弹窗、UTF-8 管道），超时或取消时尽力终止整棵子进程树。
 
-    cancel 给出时每 0.2 秒检查一次，置位后立刻结束进程并抛出 HarnessCancelled；
-    总时长超过 timeout_s 时抛出 subprocess.TimeoutExpired（由各驱动转成业务超时提示）。
+    只开一个通信线程执行唯一一次 proc.communicate(input=...)；调用线程按 0.2 秒轮询，
+    统一判定「通信线程先结束 / 取消 / 截止时间」。即使 Windows 上同步写 stdin 被阻塞，
+    调用线程仍能及时触发终止；触发后依次 kill_tree、关闭本端管道、有界等待通信线程。
+
+    已知限制：如果直接子进程先退出，Windows 的 taskkill /T 可能结束不了已脱离进程树、
+    但仍继承管道并保持其打开的后代进程；此时只保证调用在截止时间加有界回收时间后返回，
+    不保证后代进程被结束（会记一条 debug 日志）。
     """
     if cancel is not None and cancel.is_set():
         from . import HarnessCancelled
@@ -248,39 +258,73 @@ def run_cli_process(
     )
     input_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
     deadline = time.monotonic() + timeout_s
-    out_bytes: bytes | None = None
-    err_bytes: bytes | None = None
-    first = True
+    slot: dict[str, object] = {}
+
+    def communicate() -> None:
+        try:
+            slot["result"] = proc.communicate(input=input_bytes)
+        except BaseException as exc:  # noqa: BLE001 —— 由调用线程统一抛出通信异常
+            slot["error"] = exc
+        finally:
+            # 管道只由通信线程在通信结束后关闭：Windows 上调用线程同步关闭仍被 communicate
+            # 读取线程使用的缓冲流，会等待其内部锁而阻塞，破坏「有界返回」。
+            _close_process_streams(proc)
+
+    comm_thread = threading.Thread(
+        target=communicate, name="lec-harness-comm", daemon=True
+    )
+    comm_thread.start()
+
+    def terminate(reason: str) -> None:
+        """统一的终止出口：尽力结束进程树，再有界等待通信线程；清理失败不覆盖原定异常。"""
+        try:
+            kill_tree(proc)
+        except Exception:  # noqa: BLE001 —— 杀进程只是尽力而为
+            _LOG.debug("终止 Harness 子进程树失败（reason=%s）", reason, exc_info=True)
+        comm_thread.join(_CLI_COMM_RECLAIM_TIMEOUT_S)
+        if comm_thread.is_alive():
+            _LOG.debug(
+                "Harness 通信线程在%s后仍未结束（pid=%s, parent_exited=%s）；管道由通信线程结束时自行关闭",
+                reason, proc.pid, proc.poll() is not None,
+            )
+
+    reason: str | None = None
     try:
         while True:
+            comm_thread.join(_CLI_COMM_JOIN_INTERVAL_S)
+            # 先判通信线程是否结束：线程结束先于已观察到的取消/超时，一律按正常完成处理。
+            if not comm_thread.is_alive():
+                break
             if cancel is not None and cancel.is_set():
-                from . import HarnessCancelled
-
-                raise HarnessCancelled("本机 Harness 请求已取消，已终止子进程")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(
-                    proc.args, timeout_s, output=out_bytes, stderr=err_bytes
-                )
-            try:
-                out_bytes, err_bytes = proc.communicate(
-                    input=input_bytes if first else None,
-                    timeout=min(_CLI_POLL_INTERVAL_S, remaining),
-                )
-            except subprocess.TimeoutExpired as exc:
-                first = False
-                out_bytes = exc.output if exc.output is not None else out_bytes
-                err_bytes = exc.stderr if exc.stderr is not None else err_bytes
-                continue
-            first = False
-            break
+                reason = "cancelled"
+                break
+            if time.monotonic() >= deadline:
+                reason = "timeout"
+                break
+    except BaseException:
+        terminate("调用线程异常")
+        raise
+    if reason is None:
+        if "error" in slot:
+            error = slot["error"]
+            assert isinstance(error, BaseException)
+            terminate("通信异常")
+            raise error
+        out_bytes, err_bytes = slot["result"]  # type: ignore[misc]
         return ProcessResult(
             returncode=proc.returncode or 0,
             stdout=(out_bytes or b"").decode("utf-8", errors="replace"),
             stderr=(err_bytes or b"").decode("utf-8", errors="replace"),
         )
-    except BaseException:
-        kill_tree(proc)
-        # 排空管道并释放句柄，避免子进程退出后的资源泄漏警告
-        _close_process_streams(proc)
-        raise
+    if proc.poll() is not None:
+        _LOG.debug(
+            "Harness 直接子进程已先退出（pid=%s）；取消/超时可能无法结束已脱离进程树但仍持有管道的后代，"
+            "调用将在有界回收后返回",
+            proc.pid,
+        )
+    terminate("取消" if reason == "cancelled" else "超时")
+    if reason == "cancelled":
+        from . import HarnessCancelled
+
+        raise HarnessCancelled("本机 Harness 请求已取消，已终止子进程")
+    raise subprocess.TimeoutExpired(proc.args, timeout_s)

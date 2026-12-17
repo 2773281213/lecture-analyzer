@@ -941,10 +941,13 @@ class HarnessPool:
             lock = self._session_lock(key)
             try:
                 canceller.attach(session)
+                # 本轮取消唯一来源是池的 _RequestCancel.event，贯穿会话与 ACP 客户端。
+                turn_request = replace(request, cancel=canceller.event)
                 # 会话丢失/身份切换后会新建原生会话：改用带完整课件（或完整历史）的输入。
-                turn_request = request
                 if not resumed and request.stateless_parts is not None:
-                    turn_request = replace(request, parts=request.stateless_parts, stateless_parts=None)
+                    turn_request = replace(
+                        turn_request, parts=request.stateless_parts, stateless_parts=None
+                    )
                 with lock:
                     if canceller.event.is_set():
                         raise HarnessCancelled("持久会话请求在启动前已取消")

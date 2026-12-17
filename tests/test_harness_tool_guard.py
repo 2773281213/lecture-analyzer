@@ -112,21 +112,27 @@ def _bare_client(policy: str):
     client._next_id = 0
     client._lines = queue.Queue()
     client.sent = []
-    client.send = lambda payload: client.sent.append(payload)
+    client.send = lambda payload, **kwargs: client.sent.append(payload)
     return client
 
 
 def test_client_cancel_grace_handles_idle_shorter_than_grace_without_negative_timeout():
-    """idle_s 小于取消宽限期时也只用非负等待时间，最终抛 HarnessCancelled 而非 ValueError。"""
+    """发送之后再取消，确保真正进入宽限期等待；idle_s 小于宽限期也不产生负数超时。"""
     client = _bare_client("observe")
     client.idle_s = 0.01
     cancelled = threading.Event()
-    cancelled.set()
+
+    def send_then_cancel(payload, **kwargs):
+        client.sent.append(payload)
+        cancelled.set()
+
+    client.send = send_then_cancel
     with pytest.raises(HarnessCancelled):
         client.call(
             "session/prompt", {"sessionId": "sid-1"}, timeout_s=1.0,
             cancel_event=cancelled, cancel_grace_s=0.05,
         )
+    assert len(client.sent) == 1  # 确认已经发送，取消发生在发送之后而非发送前检查
 
 
 def test_client_cancel_policy_sends_notification_without_id_and_raises(tmp_path: Path):
