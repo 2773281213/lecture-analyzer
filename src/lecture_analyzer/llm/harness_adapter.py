@@ -8,6 +8,7 @@ Broker 不可达（连接失败）时回退到进程内直连无状态驱动，�
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Sequence
 from typing import Any
 
@@ -19,7 +20,11 @@ from .base import (
     LLMError,
     LLMProvider,
     Part,
+    TextPart,
     Usage,
+    _STATELESS_PARTS,
+    _repair_hint,
+    _repair_hint_persistent,
     retry_transient,
 )
 from .harness import (
@@ -36,6 +41,10 @@ from .harness.discovery import ResolvedCommand, get_harness_spec, resolve_harnes
 from .harness.process import build_clean_env
 
 _LOG = logging.getLogger(__name__)
+
+# H-7：上一次结果来自持久会话时，纠错只发短提示；同时在这里留一份「完整版」输入，
+# 万一下一次调用 Broker 恰好不可达、退回无状态直连，_complete 改用完整版（不会只给一句话）。
+_REPAIR_FALLBACK = threading.local()
 
 _DRIVERS: dict[str, HarnessDriver] = {
     "claude-code": ClaudeCodeDriver(),
@@ -112,6 +121,37 @@ class HarnessProvider(LLMProvider):
             raise LLMError(f"本机 Harness 渠道「{self.profile.name}」的 max_concurrency 必须是正整数") from exc
         return max(value, 1)
 
+    def _repair_parts(
+        self, parts: Sequence[Part], error: Exception, schema: type[BaseModel] | None = None
+    ) -> Sequence[Part]:
+        """H-7：上一次经 Broker 的持久会话成功（有 ack）时只发修复提示；否则按无状态版重发原资料。
+
+        调用方给了无状态路径的完整历史版（stateless_parts）时，完整版以它为基础，
+        这样回退到无状态直连的纠错轮同样带着完整历史。
+        """
+        from .harness.broker import peek_last_ack
+
+        alternate = _STATELESS_PARTS.get()
+        base_parts = alternate if alternate is not None else parts
+        full_parts = [*base_parts, TextPart(_repair_hint(error, schema))]
+        if peek_last_ack() is not None:
+            # 留完整版供 _complete 在回退无状态直连时使用；短提示只用于持久会话。
+            # 同时记下短提示本身：下一次 _complete 只有收到同一份短提示时才换用完整版，
+            # 防止上一轮遗留的线程本地状态误伤另一个请求（H-7）。
+            short_parts = [TextPart(_repair_hint_persistent(error, schema))]
+            _REPAIR_FALLBACK.value = (short_parts, full_parts)
+            return short_parts
+        _REPAIR_FALLBACK.value = None
+        return full_parts
+
+    def _uses_persistent_session_now(self) -> bool:
+        """本次调用是否会走 Broker 的持久会话（与 broker.handle_complete 的 use_persistent 同口径）。"""
+        if not self.profile.uses_persistent_session:
+            return False
+        from .harness.broker import default_scope
+
+        return bool(default_scope(self.profile).get("purpose"))
+
     def _complete(
         self,
         parts: Sequence[Part],
@@ -125,16 +165,39 @@ class HarnessProvider(LLMProvider):
 
         # 每轮 _complete 开始先清掉线程本地的 ack 残留：只有“本轮最终采用的结果来自原生持久会话”才允许推进 last_seen
         clear_last_ack()
+        # 调用方给的无状态路径完整历史版输入（没有则 None）
+        stateless_parts = _STATELESS_PARTS.get()
+        # 纠错短提示对应的完整版输入：本轮开始时取出（不让上一轮残留）；
+        # 只有本次 parts 就是当初那份短提示时才认（防止线程本地状态误伤无关请求）
+        repair = getattr(_REPAIR_FALLBACK, "value", None)
+        _REPAIR_FALLBACK.value = None
+        repair_fallback = None
+        if repair is not None:
+            short_parts, full_parts = repair
+            if list(parts) == list(short_parts):
+                repair_fallback = full_parts
         # Broker 处理线程内不要再经客户端递归调用自己；其余情况优先走 Broker 统一执行
         if not am_i_serving():
             client = client_from_env(timeout_s=self.profile.timeout_s)
             if client is not None:
+                # 本次若不会走持久会话（stateless 档案/无用途），Broker 侧也是无状态：带完整历史版
+                broker_parts = parts
+                if stateless_parts is not None and not self._uses_persistent_session_now():
+                    broker_parts = stateless_parts
                 try:
                     return self._complete_via_broker(
-                        client, parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens
+                        client, broker_parts, system=system, schema=schema, effort=effort,
+                        max_tokens=max_tokens,
                     )
                 except BrokerUnavailable as exc:
                     _LOG.warning("本机 Harness Broker 不可达（%s），回退直连无状态驱动", exc)
+        if repair_fallback is not None:
+            # 持久会话的短纠错提示不能发给无状态驱动（Broker 不可达/环境变量已失效都走这里）：
+            # 换回原资料（或完整历史版）+ 无状态版提示
+            parts = repair_fallback
+        elif stateless_parts is not None:
+            # 直连路径无持久会话记忆：改发完整历史版输入
+            parts = stateless_parts
         # 直连路径没有常驻会话与课程工作区：剥掉调用方按预检注入的工作区提示，避免提示里出现不存在的工具
         from .harness.workspace import strip_workspace_hints
 

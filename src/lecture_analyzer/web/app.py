@@ -15,6 +15,7 @@ settings_page.py（设置）、qa_page.py（问答）。
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 import secrets
 from collections.abc import AsyncIterator
@@ -69,7 +70,11 @@ STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stal
 mimetypes.add_type("font/woff2", ".woff2")
 
 
-def _cfg_signature(cfg: AppConfig) -> tuple[int, int] | None:
+def _cfg_signature(cfg: AppConfig) -> tuple[int, int, str] | None:
+    """配置是否变化的签名：config.toml 的 mtime/size + 同目录 .env 内容的 sha256（C-10/D16）。
+
+    .env 用内容摘要而不是 mtime/size，同尺寸、时间戳没变的修改也能发现。
+    """
     source = cfg.source
     if source is None:
         return None
@@ -77,7 +82,14 @@ def _cfg_signature(cfg: AppConfig) -> tuple[int, int] | None:
         stat = source.stat()
     except OSError:
         return None
-    return (stat.st_mtime_ns, stat.st_size)
+    env_digest = ""
+    env_path = source.parent / ".env"
+    try:
+        if env_path.is_file():
+            env_digest = hashlib.sha256(env_path.read_bytes()).hexdigest()
+    except OSError:
+        env_digest = ""
+    return (stat.st_mtime_ns, stat.st_size, env_digest)
 
 
 def set_app_cfg(app: Any, cfg: AppConfig) -> None:

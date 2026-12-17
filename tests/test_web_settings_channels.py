@@ -12,6 +12,7 @@ from lecture_analyzer import config_edit
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.library import Library
 from lecture_analyzer.llm.harness.discovery import ResolvedCommand
+from lecture_analyzer.llm.harness.pool import ResetResult
 from lecture_analyzer.llm.probe import CapabilityResult
 from lecture_analyzer.web import create_app
 from lecture_analyzer.web import settings_page, views
@@ -249,7 +250,7 @@ audio = true
     calls: list[tuple] = []
     monkeypatch.setattr(
         "lecture_analyzer.llm.harness.broker.reset_channel_harness",
-        lambda data_dir, name: calls.append((data_dir, name)) or 3,
+        lambda data_dir, name: calls.append((data_dir, name)) or ResetResult(3, 0),
     )
     res = _post(client, "/settings/harnesses/agy_victim/delete", replacement="replacement")
     assert res.status_code == 303
@@ -669,7 +670,7 @@ model = "gemini-4-neon"
     calls: list[tuple] = []
     monkeypatch.setattr(
         "lecture_analyzer.llm.harness.broker.reset_channel_harness",
-        lambda data_dir, name: calls.append((data_dir, name)) or 4,
+        lambda data_dir, name: calls.append((data_dir, name)) or ResetResult(4, 0),
     )
     client = _client_for(example_config)
     page = client.get("/settings").text
@@ -682,7 +683,32 @@ model = "gemini-4-neon"
     assert res.status_code == 303
     data_dir = load_config(example_config).data_dir
     assert calls == [(data_dir, "agy_reset")]
-    assert "已清理 4 个关联会话" in client.get(res.headers["location"]).text
+    assert "已重置 4 个关联会话" in client.get(res.headers["location"]).text
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (ResetResult(2, 1), "已重置 2 个；1 个会话正忙，稍后再试"),
+        (ResetResult(0, 0, unconfirmed=True), "重置请求已提交，未确认"),
+    ],
+)
+def test_harness_reset_sessions_route_reports_busy_and_unconfirmed(
+    example_config: Path, monkeypatch, result: ResetResult, expected: str,
+):
+    _append(example_config, """
+[harnesses.agy_reset_busy]
+harness = "antigravity"
+model = "gemini-4-neon"
+""")
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.broker.reset_channel_harness",
+        lambda data_dir, name: result,
+    )
+    client = _client_for(example_config)
+    res = _post(client, "/settings/harnesses/agy_reset_busy/reset")
+    assert res.status_code == 303
+    assert expected in client.get(res.headers["location"]).text
 
 
 def _harness_card(html: str, name: str) -> str:
@@ -1105,3 +1131,119 @@ def test_delete_target_inline_table_falls_back_to_plain_delete(tmp_path: Path):
     text = path.read_text(encoding="utf-8")
     assert "inline_acp" not in text and "keep_acp" in text
 
+
+
+# ---------- 阶段二 U-1 / C-11：接入概览与字段来源 ----------
+
+def test_access_overview_shows_counts_steps_and_check_problems(example_config: Path):
+    _append(example_config, """
+[models.broken_relay]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://relay.example/v1"
+
+[models.broken_relay.options]
+fallback = "missing_target"
+""")
+    # 再让一个步骤指向不存在的档案，确保概览里的「步骤覆盖」出现坏步骤链接
+    example_config.write_text(
+        example_config.read_text(encoding="utf-8").replace('extract = "claude"', 'extract = "missing_model"'),
+        encoding="utf-8",
+    )
+    page = _client_for(example_config).get("/settings").text
+    assert "模型接入概览" in page and 'href="#access"' in page.split('id="access"', 1)[0]
+    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
+    assert "档案 " in access and "已就绪" in access and "未就绪" in access
+    assert "备用模型「missing_target」不存在" in access  # cfg.check() 的问题上屏
+    assert "配置问题" in access and "没有配置问题" not in access
+    assert 'href="#steps"' in access
+    assert "添加 API 档案" in access and "添加本机 CLI" in access
+    # 只放链接，不挪动其他 section
+    assert page.index('id="access"') < page.index('id="dataflow"') < page.index('id="models"') \
+        < page.index('id="harnesses"') < page.index('id="steps"')
+    assert "<form" not in access and "<button" not in access
+
+
+def test_access_overview_reports_no_problems_when_config_clean(tmp_path: Path):
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[paths]
+data_dir = "data"
+
+[models.a]
+adapter = "openai_compat"
+model = "m-ok"
+base_url = "http://127.0.0.1:11434/v1"
+vision = true
+
+[steps]
+page_digest = "a"
+match = "a"
+exam_plan = "a"
+extract = "a"
+integrate = "a"
+review = "a"
+material = "a"
+report = "a"
+qa_retrieve = "a"
+qa = "a"
+""", encoding="utf-8")
+    page = _client_for(cfg_path).get("/settings").text
+    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
+    assert "没有配置问题" in access and "配置问题 " not in access
+
+
+def test_profile_row_uses_field_sources_and_returns_paths(example_config: Path, monkeypatch):
+    import os
+
+    from lecture_analyzer.web import settings_page
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    env = example_config.parent / ".env"
+    env.write_text("GEMINI_MODEL=dotenv-model\n", encoding="utf-8")
+    try:
+        cfg = load_config(example_config)
+        row = next(r for r in settings_page.settings_view(cfg)["profiles"] if r["name"] == "gemini")
+        assert row["model"] == "dotenv-model"
+        assert row["sources"]["model"].kind == "dotenv"
+        assert row["model_place"] == ".env 的 GEMINI_MODEL"
+        assert row["config_path"] == str(example_config.resolve())
+        assert row["env_path"] == str(env.resolve())
+    finally:
+        os.environ.pop("GEMINI_MODEL", None)
+
+
+def test_add_api_form_structured_options_match_accepted_modes(example_config: Path):
+    """C-7：UI 结构化下拉框的可选值集合 = 加载/写入接受的 STRUCTURED_MODES。"""
+    import re
+
+    from lecture_analyzer.llm.base import STRUCTURED_MODES
+
+    page = _client_for(example_config).get("/settings").text
+    form = page.split('id="add-api-form"', 1)[1].split("</details>", 1)[0]
+    select = form.split('name="structured"', 1)[1].split("</select>", 1)[0]
+    values = re.findall(r'value="([^"]+)"', select)
+    assert set(values) == set(STRUCTURED_MODES)
+
+
+def test_profile_card_shows_system_env_still_in_effect(example_config: Path, monkeypatch):
+    """C-11：.env 里置空但系统环境变量仍有值时，卡片提示「系统环境变量仍在生效」。"""
+    import os
+
+    from lecture_analyzer.web import settings_page
+
+    monkeypatch.setenv("GEMINI_MODEL", "sys-model")
+    env = example_config.parent / ".env"
+    env.write_text("GEMINI_MODEL=\n", encoding="utf-8")
+    try:
+        cfg = load_config(example_config)
+        row = next(r for r in settings_page.settings_view(cfg)["profiles"] if r["name"] == "gemini")
+        assert row["model"] == "sys-model"
+        assert row["sources"]["model"].kind == "system_env"
+        assert "系统环境变量仍在生效" in row["system_env_hint"] and "GEMINI_MODEL" in row["system_env_hint"]
+        page = _client_for(example_config).get("/settings").text
+        card = page[page.index('id="model-gemini"'):]
+        card = card[:card.index("</article>")]
+        assert "系统环境变量仍在生效" in card and "GEMINI_MODEL" in card
+    finally:
+        os.environ.pop("GEMINI_MODEL", None)

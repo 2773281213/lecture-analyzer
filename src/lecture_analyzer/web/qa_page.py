@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 from collections.abc import Sequence
 from contextlib import suppress
@@ -38,6 +39,7 @@ from .forms import (
 from .views import spine_color
 
 router = APIRouter()
+_LOG = logging.getLogger(__name__)
 MAX_BULK_REASK = 30
 MAX_HINT_LECTURES = 3
 MAX_REASK_NOTE_CHARS = 300
@@ -589,9 +591,14 @@ async def delete_thread(request: Request, course_id: int, thread: int) -> Redire
     try:
         from ..llm.harness.broker import reset_scope_harness
 
-        reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
+        result = reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
+        if result.busy or result.unconfirmed:
+            _LOG.warning(
+                "删除对话 %s/%s 后 Harness 清理未完全完成：cleaned=%d busy=%d unconfirmed=%s",
+                course_id, thread, result.cleaned, result.busy, result.unconfirmed,
+            )
     except Exception:  # noqa: BLE001
-        pass
+        _LOG.warning("删除对话 %s/%s 后 Harness 清理失败", course_id, thread, exc_info=True)
     return redirect(f"/courses/{course_id}/qa")
 
 
@@ -608,6 +615,11 @@ async def reset_thread(request: Request, course_id: int, thread: int) -> Redirec
         request.app.state.jobs.cancel(job.id)
     from ..llm.harness.broker import reset_scope_harness
 
-    reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
-    flash(request, "已重置这段对话的上下文")
+    result = reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
+    if result.unconfirmed:
+        flash(request, "重置请求已提交，未确认（Broker 响应超时）", "warning")
+    elif result.busy:
+        flash(request, f"已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试", "warning")
+    else:
+        flash(request, "已重置这段对话的上下文")
     return redirect(f"/courses/{course_id}/qa?thread={thread}")

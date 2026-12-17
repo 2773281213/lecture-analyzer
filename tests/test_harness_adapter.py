@@ -2066,3 +2066,196 @@ cleanup_conversation = true
     cap_results = check_capabilities(legacy_profile)
     assert any(r.key == "audio" and r.status == "ok" for r in cap_results)
     assert seen_audio == [True]
+
+# ---------- 阶段二 H-7：持久会话纠错只发修复提示 ----------
+
+def _bare_harness_provider(profile: HarnessChannel) -> HarnessProvider:
+    provider = object.__new__(HarnessProvider)
+    provider.target = profile
+    provider.profile = profile
+    return provider
+
+
+def test_repair_uses_persistent_short_hint_only_when_last_ack_exists():
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    calls: list[list] = []
+
+    def fake_complete(parts, **kwargs):
+        calls.append(list(parts))
+        if len(calls) == 1:
+            broker._LAST_ACK.value = {"course_id": 7, "purpose": "qa:1", "request_id": "r1"}
+            return "不是 JSON", Usage()
+        return '{"ok": true, "answer": "x"}', Usage()
+
+    provider._complete = fake_complete  # type: ignore[method-assign]
+    try:
+        result = provider.generate_structured([TextPart("很长的转写：" + "资料" * 500)], _SampleSchema)
+    finally:
+        broker.clear_last_ack()
+        import lecture_analyzer.llm.harness_adapter as harness_adapter_mod
+
+        harness_adapter_mod._REPAIR_FALLBACK.value = None
+    assert result.output == _SampleSchema(ok=True, answer="x")
+    assert len(calls) == 2
+    assert len(calls[1]) == 1 and isinstance(calls[1][0], TextPart)
+    assert "很长的转写" not in calls[1][0].text
+    assert "你上一条回复没有通过 _SampleSchema 校验" in calls[1][0].text
+    assert "不要重新分析资料" in calls[1][0].text
+
+
+def test_repair_without_ack_resends_original_parts_with_stateless_hint():
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    broker.clear_last_ack()
+    calls: list[list] = []
+
+    def fake_complete(parts, **kwargs):
+        calls.append(list(parts))
+        if len(calls) == 1:
+            return "不是 JSON", Usage()
+        return '{"ok": true, "answer": "x"}', Usage()
+
+    provider._complete = fake_complete  # type: ignore[method-assign]
+    provider.generate_structured([TextPart("转写原文")], _SampleSchema)
+    assert len(calls[1]) == 2 and calls[1][0].text == "转写原文"
+    assert "请重新完成同样的任务" in calls[1][1].text
+
+
+def test_repair_falls_back_to_full_parts_when_broker_unavailable(monkeypatch):
+    from lecture_analyzer.llm.harness.broker import BrokerUnavailable
+
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    broker.clear_last_ack()
+
+    class FlakyClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(self, profile, parts, **kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                broker._LAST_ACK.value = {"course_id": 7, "purpose": "qa:1", "request_id": "r1"}
+                return "不是 JSON", Usage()
+            raise BrokerUnavailable("Broker 中途退出")
+
+    client = FlakyClient()
+    monkeypatch.setattr(broker, "client_from_env", lambda timeout_s=None: client)
+    local_calls: list[list] = []
+
+    def fake_local(parts, **kwargs):
+        local_calls.append(list(parts))
+        return '{"ok": true, "answer": "x"}', Usage()
+
+    provider._complete_local = fake_local  # type: ignore[method-assign]
+    try:
+        result = provider.generate_structured([TextPart("转写原文")], _SampleSchema)
+    finally:
+        broker.clear_last_ack()
+    assert result.output == _SampleSchema(ok=True, answer="x")
+    assert len(local_calls) == 1 and len(local_calls[0]) == 2
+    assert local_calls[0][0].text == "转写原文"
+    assert "请重新完成同样的任务" in local_calls[0][1].text
+    assert "你上一条回复" not in local_calls[0][1].text
+
+
+def test_repair_falls_back_to_full_parts_when_broker_env_missing(monkeypatch):
+    """H-7：第二次调用连 Broker 环境变量都没有时，无状态直连也要拿到完整版纠错输入。"""
+    from pydantic import ValidationError
+
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    broker._LAST_ACK.value = {"course_id": 7, "purpose": "qa:1", "request_id": "r1"}
+    try:
+        try:
+            _SampleSchema.model_validate({})
+        except ValidationError as exc:
+            short = provider._repair_parts([TextPart("转写原文")], exc, _SampleSchema)
+        assert len(short) == 1
+        broker.clear_last_ack()
+        captured: list[list] = []
+        monkeypatch.setattr(broker, "client_from_env", lambda timeout_s=None: None)
+
+        def fake_local(parts, **kwargs):
+            captured.append(list(parts))
+            return '{"ok": true, "answer": "x"}', Usage()
+
+        provider._complete_local = fake_local  # type: ignore[method-assign]
+        provider._complete(short, system=None, schema=_SampleSchema, effort=None, max_tokens=100)
+        assert len(captured) == 1 and len(captured[0]) == 2
+        assert captured[0][0].text == "转写原文"
+        assert "请重新完成同样的任务" in captured[0][1].text
+    finally:
+        broker.clear_last_ack()
+
+
+def test_harness_provider_stateless_parts_for_direct_and_stateless_not_persistent(monkeypatch):
+    """评审修复 1：HarnessProvider 在持久会话走 parts；直连/非持久才改用无状态完整历史版。"""
+    from lecture_analyzer.llm.harness.broker import BrokerUnavailable
+
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    slim = [TextPart("省略历史的版本")]
+    full = [TextPart("完整历史版本")]
+    broker.clear_last_ack()
+
+    class DeadClient:
+        def complete(self, *args, **kwargs):
+            raise BrokerUnavailable("Broker 不可用")
+
+    captured: list[list] = []
+
+    def fake_local(parts, **kwargs):
+        captured.append(list(parts))
+        return '{"ok": true, "answer": "x"}', Usage()
+
+    monkeypatch.setattr(broker, "client_from_env", lambda timeout_s=None: DeadClient())
+    provider._complete_local = fake_local  # type: ignore[method-assign]
+    provider.generate_structured(slim, _SampleSchema, stateless_parts=full)
+    assert captured and captured[0][0].text == "完整历史版本"
+
+    seen: list[list] = []
+
+    class OkClient:
+        def complete(self, profile_arg, parts, *, system=None, schema=None, effort=None, max_tokens=None, scope=None):
+            seen.append(list(parts))
+            return '{"ok": true, "answer": "x"}', Usage()
+
+    monkeypatch.setattr(broker, "client_from_env", lambda timeout_s=None: OkClient())
+    provider2 = _bare_harness_provider(profile)
+    with broker.harness_scope(7, "qa:1"):
+        provider2.generate_structured(slim, _SampleSchema, stateless_parts=full)
+    assert seen[-1][0].text == "省略历史的版本"  # 持久会话仍用 parts
+
+    provider3 = _bare_harness_provider(profile)
+    provider3.generate_structured(slim, _SampleSchema, stateless_parts=full)  # 无用途：不会走持久会话
+    assert seen[-1][0].text == "完整历史版本"
+
+
+def test_repair_full_parts_use_stateless_history_when_provided():
+    """评审修复 1：有完整历史版时，持久纠错留作回退的完整版以它为基础。"""
+    from pydantic import ValidationError
+
+    profile = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_schema")
+    provider = _bare_harness_provider(profile)
+    import lecture_analyzer.llm.harness_adapter as harness_adapter_mod
+    from lecture_analyzer.llm import base as base_mod
+
+    broker._LAST_ACK.value = {"course_id": 7, "purpose": "qa:1", "request_id": "r1"}
+    try:
+        token = base_mod._STATELESS_PARTS.set([TextPart("完整历史版本")])
+        try:
+            try:
+                _SampleSchema.model_validate({})
+            except ValidationError as exc:
+                short = provider._repair_parts([TextPart("省略历史的版本")], exc, _SampleSchema)
+        finally:
+            base_mod._STATELESS_PARTS.reset(token)
+        assert len(short) == 1
+        _short, full = harness_adapter_mod._REPAIR_FALLBACK.value
+        assert [part.text for part in full][0] == "完整历史版本"
+        assert "请重新完成同样的任务" in full[-1].text
+    finally:
+        broker.clear_last_ack()
+        harness_adapter_mod._REPAIR_FALLBACK.value = None

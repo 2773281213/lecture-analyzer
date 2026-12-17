@@ -187,8 +187,17 @@ async def reset_harness(request: Request, course_id: int) -> RedirectResponse:
         request.app.state.jobs.cancel(job.id)
     from ..llm.harness.broker import reset_course_harness
 
-    cleaned = reset_course_harness(request.app.state.cfg.data_dir, course.id)
-    flash(request, f"已重置本课 Harness 上下文（清理 {cleaned} 个会话）")
+    result = reset_course_harness(request.app.state.cfg.data_dir, course.id)
+    if result.unconfirmed:
+        flash(request, "重置请求已提交，未确认（Broker 响应超时）", "warning")
+    elif result.busy:
+        flash(
+            request,
+            f"已重置本课 Harness 上下文（已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试）",
+            "warning",
+        )
+    else:
+        flash(request, f"已重置本课 Harness 上下文（已重置 {result.cleaned} 个会话）")
     return redirect(f"/courses/{course_id}")
 
 

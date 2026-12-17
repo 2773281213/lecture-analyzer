@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import contextvars
+import errno
+import http.client
 import json
 import logging
 import os
@@ -42,7 +44,7 @@ from ..base import (
     Usage,
 )
 from . import HarnessCancelled, HarnessRequest, HarnessTransientError
-from .pool import HarnessPool
+from .pool import HarnessPool, ResetResult
 from .sessions import SessionStore
 
 _LOG = logging.getLogger(__name__)
@@ -52,6 +54,7 @@ BROKER_TOKEN_ENV = "LEC_HARNESS_BROKER_TOKEN"
 BROKER_JSON = "broker.json"
 PROTOCOL_VERSION = 1
 _MAX_BODY = 256 * 1024 * 1024  # 批量课件图等大请求的上限
+_SESSION_ACTION_TIMEOUT_S = 30.0  # 会话管理 HTTP 请求超时（明显大于服务端重置总时限 10 秒）
 
 # 当前进程内的 Broker 实例（宿主进程里的 HTTP 服务线程）
 _CURRENT_LOCK = threading.Lock()
@@ -91,6 +94,33 @@ def cancel_job(job_id: int) -> int:
 
 class BrokerUnavailable(RuntimeError):
     """Broker 连接失败 / 未启动 / 令牌失效：调用方应回退直连无状态驱动，不得当作业务错误。"""
+
+
+class BrokerRequestUnconfirmed(RuntimeError):
+    """已连上 Broker 但等待重置响应超时：请求可能已受理，不得回退本地锁外清理。"""
+
+
+def _is_connection_refused(exc: BaseException) -> bool:
+    """只把明确未建立连接的拒绝/不可达归为可本地降级；半途断连不算。"""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, ConnectionRefusedError):
+            return True
+        if isinstance(current, OSError) and getattr(current, "errno", None) == errno.ECONNREFUSED:
+            return True
+        for attr in ("reason", "__cause__", "__context__"):
+            nested = getattr(current, attr, None)
+            if isinstance(nested, BaseException):
+                stack.append(nested)
+        for arg in getattr(current, "args", ()) or ():
+            if isinstance(arg, BaseException):
+                stack.append(arg)
+    return False
 
 
 def set_broker_env(url: str, token: str) -> None:
@@ -151,6 +181,14 @@ def default_scope(profile: ModelProfile | HarnessChannel) -> dict[str, Any]:
 
 def clear_last_ack() -> None:
     _LAST_ACK.value = None
+
+
+def peek_last_ack() -> dict[str, Any] | None:
+    """只读查看本轮最近一次 Broker 持久会话的 ack（H-7 纠错判断用，不弹出、不推进）。"""
+    value = getattr(_LAST_ACK, "value", None)
+    if isinstance(value, dict) and value.get("request_id"):
+        return value
+    return None
 
 
 def pop_last_ack() -> dict[str, Any] | None:
@@ -287,14 +325,39 @@ class HarnessBrokerClient:
             "Content-Type": "application/json; charset=utf-8",
         }
 
-    def health(self, timeout_s: float = 2.0) -> bool:
+    def health_status(self, timeout_s: float = 2.0) -> str:
+        """健康检查结果：ok / unreachable（明确未连上）/ timeout（无响应）/ bad（有响应但状态或内容不对）。"""
         req = urllib.request.Request(self.url + "/v1/health", headers=self._headers(), method="GET")
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            return bool(resp.status == 200 and isinstance(data, dict) and data.get("ok") is True)
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError):
-            return False
+                status = int(resp.status)
+                raw = resp.read()
+        except urllib.error.HTTPError:
+            return "bad"
+        except TimeoutError:
+            return "timeout"
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                return "timeout"
+            if _is_connection_refused(exc):
+                return "unreachable"
+            return "bad"
+        except (ConnectionError, OSError) as exc:
+            return "unreachable" if _is_connection_refused(exc) else "bad"
+        except http.client.HTTPException:
+            return "bad"
+        if status != 200:
+            return "bad"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return "bad"
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            return "bad"
+        return "ok"
+
+    def health(self, timeout_s: float = 2.0) -> bool:
+        return self.health_status(timeout_s=timeout_s) == "ok"
 
     def complete(
         self,
@@ -383,9 +446,21 @@ class HarnessBrokerClient:
         session = data.get("session")
         return dict(session) if isinstance(session, dict) else None
 
-    def session_last_seen(self, course_id: int, purpose: str) -> int | None:
+    def session_last_seen(
+        self, course_id: int, purpose: str, prefix_hash: str | None = None,
+        fingerprint: str | None = None, profile_name: str | None = None,
+        harness_kind: str | None = None, model: str | None = None,
+    ) -> int | None:
+        """查询原生会话已看到的最后轮次；调用方给了身份字段时，服务端逐项比对映射记录。"""
+        params: dict[str, Any] = {"course_id": course_id, "purpose": purpose}
+        for key, value in (
+            ("prefix_hash", prefix_hash), ("fingerprint", fingerprint),
+            ("profile_name", profile_name), ("harness_kind", harness_kind), ("model", model),
+        ):
+            if value is not None:
+                params[key] = value
         data = self._get_json(
-            "/v1/sessions/last_seen", {"course_id": course_id, "purpose": purpose},
+            "/v1/sessions/last_seen", params,
             timeout_s=10.0, error_label="会话进度",
         )
         return data.get("last_seen_turn_id")
@@ -415,10 +490,26 @@ class HarnessBrokerClient:
             self.url + path, data=body, headers=self._headers(), method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-            raise BrokerUnavailable(f"无法连接本机 Harness Broker：{exc}") from exc
+            with urllib.request.urlopen(req, timeout=_SESSION_ACTION_TIMEOUT_S) as resp:
+                raw = resp.read()
+        except TimeoutError as exc:
+            raise BrokerRequestUnconfirmed(f"Broker 已受理但响应超时：{exc}") from exc
+        except urllib.error.HTTPError as exc:
+            raise BrokerRequestUnconfirmed(f"Broker 返回 HTTP {exc.code}，请求未确认") from exc
+        except urllib.error.URLError as exc:
+            if _is_connection_refused(exc):
+                raise BrokerUnavailable(f"无法连接本机 Harness Broker：{exc}") from exc
+            raise BrokerRequestUnconfirmed(f"Broker 请求可能已送达但未确认：{exc}") from exc
+        except (ConnectionError, OSError) as exc:
+            if _is_connection_refused(exc):
+                raise BrokerUnavailable(f"无法连接本机 Harness Broker：{exc}") from exc
+            raise BrokerRequestUnconfirmed(f"Broker 请求可能已送达但未确认：{exc}") from exc
+        except http.client.HTTPException as exc:
+            raise BrokerRequestUnconfirmed(f"Broker 响应不完整，请求未确认：{exc}") from exc
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise BrokerRequestUnconfirmed(f"Broker 响应无法解析，请求未确认：{exc}") from exc
         return data if isinstance(data, dict) else {"ok": False}
 
     def cancel_scope(self, course_id: int | None, purpose: str) -> bool:
@@ -428,26 +519,42 @@ class HarnessBrokerClient:
         )
         return bool(data.get("ok"))
 
-    def reset_scope(self, course_id: int | None, purpose: str) -> int:
-        """重置指定会话作用域：先取消在途 turn，再清映射并清理登记过的原生会话；返回清理了几个会话。"""
+    @staticmethod
+    def _reset_result(data: dict[str, Any]) -> ResetResult:
+        if not isinstance(data, dict) or data.get("ok") is not True:
+            raise BrokerRequestUnconfirmed("Broker 重置响应未确认（ok 不为 true）")
+        cleaned = data.get("cleaned")
+        if type(cleaned) is not int or cleaned < 0:
+            raise BrokerRequestUnconfirmed(f"Broker 重置响应 cleaned 无效：{cleaned!r}")
+        busy = data.get("busy", 0)  # 兼容缺少 busy 字段的旧版成功响应
+        if type(busy) is not int or busy < 0:
+            raise BrokerRequestUnconfirmed(f"Broker 重置响应 busy 无效：{busy!r}")
+        return ResetResult(cleaned, busy)
+
+    def reset_scope(self, course_id: int | None, purpose: str) -> ResetResult:
+        """重置指定会话作用域：返回已重置数/忙碌未重置数。"""
         data = self._post_session_action(
             "/v1/sessions/reset", {"course_id": course_id, "purpose": purpose}
         )
-        return int(data.get("cleaned") or 0)
+        return self._reset_result(data)
 
-    def reset_course(self, course_id: int) -> int:
-        """重置一门课的全部 Harness 上下文（映射 + 原生会话 + 工作区）；返回清理了几个会话。"""
+    def reset_course(self, course_id: int) -> ResetResult:
+        """重置一门课的全部 Harness 上下文（映射 + 原生会话 + 工作区）。"""
         data = self._post_session_action("/v1/sessions/reset_course", {"course_id": course_id})
-        return int(data.get("cleaned") or 0)
+        return self._reset_result(data)
 
-    def reset_channel(self, channel_name: str) -> int:
-        """删除渠道：按 channel_name 清理在途 turn、进程、映射与登记过的原生会话；返回清理了几个会话。"""
+    def reset_channel(self, channel_name: str) -> ResetResult:
+        """删除渠道：按 channel_name 清理在途 turn、进程、映射与登记过的原生会话。"""
         data = self._post_session_action("/v1/sessions/reset-channel", {"channel_name": channel_name})
-        return int(data.get("cleaned") or 0)
+        return self._reset_result(data)
 
-    def courseware_sent(self, course_id: int, purpose: str, lecture_id: int) -> bool:
-        query = urllib.parse.urlencode({"course_id": course_id, "purpose": purpose,
-                                         "lecture_id": lecture_id})
+    def courseware_sent(
+        self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str | None = None
+    ) -> bool:
+        params: dict[str, Any] = {"course_id": course_id, "purpose": purpose, "lecture_id": lecture_id}
+        if prefix_hash is not None:
+            params["prefix_hash"] = prefix_hash
+        query = urllib.parse.urlencode(params)
         req = urllib.request.Request(
             self.url + "/v1/sessions/courseware?" + query, headers=self._headers(), method="GET"
         )
@@ -602,7 +709,19 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         if parsed is None:
             return
         course_id, purpose = parsed
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+        # H-6 / 评审修复：调用方带了会话身份字段时，任一字段与记录不一致都按「没见过历史」处理
+        expected = {
+            key: query.get(key, [""])[0]
+            for key in ("prefix_hash", "fingerprint", "profile_name", "harness_kind", "model")
+        }
+        expected = {key: value for key, value in expected.items() if value}
         record = self.broker._store.get(course_id, purpose)
+        if expected and (
+            not record or any(record.get(key) != value for key, value in expected.items())
+        ):
+            self._send_json(200, {"ok": True, "last_seen_turn_id": None})
+            return
         self._send_json(200, {"ok": True, "last_seen_turn_id": record.get("last_seen_turn_id") if record else None})
 
     def _session_scope_from(self, payload: dict[str, Any]) -> tuple[int | None, str] | None:
@@ -639,8 +758,8 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         if scope is None:
             self._send_json(400, {"ok": False, "error": "参数不完整"})
             return
-        cleaned = self.broker.reset_scope(scope[0], scope[1])
-        self._send_json(200, {"ok": True, "cleaned": cleaned})
+        result = self.broker.reset_scope(scope[0], scope[1])
+        self._send_json(200, {"ok": True, "cleaned": result.cleaned, "busy": result.busy})
 
     def _handle_reset_course(self) -> None:
         if not self._authenticated():
@@ -653,8 +772,8 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         if not isinstance(course_id, int):
             self._send_json(400, {"ok": False, "error": "参数不完整"})
             return
-        cleaned = self.broker.reset_course(course_id)
-        self._send_json(200, {"ok": True, "cleaned": cleaned})
+        result = self.broker.reset_course(course_id)
+        self._send_json(200, {"ok": True, "cleaned": result.cleaned, "busy": result.busy})
 
     def _handle_reset_channel(self) -> None:
         if not self._authenticated():
@@ -667,8 +786,8 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         if not isinstance(channel_name, str) or not channel_name:
             self._send_json(400, {"ok": False, "error": "参数不完整"})
             return
-        cleaned = self.broker.reset_channel(channel_name)
-        self._send_json(200, {"ok": True, "cleaned": cleaned})
+        result = self.broker.reset_channel(channel_name)
+        self._send_json(200, {"ok": True, "cleaned": result.cleaned, "busy": result.busy})
 
     def _handle_courseware_get(self) -> None:
         if not self._authenticated():
@@ -682,7 +801,15 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"ok": False, "error": "course_id / lecture_id 必须是整数"})
             return
         purpose = query.get("purpose", [""])[0]
-        sent = self.broker._store.courseware_sent(course_id, purpose, lecture_id)
+        prefix_hash = query.get("prefix_hash", [""])[0] or None
+        if prefix_hash is not None:
+            record = self.broker._store.get(course_id, purpose)
+            sent = bool(
+                record and record.get("prefix_hash") == prefix_hash
+                and self.broker._store.courseware_sent(course_id, purpose, lecture_id)
+            )
+        else:
+            sent = self.broker._store.courseware_sent(course_id, purpose, lecture_id)
         self._send_json(200, {"ok": True, "sent": sent})
 
     def _handle_courseware_mark(self) -> None:
@@ -883,26 +1010,15 @@ class HarnessBrokerServer:
         """取消指定会话作用域的在途 turn（保留映射与原生会话，供取消联动使用）。"""
         return self._pool.cancel_scope(course_id, purpose)
 
-    def reset_scope(self, course_id: int | None, purpose: str) -> int:
+    def reset_scope(self, course_id: int | None, purpose: str) -> ResetResult:
         """重置一个会话作用域：取消在途 → 清映射 → 清理登记过的原生会话。"""
         return self._pool.reset_scope(course_id, purpose)
 
-    def reset_course(self, course_id: int) -> int:
-        """重置一门课的全部 Harness 上下文：每个登记过的会话作用域逐一重置，并删除课程工作区。
+    def reset_course(self, course_id: int) -> ResetResult:
+        """重置一门课的全部 Harness 上下文（映射、池会话与登记过的原生会话）；不删除可重建的课程工作区。"""
+        return self._pool.reset_course_sessions(course_id)
 
-        除了落盘映射，还要摘除池中尚未落盘的活动会话（首轮进行中/排队中的常驻进程）。
-        """
-        cleaned = 0
-        for record in list(self._store.all()):
-            if str(record.get("course_id")) == str(course_id) and isinstance(record.get("purpose"), str):
-                cleaned += self._pool.reset_scope(course_id, record["purpose"])
-        self._pool.reset_course_sessions(course_id)
-        from .workspace import remove_course_workspace
-
-        remove_course_workspace(self.data_dir, course_id)
-        return cleaned
-
-    def reset_channel(self, channel_name: str) -> int:
+    def reset_channel(self, channel_name: str) -> ResetResult:
         """删除渠道：按 channel_name 清运行态（在途 turn、池进程、映射与登记过的原生会话）。"""
         return self._pool.reset_channel(channel_name)
 
@@ -942,29 +1058,37 @@ def broker_is_alive(data_dir: Path) -> bool:
         return False
 
 
+def _discover_broker_status(data_dir: Path) -> str:
+    """发现可用 Broker：ok / none（未发现或连不上）/ unconfirmed（有响应但健康检查异常）。"""
+    url = os.environ.get(BROKER_URL_ENV)
+    token = os.environ.get(BROKER_TOKEN_ENV)
+    if url and token:
+        status = HarnessBrokerClient(url, token).health_status()
+        if status == "ok":
+            return "ok"
+        if status == "bad":
+            return "unconfirmed"
+        # 已失效的旧环境变量（拒绝/超时）：清掉，继续从磁盘 broker.json 发现
+        clear_broker_env()
+    info = read_broker_info(data_dir)
+    if not info:
+        return "none"
+    status = HarnessBrokerClient(str(info["url"]), str(info["token"])).health_status()
+    if status == "ok":
+        set_broker_env(str(info["url"]), str(info["token"]))
+        return "ok"
+    if status in ("timeout", "bad"):
+        return "unconfirmed"
+    return "none"
+
+
 def discover_broker_env(data_dir: Path) -> bool:
     """若环境变量已指向存活 Broker，或磁盘上有存活 Broker，则把 url/token 写入环境变量。
 
     HarnessProvider 只读环境变量，因此 worker 无需知道书库路径；宿主进程在启动时调用本函数即可。
     已有环境变量也做一次带令牌的健康检查（防止 Windows PID 复用/陈旧 env 指向已死 Broker）。
     """
-    url = os.environ.get(BROKER_URL_ENV)
-    token = os.environ.get(BROKER_TOKEN_ENV)
-    if url and token:
-        try:
-            if HarnessBrokerClient(url, token).health():
-                return True
-        except Exception:  # noqa: BLE001
-            pass
-        # 已失效的旧环境变量：清掉，继续从磁盘 broker.json 发现
-        clear_broker_env()
-    info = read_broker_info(data_dir)
-    if not info:
-        return False
-    if not HarnessBrokerClient(str(info["url"]), str(info["token"])).health():
-        return False
-    set_broker_env(str(info["url"]), str(info["token"]))
-    return True
+    return _discover_broker_status(data_dir) == "ok"
 
 
 @contextmanager
@@ -1014,8 +1138,8 @@ def client_from_env(timeout_s: float | None = None) -> HarnessBrokerClient | Non
     return HarnessBrokerClient(url, token, timeout_s=timeout_s)
 
 
-def _reset_course_local(data_dir: Path, course_id: int) -> int:
-    """没有可用 Broker 时的本地清理（例如纯 CLI 场景）：清映射与工作区，并清理登记过的原生会话。"""
+def _reset_course_local(data_dir: Path, course_id: int) -> ResetResult:
+    """没有可用 Broker 时的本地清理（例如纯 CLI 场景）：清映射并清理登记过的原生会话，不动工作区。"""
     root = harness_cache_root(data_dir)
     store = SessionStore(root)
     records = [record for record in store.all() if str(record.get("course_id")) == str(course_id)]
@@ -1032,20 +1156,17 @@ def _reset_course_local(data_dir: Path, course_id: int) -> int:
                 cleanup.clean_native_session(kind, session_id)
             except Exception:  # noqa: BLE001
                 _LOG.debug("本地作废清理原生会话 %s 失败", session_id, exc_info=True)
-    from .workspace import remove_course_workspace
-
-    remove_course_workspace(data_dir, course_id)
-    return len(records)
+    return ResetResult(len(records), 0)
 
 
-def _reset_scope_local(data_dir: Path, course_id: int | None, purpose: str) -> int:
+def _reset_scope_local(data_dir: Path, course_id: int | None, purpose: str) -> ResetResult:
     """没有可用 Broker 时的本地清理：只清这一个会话作用域的映射与登记过的原生会话。"""
     store = SessionStore(harness_cache_root(data_dir))
     if course_id is None:
-        return 0
+        return ResetResult(0, 0)
     record = store.delete(course_id, purpose)
     if record is None:
-        return 0
+        return ResetResult(0, 0)
     from . import cleanup
 
     kind = record.get("harness_kind")
@@ -1055,7 +1176,7 @@ def _reset_scope_local(data_dir: Path, course_id: int | None, purpose: str) -> i
             cleanup.clean_native_session(kind, session_id)
         except Exception:  # noqa: BLE001
             _LOG.debug("本地作废清理原生会话 %s 失败", session_id, exc_info=True)
-    return 1
+    return ResetResult(1, 0)
 
 
 def _local_broker_for(data_dir: Path) -> HarnessBrokerServer | None:
@@ -1117,30 +1238,40 @@ def _reset_via_broker(
     client_action: Any,
     local_fallback: Any,
     warn_label: str,
-) -> int:
+) -> ResetResult:
     local = _local_broker_for(data_dir)
     if local is not None:
-        return int(local_action(local))
+        return local_action(local)
     client = client_from_env()
     if client is not None:
         try:
-            return int(client_action(client))
+            return client_action(client)
+        except BrokerRequestUnconfirmed as exc:
+            _LOG.warning("Broker 已受理%s但响应超时，结果未确认：%s", warn_label, exc)
+            return ResetResult(0, 0, unconfirmed=True)
         except BrokerUnavailable:
             clear_broker_env()
     # 非 owner 从属网页进程在宿主重启 Broker 后，先从最新 broker.json 重连再决定是否本地降级
-    if discover_broker_env(data_dir):
+    status = _discover_broker_status(data_dir)
+    if status == "ok":
         reconnected = client_from_env()
         if reconnected is not None:
             try:
-                return int(client_action(reconnected))
+                return client_action(reconnected)
+            except BrokerRequestUnconfirmed as exc:
+                _LOG.warning("Broker 已受理%s但响应超时，结果未确认：%s", warn_label, exc)
+                return ResetResult(0, 0, unconfirmed=True)
             except BrokerUnavailable:
                 clear_broker_env()
+    elif status == "unconfirmed":
+        _LOG.warning("发现 Broker 阶段健康检查异常，%s结果未确认", warn_label)
+        return ResetResult(0, 0, unconfirmed=True)
     _LOG.warning("共享 Broker 不可达，回退本地清理%s", warn_label)
-    return int(local_fallback())
+    return local_fallback()
 
 
-def reset_scope_harness(data_dir: Path, course_id: int | None, purpose: str) -> int:
-    """重置一个会话作用域：优先本地 Broker，其次共享 Broker HTTP（失效先重连）；仍失败回退本地清文件。"""
+def reset_scope_harness(data_dir: Path, course_id: int | None, purpose: str) -> ResetResult:
+    """重置一个会话作用域：优先本地 Broker，其次共享 Broker HTTP（失效先重连）；连不上才回退本地清文件。"""
     return _reset_via_broker(
         data_dir,
         lambda broker: broker.reset_scope(course_id, purpose),
@@ -1150,7 +1281,7 @@ def reset_scope_harness(data_dir: Path, course_id: int | None, purpose: str) -> 
     )
 
 
-def reset_course_harness(data_dir: Path, course_id: int) -> int:
+def reset_course_harness(data_dir: Path, course_id: int) -> ResetResult:
     """重置一门课的全部 Harness 上下文（删课程/重置本课上下文时调用）；HTTP 失效先重连再本地降级。"""
     return _reset_via_broker(
         data_dir,
@@ -1161,7 +1292,7 @@ def reset_course_harness(data_dir: Path, course_id: int) -> int:
     )
 
 
-def _reset_channel_local(data_dir: Path, channel_name: str) -> int:
+def _reset_channel_local(data_dir: Path, channel_name: str) -> ResetResult:
     """没有可用 Broker 时的本地按渠道清理：删映射并清理登记过的原生会话。"""
     store = SessionStore(harness_cache_root(data_dir))
     cleaned = 0
@@ -1182,11 +1313,11 @@ def _reset_channel_local(data_dir: Path, channel_name: str) -> int:
             except Exception:  # noqa: BLE001
                 _LOG.debug("本地按渠道清理原生会话 %s 失败", session_id, exc_info=True)
         cleaned += 1
-    return cleaned
+    return ResetResult(cleaned, 0)
 
 
-def reset_channel_harness(data_dir: Path, channel_name: str) -> int:
-    """删除本机 Harness 渠道时清理运行态：优先本地 Broker，其次共享 Broker HTTP；仍失败回退本地清文件。"""
+def reset_channel_harness(data_dir: Path, channel_name: str) -> ResetResult:
+    """删除本机 Harness 渠道时清理运行态：优先本地 Broker，其次共享 Broker HTTP；连不上才回退本地清文件。"""
     return _reset_via_broker(
         data_dir,
         lambda broker: broker.reset_channel(channel_name),

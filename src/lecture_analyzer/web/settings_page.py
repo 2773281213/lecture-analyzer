@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 from collections.abc import Callable
@@ -21,8 +22,8 @@ from starlette.concurrency import run_in_threadpool
 from .. import __version__, backup as backup_store, community, config_edit, dataflow
 from ..apphome import sync_warning
 from ..asr.models import QWEN3_REPOS, cache_root, model_status
-from ..config import AppConfig, ConfigError
-from ..credentials import SOURCE_LABELS, check_name, delete_secret, secret_source
+from ..config import AppConfig, ConfigError, _missing_capabilities, field_sources
+from ..credentials import check_name, delete_secret
 from ..doctor import BundleError, bundle_bytes, run_doctor
 from ..llm import HarnessChannel, LLMError, ModelProfile
 from ..llm.probe import CapabilityResult, check_capabilities, list_remote_models, ping, short_error
@@ -31,6 +32,7 @@ from .manage_courses import LOCAL_ASR
 from .model_select import profile_option_groups
 
 router = APIRouter()
+_LOG = logging.getLogger(__name__)
 SETTINGS_FORM_BYTES = 8 * 1024
 MAX_KEY_CHARS = 400
 _SLOW_HARNESS_STEPS = ("page_digest", "match", "qa_retrieve")
@@ -172,6 +174,37 @@ def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
     return f"harness-{target.name}" if isinstance(target, HarnessChannel) else f"model-{target.name}"
 
 
+def _access_summary(cfg: AppConfig, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """U-1 接入概览：状态计数（U-4 前只分已就绪 / 未就绪）、步骤覆盖、cfg.check() 发现的问题。"""
+    steps_ok = 0
+    steps_bad = 0
+    for step in config_edit.STEP_LABELS:
+        try:
+            target = cfg.resolve_target(cfg.steps.get(step, ""))
+        except ConfigError:
+            steps_bad += 1
+            continue
+        unusable = (
+            not target.is_configured
+            or (isinstance(target, ModelProfile) and target.missing_base_url)
+            or bool(_missing_capabilities(step, target))
+        )
+        if unusable:
+            steps_bad += 1
+        else:
+            steps_ok += 1
+    return {
+        "counts": {
+            "total": len(rows),
+            "ready": sum(1 for row in rows if row["ready"]),
+            "not_ready": sum(1 for row in rows if not row["ready"]),
+        },
+        "steps_ok": steps_ok,
+        "steps_bad": steps_bad,
+        "problems": cfg.check(),
+    }
+
+
 def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     from ..llm.harness.broker import read_pool_stats
 
@@ -285,6 +318,7 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "dataflow": dataflow.data_flow_rows(cfg), "dataflow_asr": dataflow.asr_row(cfg),
         "dataflow_course_asr": dataflow.course_asr_rows(cfg, courses),
         "dataflow_local_asr": dataflow.local_asr_row(cfg, courses),
+        "access_summary": _access_summary(cfg, rows),
         "feedback_url": community.NEW_ISSUE_URL,
     }
 
@@ -304,48 +338,51 @@ def _profile_row(
     name: str, profile: ModelProfile, pool_stats: dict[str, dict[str, int]] | None = None,
     cfg: AppConfig | None = None,
 ) -> dict[str, Any]:
-    source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
-    missing_url = profile.missing_base_url
-    key_invalid = source == "invalid"
+    env_path = (cfg.root / ".env") if cfg is not None else None
+    # C-11：三个字段的来源统一由 config.field_sources 给出（凭据管理器 / .env / 系统环境变量 / config.toml / 默认值）
+    sources = field_sources(profile, env_path)
+    key_var = profile.api_key_env
+    key_invalid = bool(key_var) and sources["api_key"].label == "变量名不合法"
     allows_empty = profile.allows_empty_api_key
-    key_env_missing = not profile.api_key_env.strip() and not allows_empty
-    if source in ("credential", "env"):
-        key_source = SOURCE_LABELS[source]
-    elif key_invalid:
-        key_source = SOURCE_LABELS["invalid"]
-    elif allows_empty:
-        # 没有 api_key_env 时本来就不需要密钥；有变量名但指向本机时保留密钥框，鉴权网关可按需填写
-        if not profile.api_key_env.strip():
-            key_source = "不需要密钥"
-        elif profile.is_local_endpoint:
-            key_source = "本机免密（可选填）"
-        else:
-            key_source = "免密（allow_empty_key）"
-    else:
-        # 非回环地址没有密钥变量时不是「不需要密钥」，而是配置缺了鉴权信息。
-        key_source = "未设置密钥变量" if source == "none" else SOURCE_LABELS.get(source, "未设置")
+    key_env_missing = not key_var.strip() and not allows_empty
+    missing_url = profile.missing_base_url
+    key_set = bool(profile.api_key())
+    # C-11：字段实际由系统环境变量生效时（例如 .env 被清空后系统变量仍有值），卡片上明确提示
+    system_vars = list(dict.fromkeys(
+        source.var
+        for field in ("model", "base_url", "api_key")
+        for source in (sources[field],)
+        if source.kind in ("system_env", "sdk_env") and source.var
+    ))
+    system_env_hint = (
+        f"系统环境变量仍在生效：{'、'.join(system_vars)}" if system_vars else ""
+    )
     return {
         "name": name, "adapter": profile.adapter, "model": profile.model, "base_url": profile.resolved_base_url() or "",
-        "model_place": f".env 的 {profile.model_env}" if profile.model_env else "config.toml",
-        "url_place": f".env 的 {profile.base_url_env}" if profile.base_url_env else "config.toml",
+        "model_place": sources["model"].label,
+        "url_place": sources["base_url"].label,
         "url_placeholder": profile.base_url_hint(),
         "endpoint_label": profile.endpoint_label(),
         "requires_base_url": profile.requires_explicit_base_url,
         "missing_base_url": missing_url,
-        "key_env": profile.api_key_env, "key_source": key_source,
+        "key_env": key_var, "key_source": sources["api_key"].label,
         "key_env_missing": key_env_missing,
         "suggested_key_env": (
             config_edit.suggest_api_key_env(cfg, name) if cfg is not None and key_env_missing else ""
         ),
-        "key_set": source in ("credential", "env"), "key_in_credential": source == "credential",
+        "key_set": key_set, "key_in_credential": sources["api_key"].kind == "credential",
         "key_invalid": key_invalid,
-        "key_optional": bool(profile.api_key_env.strip()) and allows_empty and source not in ("credential", "env"),
+        "key_optional": bool(key_var.strip()) and allows_empty and not key_set,
         "ready": profile.is_configured and not missing_url and not key_invalid and profile.has_usable_auth,
         "vision": profile.vision, "audio": profile.can_transcribe_audio, "structured": profile.structured,
         "audio_toggleable": profile.adapter in ("gemini", "openai_compat"),
         "gemini": config_edit.is_gemini_profile(profile),
         "access_mode": "official" if profile.adapter == "gemini" else "relay",
         "relay_host": dataflow.relay_host(profile),
+        "sources": sources,
+        "system_env_hint": system_env_hint,
+        "config_path": str(cfg.source) if cfg is not None and cfg.source is not None else "",
+        "env_path": str(env_path) if env_path is not None else "",
         "is_harness": False, "harness_name": "", "harness_cli": "", "harness_login_hint": "", "auth_issue": "",
     }
 
@@ -494,7 +531,7 @@ async def add_api_profile(request: Request) -> RedirectResponse:
             form.get("api_key_env", ""),
             vision=form.get("vision") == "1",
             audio=form.get("audio") == "1",
-            structured=form.get("structured", "json_object").strip() or "json_object",
+            structured=form.get("structured", "").strip() or None,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
@@ -732,7 +769,8 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
         flash(request, str(exc), "error")
         return redirect(f"/settings#harness-{name}")
     set_app_cfg(request.app, updated)
-    flash(request, f"已保存「{name}」的设置")
+    # C-12：保存设置不主动重置会话（不打断在途任务）；池键含运行时指纹，下次调用自然重建
+    flash(request, f"已保存「{name}」的设置，常驻会话会在下次调用时按新设置重建")
     return redirect(f"/settings#harness-{name}")
 
 
@@ -746,11 +784,16 @@ async def reset_harness_sessions(request: Request, name: str) -> RedirectRespons
     await read_form(request)
     name = _harness_name(request, name)
     try:
-        cleaned = await run_in_threadpool(reset_channel_harness, request.app.state.cfg.data_dir, name)
+        result = await run_in_threadpool(reset_channel_harness, request.app.state.cfg.data_dir, name)
     except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只提示，不改配置
         flash(request, f"重置本机 Harness 渠道「{name}」的会话失败：{short_error(exc)}", "error")
         return redirect(f"/settings#harness-{name}")
-    flash(request, f"已清理 {cleaned} 个关联会话")
+    if result.unconfirmed:
+        flash(request, "重置请求已提交，未确认（Broker 响应超时）", "warning")
+    elif result.busy:
+        flash(request, f"已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试", "warning")
+    else:
+        flash(request, f"已重置 {result.cleaned} 个关联会话")
     return redirect(f"/settings#harness-{name}")
 
 
@@ -766,11 +809,22 @@ async def delete_harness(request: Request, name: str) -> RedirectResponse:
     # 先换上新配置，再在线程池清理 Broker 在途 turn、池进程、映射与已登记原生会话
     set_app_cfg(request.app, updated)
     try:
-        cleaned = await run_in_threadpool(reset_channel_harness, updated.data_dir, name)
+        result = await run_in_threadpool(reset_channel_harness, updated.data_dir, name)
     except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只警告，不把删除改成失败
         flash(request, f"已删除本机 Harness 渠道「{name}」，但运行态清理失败：{short_error(exc)}", "error")
         return redirect("/settings#harnesses")
-    flash(request, f"已删除本机 Harness 渠道「{name}」（并清理 {cleaned} 个关联会话）")
+    if result.unconfirmed:
+        _LOG.warning("删除渠道 %s 后运行态重置响应超时，结果未确认", name)
+        flash(request, f"已删除本机 Harness 渠道「{name}」，重置请求已提交，未确认", "warning")
+    elif result.busy:
+        _LOG.warning("删除渠道 %s 后有 %d 个会话正忙未重置", name, result.busy)
+        flash(
+            request,
+            f"已删除本机 Harness 渠道「{name}」（已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试）",
+            "warning",
+        )
+    else:
+        flash(request, f"已删除本机 Harness 渠道「{name}」（并重置 {result.cleaned} 个关联会话）")
     return redirect("/settings#harnesses")
 
 

@@ -220,3 +220,19 @@ def test_relay_refusal_from_anthropic_endpoint_is_refusal():
     with pytest.raises(RefusalError) as info:
         provider.generate_text([TextPart("问题")])
     assert info.value.category == "bio" and len(messages.calls) == 1
+
+
+@pytest.mark.parametrize(("structured", "native"), [
+    ("native", True), ("json_schema", True), ("json_object", True), ("prompt", False),
+])
+def test_structured_effective_table_controls_output_format(structured, native):
+    """C-7：Anthropic 只有生效值为 native 才发 output_config.format；prompt 把 schema 写进 system。"""
+    provider, client = _provider(structured=structured)
+    provider.generate_structured([TextPart("问题")], Answer, system="系统")
+    kwargs = client.beta.messages.calls[0]
+    if native:
+        assert kwargs["output_config"]["format"]["type"] == "json_schema"
+        assert kwargs["system"] == "系统"
+    else:
+        assert "format" not in kwargs.get("output_config", {})
+        assert "系统" in kwargs["system"] and "output_schema" in kwargs["system"]

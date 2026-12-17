@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
@@ -26,6 +27,8 @@ from ..materials import Material, MaterialStore
 from ..qa_attachments import root_of as qa_attachments_root
 from .ingest import material_dir, remove_material
 from .integrate import restore_prefix
+
+_LOG = logging.getLogger(__name__)
 
 
 @dataclass
@@ -217,10 +220,22 @@ def delete_course(library: Library, data_dir: Path, course: Course) -> None:
         discard(material_lock(data_dir, material.id))
     discard(memory_lock(data_dir, course.id))
     discard(materials_lock(data_dir, course.id))
-    # 一并清理本课登记过的 Harness 会话映射、原生会话与课程工作区（失败只记日志，不影响删课）
+    # 一并清理本课登记过的 Harness 会话映射、原生会话与课程工作区（失败/忙碌只记日志，不影响删课）
     try:
         from ..llm.harness.broker import reset_course_harness
 
-        reset_course_harness(data_dir, course.id)
+        result = reset_course_harness(data_dir, course.id)
+        if result.busy or result.unconfirmed:
+            _LOG.warning(
+                "删除课程 %s 后 Harness 清理未完全完成：cleaned=%d busy=%d unconfirmed=%s",
+                course.id, result.cleaned, result.busy, result.unconfirmed,
+            )
     except Exception:  # noqa: BLE001
-        pass
+        _LOG.warning("删除课程 %s 后 Harness 清理失败", course.id, exc_info=True)
+    # 工作区是可重建缓存；只有课程已真正删除时才删，手动重置课程/对话保留它
+    try:
+        from ..llm.harness.workspace import remove_course_workspace
+
+        remove_course_workspace(data_dir, course.id)
+    except Exception:  # noqa: BLE001
+        _LOG.warning("删除课程 %s 的 Harness 工作区失败", course.id, exc_info=True)

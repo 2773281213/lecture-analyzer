@@ -15,6 +15,7 @@ from ..asr.base import Segment
 from ..course import CourseSettings, language_name
 from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile
 from ..llm.base import Effort
+from ..llm.harness.guards import session_prefix_hash
 from ..prompts import load_prompt
 from ..schemas import LectureNotes, PageDigest
 from ..textnorm import strip_foreign_asides
@@ -157,7 +158,9 @@ def extract_lecture(
     fallback_used = False
     fallback_reason = ""
     fallback_reset_at = ""
-    courseware = _courseware_tracker(provider.profile, lecture_id)
+    # H-6：与 Broker 池算的会话前缀哈希同口径（extract 不挂载工作区；schema 是 LectureNotes）
+    prefix_hash = session_prefix_hash(system, LectureNotes, False)
+    courseware = _courseware_tracker(provider.profile, lecture_id, prefix_hash)
     already_sent = _courseware_already_sent(courseware)
     for number, window in enumerate(windows, start=1):
         ask = f"请按要求输出本讲的结构化笔记，笔记正文用{settings.note_language_name}。"
@@ -204,8 +207,10 @@ def extract_lecture(
     )
 
 
-def _courseware_tracker(profile: ModelProfile, lecture_id: int | None) -> tuple[Any, int, str, int] | None:
-    """返回（客户端，course_id, purpose, lecture_id）用于跨窗口共享课件；非持久会话/无作用域时返回 None。"""
+def _courseware_tracker(
+    profile: ModelProfile, lecture_id: int | None, prefix_hash: str = ""
+) -> tuple[Any, int, str, int, str] | None:
+    """返回（客户端，course_id, purpose, lecture_id, 前缀哈希）用于跨窗口共享课件；非持久会话/无作用域时返回 None。"""
     if lecture_id is None or not profile.is_harness:
         return None
     if str(profile.options.get("session_mode", "persistent")) != "persistent":
@@ -218,23 +223,23 @@ def _courseware_tracker(profile: ModelProfile, lecture_id: int | None) -> tuple[
     client = client_from_env()
     if client is None:
         return None
-    return client, scope["course_id"], str(scope["purpose"]), lecture_id
+    return client, scope["course_id"], str(scope["purpose"]), lecture_id, prefix_hash
 
 
-def _courseware_already_sent(tracker: tuple[Any, int, str, int] | None) -> bool:
+def _courseware_already_sent(tracker: tuple[Any, int, str, int, str] | None) -> bool:
     if tracker is None:
         return False
-    client, course_id, purpose, lecture_id = tracker
+    client, course_id, purpose, lecture_id, prefix_hash = tracker
     try:
-        return bool(client.courseware_sent(course_id, purpose, lecture_id))
+        return bool(client.courseware_sent(course_id, purpose, lecture_id, prefix_hash))
     except Exception:  # noqa: BLE001 —— 查询失败按“没发过”处理，宁可重发
         return False
 
 
-def _mark_courseware_sent(tracker: tuple[Any, int, str, int] | None) -> None:
+def _mark_courseware_sent(tracker: tuple[Any, int, str, int, str] | None) -> None:
     if tracker is None:
         return
-    client, course_id, purpose, lecture_id = tracker
+    client, course_id, purpose, lecture_id, _prefix_hash = tracker
     from ..llm.harness.broker import pop_last_ack
 
     try:

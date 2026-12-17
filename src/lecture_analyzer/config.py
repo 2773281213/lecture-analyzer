@@ -10,9 +10,12 @@
 
 from __future__ import annotations
 
+import logging
 import os
+import threading
 import tomllib
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,8 +25,46 @@ from pydantic import BaseModel, Field, ValidationError
 from .credentials import is_valid_name
 from .llm.base import Effort, HarnessChannel, ModelProfile
 
+_LOG = logging.getLogger(__name__)
+
 CONFIG_ENV = "LEC_CONFIG"
 DEFAULT_CONFIG_NAME = "config.toml"
+
+# ---------- .env 热重载状态（C-10） ----------
+# 注入状态按 .env 的规范路径（配置根目录）分别记录：多书库、切换书库时互不串。
+# injected：上次由这份 .env 注入的键值；originals：每个键首次覆盖前的原值（None 表示原来没有）。
+_ENV_LOCK = threading.RLock()
+_ENV_STATE: dict[Path, dict[str, dict[str, Any]]] = {}
+_ACTIVE_ENV_PATH: Path | None = None
+
+
+def _revoke_env_record(env_path: Path) -> None:
+    """撤销某份 .env 仍由程序持有的注入：当前值等于当初注入的值时恢复原值（原值 None 则 pop）。
+
+    调用方必须已持有 _ENV_LOCK。当前值已被别处改过时不擅自动它。
+    """
+    record = _ENV_STATE.pop(env_path, None)
+    if not record:
+        return
+    injected: dict[str, str] = record.get("injected") or {}
+    originals: dict[str, str | None] = record.get("originals") or {}
+    for key, value in injected.items():
+        if os.environ.get(key) == value:
+            original = originals.get(key)
+            if original is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = original
+
+
+def _reset_env_state() -> None:
+    """撤销仍由程序持有的注入，并清空 .env 注入记录与「当前 .env」（测试隔离用）。"""
+    global _ACTIVE_ENV_PATH
+    with _ENV_LOCK:
+        for env_path in list(_ENV_STATE):
+            _revoke_env_record(env_path)
+        _ENV_STATE.clear()
+        _ACTIVE_ENV_PATH = None
 
 # 各步骤对模型能力的要求
 STEP_REQUIREMENTS: dict[str, tuple[str, ...]] = {
@@ -313,26 +354,192 @@ def find_config_path(explicit: Path | None = None) -> Path:
 
 
 def load_env_file(path: Path) -> None:
-    """读取 .env：填了值的项覆盖进程里已有的同名环境变量，空项忽略。
+    """读取 .env：填了值的项覆盖进程里已有的同名环境变量，空项忽略；并回收上次注入、这次删除或置空的项。
 
+    注入状态按 .env 的规范路径分别记录（多书库、切换书库时互不串），全部读写在一把模块锁内完成：
+    - 切换到另一份 .env（另一个配置根）时，先撤销上一个根仍由程序持有的注入（当前值等于当初注入的值
+      才恢复原值，原值 None 则 pop），再注入新根的值：环境里同一时刻只保留当前配置根的注入；
+    - 上次由这份 .env 注入、这次已删除或置空的键：当前值仍等于当初注入的值时，恢复首次覆盖前的原值
+      （原值为 None 时直接 pop）；当前值已被别处改过时不擅自动它，只停止跟踪；
+    - 注入新值（非空）并记录首次覆盖前的原值。
     项目配置优先：例如在 Claude Code 里运行时，它自己设置的 ANTHROPIC_BASE_URL（官方地址）
     不应盖过 .env 里的中转地址和中转密钥；而 .env 里留空的项也不应清掉已有的有效值。
     """
+    global _ACTIVE_ENV_PATH
+    env_path = Path(path).resolve()
     try:
-        items = list(dotenv_values(path).items())
+        items = dict(dotenv_values(env_path))
     except UnicodeDecodeError as exc:
-        raise ConfigError(f"环境变量文件 {path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
+        raise ConfigError(f"环境变量文件 {env_path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
     except OSError as exc:
-        raise ConfigError(f"无法读取环境变量文件 {path}：{exc}") from exc
-    for key, value in items:
-        if value:
+        raise ConfigError(f"无法读取环境变量文件 {env_path}：{exc}") from exc
+    with _ENV_LOCK:
+        # 切换配置根：先撤销上一个根仍由程序持有的注入（当前值等于注入值才恢复原值，
+        # 原值 None 则 pop），再注入新根的值；环境里同一时刻只保留当前配置根的注入。
+        if _ACTIVE_ENV_PATH is not None and _ACTIVE_ENV_PATH != env_path:
+            _revoke_env_record(_ACTIVE_ENV_PATH)
+        record = _ENV_STATE.setdefault(env_path, {"injected": {}, "originals": {}})
+        injected: dict[str, str] = record["injected"]
+        originals: dict[str, str | None] = record["originals"]
+        # 1) 回收：上次注入过、这次已删除或置空的键
+        for key in list(injected):
+            if items.get(key):
+                continue
+            if os.environ.get(key) == injected[key]:
+                original = originals.get(key)
+                if original is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = original
+            injected.pop(key, None)
+            originals.pop(key, None)
+        # 2) 注入新值（空项忽略，也不清掉系统里已有的值）
+        for key, value in items.items():
+            if not value:
+                continue
+            if key not in originals:
+                originals[key] = os.environ.get(key)
             os.environ[key] = value
+            injected[key] = value
+        if not injected:
+            _ENV_STATE.pop(env_path, None)
+        _ACTIVE_ENV_PATH = env_path
 
 
-def _apply_model_env(profile: ModelProfile) -> ModelProfile:
-    """档案设置了 model_env 且 .env 里填了型号时，用它覆盖 config.toml 里的 model。"""
-    value = os.environ.get(profile.model_env, "").strip() if profile.model_env else ""
-    return profile.model_copy(update={"model": value}) if value else profile
+def env_origin(name: str, env_path: Path | None = None) -> str:
+    """变量名的来源：'dotenv'（.env 有非空值）/ 'dotenv_empty'（.env 显式为空）/ 'system' / ''（未设置）。
+
+    env_path 缺省用最近一次 load_env_file 的那份 .env（与其配置根目录一致）。
+    """
+    if not name:
+        return ""
+    target = Path(env_path).resolve() if env_path is not None else _ACTIVE_ENV_PATH
+    in_dotenv = False
+    dotenv_value: Any = None
+    if target is not None:
+        try:
+            values = dotenv_values(target) if target.is_file() else {}
+        except (OSError, UnicodeDecodeError):
+            values = {}
+        if name in values:
+            in_dotenv = True
+            dotenv_value = values.get(name)
+    if in_dotenv:
+        return "dotenv" if str(dotenv_value or "").strip() else "dotenv_empty"
+    return "system" if os.environ.get(name, "").strip() else ""
+
+
+@dataclass(frozen=True)
+class Source:
+    """一个字段的配置来源（C-11）：只含来源类型、变量名与界面文案，不包含值。"""
+
+    kind: str  # credential / dotenv / system_env / toml / sdk_env / default / local_free / unset
+    var: str = ""
+    label: str = ""
+
+
+_SDK_BASE_URL_VARS = {
+    "anthropic": "ANTHROPIC_BASE_URL",
+    "gemini": "GOOGLE_GEMINI_BASE_URL",
+    "openai_compat": "OPENAI_BASE_URL",
+}
+
+
+def _env_field_source(name: str, env_path: Path | None) -> Source | None:
+    """环境变量提供值（或 .env 显式清空）时返回来源；完全未设置返回 None。"""
+    if not name:
+        return None
+    origin = env_origin(name, env_path)
+    if origin == "dotenv":
+        return Source("dotenv", name, f".env 的 {name}")
+    if os.environ.get(name, "").strip():
+        # .env 为空但系统环境变量有值（load_env_file 不覆盖空项）：系统值仍在生效
+        return Source("system_env", name, f"系统环境变量 {name}")
+    if origin == "dotenv_empty":
+        return Source("dotenv", name, f".env 的 {name}（已清空）")
+    return None
+
+
+def field_sources(
+    target: ModelProfile | HarnessChannel, env_path: Path | None = None
+) -> dict[str, Source]:
+    """C-11：显示 model / base_url / api_key 三个字段各来自哪里（只返回变量名与来源，不返回值）。"""
+    if isinstance(target, HarnessChannel):
+        return {
+            "model": Source("toml", "", "config.toml") if target.model.strip() else Source("unset", "", "未设置"),
+            "base_url": Source("unset", "", "本机 Harness 不需要接口地址"),
+            "api_key": Source("unset", "", "本机 Harness 复用本地登录"),
+        }
+    profile = target
+
+    model_source: Source | None = None
+    if profile.model_env:
+        model_source = _env_field_source(profile.model_env, env_path)
+    if model_source is None:
+        model_source = Source("toml", "", "config.toml") if profile.model.strip() else Source("unset", "", "未设置")
+
+    url_source: Source | None = None
+    if profile.base_url_env:
+        url_source = _env_field_source(profile.base_url_env, env_path)
+    if url_source is None:
+        if (profile.base_url or "").strip():
+            url_source = Source("toml", "", "config.toml")
+        else:
+            # SDK 自己读取的环境变量；口径与 request_url / endpoint_label 一致
+            sdk_var = _SDK_BASE_URL_VARS.get(profile.adapter, "")
+            sdk_source = _env_field_source(sdk_var, env_path) if sdk_var else None
+            if sdk_source is not None and not sdk_source.label.endswith("（已清空）"):
+                if sdk_source.kind == "system_env":
+                    url_source = Source("sdk_env", sdk_var, f"系统环境变量 {sdk_var}（SDK 读取）")
+                else:
+                    url_source = Source("dotenv", sdk_var, f".env 的 {sdk_var}（SDK 读取）")
+            elif profile.adapter == "anthropic":
+                url_source = Source("default", "", "默认：Anthropic 官方")
+            elif profile.adapter == "gemini":
+                url_source = Source("default", "", "默认：Google 官方")
+            elif profile.requires_explicit_base_url:
+                url_source = Source("unset", "", "未填（需填中转 /v1 地址）")
+            else:
+                url_source = Source("default", "", "默认：OpenAI 官方 (api.openai.com)")
+
+    key_var = profile.api_key_env
+    if not key_var:
+        key_source = (
+            Source("local_free", "", "不需要密钥") if profile.allows_empty_api_key
+            else Source("unset", "", "未设置密钥变量")
+        )
+    elif not is_valid_name(key_var):
+        key_source = Source("unset", key_var, "变量名不合法")
+    else:
+        from .credentials import stored
+
+        if stored(key_var):
+            key_source = Source("credential", key_var, "凭据管理器")
+        else:
+            env_source = _env_field_source(key_var, env_path)
+            if env_source is not None:
+                key_source = env_source
+            elif profile.allows_empty_api_key:
+                if profile.is_local_endpoint:
+                    key_source = Source("local_free", key_var, "本机免密（可选填）")
+                else:
+                    key_source = Source("local_free", key_var, "免密（allow_empty_key）")
+            else:
+                key_source = Source("unset", key_var, "未设置")
+
+    return {"model": model_source, "base_url": url_source, "api_key": key_source}
+
+
+def _apply_model_env(profile: ModelProfile, env_path: Path | None = None) -> ModelProfile:
+    """model_env 三态（C-11）：环境有非空值就用它；.env 显式为空按空处理；变量未设置才沿用 config.toml。"""
+    if not profile.model_env:
+        return profile
+    value = os.environ.get(profile.model_env, "").strip()
+    if value:
+        return profile.model_copy(update={"model": value})
+    if env_origin(profile.model_env, env_path) == "dotenv_empty":
+        return profile.model_copy(update={"model": ""})
+    return profile
 
 
 MAX_FALLBACK_DEPTH = 3  # 拒答自动轮换最多往下几层（防止档案互相指向对方）
@@ -415,6 +622,18 @@ def _promote_legacy_harness(name: str, values: dict) -> HarnessChannel:
     return HarnessChannel(name=name, **_normalize_harness_values(flat))
 
 
+def _log_structured_alias(label: str, target: ModelProfile | HarnessChannel) -> None:
+    """C-7：档案写的 structured 是兼容别名（实际按另一种方式发送）时记一条告警日志。"""
+    from .llm.base import effective_structured
+
+    effective = effective_structured(target)
+    if target.structured != effective:
+        _LOG.warning(
+            "%s 的 structured=%s 实际按 %s 发送（cap.structured_alias）：建议改为 %s",
+            label, target.structured, effective, effective,
+        )
+
+
 def load_config(path: Path | None = None) -> AppConfig:
     config_path = find_config_path(path)
     load_env_file(config_path.parent / ".env")
@@ -433,7 +652,7 @@ def load_config(path: Path | None = None) -> AppConfig:
                 harnesses.setdefault(name, _promote_legacy_harness(name, values))
                 legacy.add(name)
                 continue
-            models[name] = _apply_model_env(ModelProfile(name=name, **values))
+            models[name] = _apply_model_env(ModelProfile(name=name, **values), config_path.parent / ".env")
         # 登记所有档案声明过的变量名（仅变量名，不含值），供本机 Harness 子进程清洗环境时剥离中转配置。
         # 旧 [models.x] adapter="harness" 上的 model_env/base_url_env/api_key_env 也一并登记（虽然 API 字段被丢掉）。
         env_names = list(dict.fromkeys(
@@ -451,6 +670,11 @@ def load_config(path: Path | None = None) -> AppConfig:
         # 第二个推导解析到已经带 fallback_profile 的副本，导致环链多绕一层
         models_original = models
         harnesses_original = harnesses
+        # C-7：别名（如 anthropic 写 json_schema）照常加载，先记日志告警；issues()/check() 的 hint 属于后续阶段
+        for name, profile in models_original.items():
+            _log_structured_alias(f"模型档案「{name}」", profile)
+        for name, channel in harnesses_original.items():
+            _log_structured_alias(f"渠道「{name}」", channel)
 
         def resolve_ref(text: str) -> ModelProfile | HarnessChannel | None:
             return _find_target(text, models_original, harnesses_original)

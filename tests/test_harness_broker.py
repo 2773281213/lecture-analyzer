@@ -35,7 +35,15 @@ from lecture_analyzer.llm import (
     Usage,
 )
 from lecture_analyzer.llm.base import LLMResult
-from lecture_analyzer.llm.harness import HarnessCancelled, HarnessRequest, HarnessResponse, broker, is_session_uuid, job
+from lecture_analyzer.llm.harness import (
+    HarnessCancelled,
+    HarnessRequest,
+    HarnessResponse,
+    HarnessSessionLost,
+    broker,
+    is_session_uuid,
+    job,
+)
 from lecture_analyzer.llm.harness.broker import (
     BROKER_JSON,
     HarnessBrokerClient,
@@ -115,6 +123,10 @@ while True:
         sid = params.get("sessionId")
         mode = os.environ.get("STUB_MODE", "")
         prompt_text = "".join(p.get("text", "") for p in params.get("prompt") or [] if p.get("type") == "text")
+        log_path = os.environ.get("STUB_LOG")
+        if log_path:
+            with pathlib.Path(log_path).open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"sessionId": sid, "texts": [p.get("text", "") for p in params.get("prompt") or []]}, ensure_ascii=False) + "\\n")
         if mode == "cancelable" and not cancel_handled and "挂起" in prompt_text:
             # H-11：挂起本轮等 session/cancel。带 id 的 cancel 视为未知请求并报错（不结束本轮）；
             # 不带 id 的通知才以 stopReason=cancelled 收尾，进程保持存活供下一轮复用。
@@ -177,13 +189,22 @@ if "--resume" in args and state_file.is_file():
     memory = json.loads(state_file.read_text("utf-8"))
 structured = "--json-schema" in args
 
+sys_file = args[args.index("--system-prompt-file") + 1] if "--system-prompt-file" in args else ""
+system_text = pathlib.Path(sys_file).read_text("utf-8") if sys_file and pathlib.Path(sys_file).is_file() else ""
 dump = os.environ.get("STUB_DUMP")
 if dump:
-    sys_file = args[args.index("--system-prompt-file") + 1] if "--system-prompt-file" in args else ""
     pathlib.Path(dump).write_text(json.dumps({
         "args": args,
-        "system_text": pathlib.Path(sys_file).read_text("utf-8") if sys_file and pathlib.Path(sys_file).is_file() else "",
+        "system_text": system_text,
     }, ensure_ascii=False), encoding="utf-8")
+argv_log = os.environ.get("STUB_ARGV_LOG")
+if argv_log:
+    with pathlib.Path(argv_log).open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "args": args,
+            "system_text": system_text,
+            "max_output": os.environ.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS"),
+        }, ensure_ascii=False) + "\\n")
 
 
 def emit(obj):
@@ -748,8 +769,10 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
     class FakeCoursewareClient:
         def __init__(self) -> None:
             self.sent: set[int] = set()
+            self.queries: list[tuple[int, str, int, str]] = []
 
-        def courseware_sent(self, course_id: int, purpose: str, lecture_id: int) -> bool:
+        def courseware_sent(self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str = "") -> bool:
+            self.queries.append((course_id, purpose, lecture_id, prefix_hash))
             return lecture_id in self.sent
 
         def mark_courseware_sent(self, course_id: int, purpose: str, request_id: str, lecture_id: int) -> bool:
@@ -770,8 +793,8 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
                              structured="json_schema", supports_effort=True)
     provider = FakeProvider(profile)
     client = FakeCoursewareClient()
-    tracker = (client, 7, "extract:1", 1)
-    monkeypatch.setattr(extract_mod, "_courseware_tracker", lambda p, lid: tracker)
+    tracker = (client, 7, "extract:1", 1, "prefix-hash")
+    monkeypatch.setattr(extract_mod, "_courseware_tracker", lambda p, lid, prefix_hash="": tracker)
     monkeypatch.setattr(broker_mod, "pop_last_ack",
                         lambda: {"course_id": 7, "purpose": "extract:1", "request_id": "r1"})
     segments = [Segment(0, 1000, "红色")]
@@ -786,6 +809,7 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
     assert provider.calls[0][0].text.startswith("## 课件")  # 第一窗重发课件
     assert not provider.calls[1][0].text.startswith("## 课件")  # 会话里已有，不再重发
     assert provider.calls[1][0].text.startswith("## 课堂转写")
+    assert client.queries[0][3] == "prefix-hash"  # H-6：课件查询带本轮会话前缀哈希
 
 
 def test_workspace_safe_reuses_library_safe_name():
@@ -998,7 +1022,7 @@ def test_reset_scope_clears_mapping_and_native_session(tmp_path: Path, monkeypat
             provider.generate_structured([TextPart("记住：红色")], _SampleSchema)
         assert server._store.get(7, "qa:1") is not None
         client = HarnessBrokerClient(server.url, server.token)
-        assert client.reset_scope(7, "qa:1") == 1
+        assert client.reset_scope(7, "qa:1") == (1, 0)
         assert server._store.get(7, "qa:1") is None
         assert not any(k[0] == 7 and k[1] == "qa:1" for k in server._pool._sessions)
 
@@ -1060,61 +1084,74 @@ def test_pool_invalid_native_session_id_rebuilds(tmp_path: Path, monkeypatch):
         assert is_session_uuid(record["native_session_id"])  # 重建后是合法 UUID
 
 
-def test_reset_scope_epoch_blocks_stale_writeback(tmp_path: Path, monkeypatch):
+def test_reset_scope_busy_returns_busy_and_changes_nothing(tmp_path: Path, monkeypatch):
+    """作用域忙时重置：返回忙、不推进纪元、不删映射；在途轮结束后映射保留，下一轮正常。"""
     import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
 
-    store = SessionStore(tmp_path)
-    pool = HarnessPool(store)
-    sid = str(uuid.uuid4())
-    store.put(1, "qa:1", {
-        "course_id": 1, "purpose": "qa:1", "harness_kind": "claude-code",
-        "profile_name": "claude_local", "model": "opus", "schema_name": "",
-        "native_session_id": sid, "status": "ready",
-    })
-    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
-
-    class FakeProfile:
-        harness_kind = "claude-code"
-        name = "claude_local"
-        model = "opus"
-        options: dict = {}
-
-    class FakeProvider:
-        profile = FakeProfile()
-        _resolved = None
-
-        def _clean_env(self):
-            return {}
-
-    class FakeSession:
-        def __init__(self, *args, **kwargs) -> None:
-            self.ready = True
-            self.session_id = str(uuid.uuid4())
-
-        def set_turn_params(self, *args) -> None:
-            pass
-
-        def turn(self, request):
-            pool.reset_scope(1, "qa:1")  # 模拟 turn 执行期间发生重置
-            return HarnessResponse("ok", Usage())
-
-        def cancel(self) -> None:
-            pass
-
-        def force_close(self) -> None:
-            pass
-
-        def close(self) -> None:
-            pass
-
-    monkeypatch.setattr(pool_mod, "ClaudePersistentSession", FakeSession)
-    response, ack = pool.complete(
-        FakeProvider(),
-        HarnessRequest(profile=FakeProfile(), parts=[], system=None, schema=None, effort=None, max_tokens=100),
-        {"course_id": 1, "purpose": "qa:1"},
+    monkeypatch.setattr(pool_mod, "_SCOPE_RESET_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    store = SessionStore(tmp_path / "cache")
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
     )
-    assert response.text == "ok"
-    assert store.get(1, "qa:1") is None  # 重置后旧轮不得回写僵尸映射
+    old_sid = str(uuid.uuid4())
+    store.put(3, "qa:1", _pool_record(profile, sid=old_sid, system="S"))
+    pool = HarnessPool(store)
+    started = threading.Event()
+    release = threading.Event()
+    turns = {"count": 0}
+
+    def turn_fn(session, request):
+        turns["count"] += 1
+        if turns["count"] == 1:
+            started.set()
+            assert release.wait(timeout=5)
+        session.ready = True
+        return HarnessResponse("ok", Usage())
+
+    _install_fake_persistent_sessions(monkeypatch, pool_mod, turn_fn=turn_fn)
+    turn_result: dict[str, Any] = {}
+
+    def run_turn() -> None:
+        turn_result["response"] = pool.complete(
+            _persistent_provider(profile), _persistent_request(profile), {"course_id": 3, "purpose": "qa:1"},
+        )
+
+    turn_thread = threading.Thread(target=run_turn)
+    turn_thread.start()
+    assert started.wait(timeout=5)  # 本轮持作用域锁停在 turn 中
+
+    reset_result: dict[str, Any] = {}
+    reset_thread = threading.Thread(
+        target=lambda: reset_result.setdefault("result", pool.reset_scope(3, "qa:1"))
+    )
+    reset_thread.start()
+    reset_thread.join(timeout=5)
+    assert not reset_thread.is_alive()
+    assert reset_result["result"] == (0, 1)  # 等不到作用域锁：记为忙碌未重置
+    busy_record = store.get(3, "qa:1")
+    assert busy_record is not None
+    assert busy_record["native_session_id"] == old_sid
+    assert busy_record["turn_count"] == 5 and busy_record["last_seen_turn_id"] == 42
+    assert store.scope_epoch(3, "qa:1") == 0  # 不推进纪元
+    assert not pool._scope_reset_intents and not hasattr(pool, "_pending_scope_resets")
+
+    release.set()
+    turn_thread.join(timeout=5)
+    assert not turn_thread.is_alive() and "response" in turn_result
+    after = store.get(3, "qa:1")
+    assert after is not None and after["scope_epoch"] == 0 and after["last_seen_turn_id"] == 42
+
+    # 下一轮正常执行，不需要重建会话
+    next_response, _ack = pool.complete(
+        _persistent_provider(profile), _persistent_request(profile), {"course_id": 3, "purpose": "qa:1"},
+    )
+    assert next_response.text == "ok"
+    final = store.get(3, "qa:1")
+    assert final is not None and final["turn_count"] == 7
+    assert (3, "qa:1") not in pool._scope_locks
 
 
 def test_pool_reset_course_sessions_drops_unpersisted(tmp_path: Path, monkeypatch):
@@ -1129,7 +1166,7 @@ def test_pool_reset_course_sessions_drops_unpersisted(tmp_path: Path, monkeypatc
         with broker.harness_scope(7, "qa:1"):
             provider.generate_structured([TextPart("记住：红色")], _SampleSchema)
         assert any(k[0] == 7 for k in server._pool._sessions)
-        server._pool.reset_course_sessions(7)
+        assert server._pool.reset_course_sessions(7) == (1, 0)
         assert not any(k[0] == 7 for k in server._pool._sessions)
 
 
@@ -1343,6 +1380,9 @@ def test_pool_drops_unready_session_on_rebuild(tmp_path: Path, monkeypatch):
         model = "opus"
         options: dict = {}
 
+        def runtime_fingerprint(self, resolved_command=None) -> str:
+            return "fake-fingerprint"
+
     class FakeProvider:
         profile = FakeProfile()
         _resolved = None
@@ -1383,7 +1423,8 @@ def test_pool_drops_unready_session_on_rebuild(tmp_path: Path, monkeypatch):
     assert not any(k[0] == 1 for k in pool._sessions)
 
 
-def test_claude_persistent_injects_system_update_on_live_turn(tmp_path: Path, monkeypatch):
+def test_claude_persistent_never_injects_system_update_on_live_turn(tmp_path: Path, monkeypatch):
+    """H-6/D1：同一原生会话里 system 不再变化（变化由池新建会话处理），不再往 user 消息插更新块。"""
     from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude_cfg"))
@@ -1432,7 +1473,9 @@ for line in sys.stdin:
     first_texts = "".join(b.get("text", "") for b in rows[0]["message"]["content"] if b.get("type") == "text")
     second_texts = "".join(b.get("text", "") for b in rows[1]["message"]["content"] if b.get("type") == "text")
     assert "<system_instructions_update>" not in first_texts
-    assert "<system_instructions_update>" in second_texts and "系统V2" in second_texts
+    # D1：不再把 system 更新伪装成 user 消息；池会因前缀哈希变化新建原生会话
+    assert "<system_instructions_update>" not in second_texts
+    assert "系统V2" not in second_texts and "第二问" in second_texts
 
 
 def test_qa_persistent_harness_switches_mutable_rules_per_turn(m1_env, monkeypatch):
@@ -1656,12 +1699,12 @@ def test_reset_course_sessions_epoch_and_secondary_broker_reconnect(tmp_path: Pa
 
         def turn(self, req):
             started.set()
-            proceed.wait(timeout=5)
+            proceed.wait(timeout=2)
             self.ready = True
             return HarnessResponse(text="LATE", usage=Usage(input_tokens=10, output_tokens=5))
 
         def cancel(self):
-            pass
+            proceed.set()  # 重置先取消在途轮次，本轮结束后作用域锁才能交给重置
 
         def force_close(self):
             pass
@@ -1691,7 +1734,7 @@ def test_reset_course_sessions_epoch_and_secondary_broker_reconnect(tmp_path: Pa
     t = threading.Thread(target=worker)
     t.start()
     assert started.wait(timeout=3)
-    assert pool.reset_course_sessions(7) == 1
+    assert pool.reset_course_sessions(7) == (1, 0)
     proceed.set()
     t.join(timeout=5)
     assert len(holder) == 1
@@ -1706,7 +1749,7 @@ def test_reset_course_sessions_epoch_and_secondary_broker_reconnect(tmp_path: Pa
         srv._store.put(9, "qa:1", {"native_session_id": str(uuid.uuid4()), "harness_kind": "claude-code"})
         broker.set_broker_env("http://127.0.0.1:1", "dead-token")
         cleaned = broker.reset_scope_harness(data_dir, 9, "qa:1")
-        assert cleaned == 1
+        assert cleaned == (1, 0)
         assert srv._store.get(9, "qa:1") is None
     finally:
         srv.stop()
@@ -2029,3 +2072,1638 @@ def test_claude_persistent_cancel_during_start_before_stdin(tmp_path: Path, monk
                                        system=None, schema=None, effort=None, max_tokens=100))
     assert resp.text == "OK" and session.ready is True
     session.close()
+
+# ---------- 阶段二：H-5/H-6/C-12 会话身份与上下文一致性 ----------
+
+def test_session_prefix_hash_inputs():
+    import hashlib
+    from lecture_analyzer.llm.harness.guards import (
+        harness_guard, schema_content_hash, session_prefix_hash,
+    )
+
+    class A(BaseModel):
+        answer: str
+
+    class B(BaseModel):
+        answer: str
+        extra: int = 0
+
+    # 规范序列化：按键排序的 JSON Schema 取 sha256
+    expected_hash = hashlib.sha256(json.dumps(
+        A.model_json_schema(), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+    ).encode("utf-8", "surrogatepass")).hexdigest()
+    assert schema_content_hash(A) == expected_hash
+    assert schema_content_hash(A) != schema_content_hash(B)  # 同名 schema 加字段后不同
+    base = session_prefix_hash("系统", A, False)
+    assert len(base) == 16
+    assert base == session_prefix_hash("  系统  ", A, False)  # 课程 system 去首尾空白
+    assert base != session_prefix_hash("系统二", A, False)
+    assert base != session_prefix_hash("系统", A, True)  # 实际工作区模式
+    assert base != session_prefix_hash("系统", B, False)
+    expected = hashlib.sha256(json.dumps(
+        [harness_guard("none"), False, schema_content_hash(A), "系统"],
+        ensure_ascii=False, separators=(",", ":"),
+    ).encode("utf-8", "surrogatepass")).hexdigest()[:16]
+    assert base == expected  # guard 用会话级模式，不含 StructuredOutput 放行句
+
+
+def test_agy_persistent_prefix_only_once_then_reminder_even_after_resume(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import cleanup
+    from lecture_analyzer.llm.harness.guards import harness_guard, turn_reminder
+
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_prefix.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    cleaned: list[tuple[str, str]] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: cleaned.append((kind, sid)))
+    log = tmp_path / "agy_log.jsonl"
+    profile = _agy_persistent_profile(tmp_path / "states")
+    profile = profile.model_copy(update={"env": {**profile.env, "STUB_LOG": str(log)}})
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            provider.generate_text([TextPart("第一问")], system="课程系统A")
+            provider.generate_text([TextPart("第二问")], system="课程系统A")
+        server._pool.close_all()
+        with broker.harness_scope(7, "qa:1"):
+            provider.generate_text([TextPart("第三问")], system="课程系统A")
+        # 修改 system：前缀哈希变化 → 新建原生会话，首块重新发完整初始化规则块
+        server._pool.close_all()
+        with broker.harness_scope(7, "qa:1"):
+            provider.generate_text([TextPart("第四问")], system="课程系统B")
+    entries = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 4
+    first_text, second_text, third_text, fourth_text = ("\n".join(entry["texts"]) for entry in entries)
+    assert "<system_instructions>" in first_text and "课程系统A" in first_text
+    assert harness_guard("none") in first_text
+    for text in (second_text, third_text):
+        assert "<system_instructions>" not in text and "课程系统A" not in text
+        assert harness_guard("none") not in text
+        assert turn_reminder("none") in text  # 已就绪（含 resume 恢复后）只发一行提醒
+    assert "<system_instructions>" in fourth_text and "课程系统B" in fourth_text
+    assert harness_guard("none") in fourth_text and turn_reminder("none") not in fourth_text
+    assert cleaned and cleaned[-1][0] == "antigravity"
+
+
+def test_claude_persistent_prefix_change_rebuilds_and_same_prefix_resumes(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness import cleanup
+
+    _patch_claude_multi_stub(tmp_path, monkeypatch)
+    argv_log = tmp_path / "argv.jsonl"
+    stdin_log = tmp_path / "stdin.jsonl"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_ARGV_LOG": str(argv_log),
+             "STUB_STDIN_LOG": str(stdin_log)},
+    )
+    cleaned: list[str] = []
+    monkeypatch.setattr(cleanup, "delete_claude_session", lambda sid: cleaned.append(sid))
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            first = provider.generate_structured([TextPart("记住：红色")], _SampleSchema, system="系统一")
+        assert first.output == _SampleSchema(ok=True, answer="OK")
+        sid1 = server._store.get(7, "qa:1")["native_session_id"]
+        # 杀进程后 system 不变：走 --resume，不新建原生会话
+        server._pool.close_all()
+        with broker.harness_scope(7, "qa:1"):
+            second = provider.generate_structured([TextPart("我刚才说什么？")], _SampleSchema, system="系统一")
+        assert second.output == _SampleSchema(ok=True, answer="红色")
+        assert server._store.get(7, "qa:1")["native_session_id"] == sid1
+        # 再杀进程并修改 system：前缀哈希变化 → 新原生会话，旧原生会话被清理
+        server._pool.close_all()
+        with broker.harness_scope(7, "qa:1"):
+            provider.generate_structured([TextPart("我刚才说什么？")], _SampleSchema, system="系统二")
+        rec3 = server._store.get(7, "qa:1")
+        assert rec3["native_session_id"] != sid1
+        assert sid1 in cleaned
+    starts = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(starts) == 3
+    args1, args2, args3 = (item["args"] for item in starts)
+    assert "--session-id" in args1 and "--resume" not in args1
+    assert "--resume" in args2 and sid1 in args2
+    assert "--session-id" in args3 and "--resume" not in args3
+    assert "系统二" in starts[2]["system_text"] and "系统一" not in starts[2]["system_text"]
+    assert "<system_instructions_update>" not in stdin_log.read_text(encoding="utf-8")
+
+
+def test_claude_persistent_effort_or_output_limit_restarts_with_resume(tmp_path: Path, monkeypatch):
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_effort.py", _CLAUDE_MULTI_STUB)
+    argv_log = tmp_path / "argv.jsonl"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_ARGV_LOG": str(argv_log)},
+    )
+    session = ClaudePersistentSession(
+        resolved, profile, dict(profile.env), _SampleSchema,
+        json.dumps(_SampleSchema.model_json_schema(), ensure_ascii=False), str(uuid.uuid4()),
+    )
+
+    def turn(effort: str, max_tokens: int, text: str) -> None:
+        session.set_turn_params("系统", effort, max_tokens)
+        session.turn(HarnessRequest(profile=profile, parts=[TextPart(text)], system="系统",
+                                    schema=_SampleSchema, effort=effort, max_tokens=max_tokens))
+
+    try:
+        turn("low", 100, "记住：红色")
+        pid1 = session._proc.pid
+        turn("low", 100, "第一问")  # 参数没变：同进程续跑
+        assert session._proc.pid == pid1
+        turn("high", 100, "我刚才说什么？")  # effort 变化：关闭后用 --resume 重启
+        pid2 = session._proc.pid
+        assert pid2 != pid1 and session.ready is True
+        turn("high", 200, "第二问")  # 输出上限变化：同样重启
+        assert session._proc.pid != pid2
+    finally:
+        session.close()
+    starts = [json.loads(line) for line in argv_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(starts) == 3
+    sid = starts[0]["args"][starts[0]["args"].index("--session-id") + 1]
+    for item in starts[1:]:
+        assert "--resume" in item["args"] and sid in item["args"]
+    assert starts[1]["args"][starts[1]["args"].index("--effort") + 1] == "high"
+    assert starts[2]["max_output"] == "200"
+    assert starts[0]["max_output"] == "100"
+
+
+def test_pool_key_uses_schema_content_and_runtime_fingerprint(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+    from lecture_analyzer.llm.harness.guards import schema_content_hash, session_prefix_hash
+
+    class A(BaseModel):
+        answer: str
+
+    class B(BaseModel):
+        answer: str
+        extra: int = 0
+
+    store = SessionStore(tmp_path / "cache")
+    pool = HarnessPool(store)
+    created: list[Any] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs) -> None:
+            self.ready = False
+            self.session_id = str(uuid.uuid4())
+            self._needs_rebuild = False
+            self.closed = 0
+            created.append(self)
+
+        def set_turn_params(self, *args) -> None:
+            pass
+
+        def turn(self, request):
+            self.ready = True
+            return HarnessResponse("ok", Usage())
+
+        def cancel(self) -> None:
+            pass
+
+        def force_close(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setattr(pool_mod, "ClaudePersistentSession", FakeSession)
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema",
+        env={"SECRET_TOKEN": "s3cr3t-value"},
+    )
+    provider = SimpleNamespace(profile=profile, _resolved=None, _clean_env=lambda: {})
+
+    def call(prof, schema, system: str = "S"):
+        provider.profile = prof
+        return pool.complete(
+            provider,
+            HarnessRequest(profile=prof, parts=[TextPart("hi")], system=system, schema=schema,
+                           effort=None, max_tokens=100),
+            {"course_id": 3, "purpose": "qa:1"},
+        )
+
+    call(profile, A)
+    rec1 = store.get(3, "qa:1")
+    assert rec1["schema_hash"] == schema_content_hash(A)
+    assert rec1["fingerprint"] == profile.runtime_fingerprint(None)
+    assert rec1["prefix_hash"] == session_prefix_hash("S", A, False)
+    first_session = created[0]
+    # 只改调度字段 max_concurrency：会话复用，不重建
+    call(profile.model_copy(update={"max_concurrency": 9}), A)
+    assert len(created) == 1 and store.get(3, "qa:1")["fingerprint"] == rec1["fingerprint"]
+    # 同名 schema 加字段：池键不同、新会话、映射替换、旧空闲会话关闭
+    call(profile, B)
+    assert len(created) == 2 and first_session.closed >= 1
+    rec2 = store.get(3, "qa:1")
+    assert rec2["schema_hash"] == schema_content_hash(B) != rec1["schema_hash"]
+    assert rec2["native_session_id"] != rec1["native_session_id"]
+    # 改 workspace_access（运行时指纹）：新会话、映射替换、旧空闲会话关闭
+    second_session = created[1]
+    call(profile.model_copy(update={"workspace_access": True}), B)
+    assert len(created) == 3 and second_session.closed >= 1
+    rec3 = store.get(3, "qa:1")
+    assert rec3["fingerprint"] != rec2["fingerprint"]
+    # 改 env 值：指纹变化，映射文件里不落盘 env 原值
+    call(profile.model_copy(update={"env": {"SECRET_TOKEN": "different-secret-value"}}), B)
+    assert len(created) == 4
+    files_text = "".join(p.read_text(encoding="utf-8") for p in (tmp_path / "cache" / "sessions").glob("*.json"))
+    assert "different-secret-value" not in files_text and "s3cr3t-value" not in files_text
+
+
+def test_session_progress_and_courseware_are_prefix_hash_scoped(tmp_path: Path):
+    with start_temp_broker(tmp_path / "data") as server:
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r1", "last_seen_turn_id": 5,
+            "courseware_sent_lectures": [1],
+        })
+        client = HarnessBrokerClient(server.url, server.token)
+        # 兼容旧调用：不带 prefix_hash 时行为不变
+        assert client.courseware_sent(7, "extract:1", 1) is True
+        assert client.session_last_seen(7, "extract:1") == 5
+        # 记录里没有 prefix_hash / 哈希不一致：视为「没发过课件」「没见过历史」
+        assert client.courseware_sent(7, "extract:1", 1, "new-prefix") is False
+        assert client.session_last_seen(7, "extract:1", "new-prefix") is None
+        server._store.update(7, "extract:1", {"prefix_hash": "new-prefix"})
+        assert client.courseware_sent(7, "extract:1", 1, "new-prefix") is True
+        assert client.session_last_seen(7, "extract:1", "new-prefix") == 5
+        assert client.session_last_seen(7, "extract:1", "old-prefix") is None
+
+
+def test_extract_resends_courseware_when_session_prefix_changed(tmp_path: Path):
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    settings = CourseSettings(subject="药理学")
+    system = extract_mod.build_system_prompt(settings)
+    current = session_prefix_hash(system, LectureNotes, False)
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", vision=True,
+                             structured="json_schema")
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    def run() -> None:
+        with broker_mod.harness_scope(7, "extract:1"):
+            extract_mod.extract_lecture(
+                FakeProvider(), [Segment(0, 1000, "红色")],
+                [PageDigest(page_no=1, title="页", content_md="内容", terms=[])], settings, lecture_id=1,
+            )
+
+    with start_temp_broker(tmp_path / "data") as server:
+        # 前缀一致：会话里已有本讲课件 → 第一窗不再重发
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "prefix_hash": current,
+            "courseware_sent_lectures": [1], "last_request_id": "r0",
+        })
+        run()
+        assert calls[0][0].text.startswith("## 课堂转写")
+        calls.clear()
+        # 前缀不一致（会话已按新 system 重建）→ 第一窗重新发课件
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "prefix_hash": "old-prefix-hash",
+            "courseware_sent_lectures": [1], "last_request_id": "r0",
+        })
+        run()
+    assert calls[0][0].text.startswith("## 课件")
+
+
+def test_persistent_repair_round_sends_only_short_hint_payload(tmp_path: Path, monkeypatch):
+    """H-7 stub 回放：持久会话第二轮纠错只发修复提示，payload 小于 2KB、不含原转写。"""
+    from lecture_analyzer.llm.base import StructuredOutputError
+
+    _patch_claude_multi_stub(tmp_path, monkeypatch)
+    stdin_log = tmp_path / "stdin.log"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"),
+             "STUB_STRUCTURED_JSON": '{"wrong": 1}',
+             "STUB_STDIN_LOG": str(stdin_log)},
+    )
+    with start_temp_broker(tmp_path / "data"):
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            with pytest.raises(StructuredOutputError):
+                provider.generate_structured(
+                    [TextPart("记住：红色。很长的转写" + "资料" * 2000)], _SampleSchema, system="系统"
+                )
+    lines = stdin_log.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    second = json.loads(lines[1])
+    text = "".join(block.get("text", "") for block in second["message"]["content"] if block.get("type") == "text")
+    assert len(lines[1].encode("utf-8")) < 2048
+    assert "很长的转写" not in text
+    assert "你上一条回复没有通过 _SampleSchema 校验" in text
+
+
+def test_session_last_seen_checks_all_identity_fields(tmp_path: Path):
+    """评审修复 1：session_last_seen 同时校验档案名、harness、型号、运行时指纹、前缀哈希。"""
+    with start_temp_broker(tmp_path / "data") as server:
+        server._store.put(7, "qa:1", {
+            "course_id": 7, "purpose": "qa:1", "last_seen_turn_id": 5,
+            "prefix_hash": "p", "fingerprint": "f", "profile_name": "claude_local",
+            "harness_kind": "claude-code", "model": "opus",
+        })
+        client = HarnessBrokerClient(server.url, server.token)
+        assert client.session_last_seen(7, "qa:1", "p", "f", "claude_local", "claude-code", "opus") == 5
+        for args in (
+            (7, "qa:1", "p", "other-f", "claude_local", "claude-code", "opus"),
+            (7, "qa:1", "p", "f", "other_profile", "claude-code", "opus"),
+            (7, "qa:1", "p", "f", "claude_local", "antigravity", "opus"),
+            (7, "qa:1", "p", "f", "claude_local", "claude-code", "other-model"),
+            (7, "qa:1", "other-p", "f", "claude_local", "claude-code", "opus"),
+        ):
+            assert client.session_last_seen(*args) is None
+
+
+def test_pool_identity_switch_serializes_same_scope(tmp_path: Path, monkeypatch):
+    """作用域锁：同一 (课程, 用途) 身份不同的请求串行；旧轮释放后新身份再作废旧映射并写新映射。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+    from types import SimpleNamespace
+
+    store = SessionStore(tmp_path / "cache")
+    pool = HarnessPool(store)
+    started = threading.Event()
+    proceed = threading.Event()
+    created: list[Any] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs) -> None:
+            self.profile = args[1]
+            self.ready = False
+            self.session_id = str(uuid.uuid4())
+            self._needs_rebuild = False
+            created.append(self)
+
+        def set_turn_params(self, *args) -> None:
+            pass
+
+        def turn(self, request):
+            if not self.profile.workspace_access:  # 旧身份：卡住，等主线程检查新请求仍被阻塞
+                started.set()
+                assert proceed.wait(timeout=10)
+            self.ready = True
+            return HarnessResponse("ok", Usage())
+
+        def cancel(self) -> None:
+            pass
+
+        def force_close(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(pool_mod, "ClaudePersistentSession", FakeSession)
+    old_profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    new_profile = old_profile.model_copy(update={"workspace_access": True})
+
+    def provider_for(profile):
+        return SimpleNamespace(profile=profile, _resolved=None, _clean_env=lambda: {})
+
+    def request_for(profile):
+        return HarnessRequest(profile=profile, parts=[TextPart("hi")], system="S", schema=_SampleSchema,
+                              effort=None, max_tokens=100)
+
+    old_result: dict[str, Any] = {}
+    new_done = threading.Event()
+
+    def run_old() -> None:
+        old_result["response"] = pool.complete(provider_for(old_profile), request_for(old_profile),
+                                               {"course_id": 3, "purpose": "qa:1"})
+
+    def run_new() -> None:
+        pool.complete(provider_for(new_profile), request_for(new_profile), {"course_id": 3, "purpose": "qa:1"})
+        new_done.set()
+
+    old_thread = threading.Thread(target=run_old)
+    old_thread.start()
+    assert started.wait(timeout=5)
+    new_thread = threading.Thread(target=run_new)
+    new_thread.start()
+    # 旧轮仍持作用域锁：新身份请求必须排队，不能并发改映射
+    assert not new_done.wait(timeout=0.2)
+    proceed.set()
+    old_thread.join(timeout=10)
+    new_thread.join(timeout=10)
+    assert not old_thread.is_alive() and not new_thread.is_alive()
+    assert new_done.is_set() and "response" in old_result
+    final = store.get(3, "qa:1")
+    assert final is not None
+    assert final["fingerprint"] == new_profile.runtime_fingerprint()
+    assert final["native_session_id"] == created[1].session_id
+    assert final["native_session_id"] != created[0].session_id
+
+
+def test_claude_persistent_later_turns_append_one_line_reminder(tmp_path: Path, monkeypatch):
+    """评审修复 4：Claude 持久会话后续轮次在 user 消息末尾加一行提醒，首轮仍只有完整 system 前缀。"""
+    from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+    from lecture_analyzer.llm.harness.guards import harness_guard, turn_reminder
+    from lecture_analyzer.llm.harness.process import build_clean_env
+
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_reminder.py", _CLAUDE_MULTI_STUB)
+    stdin_log = tmp_path / "stdin.jsonl"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_STDIN_LOG": str(stdin_log)},
+    )
+    env = build_clean_env(extra_env={
+        "STUB_STATE_DIR": str(tmp_path / "states"), "STUB_STDIN_LOG": str(stdin_log),
+    })
+    session = ClaudePersistentSession(
+        resolved, profile, env, _SampleSchema,
+        json.dumps(_SampleSchema.model_json_schema(), ensure_ascii=False), str(uuid.uuid4()),
+    )
+
+    def turn(text: str) -> None:
+        session.set_turn_params("系统", None, 100)
+        session.turn(HarnessRequest(profile=profile, parts=[TextPart(text)], system="系统",
+                                    schema=_SampleSchema, effort=None, max_tokens=100))
+
+    try:
+        turn("第一问")
+        turn("第二问")
+    finally:
+        session.close()
+    entries = [json.loads(line) for line in stdin_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(entries) == 2
+
+    def user_text(entry: dict) -> str:
+        return "\n".join(
+            block.get("text", "")
+            for block in entry["message"]["content"]
+            if block.get("type") == "text"
+        )
+
+    reminder = turn_reminder("none", _SampleSchema)
+    first_text, second_text = user_text(entries[0]), user_text(entries[1])
+    assert "第一问" in first_text and reminder not in first_text
+    assert "第二问" in second_text and reminder in second_text  # 后续轮次追加一行提醒
+    assert "<system_instructions>" not in second_text
+    assert harness_guard("none") not in second_text and "系统" not in second_text  # 不重复完整前缀
+
+
+def _persistent_identity(profile: HarnessChannel, *, system: str = "S") -> dict[str, Any]:
+    from lecture_analyzer.llm.harness.guards import schema_content_hash, session_prefix_hash
+
+    return {
+        "harness_kind": profile.harness_kind,
+        "profile_name": profile.name,
+        "model": profile.model,
+        "schema_hash": schema_content_hash(_SampleSchema),
+        "fingerprint": profile.runtime_fingerprint(None),
+        "prefix_hash": session_prefix_hash(system, _SampleSchema, False),
+    }
+
+
+def _pool_record(profile: HarnessChannel, *, sid: str | None = None, system: str = "S", **extra: Any) -> dict[str, Any]:
+    record = {
+        "course_id": 3,
+        "purpose": "qa:1",
+        "status": "ready",
+        "native_session_id": sid or str(uuid.uuid4()),
+        "turn_count": 5,
+        "last_request_id": "old-request",
+        "last_seen_turn_id": 42,
+        "courseware_sent_lectures": [1],
+        "scope_epoch": 0,
+        **_persistent_identity(profile, system=system),
+    }
+    record.update(extra)
+    return record
+
+
+def _persistent_provider(profile: HarnessChannel) -> Any:
+    from types import SimpleNamespace
+
+    return SimpleNamespace(profile=profile, _resolved=None, _clean_env=lambda: {})
+
+
+def _persistent_request(profile: HarnessChannel, *, system: str = "S") -> HarnessRequest:
+    return HarnessRequest(
+        profile=profile, parts=[TextPart("hi")], system=system, schema=_SampleSchema,
+        effort=None, max_tokens=100,
+    )
+
+
+def _install_fake_persistent_sessions(
+    monkeypatch, pool_mod, *, turn_fn=None, cancel_fn=None, session_id_fn=None,
+) -> list[Any]:
+    created: list[Any] = []
+
+    class FakeSession:
+        def __init__(self, *args, **kwargs) -> None:
+            self.profile = args[1]
+            self.ready = False
+            self.native_session_id = args[5] if len(args) > 5 else str(uuid.uuid4())
+            self.session_id = session_id_fn(self.native_session_id) if session_id_fn else self.native_session_id
+            self._needs_rebuild = False
+            self.closed = 0
+            created.append(self)
+
+        def set_turn_params(self, *args) -> None:
+            pass
+
+        def turn(self, request):
+            if turn_fn is not None:
+                result = turn_fn(self, request)
+                if result is not None:
+                    return result
+            self.ready = True
+            return HarnessResponse("ok", Usage())
+
+        def cancel(self) -> None:
+            if cancel_fn is not None:
+                cancel_fn(self)
+
+        def force_close(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed += 1
+
+    monkeypatch.setattr(pool_mod, "ClaudePersistentSession", FakeSession)
+    return created
+
+
+def test_pool_stale_writeback_is_rejected_when_new_identity_writes_first(tmp_path: Path):
+    """第二道防线：新身份先写纪元 1 的映射后，旧纪元/旧身份的写回在 Store 条件写入处被拒绝。"""
+    store = SessionStore(tmp_path / "cache")
+    old_profile = HarnessChannel(
+        name="old_chan", harness="claude-code", model="opus", structured="json_schema",
+    )
+    new_profile = old_profile.model_copy(update={"name": "new_chan"})
+    old_identity = _persistent_identity(old_profile)
+    new_identity = _persistent_identity(new_profile)
+
+    assert store.bump_scope_epoch(3, "qa:1")[0] == 1
+    new_sid = str(uuid.uuid4())
+    assert store.update_if(
+        3, "qa:1",
+        {**new_identity, "native_session_id": new_sid, "turn_count": 1},
+        expected_epoch=1, expected_identity=new_identity,
+    ) is not None
+
+    # 旧轮捕获了纪元 0 / 旧身份，在新身份之后才到达写入点：两种绑定都拒绝
+    assert store.update_if(
+        3, "qa:1",
+        lambda _prev: {**old_identity, "native_session_id": str(uuid.uuid4()), "turn_count": 1},
+        expected_epoch=0, expected_identity=old_identity,
+    ) is None
+    assert store.update_if(
+        3, "qa:1",
+        lambda _prev: {**old_identity, "native_session_id": str(uuid.uuid4()), "turn_count": 1},
+        expected_epoch=1, expected_identity=old_identity,
+    ) is None
+    final = store.get(3, "qa:1")
+    assert final is not None
+    assert final["native_session_id"] == new_sid
+    assert final["profile_name"] == new_profile.name
+    assert final["turn_count"] == 1
+
+
+def test_scope_reset_concurrent_same_identity_gets_new_uuid_without_old_progress(tmp_path: Path, monkeypatch):
+    """reset_scope 持作用域锁清理期间，同身份并发请求必须等待，之后取得新 UUID 且不继承旧进度。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    store = SessionStore(tmp_path / "cache")
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    old_sid = str(uuid.uuid4())
+    store.put(3, "qa:1", _pool_record(profile, sid=old_sid, system="S"))
+    pool = HarnessPool(store)
+    cleanup_started = threading.Event()
+    proceed = threading.Event()
+    cleaned: list[str] = []
+
+    def slow_cleanup(kind: str, sid: str) -> None:
+        cleaned.append(sid)
+        if sid == old_sid:
+            cleanup_started.set()
+            assert proceed.wait(timeout=5)
+
+    monkeypatch.setattr(cleanup, "clean_native_session", slow_cleanup)
+    created = _install_fake_persistent_sessions(monkeypatch, pool_mod)
+
+    reset_result: dict[str, Any] = {}
+    reset_thread = threading.Thread(target=lambda: reset_result.setdefault("result", pool.reset_scope(3, "qa:1")))
+    reset_thread.start()
+    assert cleanup_started.wait(timeout=5)  # reset 已摘除旧映射，正在锁内清理原生会话
+
+    done = threading.Event()
+
+    def run_request() -> None:
+        pool.complete(_persistent_provider(profile), _persistent_request(profile), {"course_id": 3, "purpose": "qa:1"})
+        done.set()
+
+    request_thread = threading.Thread(target=run_request)
+    request_thread.start()
+    assert not done.wait(timeout=0.1)  # 同身份请求等作用域锁，不能恢复旧 UUID / 旧进度
+    assert store.get(3, "qa:1") is None  # 推进纪元时映射已原子摘除
+
+    proceed.set()
+    reset_thread.join(timeout=5)
+    request_thread.join(timeout=5)
+    assert not reset_thread.is_alive() and not request_thread.is_alive()
+    assert reset_result["result"].cleaned == 1 and reset_result["result"].busy == 0 and done.is_set()
+    final = store.get(3, "qa:1")
+    assert final is not None
+    assert final["native_session_id"] == created[0].session_id != old_sid
+    assert final["turn_count"] == 1
+    assert final.get("last_seen_turn_id") is None
+    assert final.get("courseware_sent_lectures") == []
+    assert final["scope_epoch"] == store.scope_epoch(3, "qa:1") and final["scope_epoch"] >= 1
+    assert cleaned == [old_sid]
+
+
+def test_session_store_conditional_update_and_delete_guard_epoch_and_identity(tmp_path: Path):
+    """评审修复：Store 条件更新/删除在同一把锁内校验纪元与旧身份，跨重启从记录恢复纪元下限。"""
+    store = SessionStore(tmp_path / "cache")
+    store.put(1, "qa:1", {
+        "course_id": 1, "purpose": "qa:1", "profile_name": "p", "fingerprint": "f", "scope_epoch": 2,
+    })
+    assert store.scope_epoch(1, "qa:1") == 2
+    # 重启后的新 Store 从记录里的 scope_epoch 恢复纪元下限
+    reopened = SessionStore(tmp_path / "cache")
+    assert reopened.get(1, "qa:1") is not None
+    assert reopened.scope_epoch(1, "qa:1") == 2
+
+    # 旧纪元（期望 epoch 1，当前 2）被拒绝
+    assert store.update_if(1, "qa:1", {"x": 1}, expected_epoch=1,
+                           expected_identity={"profile_name": "p"}) is None
+    # 当前纪元但记录身份不符被拒绝
+    assert store.update_if(1, "qa:1", {"x": 1}, expected_epoch=2,
+                           expected_identity={"profile_name": "other"}) is None
+    written = store.update_if(
+        1, "qa:1", lambda prev: {"x": 1, "turn_count": int(prev.get("turn_count", 0)) + 1},
+        expected_epoch=2, expected_identity={"profile_name": "p"},
+    )
+    assert written is not None and written["x"] == 1 and written["turn_count"] == 1
+    assert written["scope_epoch"] == 2
+    # 删除条件不符（身份不同 / 纪元快照不同）都保持记录
+    assert store.delete_if(1, "qa:1", expected_identity={"profile_name": "other", "scope_epoch": 2}) is None
+    assert store.delete_if(1, "qa:1", expected_identity={"profile_name": "p", "scope_epoch": 1}) is None
+    deleted = store.delete_if(1, "qa:1", expected_identity={"profile_name": "p", "scope_epoch": 2})
+    assert deleted is not None and deleted["x"] == 1
+    assert store.get(1, "qa:1") is None
+
+
+@pytest.mark.parametrize("change", ["profile", "system"])
+def test_scope_lock_discard_record_clears_old_progress(tmp_path: Path, monkeypatch, change: str):
+    """discard_record 换档案 / 仅换 system：清理期间持有作用域锁，同身份新请求等待，之后只拿到新 UUID 与新进度。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    store = SessionStore(tmp_path / "cache")
+    old_profile = HarnessChannel(
+        name="old_chan", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    if change == "profile":
+        new_profile = HarnessChannel(
+            name="new_chan", harness="claude-code", model="opus", structured="json_schema",
+            workspace_access=False,
+        )
+        old_system = new_system = "S"
+    else:
+        new_profile = old_profile
+        old_system, new_system = "S_old", "S_new"
+    old_sid = str(uuid.uuid4())
+    store.put(3, "qa:1", _pool_record(old_profile, sid=old_sid, system=old_system))
+    pool = HarnessPool(store)
+    cleanup_started = threading.Event()
+    proceed = threading.Event()
+    cleaned: list[str] = []
+
+    def slow_cleanup(kind: str, sid: str) -> None:
+        cleaned.append(sid)
+        if sid == old_sid:
+            cleanup_started.set()
+            assert proceed.wait(timeout=5)
+
+    monkeypatch.setattr(cleanup, "clean_native_session", slow_cleanup)
+    created = _install_fake_persistent_sessions(monkeypatch, pool_mod)
+
+    first_done = threading.Event()
+
+    def run_first() -> None:
+        pool.complete(
+            _persistent_provider(new_profile), _persistent_request(new_profile, system=new_system),
+            {"course_id": 3, "purpose": "qa:1"},
+        )
+        first_done.set()
+
+    first = threading.Thread(target=run_first)
+    first.start()
+    assert cleanup_started.wait(timeout=5)  # discard_record 持作用域锁阻塞在原生会话清理
+    second_done = threading.Event()
+
+    def run_second() -> None:
+        pool.complete(
+            _persistent_provider(new_profile), _persistent_request(new_profile, system=new_system),
+            {"course_id": 3, "purpose": "qa:1"},
+        )
+        second_done.set()
+
+    second = threading.Thread(target=run_second)
+    second.start()
+    assert not second_done.wait(timeout=0.1)  # 同身份请求不能趁清理窗口并发进入
+
+    proceed.set()
+    first.join(timeout=5)
+    second.join(timeout=5)
+    assert not first.is_alive() and not second.is_alive()
+    assert first_done.is_set() and second_done.is_set()
+    assert len(created) == 1  # 第二个请求复用第一个请求的新会话，未重新建
+    final = store.get(3, "qa:1")
+    assert final is not None
+    expected_identity = _persistent_identity(new_profile, system=new_system)
+    assert final["profile_name"] == expected_identity["profile_name"]
+    assert final["prefix_hash"] == expected_identity["prefix_hash"]
+    assert final["native_session_id"] == created[0].session_id != old_sid
+    assert final["turn_count"] == 2
+    assert final.get("last_seen_turn_id") is None
+    assert final.get("courseware_sent_lectures") == []
+    assert cleaned == [old_sid]
+
+
+@pytest.mark.parametrize("failure_mode", ["session_lost", "needs_rebuild"])
+@pytest.mark.parametrize("gate_new_write", [False, True])
+def test_scope_lock_serializes_old_turn_failure_with_new_identity(
+    tmp_path: Path, monkeypatch, failure_mode: str, gate_new_write: bool,
+):
+    """旧轮抛 HarnessSessionLost 或 _needs_rebuild 时，新身份请求被作用域锁排在后面：
+    既不能先写完映射，也不能提前到达写入入口；旧轮重建/重试结束后新身份才写入自己的映射。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    store = SessionStore(tmp_path / "cache")
+    old_profile = HarnessChannel(
+        name="old_chan", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    new_profile = HarnessChannel(
+        name="new_chan", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    pool = HarnessPool(store)
+    cleaned: list[str] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: cleaned.append(sid))
+    old_blocked = threading.Event()
+    release_old = threading.Event()
+    old_turns = {"count": 0}
+
+    def turn_fn(session, request):
+        if session.profile.name == old_profile.name:
+            old_turns["count"] += 1
+            if old_turns["count"] == 1:
+                old_blocked.set()
+                assert release_old.wait(timeout=5)
+                if failure_mode == "session_lost":
+                    raise HarnessSessionLost("gone")
+                session._needs_rebuild = True
+                raise LLMError("needs rebuild")
+        session.ready = True
+        return HarnessResponse("ok", Usage())
+
+    created = _install_fake_persistent_sessions(monkeypatch, pool_mod, turn_fn=turn_fn)
+    new_at_write = threading.Event()
+    release_new = threading.Event()
+    if gate_new_write:
+        real_update_if = store.update_if
+
+        def gated_update_if(course_id, purpose, fields, **kwargs):
+            identity = kwargs.get("expected_identity") or {}
+            if identity.get("profile_name") == new_profile.name and not new_at_write.is_set():
+                new_at_write.set()  # 新身份已到达写入入口，暂停在这里
+                assert release_new.wait(timeout=5)
+            return real_update_if(course_id, purpose, fields, **kwargs)
+
+        monkeypatch.setattr(store, "update_if", gated_update_if)
+
+    old_result: dict[str, Any] = {}
+
+    def run_old() -> None:
+        try:
+            old_result["response"] = pool.complete(
+                _persistent_provider(old_profile), _persistent_request(old_profile),
+                {"course_id": 3, "purpose": "qa:1"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            old_result["exc"] = exc
+
+    old_thread = threading.Thread(target=run_old)
+    old_thread.start()
+    assert old_blocked.wait(timeout=5)
+    new_done = threading.Event()
+
+    def run_new() -> None:
+        pool.complete(
+            _persistent_provider(new_profile), _persistent_request(new_profile),
+            {"course_id": 3, "purpose": "qa:1"},
+        )
+        new_done.set()
+
+    new_thread = threading.Thread(target=run_new)
+    new_thread.start()
+    assert not new_done.wait(timeout=0.1)  # 旧轮未结束，新身份不能先写完
+    if gate_new_write:
+        assert not new_at_write.wait(timeout=0.1)  # 也不能提前走到写入点
+
+    release_old.set()
+    old_thread.join(timeout=5)
+    assert not old_thread.is_alive()
+    if failure_mode == "session_lost":
+        assert "response" in old_result and "exc" not in old_result
+    else:
+        assert isinstance(old_result.get("exc"), LLMError)
+    if gate_new_write:
+        assert new_at_write.wait(timeout=5)  # 旧轮异常处理/重试释放锁后，新身份才进入写入
+        assert not new_done.is_set()
+        release_new.set()
+    assert new_done.wait(timeout=5)
+    new_thread.join(timeout=5)
+    assert not new_thread.is_alive()
+
+    final = store.get(3, "qa:1")
+    assert final is not None
+    assert final["profile_name"] == new_profile.name
+    new_sessions = [session for session in created if session.profile.name == new_profile.name]
+    assert len(new_sessions) == 1
+    assert final["native_session_id"] == new_sessions[0].session_id
+    assert final["native_session_id"] not in cleaned
+    assert final["turn_count"] == 1
+    assert final.get("last_seen_turn_id") is None
+    assert (3, "qa:1") not in pool._scope_locks  # 引用归零后作用域锁已清理
+
+
+def test_reset_channel_deletes_record_completed_after_enumeration(tmp_path: Path, monkeypatch):
+    """reset_channel 枚举之后、推进纪元之前旧轮刚好完成更新映射，重置仍以推进瞬间的记录为快照并计入成功。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    store = SessionStore(tmp_path / "cache")
+    profile = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    pool = HarnessPool(store)
+    cleaned: list[str] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: cleaned.append(sid))
+    second_started = threading.Event()
+    release_second = threading.Event()
+    turns = {"count": 0}
+
+    def turn_fn(session, request):
+        turns["count"] += 1
+        session.ready = True
+        if turns["count"] == 2:
+            second_started.set()
+            assert release_second.wait(timeout=5)
+        return HarnessResponse("ok", Usage())
+
+    created = _install_fake_persistent_sessions(monkeypatch, pool_mod, turn_fn=turn_fn)
+
+    pool.complete(
+        _persistent_provider(profile), _persistent_request(profile), {"course_id": 3, "purpose": "qa:1"},
+    )
+    sid = created[0].session_id
+    old_record = store.get(3, "qa:1")
+    assert old_record is not None and old_record["turn_count"] == 1
+
+    second_thread = threading.Thread(
+        target=lambda: pool.complete(
+            _persistent_provider(profile), _persistent_request(profile), {"course_id": 3, "purpose": "qa:1"},
+        )
+    )
+    second_thread.start()
+    assert second_started.wait(timeout=5)  # 第二轮持作用域锁停在 turn 中
+
+    reset_probe = threading.Event()
+    real_attempt = pool._attempt_reset_scopes
+
+    def probe_attempt(scopes, **kwargs):
+        reset_probe.set()  # reset_channel 已完成记录与池会话枚举、取消目标渠道在途
+        return real_attempt(scopes, **kwargs)
+
+    monkeypatch.setattr(pool, "_attempt_reset_scopes", probe_attempt)
+    reset_result: dict[str, Any] = {}
+    reset_thread = threading.Thread(
+        target=lambda: reset_result.setdefault("result", pool.reset_channel("chan_a"))
+    )
+    reset_thread.start()
+    assert reset_probe.wait(timeout=5)
+    assert reset_thread.is_alive()  # 正在等旧轮释放作用域锁
+
+    release_second.set()  # 旧轮在枚举之后、推进纪元之前完成并更新 last_request_id / turn_count
+    second_thread.join(timeout=5)
+    reset_thread.join(timeout=5)
+    assert not second_thread.is_alive() and not reset_thread.is_alive()
+    assert reset_result["result"] == (1, 0)
+    assert store.get(3, "qa:1") is None
+    assert not any(k[0] == 3 and k[1] == "qa:1" for k in pool._sessions)
+    assert cleaned == [sid]
+    assert store.scope_epoch(3, "qa:1") == 1
+    assert (3, "qa:1") not in pool._scope_locks
+
+
+def test_reset_channel_keeps_mapping_switched_to_other_channel(tmp_path: Path, monkeypatch):
+    """枚举时还是目标渠道的作用域，若在重置拿到锁前切到其他渠道，保持该渠道映射与会话不动。"""
+    from lecture_analyzer.llm.harness import cleanup
+
+    store = SessionStore(tmp_path / "cache")
+    profile_a = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    profile_b = HarnessChannel(
+        name="chan_b", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    store.put(3, "qa:1", _pool_record(profile_a, sid=str(uuid.uuid4())))
+    pool = HarnessPool(store)
+    cleaned: list[str] = []
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: cleaned.append(sid))
+
+    class StubSession:
+        def __init__(self) -> None:
+            self.closed = 0
+
+        def cancel(self) -> None:
+            pass
+
+        def force_close(self) -> None:
+            pass
+
+        def close(self) -> None:
+            self.closed += 1
+
+    session_a = StubSession()
+    session_b = StubSession()
+    key_a = pool.key_for(3, "qa:1", profile_a, _SampleSchema)
+    key_b = pool.key_for(3, "qa:1", profile_b, _SampleSchema)
+    pool._sessions[key_a] = session_a
+    pool._sessions[key_b] = session_b
+
+    held = pool._acquire_scope_lock(3, "qa:1", wait_for_reset=False)
+    assert held is not None
+    enumerated = threading.Event()
+    real_attempt = pool._attempt_reset_scopes
+
+    def probe_attempt(scopes, **kwargs):
+        enumerated.set()  # 枚举完成，准备等待作用域锁
+        return real_attempt(scopes, **kwargs)
+
+    monkeypatch.setattr(pool, "_attempt_reset_scopes", probe_attempt)
+    reset_result: dict[str, Any] = {}
+    reset_thread = threading.Thread(
+        target=lambda: reset_result.setdefault("result", pool.reset_channel("chan_a"))
+    )
+    reset_thread.start()
+    assert enumerated.wait(timeout=5)
+    assert reset_thread.is_alive()
+
+    # 持有作用域锁期间，映射切到另一个渠道（模拟枚举后被新渠道请求替换）
+    new_sid = str(uuid.uuid4())
+    store.put(3, "qa:1", _pool_record(profile_b, sid=new_sid))
+    pool._release_scope_lock(3, "qa:1", held)
+    reset_thread.join(timeout=5)
+    assert not reset_thread.is_alive()
+
+    assert reset_result["result"] == (0, 0)
+    final = store.get(3, "qa:1")
+    assert final is not None and final["profile_name"] == "chan_b"
+    assert final["native_session_id"] == new_sid
+    assert session_b.closed == 0 and key_b in pool._sessions
+    assert session_a.closed == 1 and key_a not in pool._sessions
+    assert cleaned == []
+    assert store.scope_epoch(3, "qa:1") == 0
+    assert (3, "qa:1") not in pool._scope_locks
+
+
+@pytest.mark.parametrize("busy_timeout", [False, True])
+def test_reset_channel_does_not_cancel_running_other_channel(
+    tmp_path: Path, monkeypatch, busy_timeout: bool,
+):
+    """B 正在执行时重置 A：B 不被取消；正常时重置拿到锁后发现已切到 B 就跳过，超时记为忙，两种都不改纪元/映射。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    monkeypatch.setattr(pool_mod, "_SCOPE_RESET_TIMEOUT_S", 0.2 if busy_timeout else 1.0)
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    store = SessionStore(tmp_path / "cache")
+    profile_a = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    profile_b = HarnessChannel(
+        name="chan_b", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    store.put(3, "qa:1", _pool_record(profile_a, sid=str(uuid.uuid4()), system="S"))
+    pool = HarnessPool(store)
+    b_started = threading.Event()
+    release_b = threading.Event()
+    cancelled: list[str] = []
+
+    def turn_fn(session, request):
+        if session.profile.name == profile_b.name:
+            b_started.set()
+            assert release_b.wait(timeout=5)
+        session.ready = True
+        return HarnessResponse("ok", Usage())
+
+    created = _install_fake_persistent_sessions(
+        monkeypatch, pool_mod, turn_fn=turn_fn,
+        cancel_fn=lambda session: cancelled.append(session.profile.name),
+    )
+    enumerated = threading.Event()
+    allow_reset = threading.Event()
+    real_attempt = pool._attempt_reset_scopes
+
+    def probe_attempt(scopes, **kwargs):
+        enumerated.set()
+        assert allow_reset.wait(timeout=5)
+        return real_attempt(scopes, **kwargs)
+
+    monkeypatch.setattr(pool, "_attempt_reset_scopes", probe_attempt)
+    reset_result: dict[str, Any] = {}
+    reset_thread = threading.Thread(
+        target=lambda: reset_result.setdefault("result", pool.reset_channel("chan_a"))
+    )
+    reset_thread.start()
+    assert enumerated.wait(timeout=5)  # 枚举时映射仍属于 chan_a
+    assert store.get(3, "qa:1") is not None
+
+    b_result: dict[str, Any] = {}
+
+    def run_b() -> None:
+        try:
+            b_result["response"] = pool.complete(
+                _persistent_provider(profile_b), _persistent_request(profile_b),
+                {"course_id": 3, "purpose": "qa:1"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            b_result["exception"] = exc
+
+    b_thread = threading.Thread(target=run_b)
+    b_thread.start()
+    assert b_started.wait(timeout=5)  # B 已持作用域锁停在 turn 中
+    epoch_before_reset = store.scope_epoch(3, "qa:1")
+    assert epoch_before_reset == 1  # B 覆盖旧 A 映射时推进过一次
+    allow_reset.set()
+    if busy_timeout:
+        reset_thread.join(timeout=5)
+        assert not reset_thread.is_alive()
+        assert reset_result["result"] == (0, 1)  # 等不到锁：忙碌未重置
+        assert store.scope_epoch(3, "qa:1") == epoch_before_reset
+        assert cancelled == []  # B 未被取消
+        release_b.set()
+    else:
+        release_b.set()
+    b_thread.join(timeout=5)
+    reset_thread.join(timeout=5)
+    assert not b_result.get("exception") and "response" in b_result
+    assert not b_thread.is_alive() and not reset_thread.is_alive()
+    if not busy_timeout:
+        assert reset_result["result"] == (0, 0)  # 拿到锁后已属于 B：跳过
+    assert cancelled == []
+    final = store.get(3, "qa:1")
+    assert final is not None and final["profile_name"] == "chan_b"
+    b_sessions = [session for session in created if session.profile.name == profile_b.name]
+    assert len(b_sessions) == 1 and final["native_session_id"] == b_sessions[0].session_id
+    assert final["turn_count"] == 1
+    assert store.scope_epoch(3, "qa:1") == epoch_before_reset
+
+
+def test_reset_channel_cancels_only_target_channel_inflight(tmp_path: Path, monkeypatch):
+    """reset_channel(A) 精确按在途登记的渠道身份取消：只取消 A 的在途轮，不取消另一作用域的 B。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    store = SessionStore(tmp_path / "cache")
+    profile_a = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    profile_b = HarnessChannel(
+        name="chan_b", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    store.put(3, "qa:1", _pool_record(profile_a, sid=str(uuid.uuid4()), system="S"))
+    store.put(4, "qa:1", _pool_record(profile_b, sid=str(uuid.uuid4()), system="S"))
+    pool = HarnessPool(store)
+    a_started = threading.Event()
+    b_started = threading.Event()
+    release_a = threading.Event()
+    release_b = threading.Event()
+    cancelled: list[str] = []
+
+    def turn_fn(session, request):
+        if session.profile.name == profile_a.name:
+            a_started.set()
+            assert release_a.wait(timeout=5)
+        elif session.profile.name == profile_b.name:
+            b_started.set()
+            assert release_b.wait(timeout=5)
+        session.ready = True
+        return HarnessResponse("ok", Usage())
+
+    def cancel_fn(session) -> None:
+        cancelled.append(session.profile.name)
+        if session.profile.name == profile_a.name:
+            release_a.set()
+
+    _install_fake_persistent_sessions(monkeypatch, pool_mod, turn_fn=turn_fn, cancel_fn=cancel_fn)
+    a_result: dict[str, Any] = {}
+    b_result: dict[str, Any] = {}
+
+    def run(profile, course_id, holder):
+        try:
+            holder["response"] = pool.complete(
+                _persistent_provider(profile), _persistent_request(profile),
+                {"course_id": course_id, "purpose": "qa:1"},
+            )
+        except Exception as exc:  # noqa: BLE001
+            holder["exception"] = exc
+
+    a_thread = threading.Thread(target=run, args=(profile_a, 3, a_result))
+    b_thread = threading.Thread(target=run, args=(profile_b, 4, b_result))
+    a_thread.start()
+    assert a_started.wait(timeout=5)
+    b_thread.start()
+    assert b_started.wait(timeout=5)
+
+    result = pool.reset_channel("chan_a")  # 取消 A 后等 A 释放锁并清理；B 仍在途
+    assert result.cleaned == 1 and result.busy == 0
+    assert "chan_a" in cancelled and "chan_b" not in cancelled
+    assert store.get(3, "qa:1") is None
+    assert store.scope_epoch(4, "qa:1") == 0
+    assert b_thread.is_alive()  # B 没被取消，仍在自己作用域的 turn 中
+
+    release_b.set()
+    a_thread.join(timeout=5)
+    b_thread.join(timeout=5)
+    assert not a_thread.is_alive() and not b_thread.is_alive()
+    assert "response" in a_result and "exception" not in b_result and "response" in b_result
+    final_b = store.get(4, "qa:1")
+    assert final_b is not None and final_b["profile_name"] == "chan_b"
+    assert final_b["turn_count"] == 6
+    assert store.scope_epoch(4, "qa:1") == 0
+
+
+def test_batch_reset_shared_deadline_and_processed_scope_usable(tmp_path: Path, monkeypatch):
+    """批量重置共用一个总时限；先处理完的作用域立即撤销重置意图并可马上开始下一轮。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    monkeypatch.setattr(pool_mod, "_SCOPE_RESET_TIMEOUT_S", 0.4)
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    store = SessionStore(tmp_path / "cache")
+    profile = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    for cid in (3, 4, 5):
+        store.put(cid, "qa:1", _pool_record(profile, sid=str(uuid.uuid4()), system="S", course_id=cid))
+    pool = HarnessPool(store)
+    _install_fake_persistent_sessions(monkeypatch, pool_mod)
+    held4 = pool._acquire_scope_lock(4, "qa:1", wait_for_reset=False)
+    held5 = pool._acquire_scope_lock(5, "qa:1", wait_for_reset=False)
+    assert held4 is not None and held5 is not None
+
+    first_done = threading.Event()
+    real_apply = pool._apply_reset_under_lock
+
+    def probe_apply(course_id, purpose, **kwargs):
+        cleaned = real_apply(course_id, purpose, **kwargs)
+        if course_id == 3:
+            first_done.set()
+        return cleaned
+
+    monkeypatch.setattr(pool, "_apply_reset_under_lock", probe_apply)
+    reset_result: dict[str, Any] = {}
+    reset_start = time.monotonic()
+    reset_thread = threading.Thread(
+        target=lambda: reset_result.setdefault("result", pool.reset_channel("chan_a"))
+    )
+    reset_thread.start()
+    assert first_done.wait(timeout=5)  # 作用域 3 已处理完，批次还在等阻塞的作用域 4/5
+
+    request_done = threading.Event()
+
+    def run_request() -> None:
+        pool.complete(
+            _persistent_provider(profile), _persistent_request(profile),
+            {"course_id": 3, "purpose": "qa:1"},
+        )
+        request_done.set()
+
+    request_thread = threading.Thread(target=run_request)
+    request_thread.start()
+    try:
+        assert request_done.wait(timeout=0.3)  # 已处理的作用域立即可用
+        assert reset_thread.is_alive()
+        reset_thread.join(timeout=5)  # 作用域 4/5 仍被占用，共用总时限后记忙碌
+    finally:
+        pool._release_scope_lock(4, "qa:1", held4)
+        pool._release_scope_lock(5, "qa:1", held5)
+    request_thread.join(timeout=5)
+    elapsed = time.monotonic() - reset_start
+    assert not reset_thread.is_alive() and not request_thread.is_alive()
+    assert reset_result["result"] == (1, 2)  # 仅作用域 3 重置；4/5 共用总时限记忙碌
+    assert elapsed < 0.75  # 不是每个阻塞作用域各等 0.4 秒
+    final3 = store.get(3, "qa:1")
+    assert final3 is not None and final3["turn_count"] == 1
+    assert final3["scope_epoch"] == store.scope_epoch(3, "qa:1") == 1
+    for cid in (4, 5):
+        record = store.get(cid, "qa:1")
+        assert record is not None and record["turn_count"] == 5 and record["last_seen_turn_id"] == 42
+        assert store.scope_epoch(cid, "qa:1") == 0
+    assert (3, "qa:1") not in pool._scope_locks
+    assert (4, "qa:1") not in pool._scope_locks and (5, "qa:1") not in pool._scope_locks
+
+
+@pytest.mark.parametrize("mode", ["scope", "channel"])
+def test_reset_deadline_includes_global_pool_lock_wait(tmp_path: Path, monkeypatch, mode: str):
+    """另一门课慢关闭占住全局池锁时，目标重置的总时限包含等池锁，超时返回 busy 且不改目标映射/纪元。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from lecture_analyzer.llm.harness import cleanup
+
+    monkeypatch.setattr(pool_mod, "_SCOPE_RESET_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    store = SessionStore(tmp_path / "cache")
+    profile = HarnessChannel(
+        name="chan_a", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    other_profile = HarnessChannel(
+        name="other", harness="claude-code", model="opus", structured="json_schema",
+        workspace_access=False,
+    )
+    sid = str(uuid.uuid4())
+    store.put(3, "qa:1", _pool_record(profile, sid=sid, system="S"))
+    pool = HarnessPool(store)
+    close_started = threading.Event()
+    release_close = threading.Event()
+
+    class SlowCloseSession:
+        def cancel(self) -> None:
+            pass
+
+        def force_close(self) -> None:
+            pass
+
+        def close(self) -> None:
+            close_started.set()
+            release_close.wait(timeout=1.0)
+
+    other_key = pool.key_for(1, "qa:1", other_profile, _SampleSchema)
+    pool._sessions[other_key] = SlowCloseSession()
+    drop_thread = threading.Thread(target=lambda: pool.drop(1, "qa:1", other_profile, _SampleSchema))
+    drop_thread.start()
+    assert close_started.wait(timeout=5)  # 另一门课的会话 close 持着全局池锁
+
+    started = time.monotonic()
+    try:
+        result = pool.reset_scope(3, "qa:1") if mode == "scope" else pool.reset_channel("chan_a")
+    finally:
+        release_close.set()
+        drop_thread.join(timeout=5)
+    elapsed = time.monotonic() - started
+    assert result == (0, 1)  # 全局池锁等待计入总时限：记忙碌，未清理
+    assert elapsed < 0.3
+    record = store.get(3, "qa:1")
+    assert record is not None and record["native_session_id"] == sid and record["turn_count"] == 5
+    assert store.scope_epoch(3, "qa:1") == 0
+    assert not pool._scope_reset_intents
+    assert (3, "qa:1") not in pool._scope_locks
+
+
+def test_reset_harness_timeout_does_not_fallback_local_cleanup(tmp_path: Path, monkeypatch):
+    """Broker 已连上但响应超时：返回未确认，不回退本地锁外清理。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    monkeypatch.setattr(broker, "_SESSION_ACTION_TIMEOUT_S", 0.1)
+    data_dir = tmp_path / "timeout_data"
+    store = SessionStore(harness_cache_root(data_dir))
+    store.put(9, "qa:1", {"course_id": 9, "purpose": "qa:1", "profile_name": "p"})
+    release = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            release.wait(timeout=5)
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok": true}')
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+    broker.set_broker_env(f"http://127.0.0.1:{httpd.server_address[1]}", "tok")
+    try:
+        result = broker.reset_scope_harness(data_dir, 9, "qa:1")
+    finally:
+        release.set()
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=5)
+        broker.clear_broker_env()
+    assert result.unconfirmed is True and result == (0, 0, True)
+    assert store.path_for(9, "qa:1").is_file()  # 没有走本地清理
+
+
+def test_reset_harness_connection_refused_falls_back_local(tmp_path: Path, monkeypatch):
+    """Broker 连不上（连接被拒绝/未运行）：仍允许本地清理。"""
+    from lecture_analyzer.llm.harness import cleanup
+
+    monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
+    data_dir = tmp_path / "refused_data"
+    store = SessionStore(harness_cache_root(data_dir))
+    store.put(9, "qa:1", {"course_id": 9, "purpose": "qa:1", "profile_name": "p"})
+
+    def refuse(*args, **kwargs):
+        raise urllib.error.URLError(ConnectionRefusedError("connection refused"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", refuse)
+    broker.set_broker_env("http://127.0.0.1:1", "tok")
+    try:
+        result = broker.reset_scope_harness(data_dir, 9, "qa:1")
+    finally:
+        broker.clear_broker_env()
+    assert result == (1, 0) and result.unconfirmed is False
+    assert store.get(9, "qa:1") is None
+
+
+def test_reset_harness_post_disconnect_does_not_fallback_local(tmp_path: Path, monkeypatch):
+    """假 Broker 收完 POST 后直接断开：请求可能已送达，返回未确认且不在锁外删除映射。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    data_dir = tmp_path / "drop_data"
+    store = SessionStore(harness_cache_root(data_dir))
+    store.put(9, "qa:1", {"course_id": 9, "purpose": "qa:1", "profile_name": "p"})
+
+    class DropHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self.close_connection = True
+            try:
+                self.connection.close()
+            except OSError:
+                pass
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), DropHandler)
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+    broker.set_broker_env(f"http://127.0.0.1:{httpd.server_address[1]}", "tok")
+    try:
+        result = broker.reset_scope_harness(data_dir, 9, "qa:1")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=5)
+        broker.clear_broker_env()
+    assert result.unconfirmed is True and result == (0, 0, True)
+    assert store.path_for(9, "qa:1").is_file()
+
+
+def test_reset_harness_discovery_health_503_does_not_fallback_local(tmp_path: Path, monkeypatch):
+    """发现阶段健康检查有响应但返回 503：返回未确认，不做本地清理。"""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    data_dir = tmp_path / "health_data"
+    root = harness_cache_root(data_dir)
+    store = SessionStore(root)
+    store.put(9, "qa:1", {"course_id": 9, "purpose": "qa:1", "profile_name": "p"})
+
+    class UnhealthyHandler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), UnhealthyHandler)
+    server_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    server_thread.start()
+    url = f"http://127.0.0.1:{httpd.server_address[1]}"
+    (root / broker.BROKER_JSON).write_text(
+        json.dumps({"url": url, "token": "tok", "pid": os.getpid(), "version": 1}),
+        encoding="utf-8",
+    )
+    broker.clear_broker_env()
+    try:
+        result = broker.reset_scope_harness(data_dir, 9, "qa:1")
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        server_thread.join(timeout=5)
+        broker.clear_broker_env()
+    assert result.unconfirmed is True and result == (0, 0, True)
+    assert store.path_for(9, "qa:1").is_file()
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"not-json",
+        b"[]",
+        b'{"ok": false}',
+        b'{"ok": true}',
+        b'{"ok": true, "cleaned": "1"}',
+        b'{"ok": true, "cleaned": -1}',
+        b'{"ok": true, "cleaned": true}',
+        b'{"ok": true, "cleaned": 1, "busy": -1}',
+        b'{"ok": true, "cleaned": 1, "busy": "0"}',
+    ],
+)
+def test_reset_response_validation_marks_unconfirmed(body: bytes, monkeypatch):
+    """无效结构、ok=false、非法计数统一转成 unconfirmed，不抛 ValueError 也不误报成功。"""
+    client = HarnessBrokerClient("http://127.0.0.1:1", "tok")
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return body
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: FakeResponse())
+    with pytest.raises(broker.BrokerRequestUnconfirmed):
+        client.reset_scope(1, "qa:1")
+
+
+def test_reset_response_truncated_and_legacy_missing_busy(tmp_path: Path, monkeypatch):
+    """截断响应（IncompleteRead）转 unconfirmed；旧版成功响应缺 busy 兼容为 0。"""
+    import http.client
+
+    client = HarnessBrokerClient("http://127.0.0.1:1", "tok")
+
+    class TruncatedResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            raise http.client.IncompleteRead(b'{"ok": true, ', 100)
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: TruncatedResponse())
+    with pytest.raises(broker.BrokerRequestUnconfirmed):
+        client.reset_scope(1, "qa:1")
+
+    class LegacyResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b'{"ok": true, "cleaned": 2}'
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: LegacyResponse())
+    result = client.reset_scope(1, "qa:1")
+    assert result == (2, 0) and result.unconfirmed is False
+
+
+def test_reset_invalid_response_does_not_fallback_local(tmp_path: Path, monkeypatch):
+    """响应结构不对时 Broker 路径返回 unconfirmed，不触发本地删除。"""
+    data_dir = tmp_path / "invalid_resp_data"
+    store = SessionStore(harness_cache_root(data_dir))
+    store.put(9, "qa:1", {"course_id": 9, "purpose": "qa:1", "profile_name": "p"})
+
+    class BadResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self) -> bytes:
+            return b"[]"
+
+    monkeypatch.setattr(urllib.request, "urlopen", lambda *args, **kwargs: BadResponse())
+    broker.set_broker_env("http://127.0.0.1:1", "tok")
+    try:
+        result = broker.reset_scope_harness(data_dir, 9, "qa:1")
+    finally:
+        broker.clear_broker_env()
+    assert result.unconfirmed is True and result == (0, 0, True)
+    assert store.path_for(9, "qa:1").is_file()
+
+
+def test_manual_course_reset_keeps_workspace(tmp_path: Path, monkeypatch):
+    """手动重置课程/对话不删除可重建的课程工作区（本地 Broker 与本地降级两条路径都保留）。"""
+    from lecture_analyzer.llm.harness.workspace import workspace_dir
+
+    data_dir = tmp_path / "data"
+    root = workspace_dir(data_dir, 7)
+    root.mkdir(parents=True)
+    marker = root / "INDEX.md"
+    marker.write_text("workspace-cache", encoding="utf-8")
+    monkeypatch.delenv(broker.BROKER_URL_ENV, raising=False)
+    monkeypatch.delenv(broker.BROKER_TOKEN_ENV, raising=False)
+    with start_temp_broker(data_dir):
+        local_result = broker.reset_course_harness(data_dir, 7)
+        assert local_result == (0, 0)
+        assert marker.read_text(encoding="utf-8") == "workspace-cache"
+        scope_result = broker.reset_scope_harness(data_dir, 7, "qa:1")
+        assert scope_result == (0, 0)
+        assert marker.read_text(encoding="utf-8") == "workspace-cache"
+    # 无 Broker 的本地降级路径同样保留工作区
+    fallback_result = broker.reset_course_harness(data_dir, 7)
+    assert fallback_result == (0, 0)
+    assert marker.read_text(encoding="utf-8") == "workspace-cache"
+
+
+def test_delete_course_removes_workspace(tmp_path: Path, monkeypatch):
+    """只有删除课程才删除课程工作区。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.library import Library
+    from lecture_analyzer.llm.harness.workspace import workspace_dir
+    from lecture_analyzer.pipeline.organize import delete_course
+
+    monkeypatch.delenv(broker.BROKER_URL_ENV, raising=False)
+    monkeypatch.delenv(broker.BROKER_TOKEN_ENV, raising=False)
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    with Library(data_dir / "lecture.db") as library:
+        course = library.add_course("药理学", CourseSettings(subject="药理学"))
+        root = workspace_dir(data_dir, course.id)
+        root.mkdir(parents=True)
+        (root / "INDEX.md").write_text("workspace-cache", encoding="utf-8")
+        delete_course(library, data_dir, course)
+    assert not root.exists()
+
+
+def test_delete_if_permission_error_reports_failure(tmp_path: Path, monkeypatch):
+    """delete_if / 重置流程遇到 unlink PermissionError 时如实报告失败，不能把未删掉的映射计入成功数量。"""
+    store = SessionStore(tmp_path / "cache")
+    store.put(1, "qa:1", {"course_id": 1, "purpose": "qa:1", "profile_name": "p", "scope_epoch": 0})
+    target = store.path_for(1, "qa:1")
+    real_unlink = Path.unlink
+
+    def deny_unlink(self, *args, **kwargs):
+        if self == target:
+            raise PermissionError("locked")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", deny_unlink)
+    assert store.delete_if(
+        1, "qa:1", expected_identity={"profile_name": "p", "scope_epoch": 0},
+    ) is None
+    assert store.get(1, "qa:1") is not None
+
+    pool = HarnessPool(store)
+    assert pool.reset_scope(1, "qa:1") == (0, 0)  # 删除失败不得计入成功数量、也不算忙碌
+    assert store.get(1, "qa:1") is not None

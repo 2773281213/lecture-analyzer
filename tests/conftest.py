@@ -66,6 +66,16 @@ def no_retry_wait(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def reset_dotenv_state():
+    """C-10：每个测试前后清空 .env 注入记录与「当前 .env」，避免跨测试串状态。"""
+    from lecture_analyzer.config import _reset_env_state
+
+    _reset_env_state()
+    yield
+    _reset_env_state()
+
+
+@pytest.fixture(autouse=True)
 def no_model_download(monkeypatch):
     """测试不下载本地语音识别模型（几个 GB）。"""
 

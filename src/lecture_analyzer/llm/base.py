@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import contextvars
+import hashlib
 import json
 import os
 import re
@@ -16,12 +18,52 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+
+# C-7：加载、写入、下拉框接受同一组 structured 取值（别名照常加载，生效时按下面的表折算）
+STRUCTURED_MODES: tuple[str, ...] = ("native", "json_schema", "json_object", "prompt")
+# C-7 生效表：行是接入方式，列是档案里写的 structured 值，值是实际发送方式。
+# prompt 表示只用提示词；json_object 表示只约束合法 JSON 并把 schema 写进 system；
+# native / json_schema 表示把 schema 交给服务端原生参数（各适配器按自己支持的那一种发）。
+STRUCTURED_EFFECTIVE: dict[str, dict[str, str]] = {
+    "openai_compat": {"native": "json_schema", "json_schema": "json_schema",
+                      "json_object": "json_object", "prompt": "prompt"},
+    "anthropic": {"native": "native", "json_schema": "native",
+                  "json_object": "native", "prompt": "prompt"},
+    "gemini": {"native": "native", "json_schema": "native",
+               "json_object": "json_object", "prompt": "prompt"},
+    "claude-code": {"native": "native", "json_schema": "native",
+                    "json_object": "prompt", "prompt": "prompt"},
+    "codex": {"native": "native", "json_schema": "native",
+              "json_object": "prompt", "prompt": "prompt"},
+    "acp": {"native": "prompt", "json_schema": "prompt",
+            "json_object": "prompt", "prompt": "prompt"},
+}
+# D14：档案没写 structured 时按 adapter 给缺省值（老配置不退化，test_gemini_adapter 依赖它）
+_STRUCTURED_DEFAULTS = {"anthropic": "native", "gemini": "native", "openai_compat": "prompt"}
+_STRUCTURED_CHOICE_LABELS = {
+    "native": "native（厂商原生）",
+    "json_schema": "json_schema",
+    "json_object": "json_object",
+    "prompt": "prompt（提示词约束）",
+}
+
+
+def _safe_summary(value: str) -> str:
+    """不可逆摘要（C-12 指纹用）：只用于判断 env 值是否变化，不用于还原或比对明文。"""
+    return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+# QA 等调用方在 generate_structured 期间提供的「无状态路径完整历史版输入」。
+# HarnessProvider 在 Broker 回退直连、或本次请求不会走持久会话时改用它；持久会话仍用 parts。
+_STATELESS_PARTS: contextvars.ContextVar[Sequence[Part] | None] = contextvars.ContextVar(
+    "lec_stateless_parts", default=None
+)
 
 # 本机回环地址：这些主机上的 OpenAI 兼容服务默认不需要密钥（局域网地址不在此列，需显式允许）
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -89,6 +131,16 @@ class ModelProfile(BaseModel):
     # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py；跨体系可回落到本机 Harness 渠道
     fallback_profile: ModelProfile | HarnessChannel | None = None
 
+    @model_validator(mode="before")
+    @classmethod
+    def _structured_default_by_adapter(cls, values: Any) -> Any:
+        """D14：输入里没有 structured 时按 adapter 给缺省值；显式写的值（含别名）一律保留。"""
+        if isinstance(values, dict) and not values.get("structured"):
+            default = _STRUCTURED_DEFAULTS.get(str(values.get("adapter") or ""))
+            if default:
+                return {**values, "structured": default}
+        return values
+
     @property
     def is_configured(self) -> bool:
         return bool(self.model.strip())
@@ -121,11 +173,18 @@ class ModelProfile(BaseModel):
         raise LLMError(f"模型档案「{self.name}」缺少密钥：请在设置页填写（{where}）")
 
     def resolved_base_url(self) -> str | None:
-        """实际使用的接口地址：环境变量里设置了就用它，否则用档案里的 base_url，都没有时由适配器决定默认地址。"""
+        """实际使用的接口地址：环境变量里设置了就用它，否则用档案里的 base_url，都没有时由适配器决定默认地址。
+
+        C-11 三态：.env 里显式留空的变量按「空」处理，不回落 config.toml；变量完全未设置时才回落。
+        """
         if self.base_url_env:
             value = os.environ.get(self.base_url_env, "").strip()
             if value:
                 return value
+            from ..config import env_origin  # 延迟导入：config 依赖 base，避免循环导入
+
+            if env_origin(self.base_url_env) == "dotenv_empty":
+                return None
         return self.base_url or None
 
     def request_url(self) -> str:
@@ -362,6 +421,40 @@ class HarnessChannel(BaseModel):
             and bool(self.workspace_access)
         )
 
+    def runtime_fingerprint(self, resolved_command: str | None = None) -> str:
+        """C-12 渠道运行时指纹：只含影响常驻进程/原生会话语义的字段，不含调度字段与按请求变化的 effort。
+
+        命令路径取「解析后的可执行文件」；env 只记录键名与值的不可逆摘要，不把原值写进指纹或映射文件。
+        这里的 structured 是 C-7 的生效值（别名折算后），所以只改写法、不改发送方式的配置不会重建会话。
+        """
+        if resolved_command is None:
+            resolved = self.harness_resolved()
+            resolved_command = str(resolved.executable) if resolved is not None else ""
+        env_digest = {
+            str(key): _safe_summary(str(value))
+            for key, value in sorted((self.env or {}).items(), key=lambda item: str(item[0]))
+        }
+        payload = {
+            "adapter": "harness",
+            "harness": self.harness_kind,
+            "model": self.model,
+            "command": str(resolved_command or ""),
+            "args": [str(item) for item in (self.args or [])],
+            "env": env_digest,
+            "isolate_user_config": bool(self.isolate_user_config),
+            "ignore_user_config": bool(self.ignore_user_config),
+            "workspace_access": bool(self.workspace_access),
+            "session_mode": self.session_mode,
+            "structured": effective_structured(self),
+            "max_context": self.max_context,
+            "tokens_per_char": self.tokens_per_char,
+            "max_output": self.max_output,
+            "supports_effort": bool(self.supports_effort),
+            "extract_session": self.extract_session,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
     @property
     def harness_command(self) -> str:
         return self.command.strip()
@@ -497,6 +590,56 @@ class HarnessChannel(BaseModel):
 
 
 Target = ModelProfile | HarnessChannel
+
+
+def _structured_kind(kind: str) -> str:
+    """把 adapter / harness 种类折成 C-7 生效表的行名（未单列的 ACP 渠道统一走 acp 行）。"""
+    key = (kind or "").strip().lower()
+    return key if key in STRUCTURED_EFFECTIVE else "acp"
+
+
+def effective_structured(target: ModelProfile | HarnessChannel) -> str:
+    """C-7：档案的 structured 实际按什么方式发送（native / json_schema / json_object / prompt）。"""
+    kind = target.harness_kind if isinstance(target, HarnessChannel) else target.adapter
+    table = STRUCTURED_EFFECTIVE[_structured_kind(kind)]
+    mode = target.structured if target.structured in table else "prompt"
+    return table[mode]
+
+
+def structured_choices(kind: str) -> list[dict[str, Any]]:
+    """供设置页结构化下拉框渲染：推荐值在前，别名归入「兼容写法（等同 X，会提示）」分组。
+
+    所有取值的集合始终等于加载/写入接受的 STRUCTURED_MODES（别名照常可选，只是会提示）。
+    """
+    table = STRUCTURED_EFFECTIVE[_structured_kind(kind)]
+    groups: list[dict[str, Any]] = [{
+        "label": "推荐",
+        "options": [
+            {"value": mode, "label": _STRUCTURED_CHOICE_LABELS[mode]}
+            for mode in STRUCTURED_MODES if table[mode] == mode
+        ],
+    }]
+    aliases: dict[str, list[str]] = {}
+    for mode in STRUCTURED_MODES:
+        if table[mode] != mode:
+            aliases.setdefault(table[mode], []).append(mode)
+    for effective, modes in aliases.items():
+        groups.append({
+            "label": f"兼容写法（等同 {effective}，会提示）",
+            "options": [
+                {"value": mode, "label": f"{_STRUCTURED_CHOICE_LABELS[mode]}（实际按 {effective} 发送）"}
+                for mode in modes
+            ],
+        })
+    return groups
+
+
+def _system_with_schema(system: str | None, schema: type[BaseModel] | None, mode: str) -> str:
+    """C-7：生效模式不把 schema 交给服务端参数时（prompt / json_object），把 schema 说明拼进 system。"""
+    text = system or ""
+    if schema is not None and mode in ("prompt", "json_object"):
+        text = f"{text}\n\n{schema_instruction(schema)}".strip()
+    return text
 
 
 OutT = TypeVar("OutT")
@@ -857,6 +1000,12 @@ class LLMProvider(ABC):
         )
         return LLMResult(text, usage, self.profile.model, self.profile)
 
+    def _repair_parts(
+        self, parts: Sequence[Part], error: Exception, schema: type[BaseModel] | None = None
+    ) -> Sequence[Part]:
+        """H-7：结构化校验失败后第二次调用要附带的输入。默认（无状态）重发原资料 + 无状态版修复提示。"""
+        return [*parts, TextPart(_repair_hint(error, schema))]
+
     def generate_structured(
         self,
         parts: Sequence[Part],
@@ -866,31 +1015,46 @@ class LLMProvider(ABC):
         effort: Effort | None = None,
         max_tokens: int | None = None,
         retry_invalid: bool = True,
+        stateless_parts: Sequence[Part] | None = None,
     ) -> LLMResult[SchemaT]:
         """要求模型输出符合 schema 的 JSON；retry_invalid 为真时校验失败附错误信息重试一次。
 
         探活类请求传 retry_invalid=False，确保一次请求就能判断服务端是否支持结构化输出。
+        stateless_parts 是「无状态路径」用的完整历史版输入：持久 Harness 仍用 parts，
+        API 等无状态适配器以及回退直连的 Harness 改用它（见 FallbackProvider / HarnessProvider）。
         """
         self._check_parts(parts)
+        if stateless_parts is not None:
+            self._check_parts(stateless_parts)
         limit = max_tokens or self.profile.max_output
         usage = Usage()
-        attempt_parts: Sequence[Part] = parts
+        # API 档案天然无状态：有完整历史版就直接用它；HarnessProvider 自己按持久/直连选择
+        base_parts = (
+            stateless_parts
+            if stateless_parts is not None and not isinstance(self.profile, HarnessChannel)
+            else parts
+        )
+        attempt_parts: Sequence[Part] = base_parts
         failure: ValueError | None = None
-        for _ in range(2 if retry_invalid else 1):
-            try:
-                text, call_usage = self._complete(
-                    attempt_parts, system=system, schema=schema, effort=effort, max_tokens=limit
-                )
-                usage = usage + call_usage
-                return LLMResult(parse_structured(text, schema), usage, self.profile.model, self.profile)
-            except LLMError as exc:
-                # 第二次重试抛出 LLMError 时，把前面已消耗的用量合并进异常，防止漏记账
-                if usage != Usage():
-                    exc.usage = usage + exc.usage
-                raise
-            except ValueError as error:  # 含 pydantic.ValidationError
-                failure = error
-                attempt_parts = [*parts, TextPart(_repair_hint(error, schema))]
+        token = _STATELESS_PARTS.set(stateless_parts)
+        try:
+            for _ in range(2 if retry_invalid else 1):
+                try:
+                    text, call_usage = self._complete(
+                        attempt_parts, system=system, schema=schema, effort=effort, max_tokens=limit
+                    )
+                    usage = usage + call_usage
+                    return LLMResult(parse_structured(text, schema), usage, self.profile.model, self.profile)
+                except LLMError as exc:
+                    # 第二次重试抛出 LLMError 时，把前面已消耗的用量合并进异常，防止漏记账
+                    if usage != Usage():
+                        exc.usage = usage + exc.usage
+                    raise
+                except ValueError as error:  # 含 pydantic.ValidationError
+                    failure = error
+                    attempt_parts = self._repair_parts(base_parts, error, schema)
+        finally:
+            _STATELESS_PARTS.reset(token)
         raise StructuredOutputError(
             f"模型档案「{self.profile.name}」两次输出都不符合 {schema.__name__}：{failure}", usage
         ) from failure

@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 
 from pydantic import BaseModel
 
-from .base import AudioPart, HarnessChannel, ImagePart, ModelProfile, TextPart
+from .base import AudioPart, HarnessChannel, ImagePart, ModelProfile, TextPart, effective_structured
 from .registry import create_provider
 
 PROBE_TIMEOUT_SECONDS = 60.0  # 探活与拉取远端型号列表的短超时（部分中转站或推理型号首包较慢，取 60 秒避免误报）
@@ -117,7 +117,7 @@ def check_capabilities(profile: ModelProfile | HarnessChannel) -> list[Capabilit
     checks = [
         ("vision", "看图", bool(profile.vision)),
         ("audio", "听音频", audio_declared),
-        ("structured", "结构化输出", profile.structured != "prompt"),
+        ("structured", "结构化输出", effective_structured(profile) != "prompt"),
     ]
     results = [CapabilityResult(key, label, "skipped" if not declared else "failed", "未声明" if not declared else "")
                for key, label, declared in checks]

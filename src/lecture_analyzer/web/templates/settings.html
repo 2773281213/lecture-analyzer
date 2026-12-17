@@ -92,6 +92,7 @@
 <div class="side-head"><b>设置</b></div>
 <nav class="side-nav" data-spy aria-label="设置">
   {% if not welcome %}<a class="side-item" href="#appearance"><svg class="i"><use href="#i-palette"/></svg><span>外观</span><em data-theme-name>{{ (THEMES | selectattr("id", "equalto", ui.theme) | first).full }}</em></a>{% endif %}
+  <a class="side-item" href="#access"><svg class="i"><use href="#i-key"/></svg><span>模型接入概览</span></a>
   <a class="side-item" href="#dataflow"><svg class="i"><use href="#i-activity"/></svg><span>数据会发往哪里</span></a>
   <a class="side-item" href="#models"><svg class="i"><use href="#i-key"/></svg><span>API / 中转站模型</span><em>{{ profiles | length }}</em></a>
   <a class="side-item" href="#harnesses"><svg class="i"><use href="#i-code"/></svg><span>本机 Harness 工具</span><em>{{ harness_profiles | length }}</em></a>
@@ -124,6 +125,21 @@
     <p><a class="button" href="/">设置好了，去书架</a></p>
   </div>
   {% endif %}
+
+  <section class="block" id="access">
+    <h2>模型接入概览</h2>
+    <p class="small">档案 {{ access_summary.counts.total }} 个：已就绪 {{ access_summary.counts.ready }} · 未就绪 {{ access_summary.counts.not_ready }}</p>
+    <p class="small">步骤 {{ access_summary.steps_ok + access_summary.steps_bad }} 个：{{ access_summary.steps_ok }} 个可用{% if access_summary.steps_bad %}；{{ access_summary.steps_bad }} 个指向未配置或有问题的档案 → <a href="#steps">去「各步骤」</a>{% endif %}</p>
+    {% if access_summary.problems %}
+    <p class="small">配置问题 {{ access_summary.problems | length }} 条：</p>
+    <ul class="plain-list small">
+      {% for problem in access_summary.problems %}<li>{{ problem }}</li>{% endfor %}
+    </ul>
+    {% else %}
+    <p class="small muted">没有配置问题</p>
+    {% endif %}
+    <p class="form-actions"><a href="#add-api-form">添加 API 档案</a> · <a href="#harnesses">添加本机 CLI</a></p>
+  </section>
 
   <section class="block" id="dataflow">
     <h2>数据会发往哪里</h2>
@@ -164,6 +180,7 @@
 
   <section class="block" id="models">
     <h2>API / 中转站模型</h2>
+    <p class="muted small">提示：.env 中写成 <code>X=</code>（空值）表示明确清空该字段；想回落到 config.toml，请删除 .env 里的这一行。</p>
     {% if env_keys %}
     <form method="post" action="/settings/keys/move" class="notice form-actions" data-confirm="把 .env 里的这些密钥移到 Windows 凭据管理器，并清空 .env 里的值？">
       {{ csrf_field() }}
@@ -219,6 +236,8 @@
       {% if p.relay_host %}
       <p class="muted small">数据会经过第三方中转服务（{{ p.relay_host }}），请勿上传涉密或含隐私的材料。</p>
       {% endif %}
+      {% if p.system_env_hint %}<p class="small muted">{{ p.system_env_hint }}</p>{% endif %}
+      {% if p.config_path %}<p class="muted small">配置文件：{{ p.config_path }} · .env：{{ p.env_path }}</p>{% endif %}
       <form method="post" action="/settings/models/{{ p.name }}" class="profile-form">
         {{ csrf_field() }}
         <div class="field-row">

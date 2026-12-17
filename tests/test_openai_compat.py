@@ -507,3 +507,12 @@ def test_refusal_hint_is_omitted_when_fallback_is_configured():
     refused = refusal_from_error(RELAY_REFUSAL, with_fallback)
     assert refused is not None and refused.category == "bio" and "options.fallback" not in str(refused)
     assert refusal_from_error("This request was blocked by Gemini's filters.", with_fallback) is None  # 内容拦截优先
+
+
+def test_native_structured_alias_behaves_like_json_schema():
+    """C-7：OpenAI 兼容的 native 别名按 json_schema 发送，不把 schema 再写进 system。"""
+    provider, completions = _provider(structured="native")
+    provider.generate_structured([TextPart("问题")], Answer, system="系统")
+    _, kwargs = completions.calls[0]
+    assert kwargs["response_format"]["type"] == "json_schema"
+    assert all("output_schema" not in item["content"] for item in kwargs["messages"] if item["role"] == "system")

@@ -86,6 +86,8 @@ top_n = 15                     # 每个模型排出前几个考点（有考试�
 #   model_env    从 .env 的这个变量读取型号，填了就优先于 model（中转站共用一个地址时，靠型号区分模型）
 #   base_url     接口地址；不填则直连官方
 #   base_url_env 从 .env 的这个变量读取接口地址（例如中转站），填了就优先于 base_url
+#   注意：.env 里写成「变量=」（空值）表示明确清空该字段（此时不回落 config.toml）；
+#         想回落到 config.toml，请删除 .env 里的这一行
 #   structured   结构化输出方式：native（厂商原生）/ json_schema / json_object / prompt
 #   vision/audio 能否输入图片/音频
 #   max_context / max_output  上下文与输出上限（token）
@@ -223,7 +225,7 @@ max_output = 8000
 # model = "opus"                 # 支持别名 opus / sonnet / haiku 或完整型号名
 # vision = true
 # audio = false
-# structured = "json_schema"     # 原生 --json-schema 约束
+# structured = "native"         # 原生 --json-schema 约束
 # supports_effort = true
 # max_context = 1000000
 # max_output = 64000
@@ -277,7 +279,7 @@ max_output = 8000
 # model = "gpt-6.2-sol"          # 可用 `lec models --remote codex_local` 查询可用型号
 # vision = true
 # audio = false
-# structured = "json_schema"     # 原生 --output-schema 约束
+# structured = "native"         # 原生 --output-schema 约束
 # supports_effort = true
 # max_context = 256000
 # max_output = 32000

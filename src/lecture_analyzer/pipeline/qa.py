@@ -39,10 +39,12 @@ from ..llm import (
     fallback_metadata,
 )
 from ..llm.harness import DEFAULT_MAX_CONCURRENCY, HarnessCancelled
+from ..llm.harness.guards import session_prefix_hash
 from ..llm.harness.workspace import (
     SCOPED_WORKSPACE_HINT,
     WORKSPACE_CANDIDATES_NOTE,
     WORKSPACE_HINT,
+    sanitize_workspace_hints,
     wrap_workspace_hint,
 )
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
@@ -1344,12 +1346,17 @@ def _missed_history_items(missed: Sequence[QATurn]) -> list[Item]:
     return items
 
 
-def _missed_turns(ctx: QAContext) -> tuple[int | None, list[QATurn]]:
+def _missed_turns(
+    ctx: QAContext, profile: ModelProfile | HarnessChannel | None = None, prefix_hash: str | None = None
+) -> tuple[int | None, list[QATurn]]:
     """持久会话的漏轮补齐：返回（原生会话已看到的最后轮次，需前置注入的漏轮）。
 
-    无 thread（测试/兼容旧调用）、无 Broker、无会话映射时返回 (None, [])，调用方按老逻辑注入最近几轮。
+    只有本次请求会续用记录所属的那个持久会话时才按 last_seen 补漏轮：档案名、harness 种类、
+    模型、运行时指纹（C-12）、前缀哈希由 Broker 逐项比对，任一不一致都返回 None，
+    调用方按「原生会话没见过历史」注入完整历史。当前档案不是持久 Harness 时根本不查询 Broker。
+    无 thread（测试/兼容旧调用）、无 Broker、无会话映射时返回 (None, [])。
     """
-    if ctx.thread is None:
+    if ctx.thread is None or profile is None or not _uses_persistent_qa_harness(profile, True):
         return None, []
     from ..llm.harness.broker import BrokerUnavailable, client_from_env
 
@@ -1357,7 +1364,14 @@ def _missed_turns(ctx: QAContext) -> tuple[int | None, list[QATurn]]:
     if client is None:
         return None, []
     try:
-        last_seen = client.session_last_seen(ctx.course.id, f"qa:{ctx.thread}")
+        fingerprint = profile.runtime_fingerprint()
+    except Exception:  # noqa: BLE001 —— 身份算不出来就按「确认不了是同一会话」处理，注入完整历史
+        return None, []
+    try:
+        last_seen = client.session_last_seen(
+            ctx.course.id, f"qa:{ctx.thread}", prefix_hash, fingerprint,
+            profile.name, profile.harness_kind, profile.model,
+        )
     except BrokerUnavailable:
         return None, []
     if last_seen is None:
@@ -2468,19 +2482,24 @@ def _answer(
                     WORKSPACE_CANDIDATES_NOTE + "、".join(f"`{rel}`" for rel in candidates)
                 )
             )
-    sections = [Section("提问范围", [Item(_scope_text(ctx))])]
-    last_seen, missed = _missed_turns(ctx)
+    # H-6：与 Broker 里 pool 算前缀哈希用同一份 system（工作区标记按最终是否挂载处理）
+    hash_system = sanitize_workspace_hints(system, (), mounted=workspace_root is not None)[0]
+    prefix_hash = session_prefix_hash(hash_system, QAAnswer, workspace_root is not None)
+    last_seen, missed = _missed_turns(ctx, profile, prefix_hash)
+    history_full = Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2)
     if last_seen is not None:
         # 原生会话已记住 ≤last_seen 的轮次，只需补注入它没见过的轮次（如回落到 API 档案作答的轮次）
-        if missed:
-            sections.append(Section("本会话未覆盖的对话记录", _missed_history_items(missed), trim_rank=2))
+        history_sections = (
+            [Section("本会话未覆盖的对话记录", _missed_history_items(missed), trim_rank=2)] if missed else []
+        )
     else:
-        sections.append(Section("之前的对话", _history_items(ctx.history, HISTORY_ANSWER_CHARS), trim_rank=2))
+        history_sections = [history_full]
     attachment_items = _attachment_items(ctx.attachments, full=True, vision=profile.vision)
+    trailing_sections: list[Section] = []
     if attachment_items:
         # 预算紧张时排在所有课程证据之后最后才裁剪，避免长附件直接撑爆上下文
-        sections.append(Section("学生上传的附件", attachment_items, trim_rank=5))
-    sections += [
+        trailing_sections.append(Section("学生上传的附件", attachment_items, trim_rank=5))
+    trailing_sections += [
         Section("相关知识点", [Item(_kp_line(kp), short="") for kp in kps], trim_rank=4,
                 empty_text="（没有找到相关的知识点）", trim_note="（另有 {count} 个相关知识点未列出）"),
         Section("各讲大纲", [Item(line) for line in _outlines(ctx, [x for x in ctx.lectures if x.seq in seqs])]),
@@ -2488,19 +2507,32 @@ def _answer(
         Section("转写片段（老师讲课的原文）", evidence_items(evidence, "T", _excerpt_text), trim_rank=1),
         *evidence_sections(evidence, page_trim_rank=3),
     ]
-    assembled = assemble(sections, _attachment_budget(profile, ctx.attachments), profile,
-                         fixed_chars=len(system) + len(ask))
+
+    def _assemble_with(history: list[Section]):
+        return assemble(
+            [Section("提问范围", [Item(_scope_text(ctx))]), *history, *trailing_sections],
+            _attachment_budget(profile, ctx.attachments), profile, fixed_chars=len(system) + len(ask),
+        )
+
+    assembled = _assemble_with(history_sections)
+    # 持久 Harness 回落到 API 或直连无状态驱动时，需要一份带完整最近历史的输入（评审修复 1）
+    stateless_parts: list[Part] | None = None
+    stateless_assembled = None
+    if last_seen is not None:
+        stateless_assembled = _assemble_with([history_full])
+        stateless_parts = _request_parts(stateless_assembled.text, ask, ctx.attachments, profile.vision)
     report(f"{profile.model} 正在回答…")
     from contextlib import nullcontext
 
     from ..llm.harness.broker import harness_scope
 
     scope_ctx = harness_scope(ctx.course.id, f"qa:{ctx.thread}") if ctx.thread is not None else nullcontext()
+    generate_kwargs = {"stateless_parts": stateless_parts} if stateless_parts is not None else {}
     try:
         with scope_ctx:
             result = create_provider(profile).generate_structured(
                 _request_parts(assembled.text, ask, ctx.attachments, profile.vision), QAAnswer, system=system,
-                effort=ctx.cfg.effort_for_step("qa"),
+                effort=ctx.cfg.effort_for_step("qa"), **generate_kwargs,
             )
     except LLMError as exc:
         if exc.usage != Usage():
@@ -2509,7 +2541,8 @@ def _answer(
     used = billed_profile(result, profile)
     ctx.answer_fallback = fallback_metadata(result, profile)
     ctx.library.log_call(None, "qa", used, result.usage, course_id=ctx.course.id)
-    return result.output, used.model, trimmed_note(assembled.trimmed)
+    used_assembled = stateless_assembled if (result.fallback_used and stateless_assembled is not None) else assembled
+    return result.output, used.model, trimmed_note(used_assembled.trimmed)
 
 
 # ---------- 附件 ----------

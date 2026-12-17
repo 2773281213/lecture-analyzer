@@ -1987,3 +1987,206 @@ def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch
     assert state == "done"
     assert f"备用档案 {fallback.name} 接手" in detail
     assert "原档案额度预计 2026-12-03 04:00 恢复" in detail
+
+
+def _qa_harness_capture(m1_env, monkeypatch):
+    """持久 Harness 的 QA 测试夹具：记录传给模型的文本，返回 cfg / 档案 / 课程 / 历史 / 运行函数。"""
+    from lecture_analyzer.llm.base import LLMResult
+
+    calls: list[dict] = []
+
+    class CapturingProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None,
+                                retry_invalid=True, **kwargs):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            calls.append({"schema": schema.__name__, "text": text, "system": system or ""})
+            if schema.__name__ == "QARetrieval":
+                return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+            return LLMResult(output=schema(found=True, answer_md="回答", supplement_md=""), usage=Usage(), model="fake")
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: CapturingProvider())
+    harness = HarnessChannel(
+        name="qa_claude", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="persistent", workspace_access=False,
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, harness.name: harness},
+        "steps": {**m1_env.cfg.steps, "qa": f"harness:{harness.name}"},
+    })
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+    history = [QATurn(1, 1, None, 1, "上一轮的问题", {"answer_md": "上一轮的回答"}, ["opus"],
+                      "2026-12-01T00:00:00")]
+
+    def run() -> None:
+        tok = qa_module._QA_THREAD.set(1)
+        try:
+            with Library(cfg.data_dir / "lecture.db") as library:
+                answer_question(cfg, library, library.course_by_id(course.id), "追问",
+                                report=lambda _: None, history=history)
+        finally:
+            qa_module._QA_THREAD.reset(tok)
+
+    return cfg, harness, course.id, history, calls, run
+
+
+@pytest.mark.parametrize("mismatch", ["profile_name", "harness_kind", "model", "fingerprint", "prefix_hash"])
+def test_qa_history_requires_same_persistent_session_identity(m1_env, monkeypatch, mismatch):
+    """评审修复 1：前缀哈希相同但档案名/harness/型号/运行时指纹不同，都不按旧会话的 last_seen 省略历史。"""
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.broker import start_temp_broker
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.schemas import QAAnswer
+
+    cfg, harness, course_id, _history, calls, run = _qa_harness_capture(m1_env, monkeypatch)
+    broker_mod.clear_broker_env()
+    run()  # 没有 Broker：走完整历史分支，同时拿到本轮 system 以计算前缀哈希
+    system = next(call["system"] for call in calls if call["schema"] == "QAAnswer")
+    calls.clear()
+    identity = {
+        "profile_name": harness.name, "harness_kind": harness.harness_kind, "model": harness.model,
+        "fingerprint": harness.runtime_fingerprint(),
+        "prefix_hash": session_prefix_hash(system, QAAnswer, False),
+    }
+    replacements = {
+        "profile_name": "old_profile", "harness_kind": "antigravity",
+        "model": "old-model", "fingerprint": "0" * 64, "prefix_hash": "old-prefix",
+    }
+    record = {"course_id": course_id, "purpose": "qa:1", "last_seen_turn_id": 5, **identity}
+    record[mismatch] = replacements[mismatch]
+    with start_temp_broker(cfg.data_dir) as server:
+        server._store.put(course_id, "qa:1", record)
+        run()
+    answer_call = next(call for call in calls if call["schema"] == "QAAnswer")
+    assert "之前的对话" in answer_call["text"]
+    assert "上一轮的问题" in answer_call["text"]
+    assert "本会话未覆盖的对话记录" not in answer_call["text"]
+
+
+def test_qa_history_omitted_only_when_session_identity_fully_matches(m1_env, monkeypatch):
+    """评审修复 1 对照：档案名、harness、型号、运行时指纹、前缀哈希全部一致时才按 last_seen 省略已见历史。"""
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.broker import start_temp_broker
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.schemas import QAAnswer
+
+    cfg, harness, course_id, _history, calls, run = _qa_harness_capture(m1_env, monkeypatch)
+    broker_mod.clear_broker_env()
+    run()
+    system = next(call["system"] for call in calls if call["schema"] == "QAAnswer")
+    calls.clear()
+    identity = {
+        "profile_name": harness.name, "harness_kind": harness.harness_kind, "model": harness.model,
+        "fingerprint": harness.runtime_fingerprint(),
+        "prefix_hash": session_prefix_hash(system, QAAnswer, False),
+    }
+    with start_temp_broker(cfg.data_dir) as server:
+        server._store.put(course_id, "qa:1", {
+            "course_id": course_id, "purpose": "qa:1", "last_seen_turn_id": 5, **identity,
+        })
+        run()
+    answer_call = next(call for call in calls if call["schema"] == "QAAnswer")
+    assert "之前的对话" not in answer_call["text"]
+    assert "上一轮的问题" not in answer_call["text"]  # 原生会话已见过这一轮
+    assert "本会话未覆盖的对话记录" not in answer_call["text"]
+
+
+def test_qa_persistent_harness_fallback_api_receives_full_history(m1_env, monkeypatch):
+    """评审修复 1：持久 Harness 拒答回落到 API 时，备用模型拿到带「之前的对话」的完整历史版输入。"""
+    from lecture_analyzer.llm import FallbackProvider, RefusalError
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.broker import start_temp_broker
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.schemas import QAAnswer
+
+    cfg, harness, course_id, _history, calls, run = _qa_harness_capture(m1_env, monkeypatch)
+    broker_mod.clear_broker_env()
+    run()
+    system = next(call["system"] for call in calls if call["schema"] == "QAAnswer")
+    calls.clear()
+    identity = {
+        "profile_name": harness.name, "harness_kind": harness.harness_kind, "model": harness.model,
+        "fingerprint": harness.runtime_fingerprint(),
+        "prefix_hash": session_prefix_hash(system, QAAnswer, False),
+    }
+    backup = make_profile(name="backup_api", adapter="anthropic", model="backup-model")
+    primary_calls: list[str] = []
+    fallback_calls: list[str] = []
+
+    class RefusingPrimary:
+        profile = harness
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None,
+                                retry_invalid=True, stateless_parts=None):
+            primary_calls.append("\n".join(getattr(part, "text", "") for part in parts))
+            raise RefusalError("主档案拒答")
+
+    class RecordingBackup:
+        profile = backup
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None,
+                                retry_invalid=True, stateless_parts=None):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            fallback_calls.append(text)
+            return LLMResult(output=QAAnswer(found=True, answer_md="回答", supplement_md=""),
+                             usage=Usage(), model=backup.model, used_profile=backup)
+
+    class RetrievalProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None, **kwargs):
+            return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+
+    fallback_provider = FallbackProvider(RefusingPrimary(), lambda: RecordingBackup())
+
+    def provider_for(profile):
+        if isinstance(profile, HarnessChannel) and profile.name == harness.name:
+            return fallback_provider
+        return RetrievalProvider()
+
+    monkeypatch.setattr(qa_module, "create_provider", provider_for)
+    with start_temp_broker(cfg.data_dir) as server:
+        server._store.put(course_id, "qa:1", {
+            "course_id": course_id, "purpose": "qa:1", "last_seen_turn_id": 5, **identity,
+        })
+        run()
+    # 主档案持久会话：历史已在原生会话里，组装出的输入省略了这段历史
+    assert primary_calls and "之前的对话" not in primary_calls[0] and "上一轮的问题" not in primary_calls[0]
+    # 备用 API 档案：完整历史版输入
+    assert fallback_calls and "之前的对话" in fallback_calls[0]
+    assert "上一轮的问题" in fallback_calls[0]
+
+
+def test_qa_api_profile_does_not_query_broker_session_progress(m1_env, monkeypatch):
+    """评审修复 1：当前档案不是持久 Harness 时，QA 不查询 Broker 会话进度，直接注入完整历史。"""
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod
+
+    calls: list[dict] = []
+
+    class CapturingProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None, **kwargs):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            calls.append({"schema": schema.__name__, "text": text})
+            if schema.__name__ == "QARetrieval":
+                return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+            return LLMResult(output=schema(found=True, answer_md="回答", supplement_md=""), usage=Usage(), model="fake")
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: CapturingProvider())
+
+    def fail_client(*args, **kwargs):
+        raise AssertionError("API 档案不应查询 Broker 会话进度")
+
+    monkeypatch.setattr(broker_mod, "client_from_env", fail_client)
+    history = [QATurn(1, 1, None, 1, "上一轮的问题", {"answer_md": "上一轮的回答"}, ["opus"],
+                      "2026-12-01T00:00:00")]
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+            answer_question(m1_env.cfg, library, library.course_by_id(course.id), "追问",
+                            report=lambda _: None, history=history)
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+    answer_call = next(call for call in calls if call["schema"] == "QAAnswer")
+    assert "之前的对话" in answer_call["text"] and "上一轮的问题" in answer_call["text"]

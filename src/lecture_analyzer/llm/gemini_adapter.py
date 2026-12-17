@@ -23,6 +23,8 @@ from .base import (
     TextPart,
     TruncatedOutputError,
     Usage,
+    _system_with_schema,
+    effective_structured,
     looks_content_blocked,
     retry_transient,
 )
@@ -70,11 +72,16 @@ class GeminiProvider(LLMProvider):
         max_tokens: int,
     ) -> tuple[str, Usage]:
         config: dict[str, Any] = {"max_output_tokens": max_tokens}
-        if system:
-            config["system_instruction"] = system
-        if schema is not None:
+        mode = effective_structured(self.profile) if schema is not None else "prompt"
+        system_text = _system_with_schema(system, schema, mode)
+        if system_text:
+            config["system_instruction"] = system_text
+        if schema is not None and mode == "native":
             config["response_mime_type"] = "application/json"
             config["response_schema"] = schema
+        elif schema is not None and mode == "json_object":
+            # 只约束输出合法 JSON；schema 已由 _system_with_schema 写进 system_instruction
+            config["response_mime_type"] = "application/json"
         if effort and self.profile.supports_effort:
             config["thinking_config"] = types.ThinkingConfig(thinking_level=_THINKING_LEVEL[effort])
 

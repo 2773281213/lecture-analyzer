@@ -309,7 +309,8 @@ class AcpPersistentSession:
                     else None
                 )
                 with _prepare_prompt_blocks(
-                    request, parent_dir=audio_parent, has_workspace=self._has_workspace()
+                    request, parent_dir=audio_parent, has_workspace=self._has_workspace(),
+                    full_prefix=not self.ready,
                 ) as prompt_blocks:
                     prompt_resp, raw_chunks = self._client.call(
                         "session/prompt",

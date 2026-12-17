@@ -12,7 +12,8 @@ from pydantic import BaseModel
 
 from .base import (
     Effort, ImagePart, LLMError, LLMProvider, ModelProfile, Part, RefusalError, TextPart,
-    TruncatedOutputError, Usage, refusal_from_error, retry_transient,
+    TruncatedOutputError, Usage, _system_with_schema, effective_structured, refusal_from_error,
+    retry_transient,
 )
 
 # 服务端拒答回退（Anthropic 推荐默认开启）：请求被安全分类器拒绝时，由服务端换模型重跑。
@@ -48,12 +49,14 @@ class AnthropicProvider(LLMProvider):
             "max_tokens": max_tokens,
             "messages": [{"role": "user", "content": [_to_block(p) for p in parts]}],
         }
-        if system:
-            kwargs["system"] = system
+        mode = effective_structured(self.profile) if schema is not None else "prompt"
+        system_text = _system_with_schema(system, schema, mode)
+        if system_text:
+            kwargs["system"] = system_text
         output_config: dict[str, Any] = {}
         if effort and self.profile.supports_effort:
             output_config["effort"] = effort
-        if schema is not None:
+        if schema is not None and mode == "native":
             # 用原始 schema 形式而非 output_format，SDK 不做解析，统一交给基类校验和重试
             output_config["format"] = {"type": "json_schema", "schema": anthropic.transform_schema(schema)}
         if output_config:

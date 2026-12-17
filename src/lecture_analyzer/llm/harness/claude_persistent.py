@@ -20,11 +20,11 @@ from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
-from ..base import LLMError, TextPart, Usage, schema_instruction
+from ..base import LLMError, TextPart, Usage, effective_structured, schema_instruction
 from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost, classify_cli_error
 from .claude_code import _build_stdin_message, _parse_stream_output
 from .discovery import ResolvedCommand
-from .guards import harness_guard
+from .guards import harness_guard, turn_reminder
 from .process import popen_command
 
 _MAX_INLINE_SCHEMA_CHARS = 8_000
@@ -82,10 +82,10 @@ class ClaudePersistentSession:
         self.workspace_dir = workspace_dir
         self.ready = False
         self._started_resume = False
-        # 与无状态驱动一致：结构化输出仅在原生 json_schema 且内联长度安全、非批处理时走 --json-schema，否则降级 prompt 注入
+        # 与无状态驱动一致：结构化输出仅在 C-7 生效值为 native、内联长度安全、非批处理时走 --json-schema，否则降级 prompt 注入
         self._use_native = (
             schema is not None
-            and profile.structured in ("json_schema", "native")
+            and effective_structured(profile) == "native"
             and not resolved.is_batch
             and len(schema_json) <= _MAX_INLINE_SCHEMA_CHARS
         )
@@ -104,7 +104,11 @@ class ClaudePersistentSession:
         self._cancel_seq = 0
         self._consumed_seq = 0
         self._needs_rebuild = False  # 首轮未成功即被强杀/超时关闭：池侧应作废重建（换新 UUID）
-        self._active_system: str | None = None  # 当前运行进程启动时写入 system.txt 的系统提示词快照
+        # 每轮由池设置、只在进程启动时生效的值；_active_* 记录当前存活进程启动时实际使用的值（H-6）
+        self._system = ""
+        self._effort: str | None = None
+        self._active_effort: str | None = None
+        self._active_max_tokens: str | None = None
 
     # ---- 进程生命周期 ----
 
@@ -115,7 +119,11 @@ class ClaudePersistentSession:
         sys_file = Path(self._tmp_dir.name) / "system.txt"
         sys_text = self._current_system()
         sys_file.write_text(sys_text, encoding="utf-8")
-        self._active_system = sys_text
+        # 记下本次进程实际生效的 effort 与输出上限：后续轮次变化时用 --resume 重启（H-6）
+        self._active_effort = (
+            self._effort if (self._effort and self._profile.supports_effort) else None
+        )
+        self._active_max_tokens = self._env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
 
         args: list[str] = [
             "-p",
@@ -182,11 +190,17 @@ class ClaudePersistentSession:
         return system
 
     def set_turn_params(self, system: str | None, effort: str | None, max_tokens: int) -> None:
-        """每轮更新 system/effort/max_tokens；system 只在进程启动时生效（Claude 会快照首轮系统提示词）。"""
+        """每轮更新 system/effort/max_tokens；system 变化由池新建原生会话处理，这里只记录启动用文本。"""
         self._system = (system or "").strip()
         self._effort = effort
         if max_tokens > 0:
             self._env["CLAUDE_CODE_MAX_OUTPUT_TOKENS"] = str(max_tokens)
+
+    def _turn_params_changed(self) -> bool:
+        """本轮 effort 或输出上限是否与当前存活进程启动时不同（H-6，仅按请求变化的值）。"""
+        desired_effort = self._effort if (self._effort and self._profile.supports_effort) else None
+        desired_max = self._env.get("CLAUDE_CODE_MAX_OUTPUT_TOKENS")
+        return desired_effort != self._active_effort or desired_max != self._active_max_tokens
 
     def _pump_stdout(self) -> None:
         assert self._proc is not None and self._proc.stdout is not None
@@ -291,6 +305,10 @@ class ClaudePersistentSession:
                 self._cancel_since = None
             try:
                 started_now = self._proc is None or self._proc.poll() is not None
+                if not started_now and self.ready and self._turn_params_changed():
+                    # 运行中的进程仍用启动时的 effort / 输出上限：关闭后用 --resume 带新参数重启，system 不变
+                    self._close_proc()
+                    started_now = True
                 if started_now:
                     if self._proc is not None and self._proc.poll() is not None:
                         self._close_proc()
@@ -304,19 +322,11 @@ class ClaudePersistentSession:
                     raise HarnessCancelled("Claude Code 本轮已被取消")
                 assert self._proc is not None and self._proc.stdin is not None
                 parts = list(request.parts)
-                target_system = self._current_system()
-                if not started_now and self._active_system is not None and target_system != self._active_system:
-                    # 复用已存活进程时 --system-prompt-file 已快照；注入增量覆盖块保证本轮生效
-                    parts.insert(
-                        0,
-                        TextPart(
-                            "<system_instructions_update>\n"
-                            "以下系统指令在本轮已更新，请以新指令为准覆盖此前同会话的旧要求：\n"
-                            f"{target_system}\n"
-                            "</system_instructions_update>"
-                        ),
-                    )
-                    self._active_system = target_system
+                if self.ready:
+                    # 后续轮次（含 --resume 重启后）追加一行规则提醒：首轮已在 system 里发过完整规则，
+                    # 之后只在 user 消息末尾补一行，帮助长会话压缩后仍记得工具/输出规则。
+                    workspace = self.workspace_dir is not None and self.workspace_dir.is_dir()
+                    parts.append(TextPart(turn_reminder("workspace" if workspace else "none", self._schema)))
                 try:
                     data = _build_stdin_message(parts).encode("utf-8")
                     with self._stdin_lock:

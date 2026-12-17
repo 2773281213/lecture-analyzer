@@ -72,16 +72,22 @@ class FallbackProvider(LLMProvider):
         effort: Effort | None = None,
         max_tokens: int | None = None,
         retry_invalid: bool = True,
+        stateless_parts: Sequence[Part] | None = None,
     ) -> LLMResult[SchemaT]:
+        extra: dict[str, Any] = {"stateless_parts": stateless_parts} if stateless_parts is not None else {}
         try:
             return self.primary.generate_structured(
-                parts, schema, system=system, effort=effort, max_tokens=max_tokens, retry_invalid=retry_invalid
+                parts, schema, system=system, effort=effort, max_tokens=max_tokens,
+                retry_invalid=retry_invalid, **extra,
             )
         except (RefusalError, QuotaExhaustedError) as err:
             if not self._should_fallback(err):
                 raise
+            # 备用档案没有主档案的持久会话历史：切过去时改用无状态路径的完整历史版输入
+            fallback_parts = stateless_parts if stateless_parts is not None else parts
             result = self.fallback.generate_structured(
-                parts, schema, system=system, effort=effort, max_tokens=max_tokens, retry_invalid=retry_invalid
+                fallback_parts, schema, system=system, effort=effort, max_tokens=max_tokens,
+                retry_invalid=retry_invalid, **extra,
             )
             return _merged(result, err)
 

@@ -30,6 +30,7 @@ from ..base import (
     RefusalError,
     TextPart,
     Usage,
+    effective_structured,
     schema_instruction,
 )
 from . import HarnessRequest, HarnessResponse, classify_cli_error, quota_error, truncated_error
@@ -50,7 +51,7 @@ class ClaudeCodeDriver:
         profile = request.profile
         use_native_schema = False
         schema_json = ""
-        if request.schema is not None and profile.structured in ("json_schema", "native"):
+        if request.schema is not None and effective_structured(profile) == "native":
             schema_json = json.dumps(
                 request.schema.model_json_schema(), ensure_ascii=False, separators=(",", ":")
             )

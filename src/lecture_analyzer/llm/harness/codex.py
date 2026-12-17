@@ -33,6 +33,7 @@ from ..base import (
     RefusalError,
     TextPart,
     Usage,
+    effective_structured,
     schema_instruction,
 )
 from . import HarnessRequest, HarnessResponse, classify_cli_error, truncated_error
@@ -204,7 +205,7 @@ class CodexDriver:
         self, resolved: ResolvedCommand, request: HarnessRequest, env: Mapping[str, str]
     ) -> HarnessResponse:
         profile = request.profile
-        use_native_schema = request.schema is not None and profile.structured in ("json_schema", "native")
+        use_native_schema = request.schema is not None and effective_structured(profile) == "native"
         isolate = _isolation_enabled(profile)
         _preflight_isolation(profile, env)
 

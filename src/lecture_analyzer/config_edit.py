@@ -26,6 +26,7 @@ from .asr import ASR_BACKENDS
 from .config import AppConfig, ConfigError, _missing_capabilities, load_config
 from .credentials import check_name, set_secret
 from .llm import HarnessChannel, ModelProfile
+from .llm.base import STRUCTURED_MODES
 
 STEP_LABELS = {
     "page_digest": "课件和资料逐页识别（需要能看图）", "match": "课件匹配到各讲", "exam_plan": "分析考试方案",
@@ -39,7 +40,7 @@ MAX_VALUE_CHARS = 500
 MAX_DIGEST_WORKERS = 16
 _API_NAME = re.compile(r"^[a-zA-Z0-9_-]+$")
 _API_ADAPTERS = ("anthropic", "gemini", "openai_compat")
-_STRUCTURED_MODES = ("native", "json_schema", "json_object", "prompt")
+_STRUCTURED_MODES = STRUCTURED_MODES  # C-7：与加载器/下拉框接受同一集合
 
 
 def clean_value(value: str) -> str:
@@ -613,7 +614,7 @@ _HARNESS_PRESETS: dict[str, dict[str, Any]] = {
         "default_model": "opus",
         "vision": True,
         "audio": False,
-        "structured": "json_schema",
+        "structured": "native",  # C-7/D14：Claude Code 原生 --json-schema，一键添加不带别名告警
         "supports_effort": True,
         "max_context": 1_000_000,
         "max_output": 64_000,
@@ -655,7 +656,7 @@ _HARNESS_PRESETS: dict[str, dict[str, Any]] = {
         "default_model": "gpt-6.2-sol",
         "vision": True,
         "audio": False,
-        "structured": "json_schema",
+        "structured": "native",  # C-7/D14：Codex 原生 --output-schema，一键添加不带别名告警
         "supports_effort": True,
         "max_context": 256_000,
         "max_output": 32_000,
@@ -776,9 +777,12 @@ def add_api_profile(
     *,
     vision: bool = False,
     audio: bool = False,
-    structured: str = "json_object",
+    structured: str | None = None,
 ) -> AppConfig:
-    """往 config.toml 原子添加一个 API / 中转站档案（写入 [models.<name>]，保留注释）。"""
+    """往 config.toml 原子添加一个 API / 中转站档案（写入 [models.<name>]，保留注释）。
+
+    structured 不传/留空时不写这个键，由 ModelProfile 按 adapter 给缺省值（D14）。
+    """
     name_value = clean_value(name)
     if not _API_NAME.fullmatch(name_value):
         raise ConfigError("档案名只能用字母、数字、下划线和连字符")
@@ -786,7 +790,8 @@ def add_api_profile(
         raise ConfigError(f"档案名「{name_value}」已经存在")
     if adapter not in _API_ADAPTERS:
         raise ConfigError(f"adapter 只能是 {'、'.join(_API_ADAPTERS)} 之一")
-    if structured not in _STRUCTURED_MODES:
+    structured_value = (structured or "").strip()
+    if structured_value and structured_value not in _STRUCTURED_MODES:
         raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
     model_value = clean_value(model)
     base_url_value = _validate_base_url(base_url)
@@ -798,10 +803,11 @@ def add_api_profile(
         ("models", name_value, "model"): model_value,
         ("models", name_value, "vision"): bool(vision),
         ("models", name_value, "audio"): bool(audio),
-        ("models", name_value, "structured"): structured,
         ("models", name_value, "base_url"): base_url_value or None,
         ("models", name_value, "api_key_env"): key_env or None,
     }
+    if structured_value:
+        changes[("models", name_value, "structured")] = structured_value
     return update_config(cfg, changes)
 
 
@@ -883,10 +889,15 @@ def set_profile(
         toml_changes[("models", name, "api_key_env")] = key_env_value
     if profile.model_env:
         set_env(cfg, profile.model_env, model_value)
+        if not model_value:
+            # C-11/D17：用户明确清空绑定环境变量的字段时，同时删掉 TOML 里的旧值，避免未设置时弹回
+            toml_changes[("models", name, "model")] = None
     else:
         toml_changes[("models", name, "model")] = model_value
     if profile.base_url_env:
         set_env(cfg, profile.base_url_env, url_value)
+        if not url_value:
+            toml_changes[("models", name, "base_url")] = None
     else:
         toml_changes[("models", name, "base_url")] = url_value or None
     if audio is not None and profile.supports_audio_transport:
@@ -902,6 +913,9 @@ def set_profile_model(cfg: AppConfig, name: str, model: str) -> AppConfig:
     value = clean_value(model)
     if profile.model_env:
         set_env(cfg, profile.model_env, value)
+        # C-11/D17：明确清空时删掉 TOML 里的旧值
+        if not value:
+            return update_config(cfg, {("models", name, "model"): None})
         return load_config(config_file(cfg))
     return update_config(cfg, {("models", name, "model"): value})
 
@@ -912,6 +926,8 @@ def set_profile_base_url(cfg: AppConfig, name: str, url: str) -> AppConfig:
     value = _validate_base_url(url)
     if profile.base_url_env:
         set_env(cfg, profile.base_url_env, value)
+        if not value:
+            return update_config(cfg, {("models", name, "base_url"): None})
         return load_config(config_file(cfg))
     return update_config(cfg, {("models", name, "base_url"): value or None})
 

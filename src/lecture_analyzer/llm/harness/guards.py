@@ -9,7 +9,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+import hashlib
+import json
+from typing import Any, Literal
 
 GuardMode = Literal["none", "audio", "workspace"]
 
@@ -70,3 +72,26 @@ def turn_reminder(mode: GuardMode = "none", schema: type | None = None) -> str:
         else "直接给出最终结果"
     )
     return f"（本轮规则：{rule}；{output}。）"
+
+
+def schema_content_hash(schema: Any) -> str:
+    """C-12/H-5：schema 内容哈希（键排序后的规范 JSON Schema 取 sha256）；None 返回空串。"""
+    if schema is None:
+        return ""
+    raw = json.dumps(
+        schema.model_json_schema(), ensure_ascii=False, sort_keys=True, separators=(",", ":")
+    )
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def session_prefix_hash(system: str | None, schema: Any, workspace_mode: bool = False) -> str:
+    """D9/H-5：会话前缀哈希（会话身份第二层，Claude 持久与 ACP 共用）。
+
+    前缀 = 会话级模式的 guard（none / workspace，不含 StructuredOutput 放行句）
+    + 实际工作区模式 + schema 内容哈希 + 课程 system（去首尾空白）。
+    本轮音频不进哈希：偶发的音频轮不触发重建。
+    """
+    guard = harness_guard("workspace" if workspace_mode else "none")
+    payload = [guard, bool(workspace_mode), schema_content_hash(schema), (system or "").strip()]
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:16]

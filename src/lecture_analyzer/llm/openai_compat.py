@@ -45,10 +45,11 @@ from .base import (
     TextPart,
     TruncatedOutputError,
     Usage,
+    _system_with_schema,
+    effective_structured,
     looks_content_blocked,
     refusal_from_error,
     retry_transient,
-    schema_instruction,
 )
 
 # 连接错误（含超时）；流式读到一半断开时 SDK 可能直接抛出 httpx2（SDK 用的 HTTP 库）的传输错误
@@ -115,11 +116,9 @@ class OpenAICompatProvider(LLMProvider):
         max_tokens: int,
     ) -> dict[str, Any]:
         """组装请求参数；只有服务端会约束输出格式（json_schema、json_object）时才带 response_format。"""
-        mode = self.profile.structured
-        strict_schema = schema is not None and mode in ("json_schema", "native")
-        system_text = system or ""
-        if schema is not None and not strict_schema:
-            system_text = f"{system_text}\n\n{schema_instruction(schema)}".strip()
+        mode = effective_structured(self.profile) if schema is not None else "prompt"
+        strict_schema = schema is not None and mode == "json_schema"
+        system_text = _system_with_schema(system, schema, mode)
 
         messages: list[dict[str, Any]] = []
         if system_text:

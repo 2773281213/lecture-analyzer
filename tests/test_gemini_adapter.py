@@ -115,3 +115,26 @@ def test_other_400_is_still_a_plain_llm_error():
     with pytest.raises(LLMError, match="请求失败") as info:
         provider.generate_text([TextPart("问题")])
     assert not isinstance(info.value, ContentBlockedError)
+
+
+@pytest.mark.parametrize(("structured", "schema_mode"), [
+    ("native", "native"), ("json_schema", "native"),
+    ("json_object", "object"), ("prompt", "prompt"),
+])
+def test_structured_effective_table_controls_response_config(structured, schema_mode):
+    """C-7：Gemini 只有 native 发 response_schema；json_object 只发 mime_type 并把 schema 写进 system。"""
+    provider, calls = _provider(structured=structured)
+    provider.generate_structured([TextPart("问题")], Answer, system="系统")
+    config = calls[0]["config"]
+    if schema_mode == "native":
+        assert config.response_schema is Answer
+        assert config.response_mime_type == "application/json"
+        assert config.system_instruction == "系统"
+    elif schema_mode == "object":
+        assert config.response_schema is None
+        assert config.response_mime_type == "application/json"
+        assert "系统" in config.system_instruction and "output_schema" in config.system_instruction
+    else:
+        assert config.response_schema is None
+        assert config.response_mime_type is None
+        assert "系统" in config.system_instruction and "output_schema" in config.system_instruction

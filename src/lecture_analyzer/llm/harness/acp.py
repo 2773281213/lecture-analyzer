@@ -56,7 +56,7 @@ from . import (
     truncated_error,
 )
 from .discovery import ResolvedCommand
-from .guards import harness_guard
+from .guards import harness_guard, turn_reminder
 from .process import popen_command, run_cli_process
 
 _EFFORT_ORDER = ("low", "medium", "high", "xhigh")
@@ -577,21 +577,29 @@ def _has_audio(parts: Any) -> bool:
 
 
 def _build_prompt_blocks(
-    request: HarnessRequest, *, audio_dir: Path | None = None, has_workspace: bool = False
+    request: HarnessRequest, *, audio_dir: Path | None = None, has_workspace: bool = False,
+    full_prefix: bool = True,
 ) -> list[dict[str, Any]]:
     has_audio = _has_audio(request.parts)
     if has_audio and audio_dir is None:
         raise LLMError("ACP 驱动缺少音频临时目录")
-    prefix_parts: list[str] = []
-    if request.system and request.system.strip():
-        prefix_parts.append(f"<system_instructions>\n{request.system.strip()}\n</system_instructions>")
     # 三种互斥模式按本轮实际情况三选一；带音频且挂载工作区时按 audio 处理
     mode = "audio" if has_audio else ("workspace" if has_workspace else "none")
-    prefix_parts.append(harness_guard(mode))
-    if request.schema is not None:
-        prefix_parts.append(schema_instruction(request.schema))
+    if full_prefix:
+        # 完整前缀只在会话初始化（未 ready）或新建原生会话后发一次，统一称「会话初始化规则块」：
+        # 课程 system + guard + schema 说明；ACP 的 structured 生效值恒为 prompt。
+        prefix_parts: list[str] = []
+        if request.system and request.system.strip():
+            prefix_parts.append(f"<system_instructions>\n{request.system.strip()}\n</system_instructions>")
+        prefix_parts.append(harness_guard(mode))
+        if request.schema is not None:
+            prefix_parts.append(schema_instruction(request.schema))
+        first_text = "\n\n".join(prefix_parts)
+    else:
+        # 已就绪会话：只发一行规则提醒，避免长会话里重复几十份规则（同时防压缩后规则丢失）
+        first_text = turn_reminder(mode, request.schema)
 
-    blocks: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(prefix_parts)}]
+    blocks: list[dict[str, Any]] = [{"type": "text", "text": first_text}]
     audio_index = 0
     for part in request.parts:
         if isinstance(part, TextPart):
@@ -618,15 +626,21 @@ def _build_prompt_blocks(
 
 @contextmanager
 def _prepare_prompt_blocks(
-    request: HarnessRequest, *, parent_dir: str | Path | None = None, has_workspace: bool = False
+    request: HarnessRequest, *, parent_dir: str | Path | None = None, has_workspace: bool = False,
+    full_prefix: bool = True,
 ) -> Iterator[list[dict[str, Any]]]:
-    """构建 ACP prompt 块；含音频时把音频落盘到本轮临时目录供工具 read_file 读取，结束后清理。"""
+    """构建 ACP prompt 块；含音频时把音频落盘到本轮临时目录供工具 read_file 读取，结束后清理。
+
+    full_prefix=False 只在已就绪的持久会话里用（H-5）：首块只放一行提醒。
+    """
     if not _has_audio(request.parts):
-        yield _build_prompt_blocks(request, has_workspace=has_workspace)
+        yield _build_prompt_blocks(request, has_workspace=has_workspace, full_prefix=full_prefix)
         return
     base = str(parent_dir) if parent_dir is not None else None
     with tempfile.TemporaryDirectory(prefix="lec-acp-audio-", dir=base) as audio_tmp:
-        yield _build_prompt_blocks(request, audio_dir=Path(audio_tmp), has_workspace=has_workspace)
+        yield _build_prompt_blocks(
+            request, audio_dir=Path(audio_tmp), has_workspace=has_workspace, full_prefix=full_prefix
+        )
 
 
 def _parse_acp_usage(raw: Any) -> Usage:

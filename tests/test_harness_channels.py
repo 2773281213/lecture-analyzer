@@ -1067,7 +1067,7 @@ def test_reset_channel_local_cleans_only_that_channel(tmp_path: Path, monkeypatc
 
     cleaned: list[tuple[Any, str]] = []
     monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: cleaned.append((kind, sid)))
-    assert broker._reset_channel_local(data_dir, "chan_a") == 1
+    assert broker._reset_channel_local(data_dir, "chan_a") == (1, 0)
     assert cleaned == [("claude-code", sid_a)]
     assert store.get(1, "qa:1") is None
     assert store.get(2, "qa:1") is not None
@@ -1113,9 +1113,52 @@ def test_pool_reset_channel_cancels_and_closes_sessions(tmp_path: Path, monkeypa
                           "harness_kind": "antigravity", "native_session_id": sid})
     monkeypatch.setattr(cleanup, "clean_native_session", lambda kind, sid: None)
 
-    assert pool.reset_channel("chan_a") == 1
+    assert pool.reset_channel("chan_a") == (1, 0)
     assert {"cancel", "force_close", "close"} <= {event for event, name in events if name == "chan_a"}
     assert not any(name == "chan_b" for _, name in events)
     assert store.get(1, "qa:1") is None and store.get(2, "qa:1") is not None
     assert key_a not in pool._sessions and key_b in pool._sessions
     assert pool._scope_epoch[(1, "qa:1")] == 1  # 被摘除作用域的纪元已推进，防僵尸映射回写
+
+
+def test_runtime_fingerprint_fields_and_exclusions(monkeypatch):
+    """C-12/D9：运行时指纹含影响会话语义的字段，不含调度字段/视觉音频/超时；env 不泄原值。"""
+    from types import SimpleNamespace
+
+    from lecture_analyzer.llm.base import HarnessChannel
+
+    profile = HarnessChannel(
+        name="c", harness="claude-code", model="opus", command="C:/x/claude.exe",
+        args=["--a"], env={"A": "1", "B": "secret-value"}, structured="native",
+        supports_effort=True, max_context=1000, max_output=100, tokens_per_char=1.2,
+        workspace_access=True, isolate_user_config=True, ignore_user_config=True,
+        session_mode="persistent", extract_session="lecture",
+    )
+    resolved = "C:/x/claude.exe"
+    fp = profile.runtime_fingerprint(resolved)
+    assert len(fp) == 64 and "secret-value" not in fp
+    # 生效 structured 相同（claude-code 的 native 与 json_schema 同效）→ 指纹不变
+    assert profile.model_copy(update={"structured": "json_schema"}).runtime_fingerprint(resolved) == fp
+    # 调度字段、超时、视觉/音频开关不进指纹
+    for update in ({"max_concurrency": 9}, {"timeout_s": 1.0}, {"pool_max_processes": 9},
+                   {"idle_timeout_s": 1.0}, {"cleanup_conversation": False}, {"fallback": "x"},
+                   {"fallback_on_quota": False}, {"vision": False}, {"audio": True},
+                   {"max_retries": 3}, {"stream_idle_override": 9.0}):
+        assert profile.model_copy(update=update).runtime_fingerprint(resolved) == fp, update
+    # 影响常驻进程/原生会话语义的字段都改变指纹
+    for update in ({"model": "sonnet"}, {"harness": "codex"}, {"args": ["--b"]},
+                   {"env": {"A": "2", "B": "secret-value"}},
+                   {"env": {"A": "1", "B": "secret-value", "C": "3"}},
+                   {"workspace_access": False}, {"isolate_user_config": False},
+                   {"ignore_user_config": False}, {"session_mode": "stateless"},
+                   {"structured": "prompt"}, {"max_context": 2000}, {"max_output": 200},
+                   {"tokens_per_char": 1.5}, {"supports_effort": False}, {"extract_session": "course"}):
+        assert profile.model_copy(update=update).runtime_fingerprint(resolved) != fp, update
+    # 解析后的命令路径从参数传入时生效；不传时取 harness_resolved()
+    assert profile.runtime_fingerprint("C:/other/claude.exe") != fp
+    monkeypatch.setattr(HarnessChannel, "harness_resolved", lambda self: SimpleNamespace(executable=resolved))
+    assert profile.runtime_fingerprint() == fp
+    monkeypatch.setattr(
+        HarnessChannel, "harness_resolved", lambda self: SimpleNamespace(executable="C:/other/claude.exe")
+    )
+    assert profile.runtime_fingerprint() != fp

@@ -149,3 +149,34 @@ def test_reset_clause_renders_chinese(raw, expected):
     """额度预计恢复时间在界面与任务摘要里统一转成中文说法，不再混入英文短语。"""
     assert reset_clause(raw) == expected
 
+
+
+def test_structured_defaults_by_adapter_and_effective_table():
+    from lecture_analyzer.llm.base import (
+        STRUCTURED_EFFECTIVE, STRUCTURED_MODES, HarnessChannel, effective_structured, structured_choices,
+    )
+
+    assert make_profile(adapter="gemini").structured == "native"
+    assert make_profile(adapter="anthropic").structured == "native"
+    assert make_profile(adapter="openai_compat").structured == "prompt"
+    assert make_profile(adapter="anthropic", structured="json_object").structured == "json_object"
+    assert effective_structured(make_profile(adapter="anthropic", structured="json_object")) == "native"
+    assert effective_structured(make_profile(adapter="gemini", structured="json_schema")) == "native"
+    assert effective_structured(make_profile(adapter="gemini", structured="json_object")) == "json_object"
+    assert effective_structured(make_profile(adapter="openai_compat", structured="native")) == "json_schema"
+    claude = HarnessChannel(name="c", harness="claude-code", model="opus", structured="json_object")
+    assert effective_structured(claude) == "prompt"
+    assert effective_structured(
+        HarnessChannel(name="a", harness="antigravity", model="m", structured="native")
+    ) == "prompt"
+    for kind in (*STRUCTURED_EFFECTIVE, "antigravity"):
+        choices = structured_choices(kind)
+        values = {opt["value"] for group in choices for opt in group["options"]}
+        assert values == set(STRUCTURED_MODES)  # 下拉框可选值集合 = 加载/写入接受集合
+    anthropic_groups = structured_choices("anthropic")
+    assert anthropic_groups[0]["options"][0]["value"] == "native"  # 推荐值在前
+    alias_group = next(
+        group for group in anthropic_groups
+        if group["options"] and group["options"][0]["value"] == "json_schema"
+    )
+    assert alias_group["label"] == "兼容写法（等同 native，会提示）"
