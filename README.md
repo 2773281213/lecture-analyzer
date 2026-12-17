@@ -112,7 +112,7 @@ uv run lec cost                               # 按步骤和模型汇总 token �
 
 ## 使用中转站
 
-在设置页填写，或在 `.env` 里填写接口地址和各接口的型号。中转地址写在 `.env` 或 config.toml 的 `base_url` 都可以；`.env` 里留空或注释掉，都表示沿用 config.toml。填了的值会覆盖 `config.toml` 和系统环境变量里的同名设置：
+在设置页填写，或在 `.env` 里填写接口地址和各接口的型号。中转地址写在 `.env` 或 config.toml 的 `base_url` 都可以；`.env` 里留空或注释等同未设置，依次沿用系统环境变量和 config.toml。填了的值会覆盖 `config.toml` 和系统环境变量里的同名设置：
 
 ```
 ANTHROPIC_BASE_URL=https://你的中转站/

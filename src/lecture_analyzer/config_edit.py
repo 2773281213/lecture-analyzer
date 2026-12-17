@@ -26,7 +26,14 @@ import tomlkit
 from dotenv import dotenv_values
 
 from .asr import ASR_BACKENDS
-from .config import AppConfig, ConfigError, _missing_capabilities, load_config, validate_strict
+from .config import (
+    AppConfig,
+    ConfigError,
+    _missing_capabilities,
+    load_config,
+    load_env_file,
+    validate_strict,
+)
 from .credentials import check_name, set_secret
 from .llm import HarnessChannel, ModelProfile
 from .llm import presets as llm_presets
@@ -1290,7 +1297,7 @@ def set_profile(
     if toml_changes:
         # 评审：先完整构造候选 TOML 并严格预检，再写 .env，避免 TOML 保存失败但环境变量已变
         _preflight_changes(cfg, toml_changes)
-    env_state = _env_rollback_state(cfg, [env_name for env_name, _ in env_writes]) if env_writes else None
+    env_state = _env_rollback_state(cfg) if env_writes else None
     try:
         for env_name, value in env_writes:
             set_env(cfg, env_name, value)
@@ -1298,8 +1305,8 @@ def set_profile(
             return update_config(cfg, toml_changes)
         return load_config(config_file(cfg))
     except Exception:
-        # 跨存储（.env → TOML）失败时分别恢复 .env 原文件与进程环境原值
-        if env_state is not None:
+        # 跨存储（.env → TOML）失败时恢复 .env 原文件，再由统一加载流程恢复注入/回收登记状态。
+        if env_writes:
             _restore_env_rollback(cfg, env_state)
         raise
 
@@ -1312,7 +1319,7 @@ def set_profile_model(cfg: AppConfig, name: str, model: str) -> AppConfig:
         # 清空时会同时删 TOML 旧值：先预检，成功后才改 .env
         if not value:
             _preflight_changes(cfg, {("models", name, "model"): None})
-        state = _env_rollback_state(cfg, [profile.model_env])
+        state = _env_rollback_state(cfg)
         try:
             set_env(cfg, profile.model_env, value)
             # C-11/D17：明确清空时删掉 TOML 里的旧值
@@ -1332,7 +1339,7 @@ def set_profile_base_url(cfg: AppConfig, name: str, url: str) -> AppConfig:
     if profile.base_url_env:
         if not value:
             _preflight_changes(cfg, {("models", name, "base_url"): None})
-        state = _env_rollback_state(cfg, [profile.base_url_env])
+        state = _env_rollback_state(cfg)
         try:
             set_env(cfg, profile.base_url_env, value)
             if not value:
@@ -1450,28 +1457,27 @@ def _restore_env_file(cfg: AppConfig, snapshot: bytes | None) -> None:
         Path(temp).unlink(missing_ok=True)
 
 
-def _env_rollback_state(cfg: AppConfig, names: list[str]) -> tuple[bytes | None, dict[str, str | None]]:
-    """分别保存 .env 文件原状态与进程环境原状态（None 表示原先不存在该键）。"""
-    return _snapshot_env_file(cfg), {name: os.environ.get(name) for name in names}
+def _env_rollback_state(cfg: AppConfig) -> bytes | None:
+    """保存 .env 文件原状态；进程环境由统一加载流程按注入登记恢复，不在这里抓取/回写。"""
+    return _snapshot_env_file(cfg)
 
 
-def _restore_env_rollback(cfg: AppConfig, state: tuple[bytes | None, dict[str, str | None]]) -> None:
-    snapshot, process_values = state
-    try:
-        _restore_env_file(cfg, snapshot)
-    finally:
-        for name, value in process_values.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
+def _restore_env_rollback(cfg: AppConfig, snapshot: bytes | None) -> None:
+    """恢复 .env 原文件，再通过统一加载流程恢复原值登记、注入与回收状态。"""
+    _restore_env_file(cfg, snapshot)
+    load_env_file(env_file(cfg))
 
 
 def set_env(cfg: AppConfig, name: str, value: str) -> None:
-    """修改 .env 里的一项（没有就追加；值为空表示清空），其余行原样保留，并同步当前进程的环境变量。"""
+    """修改 .env 里的一项（没有就追加；值为空表示清空），其余行原样保留。
+
+    .env 写入后走统一的 load_env_file/_apply_env_items 路径，由持 _ENV_LOCK 的代码记录原值、
+    注入和回收；这里不提前直接修改 os.environ，避免把刚写入的值误记成系统原值。
+    """
     check_name(name)
     value = clean_value(value)
     path = env_file(cfg)
+    snapshot = _snapshot_env_file(cfg)
     lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
     pattern = re.compile(rf"^\s*(?:export\s+)?{re.escape(name)}\s*=")
     matches = [index for index, line in enumerate(lines) if pattern.match(line)]
@@ -1489,10 +1495,13 @@ def set_env(cfg: AppConfig, name: str, value: str) -> None:
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
-    if value:
-        os.environ[name] = value
-    else:
-        os.environ.pop(name, None)
+    try:
+        load_env_file(path)
+    except Exception:
+        # 统一重载失败：先还原文件，再让统一流程按原登记恢复进程环境。
+        _restore_env_file(cfg, snapshot)
+        load_env_file(path)
+        raise
 
 
 def _quoted(value: str) -> str:
