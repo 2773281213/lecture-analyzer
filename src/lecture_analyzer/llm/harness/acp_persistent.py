@@ -13,12 +13,11 @@ import logging
 import subprocess
 import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
-from ..base import EmptyResponseError, LLMError, RefusalError, Usage
+from ..base import EmptyResponseError, LLMError, RefusalError
 from . import (
     HarnessCancelled,
     HarnessRequest,

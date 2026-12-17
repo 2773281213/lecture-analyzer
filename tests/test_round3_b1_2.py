@@ -62,7 +62,7 @@ def test_c2_ping_uses_60s_timeout_and_skips_retry_backoff(monkeypatch):
 
 def test_c2_settings_test_profile_supports_ajax_json_and_form_fallback(m1_env, monkeypatch):
     """设置页测试连接支持 AJAX JSON 返回与无 JS 表单降级，且都需要 CSRF 令牌。"""
-    monkeypatch.setattr(settings_page, "ping", lambda profile: (True, "0.4s，输入 5 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda profile: (True, "0.4s，输入 5 / 输出 1 token", None))
     client = _client(m1_env)
     csrf = client.app.state.csrf_token
 

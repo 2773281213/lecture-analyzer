@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -30,7 +29,7 @@ from lecture_analyzer.pipeline.qa import (
     qa_system_with_workspace,
 )
 from lecture_analyzer.pipeline.qa_questions import split_homework_questions
-from lecture_analyzer.qa_attachments import StoredAttachment, _W_NS, _DocxNumberTracker, read_attachments, save_attachment
+from lecture_analyzer.qa_attachments import _W_NS, _DocxNumberTracker, save_attachment
 from lecture_analyzer.schemas import KnowledgePointNote, LectureNotes
 from lecture_analyzer.web import create_app
 

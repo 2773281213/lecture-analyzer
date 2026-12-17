@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 import textwrap
-import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -19,29 +17,23 @@ from pydantic import BaseModel
 from rich.console import Console
 from typer.testing import CliRunner
 
-from lecture_analyzer import cli, cli_common, config_edit, dataflow, doctor
+from lecture_analyzer import cli, cli_common, dataflow, doctor
 from lecture_analyzer.cli import app as cli_app
 from lecture_analyzer.config import load_config
 from lecture_analyzer.llm import (
     AudioPart,
     ContentBlockedError,
-    EmptyResponseError,
     FallbackProvider,
     HarnessChannel,
     ImagePart,
     LLMError,
-    ModelProfile,
     QuotaExhaustedError,
     RefusalError,
     TextPart,
     TruncatedOutputError,
     Usage,
-    create_provider,
 )
-from lecture_analyzer.llm.harness import broker, discovery, process
-from lecture_analyzer.llm.harness.antigravity import AntigravityDriver, parse_agy_models
-from lecture_analyzer.llm.harness.claude_code import ClaudeCodeDriver
-from lecture_analyzer.llm.harness.codex import CodexDriver
+from lecture_analyzer.llm.harness import broker, discovery
 from lecture_analyzer.llm.harness.discovery import ResolvedCommand, clear_discovery_cache, resolve_harness_command
 from lecture_analyzer.llm.harness.process import build_clean_env, clear_configured_env_vars, run_cli_process
 from lecture_analyzer.llm.harness_adapter import HarnessProvider

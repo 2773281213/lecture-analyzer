@@ -141,7 +141,7 @@ audio = true
 """)
     client = _client_for(example_config)
 
-    monkeypatch.setattr(settings_page, "ping", lambda target: (True, "0.1s，输入 1 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.1s，输入 1 / 输出 1 token", None))
     tested = _post_json(client, "/settings/harnesses/agy_test/test")
     assert tested.json()["ok"] is True and "连接成功" in tested.json()["message"]
 
@@ -737,7 +737,7 @@ def test_harness_status_refresh_updates_discovery_without_probing(example_config
         return None
 
     monkeypatch.setattr(discovery, "_discover_uncached", fake_discover)
-    for name in ("ping", "check_capabilities", "list_remote_models"):
+    for name in ("ping_detailed", "check_capabilities", "list_remote_models"):
         monkeypatch.setattr(settings_page, name, lambda *a, _n=name, **k: (_ for _ in ()).throw(
             AssertionError(f"刷新检测不应调用 {_n}")))
     try:

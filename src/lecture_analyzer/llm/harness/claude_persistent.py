@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
-from ..base import LLMError, TextPart, Usage, effective_structured, schema_instruction
+from ..base import LLMError, TextPart, effective_structured, schema_instruction
 from . import HarnessCancelled, HarnessRequest, HarnessResponse, HarnessSessionLost, classify_cli_error
 from .claude_code import _build_stdin_message, _parse_stream_output
 from .discovery import ResolvedCommand

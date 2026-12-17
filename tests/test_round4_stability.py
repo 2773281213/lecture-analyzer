@@ -304,6 +304,9 @@ def test_probe_media_is_generated_and_small():
 
 def test_settings_capability_check_endpoint_json_and_nojs(m1_env, monkeypatch):
     client = TestClient(create_app(m1_env.cfg), base_url="http://127.0.0.1")
+    # 保存 gemini 档案会经 config_edit.set_env() 写进程环境；测试内显式保存并恢复
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    monkeypatch.delenv("GEMINI_BASE_URL", raising=False)
     _post(client, "/settings/models/gemini", model="fake-model", base_url="https://relay.example")
     results = [
         CapabilityResult("vision", "看图", "ok", "支持"),
@@ -317,7 +320,9 @@ def test_settings_capability_check_endpoint_json_and_nojs(m1_env, monkeypatch):
     payload = response.json()
     assert response.status_code == 200 and payload["ok"] is True
     assert [item["status"] for item in payload["results"]] == ["ok", "failed", "skipped"]
-    assert "看图：支持" in payload["message"] and "不支持（HTTP 400: unsupported）" in payload["message"]
+    assert payload["message"] == "「gemini」能力检测：看图：支持；听音频：不支持；结构化输出：未声明"
+    assert payload["results"][1]["detail"] == "HTTP 400: unsupported"
+    assert "HTTP 400: unsupported" not in payload["message"]
 
     page = _post(client, "/settings/models/gemini/capabilities").text
     assert "能力检测" in page and "看图：支持" in page and "未声明" in page

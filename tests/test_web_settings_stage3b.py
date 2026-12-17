@@ -153,7 +153,7 @@ vision = true
 """)
     memory_keyring.store[("lecture-analyzer", "STATUS_TEST_KEY")] = "sk-status"
     client = _client_for(example_config)
-    monkeypatch.setattr(settings_page, "ping", lambda target: (True, "0.2s，输入 1 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.2s，输入 1 / 输出 1 token", None))
     resp = _post_json(client, "/settings/models/status_test/test")
     body = resp.json()
     assert body["ok"] is True and body["status"]["label"] == "连接通过"
@@ -213,8 +213,8 @@ vision = true
     monkeypatch.setenv("REDACT_TEST_KEY", "very-secret-redact-value")
     client = _client_for(example_config)
     monkeypatch.setattr(
-        settings_page, "ping",
-        lambda target: (False, "401 密钥 very-secret-redact-value 被拒绝"),
+        settings_page, "ping_detailed",
+        lambda target: (False, "401 密钥 very-secret-redact-value 被拒绝", None),
     )
     resp = _post_json(client, "/settings/models/redact_test/test")
     assert resp.json()["status"]["label"] == "连接失败"
@@ -251,7 +251,7 @@ model = "gemini-4-neon"
     card = _card(client.get("/settings").text, "harness-agy_status")
     assert "已找到 CLI·登录状态未知" in card
 
-    monkeypatch.setattr(settings_page, "ping", lambda target: (True, "0.1s，输入 1 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.1s，输入 1 / 输出 1 token", None))
     resp = _post_json(client, "/settings/harnesses/agy_status/test").json()
     assert resp["status"]["label"] == "连接通过"
     card = _card(client.get("/settings").text, "harness-agy_status")
@@ -589,9 +589,9 @@ api_key_env = "ROTATE_PROBE_KEY"
 
     def rotating_ping(target):
         os.environ["ROTATE_PROBE_KEY"] = "new-secret-key"
-        return False, "401 旧密钥 old-secret-key 被拒绝"
+        return False, "401 旧密钥 old-secret-key 被拒绝", None
 
-    monkeypatch.setattr(settings_page, "ping", rotating_ping)
+    monkeypatch.setattr(settings_page, "ping_detailed", rotating_ping)
     resp = _post_json(client, "/settings/models/rotate_key/test").json()
     # 本次结果被丢弃：没有新记录，状态也不会按旧请求写成连接失败
     cfg = load_config(example_config)
@@ -628,9 +628,9 @@ structured = "json_schema"
         os.environ["SEC_PROBE_KEY"] = "secret-B"
         assert target.api_key() == "secret-A"
         os.environ["SEC_PROBE_KEY"] = "secret-A"  # A→B→A
-        return False, "401 token secret-A rejected"
+        return False, "401 token secret-A rejected", None
 
-    monkeypatch.setattr(settings_page, "ping", fake_ping)
+    monkeypatch.setattr(settings_page, "ping_detailed", fake_ping)
     ping_resp = _post_json(client, "/settings/models/sec_probe/test").json()
     assert ping_resp["discarded"] is False and ping_resp["status"]["label"] == "连接失败"
     assert "secret-A" not in json.dumps(ping_resp, ensure_ascii=False)
@@ -674,7 +674,7 @@ structured = "json_schema"
 """)
     monkeypatch.setenv("PREWRITE_KEY", "pre-A")
     client = _client_for(example_config)
-    monkeypatch.setattr(settings_page, "ping", lambda target: (True, "ok pre-A"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "ok pre-A", None))
 
     real_write_ping = probe_cache.write_ping
 
@@ -731,9 +731,9 @@ api_key_env = "RACE_CFG_KEY"
         cfg2 = load_config(example_config)
         set_app_cfg(client.app, cfg2)
         probe_cache.write_ping(cfg2, cfg2.profile("race_cfg"), True, "m2 ok")
-        return False, "老请求 m1 失败 race-secret"
+        return False, "老请求 m1 失败 race-secret", None
 
-    monkeypatch.setattr(settings_page, "ping", ping_then_replace)
+    monkeypatch.setattr(settings_page, "ping_detailed", ping_then_replace)
     resp = _post_json(client, "/settings/models/race_cfg/test").json()
     assert resp["discarded"] is True
     assert "配置已改变" in resp["message"]
@@ -766,9 +766,9 @@ api_key_env = "DEL_PROBE_KEY"
         text = example_config.read_text(encoding="utf-8").replace(block, "")
         example_config.write_text(text, encoding="utf-8")
         set_app_cfg(client.app, load_config(example_config))
-        return True, "del-secret old success"
+        return True, "del-secret old success", None
 
-    monkeypatch.setattr(settings_page, "ping", ping_then_delete)
+    monkeypatch.setattr(settings_page, "ping_detailed", ping_then_delete)
     resp = _post_json(client, "/settings/models/deleted_probe/test").json()
     assert resp["discarded"] is True and "配置已改变" in resp["message"]
     assert "del-secret" not in str(resp)
@@ -992,7 +992,8 @@ structured = "prompt"
 
     ping_payload = _post_json(client, f"/settings/models/{profile}/test").json()
     assert constructed == []
-    assert "未填写接口地址" in ping_payload["message"]
+    assert "未填写接口地址" in ping_payload["detail"]
+    assert "未填写接口地址" not in ping_payload["message"]
     caps_payload = _post_json(client, f"/settings/models/{profile}/capabilities").json()
     assert constructed == []
     vision_result = next(item for item in caps_payload["results"] if item["key"] == "vision")
@@ -1098,7 +1099,8 @@ structured = "prompt"
     client = _client_for(example_config)
     ping_payload = _post_json(client, f"/settings/models/{profile}/test").json()
     assert constructed == []
-    assert "未填写接口地址" in ping_payload["message"]
+    assert "未填写接口地址" in ping_payload["detail"]
+    assert "未填写接口地址" not in ping_payload["message"]
     caps_payload = _post_json(client, f"/settings/models/{profile}/capabilities").json()
     assert constructed == []
     vision_result = next(item for item in caps_payload["results"] if item["key"] == "vision")
@@ -1156,7 +1158,8 @@ structured = "prompt"
     client = _client_for(example_config)
     ping_payload = _post_json(client, "/settings/models/legacy_missing_base/test").json()
     assert constructed == []
-    assert "未填写接口地址" in ping_payload["message"]
+    assert "未填写接口地址" in ping_payload["detail"]
+    assert "未填写接口地址" not in ping_payload["message"]
     caps_payload = _post_json(
         client, "/settings/models/legacy_missing_base/capabilities"
     ).json()
@@ -1411,9 +1414,9 @@ api_key_env = "SWITCH_LIB_KEY"
         cfg_b = load_config(example_config)
         set_app_cfg(client.app, cfg_b)
         probe_cache.write_ping(cfg_b, cfg_b.profile("switch_lib_ping"), True, "B cache ok")
-        return False, "A cache failure switch-secret"
+        return False, "A cache failure switch-secret", None
 
-    monkeypatch.setattr(settings_page, "ping", ping_then_switch)
+    monkeypatch.setattr(settings_page, "ping_detailed", ping_then_switch)
     resp = _post_json(client, "/settings/models/switch_lib_ping/test").json()
     assert resp["discarded"] is True and "配置已改变" in resp["message"]
     assert resp["status"]["label"] == "连接通过"  # 当前书库 B 的记录
@@ -1475,7 +1478,7 @@ api_key_env = "SKIP_STALE_KEY"
 """)
     monkeypatch.setenv("SKIP_STALE_KEY", "sk-skip-stale")
     client = _client_for(example_config)
-    monkeypatch.setattr(settings_page, "ping", lambda target: (True, "0.1s，输入 1 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.1s，输入 1 / 输出 1 token", None))
     assert _post_json(client, "/settings/models/skip_stale/test").json()["ok"] is True
 
     # 改型号使旧记录过期

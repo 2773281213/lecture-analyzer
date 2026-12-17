@@ -35,6 +35,46 @@
 </div>
 {% endmacro %}
 
+{% macro access_progress(p, base) %}
+{% set ap = p.access_progress %}
+{% if ap %}
+<ol class="access-steps" aria-label="接入进度">
+  <li class="access-step access-step-title">接入进度</li>
+  {% if ap.key %}
+  <li class="access-step">③ 密钥 <span class="chip {{ 'state-done' if ap.key.done else 'state-pending' }}">{{ ap.key.text }}</span></li>
+  {% endif %}
+  <li class="access-step">④ 型号 <span class="chip {{ 'state-done' if ap.model_done else 'state-pending' }}">{{ '✓ 已填' if ap.model_done else '待填' }}</span>
+    {% if ap.can_fetch_remote %}
+    <form method="post" action="{{ base }}/remote" class="inline-form" data-fetch-remote="{{ p.name }}">
+      {{ csrf_field() }}<button class="button button-quiet small" data-busy="获取中…">获取可用型号</button>
+    </form>
+    {% endif %}
+  </li>
+  <li class="access-step">⑤ 探测 <span class="chip {{ ap.probe_cls }}">{{ ap.probe_label }}</span>
+    <form method="post" action="{{ base }}/test" class="inline-form" data-test-profile="{{ p.name }}">
+      {{ csrf_field() }}<button class="button button-quiet small" data-busy="测试中…">测试连接</button>
+    </form>
+    <form method="post" action="{{ base }}/capabilities" class="inline-form" data-check-capabilities="{{ p.name }}">
+      {{ csrf_field() }}<button class="button button-quiet small" data-busy="检测中…">检测能力</button>
+    </form>
+  </li>
+  <li class="access-step">⑥ 步骤 <span class="chip state-pending">未使用</span>
+    <details class="inline-details access-assign">
+      <summary>分配到步骤…</summary>
+      <form method="post" action="/settings/steps/quick" class="form-card"
+            data-need-checked="steps" data-empty="请至少勾选一个步骤"
+            data-confirm="将把选中的 {n} 个步骤改为「{{ p.name }}」，原来的分步骤设置会被覆盖，确定继续？">
+        {{ csrf_field() }}
+        <input type="hidden" name="profile" value="{{ ap.ref }}">
+        {{ steps_checklist(ap.checklist) }}
+        <p class="form-actions"><button class="button small">套用到所选步骤</button></p>
+      </form>
+    </details>
+  </li>
+</ol>
+{% endif %}
+{% endmacro %}
+
 {% macro delete_controls(p, action) %}
   {% if not p.refs %}
   <form method="post" action="{{ action }}" class="inline-form" data-confirm="确定删除「{{ p.name }}」吗？">
@@ -269,6 +309,7 @@
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
+      {{ access_progress(p, '/settings/models/' ~ p.name) }}
       {% if p.relay_host %}
       <p class="muted small">数据会经过第三方中转服务（{{ p.relay_host }}），请勿上传涉密或含隐私的材料。</p>
       {% endif %}
@@ -278,17 +319,17 @@
         {{ csrf_field() }}
         <div class="field-row">
           <label class="field"><span class="field-label">型号 <span class="muted small">（保存在 {{ p.model_place }}）</span></span>
-            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写模型名，或点下方「获取可用型号」"></label>
+            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写模型名，或点下方「获取可用型号」" id="model-{{ p.name }}-f-model"></label>
           <label class="field"><span class="field-label">接口地址 <span class="muted small">（保存在 {{ p.url_place }}）</span></span>
-            <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="{{ p.url_placeholder }}"></label>
+            <input name="base_url" value="{{ p.base_url }}" maxlength="300" placeholder="{{ p.url_placeholder }}" id="model-{{ p.name }}-f-base_url"></label>
           {% if p.key_env %}
           <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">{% if p.key_set %}（已设置（{{ p.key_source }}））{% elif p.key_invalid %}（{{ p.key_source }}）{% elif p.key_optional %}{{ p.key_source }}{% else %}（未设置）{% endif %}</span></span>
-            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥"></label>
+            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥" id="model-{{ p.name }}-f-key"></label>
           {% elif p.key_env_missing %}
           <label class="field"><span class="field-label">密钥变量名 <span class="muted small">（填好后保存，卡片就有密钥输入框）</span></span>
             <input name="api_key_env" value="{{ p.suggested_key_env }}" maxlength="100" placeholder="如 OPENROUTER_API_KEY"></label>
           <label class="field"><span class="field-label">密钥 <span class="muted small">（保存到凭据管理器）</span></span>
-            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="粘贴密钥（保存到凭据管理器）" aria-label="{{ p.name }} 的密钥"></label>
+            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="粘贴密钥（保存到凭据管理器）" aria-label="{{ p.name }} 的密钥" id="model-{{ p.name }}-f-key"></label>
           {% endif %}
         </div>
         {% if p.missing_base_url %}
@@ -296,7 +337,7 @@
         {% endif %}
         {% set av = p.advanced["values"] %}
         {% set srcs = p.advanced["sources"] %}
-        <details class="card-advanced" id="model-{{ p.name }}-adv">
+        <details class="card-advanced" id="model-{{ p.name }}-adv"{{ " open" if open_advanced }}>
           <summary>高级设置（能力、输出上限、兼容参数、备用档案）</summary>
           <input type="hidden" name="advanced_present" value="1">
           <div class="field-row">
@@ -322,6 +363,11 @@
             <label class="field"><span class="field-label">支持思考档位</span>
               <span class="check-label small"><input type="checkbox" name="supports_effort" value="1" id="model-{{ p.name }}-f-supports_effort"{{ " checked" if av["supports_effort"] }}> supports_effort</span>
               {{ src_tag(srcs["supports_effort"]) }}</label>
+            {% if p.adapter == "anthropic" %}
+            <label class="field"><span class="field-label">拒答回退 <span class="muted small">（仅官方直连生效）</span></span>
+              <span class="check-label small"><input type="hidden" name="refusal_fallback_present" value="1"><input type="checkbox" name="refusal_fallback" value="1" id="model-{{ p.name }}-f-refusal_fallback"{{ " checked" if av["refusal_fallback"] }}> refusal_fallback</span>
+              {{ src_tag(srcs["refusal_fallback"]) }}</label>
+            {% endif %}
           </div>
           <div class="field-row">
             <label class="field"><span class="field-label">输出上限（max_output）</span>
@@ -397,6 +443,7 @@
       </div>
       <div class="remote-models-box" data-remote-box hidden></div>
       <div class="capability-results" data-capability-box hidden aria-live="polite"></div>
+      <div class="probe-fix" data-fix-box hidden aria-live="polite"></div>
     </article>
     {% endfor %}
   </section>
@@ -480,11 +527,12 @@
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
+      {{ access_progress(p, '/settings/harnesses/' ~ p.name) }}
       <form method="post" action="/settings/harnesses/{{ p.name }}" class="profile-form">
         {{ csrf_field() }}
         <div class="field-row">
           <label class="field"><span class="field-label">型号{% if p.is_dsh %} <span class="muted small">（支持 <code>分组/型号</code>）</span>{% endif %}</span>
-            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写型号名"></label>
+            <input name="model" value="{{ p.model }}" maxlength="200" placeholder="填写型号名" id="harness-{{ p.name }}-f-model"></label>
           {% if p.is_custom_acp %}
           <label class="field"><span class="field-label">command</span>
             <input name="command" value="{{ p.command }}" maxlength="300" placeholder="gemini"></label>
@@ -492,7 +540,7 @@
             <input name="args" value="{{ p.args }}" maxlength="300" placeholder="--acp"></label>
           {% endif %}
           <label class="field"><span class="field-label">备用档案（可选）</span>
-            <select name="fallback">
+            <select name="fallback" id="harness-{{ p.name }}-f-fallback">
               <option value="">不设置</option>
               {{ profile_optgroups(p.fallback_groups) }}
             </select></label>
@@ -530,7 +578,7 @@
         {% endif %}
         {% set av = p.advanced["values"] %}
         {% set srcs = p.advanced["sources"] %}
-        <details class="card-advanced" id="harness-{{ p.name }}-adv">
+        <details class="card-advanced" id="harness-{{ p.name }}-adv"{{ " open" if open_advanced }}>
           <summary>高级设置（能力声明、分段参考输出、超时、并发、额度回落）</summary>
           <input type="hidden" name="advanced_present" value="1">
           {% if "structured" in p.advanced["editable_fields"] %}
@@ -605,6 +653,7 @@
       </div>
       <div class="remote-models-box" data-remote-box hidden></div>
       <div class="capability-results" data-capability-box hidden aria-live="polite"></div>
+      <div class="probe-fix" data-fix-box hidden aria-live="polite"></div>
     </article>
     {% endfor %}
   </section>
@@ -632,15 +681,32 @@
       <p class="notice small" id="slow-harness-steps-warning">已将「{{ slow_harness_steps | join("、") }}」设为本机 Harness：这类无状态短请求每次冷启动约 2–5 秒/次，批量处理时速度会明显偏慢，建议在上方改用快速 API 档案。</p>
       {% endif %}
       <div class="table-wrap">
-        <table class="steps">
-          {% for step, label, current, usable in steps %}
-          <tr>
-            <td>{{ label }}</td>
-            <td><select name="{{ step }}" aria-label="{{ label }}">
-              {{ profile_optgroups(step_groups[step]) }}
+        <table class="steps step-matrix">
+          <thead><tr><th>步骤</th><th>档案</th><th>所需能力</th><th>状态</th><th>备用链 / 提示</th></tr></thead>
+          <tbody>
+          {% for row in step_rows %}
+          <tr data-step-row="{{ row.step }}">
+            <td>{{ row.label }}</td>
+            <td><select name="{{ row.step }}" aria-label="{{ row.label }}">
+              {{ profile_optgroups(row.groups) }}
             </select></td>
+            <td>{{ row.requirements }}</td>
+            <td>{{ status_chip(row.status) }}</td>
+            <td>
+              {% if row.fallback.entries %}
+              <div class="fallback-chain">
+                {% for entry in row.fallback.entries %}
+                <span class="fallback-item">→ {{ entry.name }} {% if entry.kind == 'ok' %}✓{% elif entry.kind == 'capability' %}⚠ 缺少{{ entry.missing_text }}{% else %}✗ {{ entry.reason }}（不会生效）{% endif %}</span>
+                {% endfor %}
+              </div>
+              {% endif %}
+              {% for warning in row.fallback.warnings %}<div class="small muted">⚠ {{ warning }}</div>{% endfor %}
+              {% for hint in row.hints %}<div class="small muted">{{ hint }}</div>{% endfor %}
+              {% if not row.fallback.entries and not row.fallback.warnings and not row.hints %}<span class="muted">—</span>{% endif %}
+            </td>
           </tr>
           {% endfor %}
+          </tbody>
         </table>
       </div>
       <p class="form-actions"><button class="button">保存</button><span class="muted small">只列出具备这一步所需能力的档案</span></p>

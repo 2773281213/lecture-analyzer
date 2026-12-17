@@ -377,6 +377,11 @@ def _redact(text: Any, secrets: Sequence[str]) -> str:
     return redact_text(raw, secrets=secrets)
 
 
+def redact_for_target(target: ModelProfile | HarnessChannel, text: Any) -> str:
+    """按目标当前密钥做与探测快照同口径的脱敏（错误翻译、远程型号查询等共用）。"""
+    return _redact(text, secrets_for(target))
+
+
 def _plain_fix(value: Any, secrets: Sequence[str]) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -695,6 +700,7 @@ __all__ = [
     "fingerprint",
     "normalized_cache_root",
     "read",
+    "redact_for_target",
     "salt_path",
     "secrets_for",
     "snapshot",

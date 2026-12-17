@@ -689,7 +689,7 @@ def test_settings_page_probes_work_against_local_server(example_config, fake_oll
     headers = {"Accept": "application/json"}
 
     remote = client.post("/settings/models/qwen/remote", data=data, headers=headers).json()
-    assert remote == {"ok": True, "models": sorted(FakeOllama.MODELS)}
+    assert remote == {"ok": True, "models": sorted(FakeOllama.MODELS), "fix": None}
 
     # 旧版 llama.cpp / 极简网关收到 stream_options 返回 400：设置页测试连接应如实失败
     failed = client.post("/settings/models/qwen/test", data=data, headers=headers).json()

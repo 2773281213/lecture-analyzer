@@ -38,7 +38,6 @@ from ..base import (
     EmptyResponseError,
     ImagePart,
     LLMError,
-    Part,
     RefusalError,
     TextPart,
     Usage,

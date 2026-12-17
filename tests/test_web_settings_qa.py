@@ -64,7 +64,7 @@ def test_settings_page_edits_keep_comments_and_never_show_keys(m1_env, clean_env
     _post(client, "/settings/models/gemini/key/delete")
     assert memory_keyring.store == {}
 
-    monkeypatch.setattr(settings_page, "ping", lambda profile: (True, "0.5s，输入 3 / 输出 1 token"))
+    monkeypatch.setattr(settings_page, "ping_detailed", lambda profile: (True, "0.5s，输入 3 / 输出 1 token", None))
     tested = _post(client, "/settings/models/gemini/test")
     assert "连接成功：0.5s" in client.get(tested.headers["location"]).text
 

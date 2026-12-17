@@ -180,12 +180,18 @@ def gate_url(page: str, params: dict[str, Any]) -> str:
     return f"{page}?{query}"
 
 
-def flash(request: Request, message: str, kind: str = "ok") -> None:
-    """下一个页面顶部显示的提示（单人使用的本机程序，存在应用状态里即可）。"""
-    request.app.state.flash = {"message": message, "kind": kind}
+def flash(
+    request: Request,
+    message: str,
+    kind: str = "ok",
+    *,
+    link: dict[str, str] | None = None,
+) -> None:
+    """下一个页面顶部显示的提示（单人使用的本机程序，存在应用状态里即可）；link 可选。"""
+    request.app.state.flash = {"message": message, "kind": kind, "link": link}
 
 
-def take_flash(request: Request) -> dict[str, str] | None:
+def take_flash(request: Request) -> dict[str, Any] | None:
     message = getattr(request.app.state, "flash", None)
     request.app.state.flash = None
     return message

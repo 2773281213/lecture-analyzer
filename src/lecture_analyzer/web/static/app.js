@@ -334,15 +334,27 @@
     setTimeout(poll, document.getElementById("recent-jobs") || !count.hidden ? 0 : 5000);
   }
 
-  // ---------- 折叠的非必考内容（总复习、考前报告） ----------
-  // 跳到折叠区里的知识点（目录、#k-编号 链接）时先展开；打印时全部展开，打印完恢复。
+  // ---------- 折叠内容与报错字段锚点 ----------
+  // 跳到折叠区里的知识点或报错字段时，先展开所有未展开的祖先 details（含目标自身），
+  // 目标是表单控件时聚焦；带 -f- 的字段锚点短暂高亮。打印时全部展开，打印完恢复。
   function revealHash() {
     if (!location.hash) return;
     let target = null;
     try { target = document.querySelector(decodeURIComponent(location.hash)); } catch (e) { return; }
-    const folded = target && target.closest("details.rest-points:not([open])");
-    if (!folded) return;
-    folded.open = true;
+    if (!target) return;
+    let folded = target.closest("details:not([open])");
+    while (folded) {
+      folded.open = true;
+      folded = folded.parentElement ? folded.parentElement.closest("details:not([open])") : null;
+    }
+    const isField = target.id && target.id.indexOf("-f-") !== -1;
+    if (isField) {
+      target.classList.add("is-field-error");
+      setTimeout(function () { target.classList.remove("is-field-error"); }, 3000);
+    }
+    if (target.matches && target.matches("input, select, textarea, button")) {
+      target.focus({ preventScroll: true });
+    }
     target.scrollIntoView();
   }
   window.addEventListener("hashchange", revealHash);
@@ -1275,6 +1287,47 @@
     else chip.removeAttribute("title");
   }
 
+  // U-12：把服务端返回的 fix 渲染成「一句人话 + 去改某字段的锚点链接」，
+  // 原始错误放在可展开的 details 里；只展示建议，不自动保存。
+  function renderFix(card, fix, detail) {
+    if (!card) return;
+    const box = card.querySelector("[data-fix-box]");
+    if (!box) return;
+    box.replaceChildren();
+    if (!fix && !detail) {
+      box.hidden = true;
+      return;
+    }
+    if (fix) {
+      const text = document.createElement("p");
+      text.className = "probe-fix-text";
+      text.textContent = fix.text || "";
+      box.appendChild(text);
+      if (fix.suggested !== null && fix.suggested !== undefined && fix.suggested !== "") {
+        const suggestion = document.createElement("p");
+        suggestion.className = "muted small";
+        suggestion.textContent = "建议改为 " + fix.suggested;
+        box.appendChild(suggestion);
+      }
+      if (fix.href) {
+        const link = document.createElement("a");
+        link.href = fix.href;
+        link.textContent = "去改：" + (fix.label || "对应字段");
+        box.appendChild(link);
+      }
+    }
+    if (detail) {
+      const folded = document.createElement("details");
+      const summary = document.createElement("summary");
+      summary.textContent = "原始错误";
+      const code = document.createElement("code");
+      code.textContent = detail;
+      folded.append(summary, code);
+      box.appendChild(folded);
+    }
+    box.hidden = false;
+  }
+
   // U-3/U-5：通用的「用户改过就不覆盖」默认值填充（预设联动与 Harness 型号联动共用）
   function applyDefaultValue(field, value) {
     if (!field) return;
@@ -1488,8 +1541,10 @@
       });
       const data = await readJsonResponse(resp, "查询");
       if (!resp.ok || !data.ok) {
+        renderFix(card, data.fix, data.detail);
         throw new Error(data.error || data.message || "查询失败（HTTP " + resp.status + "）");
       }
+      renderFix(card, null);
       const list = data.models || [];
       if (!box) return;
       box.replaceChildren();
@@ -1576,6 +1631,7 @@
       });
       const data = await readJsonResponse(resp, "测试");
       if (!resp.ok) throw new Error(data.error || data.message || "测试失败（HTTP " + resp.status + "）");
+      renderFix(card, data.fix, data.ok ? null : data.detail);
       if (status) {
         status.textContent = data.message || (data.ok ? "连接成功" : "连接失败");
         status.classList.toggle("is-ok", Boolean(data.ok));
@@ -1631,6 +1687,7 @@
       if (data.discarded) {
         // U-4：配置已改变/结果被丢弃：采用服务端返回的当前状态，清空旧能力结果后结束。
         applyStatus(card, data.status);
+        renderFix(card, null);
         if (box) {
           box.replaceChildren();
           box.hidden = true;
@@ -1648,8 +1705,13 @@
         status.textContent = data.message || "能力检测完成";
       }
       applyStatus(card, data.status);
-      if (!box) return;
       const results = data.results || [];
+      const rawDetail = results
+        .filter(function (result) { return result.status === "failed" || result.status === "inconclusive"; })
+        .map(function (result) { return (result.label || result.key || "") + "：" + (result.detail || "未知错误"); })
+        .join("；");
+      renderFix(card, data.fix, rawDetail || null);
+      if (!box) return;
       results.forEach(function (result) {
         const row = document.createElement("div");
         row.className = "capability-result";
@@ -1659,11 +1721,26 @@
         const state = document.createElement("span");
         const statusText = result.status === "ok"
           ? "支持"
-          : (result.status === "skipped" ? "未声明" : "不支持（" + (result.detail || "未知错误") + "）");
+          : result.status === "skipped"
+            ? "未声明"
+            : result.status === "inconclusive"
+              ? "结论不明"
+              : result.status === "transport_only"
+                ? "仅验证传输"
+                : "不支持";
         state.className = "capability-state " + (result.status === "ok" ? "is-ok"
           : (result.status === "failed" ? "is-error" : "is-skipped"));
         state.textContent = statusText;
         row.append(name, state);
+        if (result.detail && result.status !== "ok" && result.status !== "skipped") {
+          const folded = document.createElement("details");
+          const summary = document.createElement("summary");
+          summary.textContent = "详情";
+          const code = document.createElement("code");
+          code.textContent = result.detail;
+          folded.append(summary, code);
+          row.appendChild(folded);
+        }
         box.appendChild(row);
       });
       box.hidden = !results.length;

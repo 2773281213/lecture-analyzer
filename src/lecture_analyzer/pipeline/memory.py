@@ -9,7 +9,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Sequence
 
-from ..llm import ModelProfile
+from ..llm import HarnessChannel, ModelProfile
 from ..schemas import KnowledgePointNote, LectureNotes
 from ..textnorm import normalize_zh
 
@@ -28,10 +28,26 @@ def estimate_tokens(text: str, profile: ModelProfile) -> int:
     return math.ceil(len(text) * profile.tokens_per_char)
 
 
-def input_budget(profile: ModelProfile, cap: int | None = None) -> int:
+def input_budget(profile: ModelProfile | HarnessChannel, cap: int | None = None) -> int:
     """可用于输入的 token：上下文上限减去输出上限和余量；cap 为配置里的预算上限。"""
     budget = profile.max_context - profile.max_output - SAFETY_TOKENS
     return min(budget, cap) if cap else budget
+
+
+def max_transcript_tokens(
+    profile: ModelProfile | HarnessChannel, fixed_tokens: int = 0
+) -> float:
+    """单段转写最多能放多少 token（不计固定内容与输出预算时的上限）。
+
+    与 plan_windows 里 fits() 的两个条件完全等价：
+    - 输入预算：transcript + fixed <= input_budget(profile)；
+    - 输出预算：transcript * OUTPUT_RATIO + OUTPUT_BASE <= max_output。
+    fixed_tokens 是每段都要带的固定内容（系统提示词、课件）的 token 估算。
+    """
+    return min(
+        input_budget(profile) - fixed_tokens,
+        (profile.max_output - OUTPUT_BASE) / OUTPUT_RATIO,
+    )
 
 
 # ---------- 整理笔记的分段 ----------
@@ -59,8 +75,7 @@ def plan_windows(
 
     def fits(window: Window) -> bool:
         transcript = math.ceil((prefix[window.end] - prefix[window.start]) * profile.tokens_per_char)
-        return (transcript + fixed <= input_budget(profile)
-                and transcript * OUTPUT_RATIO + OUTPUT_BASE <= profile.max_output)
+        return transcript <= max_transcript_tokens(profile, fixed)
 
     whole = Window(0, len(line_lengths))
     if fits(whole):

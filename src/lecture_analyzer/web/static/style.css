@@ -1414,3 +1414,21 @@ main .block[hidden], .review-entry[hidden], details.rest-points[hidden] { displa
 
 /* 卡片头：勾选、名称、星级、复习天数、题型标签可以换行（窄窗口下不挤成一行） */
 .entry-title { flex-wrap: wrap; row-gap: 4px; }
+
+/* ---------- 阶段四：接入进度、步骤矩阵、报错定位（U-6 / U-8 / U-12） ---------- */
+.access-steps { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin: 8px 0 12px; padding: 8px 12px; list-style: none; border: 1px dashed var(--line-soft); border-radius: var(--r-sm); font-size: 0.9rem; }
+.access-step { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.access-step-title { font-weight: 600; color: var(--ac-text); }
+.access-assign { display: inline-block; }
+.access-assign > summary { cursor: pointer; color: var(--ac-text); }
+.access-assign[open] { flex-basis: 100%; }
+.probe-fix { margin: 8px 0; padding: 8px 12px; border: 1px solid var(--line-soft); border-radius: var(--r-sm); font-size: 0.9rem; }
+.probe-fix p { margin: 0 0 4px; }
+.probe-fix details { margin-top: 4px; }
+.is-field-error { outline: 2px solid var(--warn); outline-offset: 2px; border-radius: 4px; transition: outline-color 0.2s ease; }
+.fallback-chain { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.fallback-item { white-space: nowrap; }
+.step-matrix th { text-align: left; white-space: nowrap; }
+.step-matrix td:first-child { width: 13em; white-space: normal; }
+.step-matrix td:nth-child(3) { white-space: nowrap; }
+.step-matrix td:nth-child(5) { min-width: 15em; }

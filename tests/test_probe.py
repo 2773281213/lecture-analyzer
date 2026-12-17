@@ -8,9 +8,8 @@ from types import SimpleNamespace
 import pytest
 
 from lecture_analyzer.llm import probe as probe_module
-from lecture_analyzer.llm.base import AudioPart, ImagePart, TextPart, TruncatedOutputError, Usage
+from lecture_analyzer.llm.base import AudioPart, ImagePart, TruncatedOutputError, Usage
 from lecture_analyzer.llm.probe import (
-    CapabilityResult,
     _audio_reply_matches,
     _band_png,
     _random_band_sequence,

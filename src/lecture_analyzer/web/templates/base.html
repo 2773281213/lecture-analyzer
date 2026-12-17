@@ -97,7 +97,7 @@
     {% block toolbar %}{% endblock %}
     {% if flash %}
     <div class="flash flash-{{ flash.kind }}" role="status">
-      <span>{{ flash.message }}</span>
+      <span>{{ flash.message }}{% if flash.link %} <a href="{{ flash.link.href }}">{{ flash.link.label }}</a>{% endif %}</span>
       <button class="flash-close" type="button" aria-label="关闭提示" data-dismiss>×</button>
     </div>
     {% endif %}

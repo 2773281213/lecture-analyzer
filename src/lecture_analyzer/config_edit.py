@@ -1003,6 +1003,9 @@ def advanced_field_names(target: ModelProfile | HarnessChannel) -> tuple[str, ..
     if target.adapter == "openai_compat":
         # U-5/D22①：openai_compat 始终渲染 include_usage；stream 关闭时也保留字段，避免缺字段误写 False
         names.extend(["stream", "include_usage", "max_tokens_param"])
+    if target.adapter == "anthropic":
+        # C-16：Anthropic 中转拒绝 betas/fallbacks 时需能取消勾选 refusal_fallback
+        names.append("refusal_fallback")
     names.extend(["supports_effort", "max_output", "max_context", "timeout_s", "fallback", "api_key_env"])
     return tuple(names)
 
@@ -1076,10 +1079,10 @@ def _advanced_changes(
                 changes[path_for("structured")] = value
         elif field in (
             "vision", "audio", "supports_effort", "fallback_on_quota",
-            "stream", "include_usage",
+            "stream", "include_usage", "refusal_fallback",
         ):
             value = _parse_bool(raw, field)
-            if field in ("stream", "include_usage"):
+            if field in ("stream", "include_usage", "refusal_fallback"):
                 default = False if field == "stream" else True
                 current = bool(target.options.get(field, default))
                 if value != current:

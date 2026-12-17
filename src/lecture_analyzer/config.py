@@ -16,7 +16,7 @@ import os
 import threading
 import tomllib
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -26,7 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from .credentials import is_valid_name
 from .llm.base import ApiOptions, Effort, HarnessChannel, ModelProfile, effective_structured
-from .llm.error_hints import Issue
+from .llm.error_hints import Issue, diagnose_base_url
 from .pipeline.memory import SAFETY_TOKENS
 
 _LOG = logging.getLogger(__name__)
@@ -315,10 +315,14 @@ class AppConfig(_StrictConfig):
         return f"model:{target.name}" if target.name in self._harness_names else target.name
 
     def ensure_target_usable(self, target: ModelProfile | HarnessChannel, *, ref: str = "") -> None:
-        """实际选用目标前检查硬性不可用原因（零/负预算、被隔离已由 resolve 报原始诊断）；阻止进入执行路径。"""
+        """实际选用目标前检查硬性不可用原因（零/负预算、/chat/completions 地址等；被隔离已由 resolve 报原始诊断）。"""
         issue = _target_budget_issue(target)
         if issue is not None:
             raise ConfigError(issue.message)
+        if isinstance(target, ModelProfile):
+            for url_issue in diagnose_base_url(target.adapter, target.request_url()):
+                if url_issue.level == "profile_unusable":
+                    raise ConfigError(url_issue.message)
         if ref and _fallback_ref(target):
             self._warn_broken_fallback(ref)
 
@@ -530,6 +534,21 @@ class AppConfig(_StrictConfig):
                     found.append(Issue(
                         "hint", "config.option_ignored", ref, "options.stream",
                         f"档案「{target.name}」使用 {target.adapter} 适配器，options.stream 不生效",
+                    ))
+                # C-14：地址静态诊断只给提示/建议，不改写地址；例外表按域名匹配，不依赖预设来源
+                for issue in diagnose_base_url(target.adapter, target.request_url()):
+                    found.append(replace(issue, target=ref))
+                # C-14：远程 OpenAI 兼容档案未开 stream 时提示（隐式默认值仍是 False，不改现有行为）
+                if (
+                    target.adapter == "openai_compat"
+                    and not bool(target.options.get("stream", False))
+                    and not target.is_local_endpoint
+                ):
+                    found.append(Issue(
+                        "hint", "profile.stream_disabled", ref, "options.stream",
+                        f"档案「{target.name}」是远程 OpenAI 兼容接口但未开启 stream："
+                        "长请求可能因中转网关等待超时返回 524，建议开启 options.stream = true",
+                        suggested=True,
                     ))
             else:
                 kind = target.harness_kind

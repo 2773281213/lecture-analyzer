@@ -194,7 +194,7 @@ def test_fetch_remote_models_json_and_form_fallback(m1_env, monkeypatch):
         headers={"Accept": "application/json"},
     )
     assert resp.status_code == 200
-    assert resp.json() == {"ok": True, "models": ["gemini-2.5-flash", "gemini-2.5-pro"]}
+    assert resp.json() == {"ok": True, "models": ["gemini-2.5-flash", "gemini-2.5-pro"], "fix": None}
     assert seen[-1] == "https://preview.example/v1"
 
     # 无 JS 降级表单提交

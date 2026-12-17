@@ -35,7 +35,7 @@ from .base import (
     TruncatedOutputError,
     effective_structured,
 )
-from .error_hints import Issue
+from .error_hints import Issue, diagnose, structured_fallback
 from .registry import create_provider
 
 PROBE_TIMEOUT_SECONDS = 60.0  # 探活与拉取远端型号列表的短超时（部分中转站或推理型号首包较慢，取 60 秒避免误报）
@@ -75,6 +75,25 @@ def _redact_known(text: Any, secrets: Sequence[str]) -> str:
 def short_error(exc: Exception, limit: int = 200, *, secrets: Sequence[str] = ()) -> str:
     raw = f"{type(exc).__name__}: {exc}"
     redacted = _redact_known(raw, secrets)
+    text = " ".join(redacted.split())
+    text = _redact_known(text, secrets)
+    return text if len(text) <= limit else text[:limit] + "……"
+
+
+def short_error_for_target(
+    exc: Exception, target: ModelProfile | HarnessChannel, limit: int = 200, *, secrets: Sequence[str] = ()
+) -> str:
+    """按目标密钥做完整脱敏后再截断（复用 C-9 探测快照脱敏；先脱敏，后截断）。"""
+    raw = f"{type(exc).__name__}: {exc}"
+    body = getattr(exc, "body", None)
+    if body is not None:
+        raw += f" {body}"
+    try:
+        from .probe_cache import redact_for_target
+
+        redacted = redact_for_target(target, raw)
+    except Exception:  # noqa: BLE001 —— 脱敏失败时至少做已知密钥精确替换
+        redacted = _redact_known(raw, secrets)
     text = " ".join(redacted.split())
     text = _redact_known(text, secrets)
     return text if len(text) <= limit else text[:limit] + "……"
@@ -123,11 +142,13 @@ def _probe_reply_text(result: Any) -> str:
 _OK_RE = re.compile(r"(?<![A-Za-z0-9_])OK(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
-def ping(profile: ModelProfile | HarnessChannel) -> tuple[bool, str]:
-    """返回（是否可用，说明）；说明里只有耗时、用量或错误信息，不含密钥。
+def ping_detailed(
+    profile: ModelProfile | HarnessChannel,
+) -> tuple[bool, str, Issue | None]:
+    """测试连接并返回（是否可用，脱敏后的说明，结构化诊断 Issue 或 None）。
 
-    测试连接用于验证连通性与鉴权：请求成功并返回非空内容即判为连接通过；
-    回复缺少独立的 OK 只在说明里附提示，不再判失败（Claude 拍板的 D5 调整）。
+    与 ping() 使用同一套请求逻辑；失败时按异常类型与状态码翻译成 Issue（C-16），
+    说明文字先按快照密钥脱敏再截断。ping() 保持返回 2 元组，供旧调用方使用。
     """
     started = time.perf_counter()
     secrets = _probe_secrets(profile)
@@ -139,17 +160,34 @@ def ping(profile: ModelProfile | HarnessChannel) -> tuple[bool, str]:
             max_tokens=min(direct.max_output, 2048),
         )
     except Exception as exc:  # noqa: BLE001 —— 各家 SDK 的异常类型不同，统一转成说明
-        return False, short_error(exc, secrets=secrets)
+        detail = short_error_for_target(exc, direct, secrets=secrets)
+        issue = diagnose(exc, direct)
+        if issue is not None:
+            issue = Issue(
+                level=issue.level, code=issue.code, target=issue.target, field=issue.field,
+                message=_redact_known(issue.message, secrets), suggested=issue.suggested,
+            )
+        return False, detail, issue
     reply = _probe_reply_text(result)
     safe_reply = _redact_known(reply, secrets)
     excerpt = " ".join(safe_reply.split())[:100]
     if not reply.strip():
-        return False, "回复为空"
+        return False, "回复为空", None
     usage = result.usage
     detail = f"{time.perf_counter() - started:.1f}s，输入 {usage.input_tokens} / 输出 {usage.output_tokens} token"
     if not _OK_RE.search(reply):
         detail += f"；已连通，但模型没有按要求只回复 OK（回复：{excerpt or '（空）'}）"
-    return True, _redact_known(detail, secrets)
+    return True, _redact_known(detail, secrets), None
+
+
+def ping(profile: ModelProfile | HarnessChannel) -> tuple[bool, str]:
+    """返回（是否可用，说明）；说明里只有耗时、用量或错误信息，不含密钥。
+
+    测试连接用于验证连通性与鉴权：请求成功并返回非空内容即判为连接通过；
+    回复缺少独立的 OK 只在说明里附提示，不再判失败（Claude 拍板的 D5 调整）。
+    """
+    ok, detail, _issue = ping_detailed(profile)
+    return ok, detail
 
 
 @dataclass(frozen=True)
@@ -315,22 +353,9 @@ def _audio_reply_matches(reply: str, expected: str = "482") -> bool:
 def _structured_fix(target: ModelProfile | HarnessChannel) -> Issue | None:
     """结构化失败时按当前生效模式往下一档给建议（已经是 prompt 时不给）。"""
     mode = effective_structured(target)
-    kind = target.harness_kind if isinstance(target, HarnessChannel) else target.adapter
-    kind = kind if kind in ("openai_compat", "anthropic", "gemini", "claude-code", "codex") else "acp"
-    order = {
-        "openai_compat": ("json_schema", "json_object", "prompt"),
-        "gemini": ("native", "json_object", "prompt"),
-        "anthropic": ("native", "prompt"),
-        "claude-code": ("native", "prompt"),
-        "codex": ("native", "prompt"),
-        "acp": ("prompt",),
-    }[kind]
-    if mode not in order:
+    suggested = structured_fallback(target)
+    if suggested is None:
         return None
-    index = order.index(mode)
-    if index + 1 >= len(order):
-        return None
-    suggested = order[index + 1]
     return Issue(
         level="hint",
         code="cap.structured_failure",
@@ -374,11 +399,13 @@ def check_capabilities(
     try:
         provider = create_provider(direct)
     except Exception as exc:  # noqa: BLE001 —— 配置或 SDK 初始化错误，统一显示摘要
+        fix = diagnose(exc, direct)
         return [
             result if result.status == "skipped"
             else CapabilityResult(
-                result.key, result.label, "failed", short_error(exc, secrets=secrets),
-                effective_mode=effective_mode,
+                result.key, result.label, "failed",
+                short_error_for_target(exc, direct, secrets=secrets),
+                effective_mode=effective_mode, fix=fix,
             )
             for result in results
         ]
@@ -474,13 +501,13 @@ def check_capabilities(
         except TruncatedOutputError as exc:
             results[index] = CapabilityResult(
                 key, label, "inconclusive",
-                f"输出被截断，结论不明：{short_error(exc, secrets=secrets)}",
+                f"输出被截断，结论不明：{short_error_for_target(exc, direct, secrets=secrets)}",
                 effective_mode=effective_mode,
             )
         except Exception as exc:  # noqa: BLE001 —— 各家 SDK 异常不同，统一转成界面说明
-            fix = _structured_fix(profile) if key == "structured" else None
-            detail = short_error(exc, secrets=secrets)
-            if fix is not None:
+            fix = diagnose(exc, direct) or (_structured_fix(profile) if key == "structured" else None)
+            detail = short_error_for_target(exc, direct, secrets=secrets)
+            if fix is not None and key == "structured" and fix.code == "cap.structured_failure":
                 detail += f"；{fix.message}"
             results[index] = CapabilityResult(
                 key, label, "failed", _redact_known(detail, secrets),

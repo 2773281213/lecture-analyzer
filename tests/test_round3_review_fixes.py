@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import re
-import subprocess
 import zipfile
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,19 +15,17 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from lecture_analyzer import archive, cli, cli_common, cli_materials
-from lecture_analyzer.archive import ArchiveError
 from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.cli import app as cli_app
 from lecture_analyzer.config import load_config
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.job_runner import log_path
 from lecture_analyzer.jobs import JobStore
-from lecture_analyzer.knowledge import CourseMemory, LectureCache
+from lecture_analyzer.knowledge import CourseMemory
 from lecture_analyzer.library import Library, LibraryError, downstream_steps
 from lecture_analyzer.library_schema import SCHEMA_VERSION
 from lecture_analyzer.llm import ImagePart, LLMError, ModelProfile, Usage
 from lecture_analyzer.llm.openai_compat import OpenAICompatProvider
-from lecture_analyzer.pipeline import integrate as integrate_module
 from lecture_analyzer.pipeline import qa as qa_module
 from lecture_analyzer.pipeline.exam_plan import KEYWORDS, transcript_excerpt
 from lecture_analyzer.pipeline.integrate import (

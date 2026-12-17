@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import weakref
@@ -73,6 +74,19 @@ def reset_dotenv_state():
     _reset_env_state()
     yield
     _reset_env_state()
+
+
+@pytest.fixture(autouse=True)
+def restore_process_environment():
+    """settings 保存会经 config_edit.set_env() 直接写 os.environ；每测前后整体还原，避免残留串测。"""
+    before = dict(os.environ)
+    yield
+    for name in list(os.environ):
+        if name not in before:
+            os.environ.pop(name, None)
+    for name, value in before.items():
+        if os.environ.get(name) != value:
+            os.environ[name] = value
 
 
 @pytest.fixture(autouse=True)
