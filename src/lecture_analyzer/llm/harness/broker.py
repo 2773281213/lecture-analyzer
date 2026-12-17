@@ -23,6 +23,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -43,7 +44,13 @@ from ..base import (
     TruncatedOutputError,
     Usage,
 )
-from . import HarnessCancelled, HarnessRequest, HarnessToolCallError, HarnessTransientError
+from . import (
+    HARNESS_QUEUE_TIMEOUT_CAP_S,
+    HarnessCancelled,
+    HarnessRequest,
+    HarnessToolCallError,
+    HarnessTransientError,
+)
 from .pool import HarnessPool, ResetResult
 from .sessions import SessionStore
 
@@ -370,6 +377,7 @@ class HarnessBrokerClient:
         effort: Any,
         max_tokens: int,
         scope: dict[str, Any] | None = None,
+        stateless_parts: Any = None,
     ) -> tuple[str, Usage]:
         payload = {
             "target_type": "harness" if isinstance(profile, HarnessChannel) else "model",
@@ -382,12 +390,16 @@ class HarnessBrokerClient:
             "scope": scope or default_scope(profile),
             "job_id": current_job_id(),
         }
+        if stateless_parts is not None:
+            payload["stateless_parts"] = _parts_payload(stateless_parts)
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         req = urllib.request.Request(
             self.url + "/v1/complete", data=body, headers=self._headers(), method="POST"
         )
-        # 客户端超时比服务端 turn 超时多留余量：已连上 Broker 后因读超时断开属于业务超时，不得误判为不可达回退
-        client_timeout = (self.timeout_s or profile.timeout_s) + 30
+        # 作用域锁与并发槽共享排队预算，最多 300 秒；执行再留一个 timeout_s，外加 30 秒余量。
+        timeout_s = self.timeout_s or profile.timeout_s
+        queue_budget = min(timeout_s, HARNESS_QUEUE_TIMEOUT_CAP_S)
+        client_timeout = queue_budget + timeout_s + 30
         try:
             with urllib.request.urlopen(req, timeout=client_timeout) as resp:
                 raw = resp.read()
@@ -550,11 +562,18 @@ class HarnessBrokerClient:
         return self._reset_result(data)
 
     def courseware_sent(
-        self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str | None = None
+        self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str | None = None,
+        fingerprint: str | None = None, *, runtime_fingerprint: str | None = None,
+        profile_name: str | None = None, harness_kind: str | None = None, model: str | None = None,
     ) -> bool:
         params: dict[str, Any] = {"course_id": course_id, "purpose": purpose, "lecture_id": lecture_id}
-        if prefix_hash is not None:
-            params["prefix_hash"] = prefix_hash
+        for key, value in {
+            "prefix_hash": prefix_hash, "fingerprint": fingerprint,
+            "runtime_fingerprint": runtime_fingerprint, "profile_name": profile_name,
+            "harness_kind": harness_kind, "model": model,
+        }.items():
+            if value is not None:
+                params[key] = value
         query = urllib.parse.urlencode(params)
         req = urllib.request.Request(
             self.url + "/v1/sessions/courseware?" + query, headers=self._headers(), method="GET"
@@ -566,9 +585,20 @@ class HarnessBrokerClient:
         except (urllib.error.URLError, TimeoutError, OSError, ValueError):
             return False
 
-    def mark_courseware_sent(self, course_id: int, purpose: str, request_id: str, lecture_id: int) -> bool:
+    def mark_courseware_sent(
+        self, course_id: int, purpose: str, request_id: str, lecture_id: int, fingerprint: str | None = None, *,
+        prefix_hash: str | None = None, runtime_fingerprint: str | None = None,
+        profile_name: str | None = None, harness_kind: str | None = None, model: str | None = None,
+    ) -> bool:
         payload = {"course_id": course_id, "purpose": purpose, "request_id": request_id,
                    "lecture_id": lecture_id}
+        for key, value in {
+            "fingerprint": fingerprint, "prefix_hash": prefix_hash,
+            "runtime_fingerprint": runtime_fingerprint, "profile_name": profile_name,
+            "harness_kind": harness_kind, "model": model,
+        }.items():
+            if value is not None:
+                payload[key] = value
         data = self._post_session_action("/v1/sessions/courseware", payload)
         return bool(data.get("ok"))
 
@@ -803,14 +833,15 @@ class _BrokerHandler(BaseHTTPRequestHandler):
             return
         purpose = query.get("purpose", [""])[0]
         prefix_hash = query.get("prefix_hash", [""])[0] or None
-        if prefix_hash is not None:
-            record = self.broker._store.get(course_id, purpose)
-            sent = bool(
-                record and record.get("prefix_hash") == prefix_hash
-                and self.broker._store.courseware_sent(course_id, purpose, lecture_id)
-            )
-        else:
-            sent = self.broker._store.courseware_sent(course_id, purpose, lecture_id)
+        fingerprint = query.get("fingerprint", [""])[0] or None
+        sent = self.broker._store.courseware_sent(
+            course_id, purpose, lecture_id, fingerprint,
+            prefix_hash=prefix_hash,
+            runtime_fingerprint=query.get("runtime_fingerprint", [""])[0] or None,
+            profile_name=query.get("profile_name", [""])[0] or None,
+            harness_kind=query.get("harness_kind", [""])[0] or None,
+            model=query.get("model", [""])[0] or None,
+        )
         self._send_json(200, {"ok": True, "sent": sent})
 
     def _handle_courseware_mark(self) -> None:
@@ -824,11 +855,19 @@ class _BrokerHandler(BaseHTTPRequestHandler):
         purpose = payload.get("purpose")
         request_id = payload.get("request_id")
         lecture_id = payload.get("lecture_id")
+        fingerprint = payload.get("fingerprint")
         if not isinstance(course_id, int) or not isinstance(purpose, str) or not request_id \
-                or not isinstance(lecture_id, int):
+                or not isinstance(lecture_id, int) or (fingerprint is not None and not isinstance(fingerprint, str)):
             self._send_json(400, {"ok": False, "error": "参数不完整"})
             return
-        marked = self.broker._store.mark_courseware_sent(course_id, purpose, request_id, lecture_id)
+        marked = self.broker._store.mark_courseware_sent(
+            course_id, purpose, request_id, lecture_id, fingerprint,
+            prefix_hash=payload.get("prefix_hash"),
+            runtime_fingerprint=payload.get("runtime_fingerprint"),
+            profile_name=payload.get("profile_name"),
+            harness_kind=payload.get("harness_kind"),
+            model=payload.get("model"),
+        )
         self._send_json(200, {"ok": marked})
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -950,6 +989,8 @@ class HarnessBrokerServer:
             provider = HarnessProvider(profile)
             schema = _resolve_schema(payload.get("schema_qualname"))
             parts = _parts_from_payload(payload.get("parts"))
+            alt_payload = payload.get("stateless_parts")
+            stateless_parts = _parts_from_payload(alt_payload) if alt_payload is not None else None
             max_tokens = int(payload.get("max_tokens") or profile.max_output)
             scope = payload.get("scope") or default_scope(profile)
             use_persistent = bool(scope.get("purpose")) and profile.uses_persistent_session
@@ -961,6 +1002,10 @@ class HarnessBrokerServer:
             system_text, parts = sanitize_workspace_hints(
                 payload.get("system"), parts, mounted=mounted
             )
+            if stateless_parts is not None:
+                _, stateless_parts = sanitize_workspace_hints(
+                    payload.get("system"), stateless_parts, mounted=mounted
+                )
             request = HarnessRequest(
                 profile=profile,
                 parts=parts,
@@ -968,6 +1013,7 @@ class HarnessBrokerServer:
                 schema=schema,
                 effort=payload.get("effort"),
                 max_tokens=max_tokens,
+                stateless_parts=stateless_parts,
             )
             if use_persistent:
                 job_id = payload.get("job_id")
@@ -981,14 +1027,33 @@ class HarnessBrokerServer:
                     "usage": usage_payload(response.usage),
                     "ack": ack,
                 }
-            # 无状态路径服务端不重试：瞬态错误由客户端 _complete_via_broker 统一重试，避免双层乘积
-            text, usage = provider._complete_once(
-                parts,
-                system=system_text,
-                schema=schema,
-                effort=payload.get("effort"),
-                max_tokens=max_tokens,
+            # 无状态路径服务端不重试：瞬态错误由客户端 _complete_via_broker 统一重试，避免双层乘积。
+            # 同时登记到池的在途表（复用 job/作用域索引），让 cancel_job、cancel_scope 与重置能置位取消事件。
+            request_id = str(uuid.uuid4())
+            cancel = threading.Event()
+            job_id = payload.get("job_id")
+            job_id = int(job_id) if isinstance(job_id, int) else None
+            course_id = scope.get("course_id")
+            course_id = course_id if isinstance(course_id, int) else None
+            purpose = scope.get("purpose")
+            purpose = purpose if isinstance(purpose, str) else ""
+            self._pool._register_inflight(
+                request_id, cancel, job_id, course_id, purpose,
+                profile_name=profile.name, harness_kind=profile.harness_kind,
             )
+            try:
+                if cancel.is_set():
+                    raise HarnessCancelled("Broker 无状态请求在启动前已取消")
+                text, usage = provider._complete_once(
+                    parts,
+                    system=system_text,
+                    schema=schema,
+                    effort=payload.get("effort"),
+                    max_tokens=max_tokens,
+                    cancel=cancel,
+                )
+            finally:
+                self._pool._unregister_inflight(request_id, job_id, course_id, purpose)
             return {"ok": True, "text": text, "usage": usage_payload(usage)}
         except Exception as exc:  # noqa: BLE001 —— 业务异常原样序列化回传给调用方
             return {"ok": False, "error": error_payload(exc)}

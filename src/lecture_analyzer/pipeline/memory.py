@@ -164,6 +164,7 @@ class Assembled:
     text: str
     tokens: int
     trimmed: dict[str, int]  # 部分标题 → 被裁剪的条数
+    kept: tuple[tuple[int, ...], ...] = ()  # 每段最终保留下来的条目下标（供调用方过滤已裁剪内容）
 
 
 def _trim_note_text(section: Section, count: int) -> str:
@@ -241,7 +242,8 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
         raise BudgetError(
             f"输入约 {tokens} token，超出模型档案「{profile.name}」的预算 {budget} token，请换用上下文更大的模型"
         )
-    return Assembled(text, tokens, trimmed)
+    kept = tuple(tuple(index for index, value in enumerate(texts) if value) for texts in current)
+    return Assembled(text, tokens, trimmed, kept)
 
 
 def _render(section: Section, texts: Sequence[str], trim_count: int = 0) -> str:

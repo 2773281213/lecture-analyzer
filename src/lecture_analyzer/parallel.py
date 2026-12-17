@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import traceback
 from collections.abc import Callable, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
@@ -107,7 +108,9 @@ def run_ordered(
             next_index += 1
             if on_submit is not None:
                 on_submit(index)
-            futures[pool.submit(worker, items[index])] = index
+            # 线程池不自动继承 ContextVar：复制提交者上下文，让 job_id / 取消作用域等跟随任务进线程。
+            context = contextvars.copy_context()
+            futures[pool.submit(context.run, worker, items[index])] = index
 
     def drain(futures: dict[Future[R], int]) -> BaseException | None:
         """调度循环异常后：不再提交，把剩下的 future 逐个等完并尽力交付。

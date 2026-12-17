@@ -5,13 +5,14 @@ from __future__ import annotations
 import io
 import json
 import queue
+import threading
 import uuid
 from pathlib import Path
 
 import pytest
 
 from lecture_analyzer.llm.base import AudioPart, HarnessChannel, TextPart
-from lecture_analyzer.llm.harness import HarnessRequest, HarnessToolCallError
+from lecture_analyzer.llm.harness import HarnessCancelled, HarnessRequest, HarnessToolCallError
 from lecture_analyzer.llm.harness.acp import (
     AGY_SPEC,
     CUSTOM_ACP_SPEC,
@@ -113,6 +114,19 @@ def _bare_client(policy: str):
     client.sent = []
     client.send = lambda payload: client.sent.append(payload)
     return client
+
+
+def test_client_cancel_grace_handles_idle_shorter_than_grace_without_negative_timeout():
+    """idle_s 小于取消宽限期时也只用非负等待时间，最终抛 HarnessCancelled 而非 ValueError。"""
+    client = _bare_client("observe")
+    client.idle_s = 0.01
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(HarnessCancelled):
+        client.call(
+            "session/prompt", {"sessionId": "sid-1"}, timeout_s=1.0,
+            cancel_event=cancelled, cancel_grace_s=0.05,
+        )
 
 
 def test_client_cancel_policy_sends_notification_without_id_and_raises(tmp_path: Path):

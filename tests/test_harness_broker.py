@@ -40,6 +40,7 @@ from lecture_analyzer.llm.harness import (
     HarnessRequest,
     HarnessResponse,
     HarnessSessionLost,
+    HarnessTransientError,
     broker,
     is_session_uuid,
     job,
@@ -57,7 +58,19 @@ from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline.extract import extract_lecture
 from lecture_analyzer.schemas import LectureNotes, PageDigest
 
+from .conftest import make_profile
 from .test_harness_adapter import _CLAUDE_STUB, _SampleSchema, _write_py_stub
+
+
+def _courseware_session_fields(profile: HarnessChannel, prefix_hash: str, runtime_fingerprint: str) -> dict[str, str]:
+    """课件标记绑定的完整会话身份字段，测试里的会话记录与查询共用同一份。"""
+    return {
+        "profile_name": profile.name,
+        "harness_kind": profile.harness_kind,
+        "model": profile.model,
+        "fingerprint": runtime_fingerprint,
+        "prefix_hash": prefix_hash,
+    }
 
 
 _AGY_MULTI_STUB = """
@@ -573,7 +586,13 @@ def test_client_timeout_raises_llm_error_but_connection_failure_falls_back(monke
     client = HarnessBrokerClient("http://127.0.0.1:1", "tok", timeout_s=10)
     with pytest.raises(LLMError, match="响应超时"):
         client.complete(profile, [TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100)
-    assert captured["timeout"] == 40  # 客户端超时 = 服务端 timeout_s + 30
+    assert captured["timeout"] == 50  # 排队预算 10 + 执行 10 + 30 秒余量
+
+    long_profile = HarnessChannel(name="claude_long", harness="claude-code", model="opus", timeout_s=600)
+    client_long = HarnessBrokerClient("http://127.0.0.1:1", "tok", timeout_s=600)
+    with pytest.raises(LLMError, match="响应超时"):
+        client_long.complete(long_profile, [TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100)
+    assert captured["timeout"] == 930  # 排队预算封顶 300 + 执行 600 + 30 秒余量
 
     # 连接阶段失败：报 BrokerUnavailable，供调用方回退直连
     def fake_refused(req, timeout):
@@ -768,15 +787,17 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
 
     class FakeCoursewareClient:
         def __init__(self) -> None:
-            self.sent: set[int] = set()
-            self.queries: list[tuple[int, str, int, str]] = []
+            self.sent: dict[int, str] = {}
+            self.queries: list[tuple[int, str, int, str, str]] = []
 
-        def courseware_sent(self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str = "") -> bool:
-            self.queries.append((course_id, purpose, lecture_id, prefix_hash))
-            return lecture_id in self.sent
+        def courseware_sent(self, course_id: int, purpose: str, lecture_id: int, prefix_hash: str = "",
+                            fingerprint: str = "", **identity: Any) -> bool:
+            self.queries.append((course_id, purpose, lecture_id, prefix_hash, fingerprint))
+            return self.sent.get(lecture_id) == fingerprint and identity.get("profile_name") == profile.name
 
-        def mark_courseware_sent(self, course_id: int, purpose: str, request_id: str, lecture_id: int) -> bool:
-            self.sent.add(lecture_id)
+        def mark_courseware_sent(self, course_id: int, purpose: str, request_id: str, lecture_id: int,
+                                 fingerprint: str = "", **identity: Any) -> bool:
+            self.sent[lecture_id] = fingerprint
             return True
 
     class FakeProvider:
@@ -784,7 +805,7 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
             self.profile = profile
             self.calls: list[list] = []
 
-        def generate_structured(self, parts, schema, *, system=None, effort=None):
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
             self.calls.append(parts)
             notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
             return LLMResult(notes, Usage(), "fake", self.profile)
@@ -793,8 +814,14 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
                              structured="json_schema", supports_effort=True)
     provider = FakeProvider(profile)
     client = FakeCoursewareClient()
-    tracker = (client, 7, "extract:1", 1, "prefix-hash")
-    monkeypatch.setattr(extract_mod, "_courseware_tracker", lambda p, lid, prefix_hash="": tracker)
+    tracker = extract_mod._CoursewareSession(
+        client=client, course_id=7, purpose="extract:1", lecture_id=1,
+        prefix_hash="prefix-hash", content_fingerprint="slides-fingerprint",
+        runtime_fingerprint="runtime-fingerprint", profile_name=profile.name,
+        harness_kind=profile.harness_kind, model=profile.model,
+    )
+    monkeypatch.setattr(extract_mod, "_courseware_tracker",
+                        lambda p, lid, prefix_hash="", fingerprint="": tracker)
     monkeypatch.setattr(broker_mod, "pop_last_ack",
                         lambda: {"course_id": 7, "purpose": "extract:1", "request_id": "r1"})
     segments = [Segment(0, 1000, "红色")]
@@ -810,6 +837,7 @@ def test_extract_courseware_sent_once_per_session(tmp_path: Path, monkeypatch):
     assert not provider.calls[1][0].text.startswith("## 课件")  # 会话里已有，不再重发
     assert provider.calls[1][0].text.startswith("## 课堂转写")
     assert client.queries[0][3] == "prefix-hash"  # H-6：课件查询带本轮会话前缀哈希
+    assert client.queries[0][4] == "slides-fingerprint"  # 内容指纹一致才认为发过
 
 
 def test_workspace_safe_reuses_library_safe_name():
@@ -957,6 +985,190 @@ for line in sys.stdin:
 """
 
 
+@pytest.mark.parametrize("cancel_by", ["job", "scope"])
+def test_stateless_broker_cancel_kills_cli_process(tmp_path: Path, monkeypatch, cancel_by: str):
+    """Broker 无状态路径也能取消：job 索引与作用域索引都把在途 Event 置位，CLI 子进程被终止。"""
+    pid_file = tmp_path / f"stateless-{cancel_by}.pid"
+    stub_code = f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(60)
+"""
+    _, resolved = _write_py_stub(tmp_path, f"hang_stateless_{cancel_by}.py", stub_code)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    profile = HarnessChannel(
+        name="claude_stateless", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="stateless",
+        timeout_s=30, env={"STUB_PID_FILE": str(pid_file)},
+    )
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        holder: dict[str, Exception] = {}
+
+        def slow_call() -> None:
+            token = broker.set_job_id(42)
+            try:
+                with broker.harness_scope(7, "qa:1"):
+                    provider.generate_structured([TextPart("hi")], _SampleSchema)
+            except Exception as exc:  # noqa: BLE001 —— 期望收到取消类错误
+                holder["exc"] = exc
+            finally:
+                broker.JOB_VAR.reset(token)
+
+        thread = threading.Thread(target=slow_call)
+        thread.start()
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                with server._pool._inflight_lock:
+                    inflight = bool(server._pool._scope_requests.get((7, "qa:1")))
+                if inflight and pid_file.is_file():
+                    break
+                time.sleep(0.05)
+            assert pid_file.is_file()
+            pid = int(pid_file.read_text(encoding="utf-8"))
+            if cancel_by == "job":
+                with server._pool._inflight_lock:
+                    assert server._pool._job_requests.get(42)
+                cancelled = server._pool.cancel_job(42)
+            else:
+                cancelled = server.cancel_scope(7, "qa:1")
+            thread.join(timeout=5)
+            assert not thread.is_alive()
+            assert cancelled >= 1
+            assert isinstance(holder.get("exc"), LLMError)
+            assert "取消" in str(holder["exc"])
+            deadline = time.time() + 5
+            while time.time() < deadline and job.pid_alive(pid):
+                time.sleep(0.1)
+            assert not job.pid_alive(pid)
+        finally:
+            if thread.is_alive():
+                server._pool.cancel_job(42)
+                server.cancel_scope(7, "qa:1")
+                thread.join(timeout=5)
+
+
+def test_run_ordered_propagates_job_id_and_cancels_broker_cli(tmp_path: Path, monkeypatch):
+    """run_ordered 的工作线程继承调用者 job_id；取消整个 job 后，Broker 无状态 CLI 子进程全部结束。"""
+    from lecture_analyzer.parallel import run_ordered
+
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    stub_code = """
+import os, pathlib, time
+pathlib.Path(os.environ["STUB_PID_DIR"], f"{os.getpid()}.pid").write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(60)
+"""
+    _, resolved = _write_py_stub(tmp_path, "hang_run_ordered.py", stub_code)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    profile = HarnessChannel(
+        name="claude_stateless", harness="claude-code", model="opus", vision=True,
+        structured="prompt", session_mode="stateless", timeout_s=30,
+        env={"STUB_PID_DIR": str(pid_dir)},
+    )
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            token = broker.set_job_id(42)
+            try:
+                outcome["result"] = run_ordered(
+                    [1, 2], lambda index: provider.generate_text([TextPart(f"slow {index}")]), workers=2
+                )
+            except BaseException as exc:  # noqa: BLE001 - 测试记录 worker 线程结果
+                outcome["exc"] = exc
+            finally:
+                broker.JOB_VAR.reset(token)
+
+        runner = threading.Thread(target=run)
+        runner.start()
+        try:
+            deadline = time.time() + 10
+            while time.time() < deadline:
+                with server._pool._inflight_lock:
+                    job_requests = set(server._pool._job_requests.get(42, ()))
+                if len(job_requests) >= 2 and len(list(pid_dir.glob("*.pid"))) >= 2:
+                    break
+                time.sleep(0.05)
+            with server._pool._inflight_lock:
+                assert server._pool._job_requests.get(42), "run_ordered 工作线程没有把 job_id 传到 Broker"
+            pids: list[int] = []
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                pids = []
+                for path in pid_dir.glob("*.pid"):
+                    value = path.read_text(encoding="utf-8").strip()
+                    if value:
+                        pids.append(int(value))
+                if len(pids) == 2:
+                    break
+                time.sleep(0.05)
+            assert len(pids) == 2
+            assert server._pool.cancel_job(42) >= 2
+            runner.join(timeout=5)
+            assert not runner.is_alive()
+            assert isinstance(outcome.get("exc"), HarnessCancelled)
+            deadline = time.time() + 5
+            while time.time() < deadline and any(job.pid_alive(pid) for pid in pids):
+                time.sleep(0.1)
+            assert not any(job.pid_alive(pid) for pid in pids)
+        finally:
+            if runner.is_alive():
+                server._pool.cancel_job(42)
+                runner.join(timeout=5)
+
+
+def test_slow_stateless_calls_queue_in_single_slot_and_all_succeed(tmp_path: Path, monkeypatch):
+    """max_concurrency=1、3 个并发无状态请求：后两个在并发槽排队，最终都成功而不是排队失败。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    timing_dir = tmp_path / "timing"
+    timing_dir.mkdir()
+    stub_code = """
+import json, os, pathlib, time
+start = time.perf_counter()
+time.sleep(float(os.environ["STUB_SLEEP_S"]))
+end = time.perf_counter()
+pathlib.Path(os.environ["STUB_TIMING_DIR"], f"{os.getpid()}.txt").write_text(f"{start} {end}", encoding="utf-8")
+print(json.dumps({
+    "type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
+    "result": "OK", "usage": {"input_tokens": 1, "output_tokens": 1},
+}))
+"""
+    _, resolved = _write_py_stub(tmp_path, "slow_stateless_claude.py", stub_code)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    profile = HarnessChannel(
+        name="claude_slow", harness="claude-code", model="opus", vision=True,
+        structured="prompt", session_mode="stateless", max_concurrency=1, timeout_s=2.0,
+        env={"STUB_SLEEP_S": "0.45", "STUB_TIMING_DIR": str(timing_dir)},
+    )
+    with start_temp_broker(tmp_path / "data"):
+        provider = HarnessProvider(profile)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(lambda index: provider.generate_text([TextPart(f"q{index}")]), range(3)))
+    assert [result.output for result in results] == ["OK", "OK", "OK"]
+    intervals = sorted(
+        tuple(float(value) for value in path.read_text(encoding="utf-8").split())
+        for path in timing_dir.glob("*.txt")
+    )
+    assert len(intervals) == 3
+    assert all(end - start >= 0.4 for start, end in intervals)
+    # 并发槽上限为 1：三个 CLI 的实际执行区间不得重叠，说明后两个确实排队后执行。
+    for (_, previous_end), (next_start, _) in zip(intervals, intervals[1:]):
+        assert previous_end <= next_start + 0.02
+
+
 def test_cancel_interrupts_inflight_turn_and_keeps_session(tmp_path: Path, monkeypatch):
     """取消联动：Claude 用 control_request interrupt 打断在途 turn，aborted_streaming 不销毁进程，下一轮仍记得。"""
     _, resolved = _write_py_stub(tmp_path, "fake_claude_interrupt.py", _CLAUDE_INTERRUPT_STUB)
@@ -1028,13 +1240,31 @@ def test_reset_scope_clears_mapping_and_native_session(tmp_path: Path, monkeypat
 
 
 def test_courseware_client_endpoints(tmp_path: Path):
+    identity = {"profile_name": "claude_local", "harness_kind": "claude-code", "model": "opus",
+                "runtime_fingerprint": "runtime-1", "prefix_hash": "prefix-1"}
     with start_temp_broker(tmp_path / "data") as server:
-        server._store.put(7, "extract:1", {"course_id": 7, "purpose": "extract:1", "last_request_id": "r1"})
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r1",
+            "profile_name": "claude_local", "harness_kind": "claude-code", "model": "opus",
+            "fingerprint": "runtime-1", "prefix_hash": "prefix-1",
+        })
         client = HarnessBrokerClient(server.url, server.token)
-        assert client.courseware_sent(7, "extract:1", 1) is False
-        assert client.mark_courseware_sent(7, "extract:1", "r1", 1) is True
-        assert client.courseware_sent(7, "extract:1", 1) is True
-        assert client.mark_courseware_sent(7, "extract:1", "stale", 2) is False
+        assert client.courseware_sent(7, "extract:1", 1, **identity) is False
+        assert client.mark_courseware_sent(7, "extract:1", "r1", 1, "fp1", **identity) is True
+        assert client.courseware_sent(7, "extract:1", 1, fingerprint="fp1", **identity) is True
+        assert client.courseware_sent(7, "extract:1", 1, fingerprint="fp2", **identity) is False  # 课件内容变了
+        # 任一完整会话身份字段不一致都不能复用旧标记
+        for key, value in {
+            "profile_name": "other", "harness_kind": "antigravity", "model": "sonnet",
+            "runtime_fingerprint": "runtime-2", "prefix_hash": "prefix-2",
+        }.items():
+            assert client.courseware_sent(
+                7, "extract:1", 1, fingerprint="fp1", **{**identity, key: value}
+            ) is False
+            assert client.mark_courseware_sent(
+                7, "extract:1", "r1", 2, "fp1", **{**identity, key: value}
+            ) is False
+        assert client.mark_courseware_sent(7, "extract:1", "stale", 2, "fp2", **identity) is False
 
 
 # ---------- 9. 第二次审阅修复回归（A0 + A.1/A.2） ----------
@@ -1185,6 +1415,57 @@ def test_broker_get_bad_int_returns_400(tmp_path: Path):
         with pytest.raises(urllib.error.HTTPError) as exc:
             urllib.request.urlopen(req, timeout=5)
         assert exc.value.code == 400
+
+
+def test_stateless_acp_cancel_returns_immediately_and_kills_proc(tmp_path: Path, monkeypatch):
+    """无状态 ACP 不发 session/cancel：取消后不等 5 秒宽限，立即抛 HarnessCancelled 并结束子进程。"""
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_stateless.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    pid_file = tmp_path / "agy-stateless-cancel.pid"
+    profile = HarnessChannel(
+        name="agy_stateless", harness="antigravity", model="gemini-4-neon", vision=True,
+        structured="prompt", supports_effort=True, session_mode="stateless", timeout_s=30,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": "hang",
+             "STUB_PID_FILE": str(pid_file)},
+    )
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        holder: dict[str, Exception] = {}
+
+        def slow_call() -> None:
+            token = broker.set_job_id(43)
+            try:
+                provider.generate_structured([TextPart("记住：红色")], _SampleSchema)
+            except Exception as exc:  # noqa: BLE001 - 期望收到取消类错误
+                holder["exc"] = exc
+            finally:
+                broker.JOB_VAR.reset(token)
+
+        thread = threading.Thread(target=slow_call)
+        thread.start()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with server._pool._inflight_lock:
+                inflight = bool(server._pool._job_requests.get(43))
+            if inflight and pid_file.is_file():
+                break
+            time.sleep(0.05)
+        assert pid_file.is_file()
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        started = time.monotonic()
+        assert server._pool.cancel_job(43) >= 1
+        thread.join(timeout=3)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 3
+        assert isinstance(holder.get("exc"), LLMError) and "取消" in str(holder["exc"])
+        deadline = time.time() + 5
+        while time.time() < deadline and job.pid_alive(pid):
+            time.sleep(0.1)
+        assert not job.pid_alive(pid)
 
 
 def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
@@ -2320,20 +2601,24 @@ def test_pool_key_uses_schema_content_and_runtime_fingerprint(tmp_path: Path, mo
 
 
 def test_session_progress_and_courseware_are_prefix_hash_scoped(tmp_path: Path):
+    identity = {"profile_name": "claude_local", "harness_kind": "claude-code", "model": "opus",
+                "runtime_fingerprint": "runtime-1", "prefix_hash": "old-prefix"}
     with start_temp_broker(tmp_path / "data") as server:
         server._store.put(7, "extract:1", {
             "course_id": 7, "purpose": "extract:1", "last_request_id": "r1", "last_seen_turn_id": 5,
-            "courseware_sent_lectures": [1],
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": "slides-1"},
+            "profile_name": "claude_local", "harness_kind": "claude-code", "model": "opus",
+            "fingerprint": "runtime-1", "prefix_hash": "old-prefix",
         })
         client = HarnessBrokerClient(server.url, server.token)
-        # 兼容旧调用：不带 prefix_hash 时行为不变
-        assert client.courseware_sent(7, "extract:1", 1) is True
+        assert client.courseware_sent(7, "extract:1", 1, fingerprint="slides-1", **identity) is True
         assert client.session_last_seen(7, "extract:1") == 5
         # 记录里没有 prefix_hash / 哈希不一致：视为「没发过课件」「没见过历史」
-        assert client.courseware_sent(7, "extract:1", 1, "new-prefix") is False
+        new_identity = {**identity, "prefix_hash": "new-prefix"}
+        assert client.courseware_sent(7, "extract:1", 1, fingerprint="slides-1", **new_identity) is False
         assert client.session_last_seen(7, "extract:1", "new-prefix") is None
         server._store.update(7, "extract:1", {"prefix_hash": "new-prefix"})
-        assert client.courseware_sent(7, "extract:1", 1, "new-prefix") is True
+        assert client.courseware_sent(7, "extract:1", 1, fingerprint="slides-1", **new_identity) is True
         assert client.session_last_seen(7, "extract:1", "new-prefix") == 5
         assert client.session_last_seen(7, "extract:1", "old-prefix") is None
 
@@ -2347,15 +2632,20 @@ def test_extract_resends_courseware_when_session_prefix_changed(tmp_path: Path):
     settings = CourseSettings(subject="药理学")
     system = extract_mod.build_system_prompt(settings)
     current = session_prefix_hash(system, LectureNotes, False)
+    slides = "## 课件\n" + extract_mod.render_slides(
+        [PageDigest(page_no=1, title="页", content_md="内容", terms=[])]
+    )
+    current_fp = extract_mod._slides_fingerprint(slides)
     profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", vision=True,
                              structured="json_schema")
+    runtime = profile.runtime_fingerprint()
     calls: list[list] = []
 
     class FakeProvider:
         def __init__(self) -> None:
             self.profile = profile
 
-        def generate_structured(self, parts, schema, *, system=None, effort=None):
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
             calls.append(parts)
             notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
             return LLMResult(notes, Usage(), "fake", profile)
@@ -2368,21 +2658,363 @@ def test_extract_resends_courseware_when_session_prefix_changed(tmp_path: Path):
             )
 
     with start_temp_broker(tmp_path / "data") as server:
-        # 前缀一致：会话里已有本讲课件 → 第一窗不再重发
+        # 前缀与课件内容指纹都一致：会话里已有本讲课件 → 第一窗不再重发
         server._store.put(7, "extract:1", {
-            "course_id": 7, "purpose": "extract:1", "prefix_hash": current,
-            "courseware_sent_lectures": [1], "last_request_id": "r0",
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r0",
+            **_courseware_session_fields(profile, current, runtime),
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": current_fp},
         })
         run()
         assert calls[0][0].text.startswith("## 课堂转写")
         calls.clear()
         # 前缀不一致（会话已按新 system 重建）→ 第一窗重新发课件
         server._store.put(7, "extract:1", {
-            "course_id": 7, "purpose": "extract:1", "prefix_hash": "old-prefix-hash",
-            "courseware_sent_lectures": [1], "last_request_id": "r0",
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r0",
+            **_courseware_session_fields(profile, "old-prefix-hash", runtime),
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": current_fp},
         })
         run()
     assert calls[0][0].text.startswith("## 课件")
+
+
+def test_extract_resends_courseware_when_content_changed(tmp_path: Path):
+    """持久会话里课件内容变了（指纹不一致）→ 即使前缀相同，第一窗也要重发课件。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    settings = CourseSettings(subject="药理学")
+    system = extract_mod.build_system_prompt(settings)
+    current = session_prefix_hash(system, LectureNotes, False)
+    old_digest = PageDigest(page_no=1, title="页", content_md="旧内容", terms=[])
+    new_digest = PageDigest(page_no=1, title="页", content_md="新内容", terms=[])
+    old_fp = extract_mod._slides_fingerprint("## 课件\n" + extract_mod.render_slides([old_digest]))
+    new_fp = extract_mod._slides_fingerprint("## 课件\n" + extract_mod.render_slides([new_digest]))
+    assert old_fp != new_fp
+    profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus", vision=True,
+                             structured="json_schema")
+    runtime = profile.runtime_fingerprint()
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    def run() -> None:
+        with broker_mod.harness_scope(7, "extract:1"):
+            extract_mod.extract_lecture(FakeProvider(), [Segment(0, 1000, "红色")], [new_digest], settings,
+                                        lecture_id=1)
+
+    with start_temp_broker(tmp_path / "data") as server:
+        # 上次发的是旧课件：内容指纹不匹配 → 重发
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r0",
+            **_courseware_session_fields(profile, current, runtime),
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": old_fp},
+        })
+        run()
+        assert calls[0][0].text.startswith("## 课件")
+        calls.clear()
+        # 已发的是当前这份课件：不再重发
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r0",
+            **_courseware_session_fields(profile, current, runtime),
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": new_fp},
+        })
+        run()
+    assert calls[0][0].text.startswith("## 课堂转写")
+
+
+def test_extract_resends_courseware_after_profile_identity_change(tmp_path: Path):
+    """同一课程/用途切到另一个档案（名称、型号、Harness、运行时指纹任一变化）：旧课件标记不复用。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    settings = CourseSettings(subject="药理学")
+    system = extract_mod.build_system_prompt(settings)
+    prefix = session_prefix_hash(system, LectureNotes, False)
+    old_profile = HarnessChannel(name="claude_old", harness="claude-code", model="opus", vision=True,
+                                 structured="json_schema")
+    profile = HarnessChannel(name="claude_new", harness="claude-code", model="sonnet", vision=True,
+                             structured="json_schema", env={"CAMPAIGN": "new"})
+    slides_fp = extract_mod._slides_fingerprint(
+        "## 课件\n" + extract_mod.render_slides(
+            [PageDigest(page_no=1, title="页", content_md="内容", terms=[])]
+        )
+    )
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    with start_temp_broker(tmp_path / "data") as server:
+        # 旧档案确实发过同一份课件，但档案名、型号、运行时指纹都换了。
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": "r0",
+            **_courseware_session_fields(old_profile, prefix, old_profile.runtime_fingerprint()),
+            "courseware_sent_lectures": [1], "courseware_fingerprints": {"1": slides_fp},
+        })
+        with broker_mod.harness_scope(7, "extract:1"):
+            extract_mod.extract_lecture(
+                FakeProvider(), [Segment(0, 1000, "红色")],
+                [PageDigest(page_no=1, title="页", content_md="内容", terms=[])], settings, lecture_id=1,
+            )
+    assert calls[0][0].text.startswith("## 课件")
+
+
+def test_api_extract_windows_all_start_with_courseware():
+    """API 档案是天然无状态：小上下文分成多段时，每一段都要重新带课件（不能只发第一段）。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    profile = make_profile(max_context=12_000, max_output=4_000, tokens_per_char=1.0)
+    calls: list[list] = []
+
+    class ApiProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    segments = [Segment(i * 1000, i * 1000 + 500, "这是一段很长的课堂讲解内容" * 12) for i in range(60)]
+    result = extract_mod.extract_lecture(
+        ApiProvider(), segments, [PageDigest(page_no=1, title="页", content_md="课件内容", terms=[])],
+        CourseSettings(subject="药理学"),
+    )
+    assert result.windows > 1
+    assert len(calls) == result.windows
+    assert all(parts[0].text.startswith("## 课件") for parts in calls)
+
+
+def test_persistent_extract_omits_courseware_after_first_window_only_with_ack(tmp_path: Path, monkeypatch):
+    """持久会话第一窗成功后，后续窗才省略课件并说明；没有续用会话（无 ack）时每窗都带。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, max_context=12_000, max_output=4_000,
+        tokens_per_char=1.0,
+    )
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    class FakeCoursewareClient:
+        def __init__(self) -> None:
+            self.sent: dict[int, str] = {}
+
+        def courseware_sent(self, course_id, purpose, lecture_id, prefix_hash="", fingerprint="", **identity):
+            return self.sent.get(lecture_id) == fingerprint and identity.get("profile_name") == profile.name
+
+        def mark_courseware_sent(self, course_id, purpose, request_id, lecture_id, fingerprint="", **identity):
+            self.sent[lecture_id] = fingerprint
+            return True
+
+    client = FakeCoursewareClient()
+    tracker = extract_mod._CoursewareSession(
+        client=client, course_id=7, purpose="extract:1", lecture_id=1,
+        prefix_hash="prefix-hash", content_fingerprint="slides-fingerprint",
+        runtime_fingerprint="runtime-fingerprint", profile_name=profile.name,
+        harness_kind=profile.harness_kind, model=profile.model,
+    )
+    monkeypatch.setattr(extract_mod, "_courseware_tracker",
+                        lambda p, lid, prefix_hash="", fingerprint="": tracker)
+    monkeypatch.setattr(broker_mod, "pop_last_ack",
+                        lambda: {"course_id": 7, "purpose": "extract:1", "request_id": "r1"})
+    segments = [Segment(i * 1000, i * 1000 + 500, "这是一段很长的课堂讲解内容" * 12) for i in range(60)]
+    with broker_mod.harness_scope(7, "extract:1"):
+        result = extract_mod.extract_lecture(
+            FakeProvider(), segments, [PageDigest(page_no=1, title="页", content_md="课件内容", terms=[])],
+            CourseSettings(subject="药理学"), lecture_id=1,
+        )
+    assert result.windows > 1
+    assert calls[0][0].text.startswith("## 课件")
+    assert all(not parts[0].text.startswith("## 课件") for parts in calls[1:])
+    assert all("本讲课件已在本会话第 1 段发送" in parts[-1].text for parts in calls[1:])
+
+
+def test_persistent_extract_without_ack_keeps_courseware_every_window(tmp_path: Path, monkeypatch):
+    """持久路径没有 ack（本轮没有续用同一原生会话）时，后续窗口仍带课件。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, max_context=12_000, max_output=4_000,
+        tokens_per_char=1.0,
+    )
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(notes, Usage(), "fake", profile)
+
+    class FakeCoursewareClient:
+        def courseware_sent(self, *args, **kwargs):
+            return False
+
+        def mark_courseware_sent(self, *args, **kwargs):
+            raise AssertionError("没有 ack 时不应写入课件标记")
+
+    tracker = extract_mod._CoursewareSession(
+        client=FakeCoursewareClient(), course_id=7, purpose="extract:1", lecture_id=1,
+        prefix_hash="prefix-hash", content_fingerprint="slides-fingerprint",
+        runtime_fingerprint="runtime-fingerprint", profile_name=profile.name,
+        harness_kind=profile.harness_kind, model=profile.model,
+    )
+    monkeypatch.setattr(extract_mod, "_courseware_tracker", lambda *args, **kwargs: tracker)
+    monkeypatch.setattr(broker_mod, "pop_last_ack", lambda: None)
+    segments = [Segment(i * 1000, i * 1000 + 500, "这是一段很长的课堂讲解内容" * 12) for i in range(60)]
+    with broker_mod.harness_scope(7, "extract:1"):
+        result = extract_mod.extract_lecture(
+            FakeProvider(), segments, [PageDigest(page_no=1, title="页", content_md="课件内容", terms=[])],
+            CourseSettings(subject="药理学"), lecture_id=1,
+        )
+    assert result.windows > 1
+    assert all(parts[0].text.startswith("## 课件") for parts in calls)
+    assert all("本讲课件已在本会话第 1 段发送" not in parts[-1].text for parts in calls)
+
+
+def test_persistent_fallback_ack_does_not_mark_primary_courseware(tmp_path: Path, monkeypatch):
+    """主档案拒答、持久备用档案的 ack 带另一份身份：不得把课件标记写到主档案的会话上。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness.guards import session_prefix_hash
+    from lecture_analyzer.pipeline import extract as extract_mod
+
+    profile = HarnessChannel(
+        name="claude_primary", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", max_context=12_000, max_output=4_000, tokens_per_char=1.0,
+    )
+    backup = HarnessChannel(
+        name="claude_backup", harness="claude-code", model="sonnet", vision=True,
+        structured="json_schema",
+    )
+    settings = CourseSettings(subject="药理学")
+    system = extract_mod.build_system_prompt(settings)
+    prefix = session_prefix_hash(system, LectureNotes, False)
+    slides_fp = extract_mod._slides_fingerprint(
+        "## 课件\n" + extract_mod.render_slides(
+            [PageDigest(page_no=1, title="页", content_md="课件内容", terms=[])]
+        )
+    )
+    calls: list[list] = []
+
+    class FakeProvider:
+        def __init__(self) -> None:
+            self.profile = profile
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, stateless_parts=None):
+            calls.append(parts)
+            notes = LectureNotes(title="t", outline=[], knowledge_points=[], examples=[], homework=[], signals=[])
+            return LLMResult(
+                notes, Usage(), backup.model, used_profile=backup,
+                fallback_used=True, fallback_reason="refusal",
+            )
+
+    ack_id = "fallback-ack-r2"
+    with start_temp_broker(tmp_path / "data") as server:
+        server._store.put(7, "extract:1", {
+            "course_id": 7, "purpose": "extract:1", "last_request_id": ack_id,
+            **_courseware_session_fields(profile, prefix, profile.runtime_fingerprint()),
+        })
+        client = HarnessBrokerClient(server.url, server.token)
+        tracker = extract_mod._CoursewareSession(
+            client=client, course_id=7, purpose="extract:1", lecture_id=1,
+            prefix_hash=prefix, content_fingerprint=slides_fp,
+            runtime_fingerprint=profile.runtime_fingerprint(), profile_name=profile.name,
+            harness_kind=profile.harness_kind, model=profile.model,
+        )
+        monkeypatch.setattr(extract_mod, "_courseware_tracker", lambda *args, **kwargs: tracker)
+        monkeypatch.setattr(broker_mod, "pop_last_ack", lambda: {
+            "course_id": 7, "purpose": "extract:1", "request_id": ack_id,
+            "profile_name": backup.name, "harness_kind": backup.harness_kind,
+            "model": backup.model, "runtime_fingerprint": backup.runtime_fingerprint(),
+            "prefix_hash": prefix,
+        })
+        segments = [Segment(i * 1000, i * 1000 + 500, "这是一段很长的课堂讲解内容" * 12) for i in range(60)]
+        with broker_mod.harness_scope(7, "extract:1"):
+            result = extract_mod.extract_lecture(
+                FakeProvider(), segments,
+                [PageDigest(page_no=1, title="页", content_md="课件内容", terms=[])],
+                settings, lecture_id=1,
+            )
+        record = server._store.get(7, "extract:1")
+    assert result.windows > 1
+    assert calls[0][0].text.startswith("## 课件")
+    assert all(parts[0].text.startswith("## 课件") for parts in calls[1:])
+    assert record and not record.get("courseware_sent_lectures") and not record.get("courseware_fingerprints")
+
+
+def test_broker_session_lost_rebuild_retries_with_full_stateless_parts(tmp_path: Path, monkeypatch):
+    """Broker 持久会话丢失并重建后，同一轮重试改用调用方随请求带来的完整输入（带课件）。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+
+    _, resolved = _write_py_stub(tmp_path, "fake_claude.py", _CLAUDE_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema",
+    )
+    record = _pool_record(
+        profile, fingerprint=profile.runtime_fingerprint(str(resolved.executable)),
+    )
+    turns: list[list[TextPart]] = []
+
+    def turn_fn(session, request):
+        turns.append(list(request.parts))
+        if len(turns) == 1:
+            raise HarnessSessionLost("原生会话已过期")
+        session.ready = True
+        return HarnessResponse("ok", Usage())
+
+    created = _install_fake_persistent_sessions(monkeypatch, pool_mod, turn_fn=turn_fn)
+    with start_temp_broker(tmp_path / "data") as server:
+        server._store.put(3, "qa:1", record)
+        client = HarnessBrokerClient(server.url, server.token)
+        response, _usage = client.complete(
+            profile, [TextPart("SLIM_WITHOUT_COURSEWARE")],
+            system="S", schema=_SampleSchema, effort=None, max_tokens=100,
+            scope={"course_id": 3, "purpose": "qa:1"},
+            stateless_parts=[TextPart("FULL_WITH_COURSEWARE")],
+        )
+    assert response == "ok"
+    assert len(created) == 2  # 旧会话丢失后新建了一次
+    assert [parts[0].text for parts in turns] == ["SLIM_WITHOUT_COURSEWARE", "FULL_WITH_COURSEWARE"]
 
 
 def test_persistent_repair_round_sends_only_short_hint_payload(tmp_path: Path, monkeypatch):
@@ -2432,6 +3064,93 @@ def test_session_last_seen_checks_all_identity_fields(tmp_path: Path):
             (7, "qa:1", "other-p", "f", "claude_local", "claude-code", "opus"),
         ):
             assert client.session_last_seen(*args) is None
+
+
+def test_pool_scope_queue_timeout_is_transient(tmp_path: Path):
+    """同一会话作用域已被占用时，等待到请求的排队截止时间（等于 timeout_s）抛可重试瞬态错误。"""
+    from types import SimpleNamespace
+
+    pool = HarnessPool(SessionStore(tmp_path / "cache"))
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema", timeout_s=0.05
+    )
+    request = HarnessRequest(profile=profile, parts=[TextPart("hi")], system="S", schema=_SampleSchema,
+                             effort=None, max_tokens=100)
+    held = pool._acquire_scope_lock(3, "qa:1", wait_for_reset=False)
+    assert held is not None
+    try:
+        with pytest.raises(HarnessTransientError, match="会话上下文正忙"):
+            pool.complete(SimpleNamespace(profile=profile), request, {"course_id": 3, "purpose": "qa:1"})
+    finally:
+        pool._release_scope_lock(3, "qa:1", held)
+
+
+def test_pool_scope_queue_budget_honors_cap(tmp_path: Path, monkeypatch):
+    """排队预算取 min(timeout_s, 300)；把上限调小后，长 timeout 也按上限及时返回瞬态错误。"""
+    import lecture_analyzer.llm.harness.pool as pool_mod
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pool_mod, "HARNESS_QUEUE_TIMEOUT_CAP_S", 0.05)
+    pool = HarnessPool(SessionStore(tmp_path / "cache"))
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema", timeout_s=5
+    )
+    request = HarnessRequest(profile=profile, parts=[TextPart("hi")], system="S", schema=_SampleSchema,
+                             effort=None, max_tokens=100)
+    held = pool._acquire_scope_lock(3, "qa:1", wait_for_reset=False)
+    assert held is not None
+    try:
+        started = time.monotonic()
+        with pytest.raises(HarnessTransientError, match="会话上下文正忙"):
+            pool.complete(SimpleNamespace(profile=profile), request, {"course_id": 3, "purpose": "qa:1"})
+        assert time.monotonic() - started < 1.0
+    finally:
+        pool._release_scope_lock(3, "qa:1", held)
+
+
+def test_pool_scope_queue_cancel_raises_cancelled(tmp_path: Path):
+    """同一会话作用域排队期间按 job_id 取消：立即抛 HarnessCancelled，不等待也不留下在途登记。"""
+    from types import SimpleNamespace
+
+    pool = HarnessPool(SessionStore(tmp_path / "cache"))
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", structured="json_schema", timeout_s=30
+    )
+    request = HarnessRequest(profile=profile, parts=[TextPart("hi")], system="S", schema=_SampleSchema,
+                             effort=None, max_tokens=100)
+    held = pool._acquire_scope_lock(3, "qa:1", wait_for_reset=False)
+    assert held is not None
+    result: dict[str, BaseException] = {}
+
+    def waiter() -> None:
+        try:
+            pool.complete(
+                SimpleNamespace(profile=profile), request, {"course_id": 3, "purpose": "qa:1"}, job_id=42
+            )
+        except BaseException as exc:  # noqa: BLE001 - 测试记录线程异常
+            result["exc"] = exc
+
+    try:
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            with pool._inflight_lock:
+                if 42 in pool._job_requests:
+                    break
+            time.sleep(0.01)
+        assert pool.cancel_job(42) == 1
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert isinstance(result.get("exc"), HarnessCancelled)
+        with pool._inflight_lock:
+            assert 42 not in pool._job_requests
+            assert not pool._scope_requests.get((3, "qa:1"))
+    finally:
+        pool._release_scope_lock(3, "qa:1", held)
+    # 排队取消也要归还提前加上的作用域引用，释放持有者后锁表不残留。
+    assert not pool._scope_lock_refs
+    assert not pool._scope_locks
 
 
 def test_pool_identity_switch_serializes_same_scope(tmp_path: Path, monkeypatch):

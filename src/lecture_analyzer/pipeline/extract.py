@@ -6,14 +6,15 @@
 
 from __future__ import annotations
 
+import hashlib
 from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 from ..asr.base import Segment
 from ..course import CourseSettings, language_name
-from ..llm import LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile
+from ..llm import HarnessChannel, LLMError, LLMProvider, LLMResult, ModelProfile, TextPart, Usage, billed_profile
 from ..llm.base import Effort
 from ..llm.harness.guards import session_prefix_hash
 from ..prompts import load_prompt
@@ -25,11 +26,27 @@ from .memory import Window, merge_notes, plan_windows
 
 SLIDES_CHARS = 60_000  # 课件内容的总字数上限，超出时每页按比例截短
 MIN_PAGE_CHARS = 300
+_COURSEWARE_FINGERPRINT_CHARS = 16
 
 
 @dataclass
 class ExtractResult(LLMResult[LectureNotes]):
     windows: int = 1  # 分几段整理
+
+
+@dataclass(frozen=True)
+class _CoursewareSession:
+    """课件标记绑定的完整持久会话身份；任一字段变化都按「新会话没看过课件」处理。"""
+    client: Any
+    course_id: int
+    purpose: str
+    lecture_id: int
+    prefix_hash: str
+    content_fingerprint: str
+    runtime_fingerprint: str
+    profile_name: str
+    harness_kind: str
+    model: str
 
 
 def transcript_lines(segments: Sequence[Segment]) -> list[str]:
@@ -146,10 +163,11 @@ def extract_lecture(
 ) -> ExtractResult:
     """整理一讲的笔记。starts 为各节第一句的下标，用于插入节的分隔和按节分段；sources 为各页课件的出处。
     on_call 提供时每完成或失败一个窗口立刻上报用量，避免多窗口中途失败丢账。
-    lecture_id 提供且当前在持久会话作用域内时，本讲课件只发第一窗：会话里已发过则本讲全部窗口都不重发，
-    新建/重建会话时（映射里没有本讲标志）第一窗重发。"""
+    只有确认本讲课件已发进当前完整会话身份（档案名、Harness、型号、运行时指纹、前缀哈希和课件内容指纹都匹配，
+    或第一窗确实经该持久会话成功）时，后续窗口才省略课件；API、无状态 Harness 与回落备用路径每窗都带课件。"""
     system = build_system_prompt(settings, instructions, exam_plan)
     slides = "## 课件\n" + (render_slides(digests, sources) or NO_SLIDES)
+    slides_fingerprint = _slides_fingerprint(slides)
     lines = transcript_lines(segments)
     windows = plan_windows([len(line) + 1 for line in lines], starts, len(system) + len(slides), provider.profile)
     notes: list[LectureNotes] = []
@@ -160,21 +178,35 @@ def extract_lecture(
     fallback_reset_at = ""
     # H-6：与 Broker 池算的会话前缀哈希同口径（extract 不挂载工作区；schema 是 LectureNotes）
     prefix_hash = session_prefix_hash(system, LectureNotes, False)
-    courseware = _courseware_tracker(provider.profile, lecture_id, prefix_hash)
-    already_sent = _courseware_already_sent(courseware)
+    courseware = _courseware_tracker(provider, lecture_id, prefix_hash, slides_fingerprint)
+    # 只有确认本讲课件已经发进这个持久会话（前缀、内容指纹都匹配）时才省略；
+    # API 档案、无状态 Harness 与回落备用的请求没有持久会话，不能省略。
+    session_has_slides = _courseware_already_sent(courseware)
     for number, window in enumerate(windows, start=1):
-        ask = f"请按要求输出本讲的结构化笔记，笔记正文用{settings.note_language_name}。"
+        base_ask = f"请按要求输出本讲的结构化笔记，笔记正文用{settings.note_language_name}。"
         if len(windows) > 1:
-            ask = (f"本讲较长，分 {len(windows)} 段整理，这是第 {number} 段（S{window.start + 1}–S{window.end}），"
-                   f"只整理这一段的内容。{ask}")
+            base_ask = (f"本讲较长，分 {len(windows)} 段整理，这是第 {number} 段（S{window.start + 1}–S{window.end}），"
+                        f"只整理这一段的内容。{base_ask}")
+        omit_slides = session_has_slides
+        ask = base_ask
+        if omit_slides and number > 1:
+            ask += "\n本讲课件已在本会话第 1 段发送。"
         parts: list[Part] = []
-        # 第一窗且会话里还没有本讲课件时重发；否则不重发（会话里已有，或后续窗沿用第一窗的课件）
-        if number == 1 and not already_sent:
+        if not omit_slides:
             parts.append(TextPart(slides))
-        parts.append(TextPart("## 课堂转写\n" + render_transcript(segments, starts, window)))
-        parts.append(TextPart(ask))
+        transcript_part = TextPart("## 课堂转写\n" + render_transcript(segments, starts, window))
+        parts.extend([transcript_part, TextPart(ask)])
+        # 持久会话省略课件时，一旦某一窗回落到 API/无状态驱动，必须改用带课件的完整版输入。
+        stateless_parts: list[Part] | None = None
+        if omit_slides and courseware is not None:
+            stateless_parts = [TextPart(slides), transcript_part, TextPart(base_ask)]
         try:
-            result = provider.generate_structured(parts, LectureNotes, system=system, effort=effort)
+            if stateless_parts is not None:
+                result = provider.generate_structured(
+                    parts, LectureNotes, system=system, effort=effort, stateless_parts=stateless_parts
+                )
+            else:
+                result = provider.generate_structured(parts, LectureNotes, system=system, effort=effort)
         except LLMError as exc:
             if on_call is not None and exc.usage != Usage():
                 on_call(provider.profile, exc.usage)
@@ -190,8 +222,9 @@ def extract_lecture(
                 fallback_reason = result.fallback_reason or fallback_reason
             if result.fallback_reset_at:
                 fallback_reset_at = result.fallback_reset_at
-        if number == 1 and not already_sent:
-            _mark_courseware_sent(courseware)
+        if number == 1 and not omit_slides and _mark_courseware_sent(courseware):
+            # 第一窗确实走了这个持久会话并已写入标记；后面的窗口才可以省略课件。
+            session_has_slides = True
     merged = chinese_only(merge_notes(notes))
     if not digests:
         merged.signals = [signal for signal in merged.signals if signal.type not in SLIDE_SIGNALS]
@@ -207,13 +240,34 @@ def extract_lecture(
     )
 
 
+def _slides_fingerprint(slides: str) -> str:
+    """课件内容指纹：课件变了（页面文字、截短结果或“无课件”说明变了）就不能复用旧会话的课件。"""
+    return hashlib.sha256(slides.encode("utf-8", "surrogatepass")).hexdigest()[:_COURSEWARE_FINGERPRINT_CHARS]
+
+
+def _provider_runtime_fingerprint(provider: LLMProvider, profile: HarnessChannel) -> str:
+    """按当前实际解析出的命令计算运行时指纹，与 pool 写入会话映射的口径一致。"""
+    current: Any = provider
+    seen: set[int] = set()
+    while id(current) not in seen:
+        seen.add(id(current))
+        if hasattr(current, "_resolved"):
+            break
+        primary = getattr(current, "primary", None)
+        if primary is None:
+            break
+        current = primary
+    resolved = getattr(current, "_resolved", None)
+    command = str(getattr(resolved, "executable", "") or "") or None
+    return profile.runtime_fingerprint(command)
+
+
 def _courseware_tracker(
-    profile: ModelProfile, lecture_id: int | None, prefix_hash: str = ""
-) -> tuple[Any, int, str, int, str] | None:
-    """返回（客户端，course_id, purpose, lecture_id, 前缀哈希）用于跨窗口共享课件；非持久会话/无作用域时返回 None。"""
-    if lecture_id is None or not profile.is_harness:
-        return None
-    if str(profile.options.get("session_mode", "persistent")) != "persistent":
+    provider: LLMProvider, lecture_id: int | None, prefix_hash: str = "", fingerprint: str = ""
+) -> _CoursewareSession | None:
+    """返回课件标记所需的完整会话身份；非持久会话、无作用域或没有 Broker 时返回 None。"""
+    profile = provider.profile
+    if lecture_id is None or not isinstance(profile, HarnessChannel) or not profile.uses_persistent_session:
         return None
     from ..llm.harness.broker import SCOPE_VAR, client_from_env
 
@@ -223,31 +277,70 @@ def _courseware_tracker(
     client = client_from_env()
     if client is None:
         return None
-    return client, scope["course_id"], str(scope["purpose"]), lecture_id, prefix_hash
+    return _CoursewareSession(
+        client=client,
+        course_id=scope["course_id"],
+        purpose=str(scope["purpose"]),
+        lecture_id=lecture_id,
+        prefix_hash=prefix_hash,
+        content_fingerprint=fingerprint,
+        # 与 pool._complete_locked 写进会话映射的身份字段完全一致
+        runtime_fingerprint=_provider_runtime_fingerprint(provider, profile),
+        profile_name=profile.name,
+        harness_kind=profile.harness_kind,
+        model=profile.model,
+    )
 
 
-def _courseware_already_sent(tracker: tuple[Any, int, str, int, str] | None) -> bool:
+def _courseware_already_sent(tracker: _CoursewareSession | None) -> bool:
     if tracker is None:
         return False
-    client, course_id, purpose, lecture_id, prefix_hash = tracker
     try:
-        return bool(client.courseware_sent(course_id, purpose, lecture_id, prefix_hash))
+        return bool(tracker.client.courseware_sent(
+            tracker.course_id, tracker.purpose, tracker.lecture_id,
+            tracker.prefix_hash, tracker.content_fingerprint,
+            runtime_fingerprint=tracker.runtime_fingerprint,
+            profile_name=tracker.profile_name,
+            harness_kind=tracker.harness_kind,
+            model=tracker.model,
+        ))
     except Exception:  # noqa: BLE001 —— 查询失败按“没发过”处理，宁可重发
         return False
 
 
-def _mark_courseware_sent(tracker: tuple[Any, int, str, int, str] | None) -> None:
+def _mark_courseware_sent(tracker: _CoursewareSession | None) -> bool:
+    """成功后登记本讲课件已发；只有本轮确实走了同一个持久会话（匹配身份与 ack）时才返回 True。"""
     if tracker is None:
-        return
-    client, course_id, purpose, lecture_id, _prefix_hash = tracker
+        return False
     from ..llm.harness.broker import pop_last_ack
 
     try:
         ack = pop_last_ack()
-        if ack and ack.get("request_id") and ack.get("course_id") == course_id and ack.get("purpose") == purpose:
-            client.mark_courseware_sent(course_id, purpose, ack["request_id"], lecture_id)
+        if ack and ack.get("request_id") and ack.get("course_id") == tracker.course_id \
+                and ack.get("purpose") == tracker.purpose:
+            # ack 若带会话身份（新版 Broker 会带），必须与主档案的完整身份一致；
+            # 主档案拒答、持久备用档案作答产生的 ack 不得记到主档案的课件状态上。
+            expected_ack_identity = {
+                "profile_name": tracker.profile_name,
+                "harness_kind": tracker.harness_kind,
+                "model": tracker.model,
+                "runtime_fingerprint": tracker.runtime_fingerprint,
+                "prefix_hash": tracker.prefix_hash,
+            }
+            if any(key in ack and ack.get(key) != value for key, value in expected_ack_identity.items()):
+                return False
+            return bool(tracker.client.mark_courseware_sent(
+                tracker.course_id, tracker.purpose, ack["request_id"], tracker.lecture_id,
+                tracker.content_fingerprint,
+                prefix_hash=tracker.prefix_hash,
+                runtime_fingerprint=tracker.runtime_fingerprint,
+                profile_name=tracker.profile_name,
+                harness_kind=tracker.harness_kind,
+                model=tracker.model,
+            ))
     except Exception:  # noqa: BLE001 —— 标记失败只是下次重发课件，不影响结果
         pass
+    return False
 
 
 def chinese_only(notes: LectureNotes) -> LectureNotes:

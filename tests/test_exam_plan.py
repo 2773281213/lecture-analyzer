@@ -11,9 +11,9 @@ from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.cli import app as cli_app
 from lecture_analyzer.config import ScoringConfig
 from lecture_analyzer.exam_plans import (
-    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanEvidence, PlanQuestionType, is_phantom_other_type, normalize_type,
-    notes_plan_fingerprint, plan_block, plan_has_unconfirmed_edits, rebase_notes_plan, stale_note_lectures,
-    strip_phantom_other_types,
+    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanEvidence, PlanQuestionType, is_phantom_other_type, legacy_review_plan_block,
+    normalize_type, notes_plan_fingerprint, plan_block, plan_fingerprint_text, plan_has_unconfirmed_edits,
+    rebase_notes_plan, stale_note_lectures, strip_phantom_other_types,
 )
 from lecture_analyzer.job_handlers import run_job
 from lecture_analyzer.job_runner import JobRunner
@@ -123,6 +123,21 @@ def test_totals_and_shares_are_computed_by_code_and_fingerprint_ignores_sources(
     assert plan.match_type("名词解释").name == "名词解释" and plan.match_type("A2 型题").name == "选择题"
     assert plan.match_type("论述题") is None
     assert plan_block(None) == "" and plan_block(ExamPlan()) == ""
+
+
+def test_review_plan_usage_sentence_does_not_affect_fingerprint():
+    """复习用法句与 review.md 统一为「不考的一律略去」；这句用法不进材料指纹，旧讲义不会因此变成待更新。"""
+    plan = ExamPlan(question_types=[PlanQuestionType(name="简答题", count=4, points_each=10)]).computed()
+    review_block = plan_block(plan, "review")
+    assert "方案标明重点或高分值模块的内容写全写透" in review_block
+    assert "方案『考试范围』里标为不考的子主题或细节一律略去" in review_block
+    assert "整个知识点被程序标为『不考』时按星级规则处理" in review_block
+    assert "一句话带过" not in review_block
+    # 旧版冻结文案保留给旧指纹识别用，不能跟着改
+    assert "一句话带过" in legacy_review_plan_block(plan)
+    # 材料指纹只含方案内容，不含用法说明
+    fingerprint_text = plan_fingerprint_text(plan)
+    assert "写全写透" not in fingerprint_text and "一句话带过" not in fingerprint_text
 
 
 # ---------- 转写摘录与原话核对 ----------

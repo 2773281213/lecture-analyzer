@@ -14,11 +14,21 @@ import logging
 import threading
 import time
 import uuid
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from ..base import HarnessChannel, LLMError
-from . import HarnessRequest, HarnessResponse, HarnessSessionLost, harness_slot, is_session_uuid
+from . import (
+    HARNESS_QUEUE_TIMEOUT_CAP_S,
+    HarnessCancelled,
+    HarnessRequest,
+    HarnessResponse,
+    HarnessSessionLost,
+    HarnessTransientError,
+    harness_slot,
+    is_session_uuid,
+)
 from .acp_persistent import AcpPersistentSession
 from .antigravity_persistent import AntigravityPersistentSession
 from .claude_persistent import ClaudePersistentSession
@@ -28,6 +38,7 @@ from .sessions import SessionStore
 _LOG = logging.getLogger(__name__)
 # 一次重置/一批重置共享的总等待时限（秒）：所有作用域共用，明显小于 Broker 客户端 HTTP 超时（30 秒）
 _SCOPE_RESET_TIMEOUT_S = 10.0
+_POLL_SECONDS = 0.1  # 作用域锁/并发槽等待时检查取消事件的间隔
 
 
 class ResetResult:
@@ -91,6 +102,45 @@ _RECORD_IDENTITY_KEYS = (
 def _record_identity(record: dict[str, Any] | None) -> dict[str, Any]:
     source = record or {}
     return {key: source.get(key) for key in _RECORD_IDENTITY_KEYS}
+
+
+class _RequestCancel:
+    """持久请求的统一取消目标：排队阶段只置位 Event，真正进入 turn 后才转发 session.cancel()。"""
+
+    __slots__ = ("event", "_session", "_running", "_lock")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self._session: Any = None
+        self._running = False
+        self._lock = threading.Lock()
+
+    def attach(self, session: Any) -> None:
+        """登记本轮（可能重建后）的会话；此时还未进入 turn，取消只置位排队事件。"""
+        with self._lock:
+            self._session = session
+            self._running = False
+
+    def begin_turn(self) -> bool:
+        """在拿到并发槽、即将调用 session.turn 前登记运行态；已取消则返回 False。"""
+        with self._lock:
+            if self.event.is_set():
+                return False
+            self._running = True
+            return True
+
+    def end_turn(self) -> None:
+        """turn 已结束：之后到达的取消不再转发给这个会话，避免污染下一轮。"""
+        with self._lock:
+            self._running = False
+
+    def cancel(self) -> None:
+        """取消请求；只有 turn 正在运行才转发 session.cancel()，排队阶段仅置位事件。"""
+        self.event.set()
+        with self._lock:
+            session = self._session if self._running else None
+        if session is not None:
+            session.cancel()
 
 
 class HarnessPool:
@@ -249,18 +299,27 @@ class HarnessPool:
                     self._scope_requests.pop((course_id, purpose), None)
 
     def _cancel_requests(self, request_ids: set[str]) -> int:
-        """对一批在途 turn 发中断；返回实际打断的数量。session.cancel() 是无锁的（不阻塞在途 turn）。"""
+        """对一批在途请求发中断；返回实际打断的数量。
+
+        常驻会话调用 session.cancel()（无锁，不阻塞在途 turn）；Broker 无状态路径登记的是
+        threading.Event，取消时直接置位，由子进程轮询后结束 CLI。两种目标共用同一套 job/作用域索引。
+        """
         cancelled = 0
         for request_id in request_ids:
             with self._inflight_lock:
-                session = self._inflight_sessions.get(request_id)
-            if session is None:
+                target = self._inflight_sessions.get(request_id)
+            if target is None:
                 continue
             try:
-                session.cancel()
-                cancelled += 1
+                if isinstance(target, threading.Event):
+                    if not target.is_set():
+                        target.set()
+                        cancelled += 1
+                else:
+                    target.cancel()
+                    cancelled += 1
             except Exception:  # noqa: BLE001 —— 打断失败仍有 kill_tree / 超时兜底
-                _LOG.debug("取消常驻会话在途 turn 失败", exc_info=True)
+                _LOG.debug("取消在途请求失败", exc_info=True)
         return cancelled
 
     def cancel_job(self, job_id: int) -> int:
@@ -305,29 +364,44 @@ class HarnessPool:
         *,
         timeout: float | None = None,
         wait_for_reset: bool = True,
+        cancel: threading.Event | None = None,
     ) -> threading.Lock | None:
-        """取 (课程, 用途) 作用域锁。普通请求会给排队中的重置让路（wait_for_reset=True）。"""
+        """取 (课程, 用途) 作用域锁。普通请求会给排队中的重置让路（wait_for_reset=True）。
+
+        timeout 是本次请求的总排队截止时间；给出 cancel 时短间隔轮询，取消后立即抛 HarnessCancelled。
+        """
         key = (course_id, purpose)
         deadline = None if timeout is None else time.monotonic() + timeout
+
+        def check_cancel() -> None:
+            if cancel is not None and cancel.is_set():
+                raise HarnessCancelled("等待会话上下文排队时请求已取消")
+
         while True:
-            if deadline is None:
+            check_cancel()
+            if deadline is None and cancel is None:
                 self._scope_cond.acquire()
             else:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return None
-                if not self._scope_cond.acquire(timeout=remaining):
-                    return None
+                if deadline is None:
+                    wait = _POLL_SECONDS
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None
+                    wait = min(_POLL_SECONDS, remaining) if cancel is not None else remaining
+                if not self._scope_cond.acquire(timeout=wait):
+                    continue
             try:
                 if wait_for_reset:
                     while self._scope_reset_intents.get(key, 0) > 0:
+                        check_cancel()
                         if deadline is None:
-                            self._scope_cond.wait()
+                            self._scope_cond.wait(timeout=_POLL_SECONDS if cancel is not None else None)
                             continue
                         remain = deadline - time.monotonic()
                         if remain <= 0:
                             return None
-                        self._scope_cond.wait(timeout=remain)
+                        self._scope_cond.wait(timeout=min(_POLL_SECONDS, remain) if cancel is not None else remain)
                 lock = self._scope_locks.get(key)
                 if lock is None:
                     lock = threading.Lock()
@@ -335,16 +409,36 @@ class HarnessPool:
                 self._scope_lock_refs[key] = self._scope_lock_refs.get(key, 0) + 1
             finally:
                 self._scope_cond.release()
-            if deadline is None:
-                acquired = lock.acquire()
-            else:
-                remaining = deadline - time.monotonic()
-                acquired = False if remaining <= 0 else lock.acquire(timeout=remaining)
-            if not acquired:
+            try:
+                while True:
+                    check_cancel()
+                    if deadline is None and cancel is None:
+                        acquired = lock.acquire()
+                    elif deadline is None:
+                        acquired = lock.acquire(timeout=_POLL_SECONDS)
+                    else:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            with self._scope_cond:
+                                self._scope_lock_drop_ref_locked(key)
+                            return None
+                        acquired = lock.acquire(
+                            timeout=min(_POLL_SECONDS, remaining) if cancel is not None else remaining
+                        )
+                    if acquired:
+                        break
+            except BaseException:
+                # 还没拿到锁就异常退出（包括排队取消）：归还提前加上的引用并唤醒重置等待者。
                 with self._scope_cond:
                     self._scope_lock_drop_ref_locked(key)
-                return None
+                    self._scope_cond.notify_all()
+                raise
             with self._scope_cond:
+                if cancel is not None and cancel.is_set():
+                    lock.release()
+                    self._scope_lock_drop_ref_locked(key)
+                    self._scope_cond.notify_all()
+                    raise HarnessCancelled("等待会话上下文排队时请求已取消")
                 # 等锁期间有重置排队：释放锁并回到等待，把优先权让给重置
                 if wait_for_reset and self._scope_reset_intents.get(key, 0) > 0:
                     lock.release()
@@ -653,11 +747,35 @@ class HarnessPool:
         purpose = scope.get("purpose")
         if not isinstance(course_id, int) or not purpose:
             raise LLMError("持久会话缺少 course_id 或 purpose")
-        scope_lock = self._acquire_scope_lock(course_id, purpose)
+        profile = provider.profile
+        timeout_s = max(float(getattr(profile, "timeout_s", 600.0)), 0.0)
+        queue_budget = min(timeout_s, HARNESS_QUEUE_TIMEOUT_CAP_S)
+        queue_deadline = time.monotonic() + queue_budget
+        request_id = str(uuid.uuid4())
+        canceller = _RequestCancel()
+        # 排队阶段也登记在途请求：job_id / 作用域取消可以立即打断作用域锁或并发槽等待。
+        self._register_inflight(
+            request_id, canceller, job_id, course_id, purpose,
+            profile_name=profile.name, harness_kind=profile.harness_kind,
+        )
         try:
-            return self._complete_locked(provider, request, scope, workspace_dir=workspace_dir, job_id=job_id)
+            scope_lock = self._acquire_scope_lock(
+                course_id, purpose, timeout=queue_budget, cancel=canceller.event
+            )
+            if scope_lock is None:
+                raise HarnessTransientError(
+                    f"会话上下文正忙（{course_id}/{purpose}），等待到请求排队截止时间"
+                    f"（{queue_budget:g} 秒）仍未轮到，请稍后重试"
+                )
+            try:
+                return self._complete_locked(
+                    provider, request, scope, workspace_dir=workspace_dir, job_id=job_id,
+                    queue_deadline=queue_deadline, request_id=request_id, canceller=canceller,
+                )
+            finally:
+                self._release_scope_lock(course_id, purpose, scope_lock)
         finally:
-            self._release_scope_lock(course_id, purpose, scope_lock)
+            self._unregister_inflight(request_id, job_id, course_id, purpose)
 
     def _complete_locked(
         self,
@@ -666,6 +784,10 @@ class HarnessPool:
         scope: dict[str, Any],
         workspace_dir: Any = None,
         job_id: int | None = None,
+        *,
+        queue_deadline: float,
+        request_id: str,
+        canceller: _RequestCancel,
     ) -> tuple[HarnessResponse, dict[str, Any]]:
         """执行一轮持久会话调用；返回（响应，供 worker 回写 last_seen_turn_id 的 ack 信息）。"""
         kind = provider.profile.harness_kind
@@ -803,7 +925,6 @@ class HarnessPool:
                     session.ready = ready
                     self._sessions[key] = session
                     self._last_used[key] = time.monotonic()
-                resumed = bool(session.ready and record and record.get("status") == "ready")
                 # 作用域纪元与忙碌标记在选会话的同一把锁内记下；本轮成功回写时由 Store 在同一把锁内
                 # 再校验「当前纪元仍等于它、记录身份仍属于本会话」，期间若有身份切换/重置就放弃写入。
                 epoch = self._store.scope_epoch(course_id, purpose)
@@ -814,24 +935,31 @@ class HarnessPool:
                     ):
                         # 选会话瞬间纪元已变（超时重置等）：不复用旧记录，新建 UUID
                         record = None
+                resumed = bool(session.ready and record and record.get("status") == "ready")
                 self._busy.add(key)
 
-            request_id = str(uuid.uuid4())
             lock = self._session_lock(key)
             try:
+                canceller.attach(session)
+                # 会话丢失/身份切换后会新建原生会话：改用带完整课件（或完整历史）的输入。
+                turn_request = request
+                if not resumed and request.stateless_parts is not None:
+                    turn_request = replace(request, parts=request.stateless_parts, stateless_parts=None)
                 with lock:
+                    if canceller.event.is_set():
+                        raise HarnessCancelled("持久会话请求在启动前已取消")
                     if kind == "claude-code":
-                        session.set_turn_params(request.system, request.effort, request.max_tokens)
+                        session.set_turn_params(turn_request.system, turn_request.effort, turn_request.max_tokens)
                     max_conc = max(int(provider.profile.options.get("max_concurrency", 2)), 1)
-                    self._register_inflight(
-                        request_id, session, job_id, course_id, purpose,
-                        profile_name=profile.name, harness_kind=kind,
-                    )
-                    try:
-                        with harness_slot(kind, max_conc):
-                            response = session.turn(request)
-                    finally:
-                        self._unregister_inflight(request_id, job_id, course_id, purpose)
+                    with harness_slot(
+                        kind, max_conc, deadline=queue_deadline, cancel=canceller.event
+                    ):
+                        if not canceller.begin_turn():
+                            raise HarnessCancelled("持久会话请求在启动前已取消")
+                        try:
+                            response = session.turn(turn_request)
+                        finally:
+                            canceller.end_turn()
                     # 评审修复：写入与「纪元/记录身份」校验在 SessionStore 同一把锁内完成。
                     # 旧轮即便刚选完会话、或刚通过过一次校验，也不能覆盖新身份随后写下的映射。
                     static_fields = {
@@ -857,6 +985,7 @@ class HarnessPool:
                         # 新建（非 resume）的会话没有看过任何课件：清掉上次遗留的“已发课件”标志，确保重建后重发课件
                         if not resumed:
                             fields["courseware_sent_lectures"] = []
+                            fields["courseware_fingerprints"] = {}
                         return fields
 
                     # 保留 last_seen_turn_id 等未改动字段（条件更新内部基于最新记录合并，避免读改写丢字段）
@@ -895,6 +1024,10 @@ class HarnessPool:
                     self._busy.discard(key)
                     self._last_used[key] = time.monotonic()
 
-            ack = {"course_id": course_id, "purpose": purpose, "request_id": request_id}
+            ack = {
+                "course_id": course_id, "purpose": purpose, "request_id": request_id,
+                "profile_name": profile.name, "harness_kind": kind, "model": profile.model,
+                "runtime_fingerprint": fingerprint, "prefix_hash": prefix_hash,
+            }
             return response, ack
         raise LLMError("持久会话执行失败")  # 不可达：循环必然在 attempt 1 后抛出

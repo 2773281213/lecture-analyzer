@@ -1874,6 +1874,8 @@ def _answer_multi(
 
     if prepared:
         report(f"正在逐题回答（共 {len(prepared)} 批）…")
+        # 多题回答保持无作用域的无状态并发（与 master 一致），不进入单题 QA 的持久会话；
+        # run_ordered 会复制调用者上下文，job_id 等取消上下文仍会随任务进入工作线程。
         run_ordered(prepared, _answer_worker, workers=workers if workers is not None else 3,
                     on_done=finish, stop=stop)
     items.extend(pre_missing.values())

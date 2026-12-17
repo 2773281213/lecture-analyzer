@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import json
 import shutil
 import tempfile
@@ -227,7 +228,11 @@ def digest_material(cfg: AppConfig, library: Library, material: Material, report
     errors: list[BaseException] = []
     models: dict[str, None] = {}  # 实际作答的型号（主模型拒答时含备用型号）
     with ThreadPoolExecutor(max_workers=max(cfg.materials.digest_workers, 1)) as pool:
-        futures = [pool.submit(_digest_batch, cfg, folder, batch, subject) for batch in batches]
+        # 线程池不继承 ContextVar；复制提交者上下文，让 job_id 等取消上下文随任务进入线程。
+        futures = [
+            pool.submit(contextvars.copy_context().run, _digest_batch, cfg, folder, batch, subject)
+            for batch in batches
+        ]
         for future in as_completed(futures):  # 谁先完成就先落库并回报进度，不被前面慢批次阻塞
             digests, calls = _result_or_error(future, errors)
             for used, usage in calls:  # 失败批次已花掉的用量也要记账（书库连接不能跨线程，所以在主线程写）

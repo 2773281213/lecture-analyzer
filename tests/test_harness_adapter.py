@@ -6,6 +6,7 @@ import json
 import os
 import sys
 import textwrap
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -33,7 +34,7 @@ from lecture_analyzer.llm import (
     TruncatedOutputError,
     Usage,
 )
-from lecture_analyzer.llm.harness import broker, discovery
+from lecture_analyzer.llm.harness import HarnessCancelled, HarnessTransientError, broker, discovery, harness_slot
 from lecture_analyzer.llm.harness.discovery import ResolvedCommand, clear_discovery_cache, resolve_harness_command
 from lecture_analyzer.llm.harness.process import build_clean_env, clear_configured_env_vars, run_cli_process
 from lecture_analyzer.llm.harness_adapter import HarnessProvider
@@ -1333,6 +1334,112 @@ time.sleep(60)
         assert str(grandchild_pid) not in out
 
 
+def test_run_cli_process_cancel_kills_process(tmp_path: Path):
+    """取消事件置位后，一次性 CLI 子进程在短时间内被终止并抛出可识别的 HarnessCancelled。"""
+    from lecture_analyzer.llm.harness import job as harness_job
+
+    pid_file = tmp_path / "hang.pid"
+    stub_code = f"""
+import os, pathlib, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+time.sleep(60)
+"""
+    _, resolved = _write_py_stub(tmp_path, "hang_cancel.py", stub_code)
+    cancel = threading.Event()
+    holder: dict[str, object] = {}
+
+    def run() -> None:
+        try:
+            holder["result"] = run_cli_process(
+                resolved, [], cwd=tmp_path, env=build_clean_env(), timeout_s=30, cancel=cancel,
+            )
+        except BaseException as exc:  # noqa: BLE001 —— 由断言检查异常类型
+            holder["exc"] = exc
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not pid_file.is_file():
+        time.sleep(0.05)
+    assert pid_file.is_file()
+    pid = int(pid_file.read_text(encoding="utf-8"))
+    cancel.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert isinstance(holder.get("exc"), HarnessCancelled)
+    assert not harness_job.pid_alive(pid)
+
+
+def test_harness_slot_queue_timeout_is_transient():
+    """并发槽被占满时，排队到请求截止时间抛可重试的瞬态错误。"""
+    kind = "slot_timeout_test"
+    with harness_slot(kind, 1, timeout_s=1):
+        with pytest.raises(HarnessTransientError, match="并发已满"):
+            with harness_slot(kind, 1, timeout_s=0.05):
+                pass
+    with harness_slot(kind, 1, timeout_s=1):
+        pass  # 释放后下一次仍能获得槽
+
+
+def test_complete_once_queue_budget_honors_cap(monkeypatch):
+    """无状态路径的并发槽排队预算同样取 min(timeout_s, 300)。"""
+    import lecture_analyzer.llm.harness_adapter as adapter_mod
+
+    profile = HarnessChannel(
+        name="c", harness="claude-code", model="opus", structured="json_schema",
+        timeout_s=5.0, max_concurrency=1,
+    )
+    provider = _bare_harness_provider(profile)
+    provider._resolved = None  # type: ignore[attr-defined]
+    provider._clean_env = lambda: {}  # type: ignore[method-assign]
+    monkeypatch.setattr(adapter_mod, "HARNESS_QUEUE_TIMEOUT_CAP_S", 0.05)
+    with harness_slot("claude-code", 1, timeout_s=1):
+        started = time.monotonic()
+        with pytest.raises(HarnessTransientError, match="并发已满"):
+            provider._complete_once(
+                [TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100
+            )
+        assert time.monotonic() - started < 1.0
+
+
+def test_harness_slot_queue_cancel_raises_cancelled_not_transient():
+    """并发槽排队期间收到取消：立刻抛 HarnessCancelled，不能被 retry_transient 当作瞬态错误重试。"""
+    from lecture_analyzer.llm.base import retry_transient
+
+    kind = "slot_cancel_test"
+    cancelled = threading.Event()
+    result: dict[str, BaseException] = {}
+
+    def waiter() -> None:
+        try:
+            with harness_slot(kind, 1, deadline=time.monotonic() + 5, cancel=cancelled):
+                pass
+        except BaseException as exc:  # noqa: BLE001 - 测试记录线程异常
+            result["exc"] = exc
+
+    with harness_slot(kind, 1, timeout_s=1):
+        thread = threading.Thread(target=waiter)
+        thread.start()
+        time.sleep(0.05)
+        cancelled.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    assert isinstance(result.get("exc"), HarnessCancelled)
+    # 再验证 retry_transient 只捕获 HarnessTransientError，取消异常会原样穿透，不产生新请求。
+    calls = 0
+
+    def fail_cancelled():
+        nonlocal calls
+        calls += 1
+        raise HarnessCancelled("已取消")
+
+    with pytest.raises(HarnessCancelled):
+        retry_transient(fail_cancelled, (HarnessTransientError,), "test", max_retries=2)
+    assert calls == 1
+    with harness_slot(kind, 1, timeout_s=1):
+        pass
+
+
 def test_max_concurrency_limits_parallel_cli_calls(tmp_path: Path, monkeypatch):
     # 每个子进程写自己的时间戳文件：Windows 上多进程以 "a" 模式追加同一文件不是原子的，行会互相覆盖
     state_dir = tmp_path / "conc"
@@ -2209,10 +2316,13 @@ def test_harness_provider_stateless_parts_for_direct_and_stateless_not_persisten
     assert captured and captured[0][0].text == "完整历史版本"
 
     seen: list[list] = []
+    seen_alt: list[list | None] = []
 
     class OkClient:
-        def complete(self, profile_arg, parts, *, system=None, schema=None, effort=None, max_tokens=None, scope=None):
+        def complete(self, profile_arg, parts, *, system=None, schema=None, effort=None, max_tokens=None,
+                     scope=None, stateless_parts=None):
             seen.append(list(parts))
+            seen_alt.append(list(stateless_parts) if stateless_parts is not None else None)
             return '{"ok": true, "answer": "x"}', Usage()
 
     monkeypatch.setattr(broker, "client_from_env", lambda timeout_s=None: OkClient())
@@ -2220,10 +2330,12 @@ def test_harness_provider_stateless_parts_for_direct_and_stateless_not_persisten
     with broker.harness_scope(7, "qa:1"):
         provider2.generate_structured(slim, _SampleSchema, stateless_parts=full)
     assert seen[-1][0].text == "省略历史的版本"  # 持久会话仍用 parts
+    assert seen_alt[-1] and seen_alt[-1][0].text == "完整历史版本"  # 重建时可换用完整输入
 
     provider3 = _bare_harness_provider(profile)
     provider3.generate_structured(slim, _SampleSchema, stateless_parts=full)  # 无用途：不会走持久会话
     assert seen[-1][0].text == "完整历史版本"
+    assert seen_alt[-1] is None
 
 
 def test_repair_full_parts_use_stateless_history_when_provided():

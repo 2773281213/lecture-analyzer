@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import threading
+import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,6 +28,8 @@ from ..base import (
 from .discovery import ResolvedCommand, get_harness_spec, probe_harness_version, resolve_harness_command
 
 DEFAULT_MAX_CONCURRENCY = 2
+HARNESS_QUEUE_TIMEOUT_CAP_S = 300.0  # 排队预算上限：作用域锁与并发槽共用
+_SLOT_POLL_SECONDS = 0.1  # 等待并发槽时检查取消事件的间隔
 
 
 class HarnessTransientError(RuntimeError):
@@ -94,6 +97,8 @@ class HarnessRequest:
     schema: type[BaseModel] | None
     effort: Effort | None
     max_tokens: int
+    cancel: threading.Event | None = None  # Broker 无状态路径取消时置位，驱动据此结束子进程
+    stateless_parts: Sequence[Part] | None = None  # 持久会话重建时改用的完整输入（如带课件的分窗请求）
 
 
 @dataclass(frozen=True)
@@ -126,8 +131,15 @@ _SEMAPHORES: dict[tuple[str, int], threading.Semaphore] = {}
 
 
 @contextmanager
-def harness_slot(kind: str, limit: int) -> Iterator[None]:
-    """限制同一进程内同时运行的本机 Harness CLI 子进程数量。"""
+def harness_slot(
+    kind: str, limit: int, *, deadline: float | None = None, cancel: threading.Event | None = None,
+    timeout_s: float | None = None,
+) -> Iterator[None]:
+    """限制同一进程内同时运行的本机 Harness CLI 子进程数量。
+
+    deadline 是本次请求的总排队截止时间；等待时短间隔检查 cancel，取消后抛 HarnessCancelled，
+    截止时间到达仍无空槽才抛可重试的瞬态错误。timeout_s 仅为兼容调用方，等价于从现在起的截止时间。
+    """
     cap = max(int(limit), 1)
     key = (kind, cap)
     with _SEM_LOCK:
@@ -135,7 +147,31 @@ def harness_slot(kind: str, limit: int) -> Iterator[None]:
         if semaphore is None:
             semaphore = threading.Semaphore(cap)
             _SEMAPHORES[key] = semaphore
-    semaphore.acquire()
+    if deadline is None and timeout_s is not None:
+        deadline = time.monotonic() + max(float(timeout_s), 0.0)
+    while True:
+        if cancel is not None and cancel.is_set():
+            raise HarnessCancelled("等待本机 Harness 并发槽时请求已取消")
+        if deadline is None and cancel is None:
+            semaphore.acquire()
+            break
+        if deadline is None:
+            wait = _SLOT_POLL_SECONDS
+        else:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # 截止时间恰好到达时，空槽可能刚释放：最后非阻塞试一次，避免误报忙碌。
+                if semaphore.acquire(blocking=False):
+                    break
+                raise HarnessTransientError(
+                    f"本机 Harness「{kind}」并发已满（上限 {cap}），等待到请求排队截止时间仍未轮到，请稍后重试"
+                )
+            wait = min(_SLOT_POLL_SECONDS, remaining) if cancel is not None else remaining
+        if semaphore.acquire(timeout=wait):
+            break
+    if cancel is not None and cancel.is_set():
+        semaphore.release()
+        raise HarnessCancelled("等待本机 Harness 并发槽时请求已取消")
     try:
         yield
     finally:

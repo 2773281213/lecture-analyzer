@@ -8,7 +8,7 @@ from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.knowledge import CourseMemory, KnowledgePoint, KPAppearance
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline.integrate import (
-    IntegrateContext, candidate_keys, integrate_through, plan_rebuild, rebuild, resolve,
+    IntegrateContext, candidate_keys, integrate_through, plan_rebuild, rebuild, recap_cue_ids, resolve,
 )
 from lecture_analyzer.pipeline.validate import validate_signals
 from lecture_analyzer.schemas import IntegrationResult, LectureNotes
@@ -162,6 +162,71 @@ def test_resolve_fixes_invalid_output():
     assert resolved.signal_keys == [3, None, 4]  # 第 2 条没有归类；第 3 条按名称匹配到「漏写的」
     assert (stats.new, stats.linked, stats.unmatched_signals) == (2, 1, 1)
     assert [(r.key, r.target_seq, r.explanation, r.segment_ids) for r in resolved.references] == [(2, 1, "回顾", [1])]
+
+
+def test_resolve_references_only_uses_recap_cues_and_falls_back_when_empty():
+    """跨讲联系只接受「回顾线索」收录的 S 编号；没有可用线索时沿用知识点出处。"""
+    notes = _notes(["卫星病毒"])
+    output = IntegrationResult.model_validate({
+        "knowledge_points": [
+            {"note_kp": 1, "target": "K2", "name": "ICTV 分类", "chapter": "分类", "role": "deepen", "aliases": []}
+        ],
+        "signals": [{"signal": 1, "note_kp": 1}],
+        "references": [
+            {"note_kp": 1, "target": "K2", "lecture_seq": 1, "relation": "recap", "explanation": "联系",
+             "segment_ids": [1, 2, 3, 5]}
+        ],
+    })
+    resolved, _ = resolve(output, notes, seq=2, segment_count=5, tree=_tree_points(), recap_ids={2, 5})
+    assert [ref.segment_ids for ref in resolved.references] == [[2, 5]]
+
+    fallback, _ = resolve(output, notes, seq=2, segment_count=5, tree=_tree_points(), recap_ids=set())
+    assert [ref.segment_ids for ref in fallback.references] == [[1]]
+
+
+def test_recap_cue_ids_match_the_cue_section():
+    from lecture_analyzer.course import recap_pattern
+
+    segments = [Segment(0, 1000, "上次讲过分类"), Segment(1000, 2000, "今天讲卫星病毒"),
+                Segment(2000, 3000, "之前讲过复制")]
+    assert recap_cue_ids(segments, recap_pattern(["zh"])) == {1, 3}
+    assert recap_cue_ids(segments, None) == set()
+
+
+def test_kept_recap_ids_use_only_items_surviving_assemble():
+    """预算裁剪后的回顾线索才是可引用集合：部分裁掉只保留前缀，全部裁掉时集合为空。"""
+    from lecture_analyzer.course import recap_pattern
+    from lecture_analyzer.pipeline import integrate as integrate_mod
+    from lecture_analyzer.pipeline.memory import BudgetError, assemble
+
+    segments = [
+        Segment(0, 1000, "上次讲过分类" * 50),
+        Segment(1000, 2000, "之前讲过复制" * 50),
+        Segment(2000, 3000, "昨天讲过卫星病毒" * 50),
+    ]
+    section = integrate_mod._cue_section(segments, recap_pattern(["zh"]))
+    section.trim_note = "（略）"
+    profile = make_profile(tokens_per_char=1.0)
+
+    full = assemble([section], 10_000, profile)
+    assert full.trimmed == {}
+    assert integrate_mod._kept_recap_ids([section], full) == {1, 2, 3}
+
+    def assembled_with_trim(target: int):
+        # 裁剪会追加说明文字，按实际预算从宽到窄找一个恰好裁掉 target 条的输入。
+        for budget in range(full.tokens - 1, 0, -1):
+            try:
+                candidate = assemble([section], budget, profile)
+            except BudgetError:
+                break
+            if candidate.trimmed.get(section.heading, 0) == target:
+                return candidate
+        raise AssertionError(f"没有找到恰好裁掉 {target} 条线索的预算")
+
+    partial = assembled_with_trim(1)
+    assert integrate_mod._kept_recap_ids([section], partial) == {1, 2}
+    empty = assembled_with_trim(3)
+    assert integrate_mod._kept_recap_ids([section], empty) == set()
 
 
 def test_candidate_keys_by_name_and_previous_lecture():

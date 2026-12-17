@@ -52,7 +52,10 @@ def test_d6_1_report_preserves_model_preferred_question_type():
             {"kp": "K1", "reason": "重要机制适合出大题", "question_types": ["论述题", "选择题"], "evidence": ["Q1"]}
         ]
     })
-    entries = resolve_ranking(output, {1}, {"Q1"}, top_n=10, plan=plan)
+    entries = resolve_ranking(
+        output, {1}, top_n=10, evidence=report_input_module.Evidence(views={"Q1": {}}, by_kp={1: ["Q1"]}),
+        plan=plan,
+    )
     assert entries[0].types == ["论述题", "选择题"]
 
     # 拼装报告时应归入「论述题」分组

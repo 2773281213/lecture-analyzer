@@ -746,7 +746,8 @@ class _RecordingClient:
 
     def __init__(self, proc: Any, *, timeout_s: float, idle_s: float, label: str,
                  warning_prefix: str = "", tool_call_policy: str = "observe",
-                 cancel_method: str = "session/cancel") -> None:
+                 cancel_method: str = "session/cancel", cancel_event: Any = None,
+                 cancel_grace_s: float = 5.0) -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.stderr_text = ""
         self.instances.append(self)

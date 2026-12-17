@@ -78,6 +78,7 @@ class ModelRun:
     error: str = ""
     note: str = ""  # 输入被精简时的说明
     demoted: int = 0  # 没有有效证据、被排到该模型排名末尾的候选数
+    foreign: int = 0  # 引用了别的知识点的证据、已忽略的个数
 
 
 @dataclass
@@ -172,9 +173,7 @@ def generate_report(
     run_ordered(prepared, work, workers=workers or min(count, 3), on_submit=on_submit, on_done=done, stop=stop)
     runs = [runs_by_index[index] for index in range(count)]
     ctx.use_runs(runs)
-    warnings = [f"{run.name} 没有给出排名：{run.error}" for run in runs if run.error]
-    warnings += [f"{run.name} 有 {run.demoted} 个候选考点没给出有效证据，已排在它的排名末尾"
-                 for run in runs if run.demoted]
+    warnings = _ranking_warnings(runs)
     try:
         entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report, stop=stop)
     except ParallelStopped:  # 暂停或取消：不再整理要点，也不出半份报告
@@ -189,6 +188,16 @@ def generate_report(
         warnings.append("这些资料的题目还没对应到知识点，没有参与分析：" + "、".join(m.title for m in stale))
     briefs = _distill_report_briefs(ctx, library, entries, warnings, report, stop=stop)
     return assemble_report(ctx, plan, runs, entries, warnings, briefs=briefs)
+
+
+def _ranking_warnings(runs: Sequence[ModelRun]) -> list[str]:
+    """各模型排名的失败、降级与越界证据提醒。"""
+    warnings = [f"{run.name} 没有给出排名：{run.error}" for run in runs if run.error]
+    warnings += [f"{run.name} 有 {run.demoted} 个候选考点没给出有效证据，已排在它的排名末尾"
+                 for run in runs if run.demoted]
+    warnings += [f"{run.name} 有 {run.foreign} 个证据编号不属于所引用的知识点，已忽略"
+                 for run in runs if run.foreign]
+    return warnings
 
 
 def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> ReportContext:
@@ -281,28 +290,37 @@ def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _Ra
     library.log_call(None, "report", used, task.result.usage, course_id=ctx.course.id)
     valid = {item.kp.key for item in ctx.scoring.ranked}
     stats: dict[str, int] = {}
-    ranking = resolve_ranking(task.result.output, valid, set(ctx.evidence.views), ctx.top_n, ctx.plan, stats)
-    return ModelRun(task.name, used.model, ranking, note=task.note, demoted=stats.get("demoted", 0))
+    ranking = resolve_ranking(
+        task.result.output, valid, ctx.top_n, evidence=ctx.evidence, plan=ctx.plan, stats=stats
+    )
+    return ModelRun(task.name, used.model, ranking, note=task.note, demoted=stats.get("demoted", 0),
+                    foreign=stats.get("foreign", 0))
 
 
-def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str], top_n: int,
+def resolve_ranking(output: KPRanking, valid_keys: set[int], top_n: int, *, evidence: Evidence,
                     plan: ExamPlan | None = None, stats: dict[str, int] | None = None) -> list[RankedEntry]:
-    """只保留有效且不重复的知识点（老师说不考的不在 valid_keys 里），证据编号必须存在。
+    """只保留有效且不重复的知识点（老师说不考的不在 valid_keys 里），证据编号必须属于这个知识点。
 
     有考试方案时，题型归到方案里的题型名称（认不出的去掉，保留模型给出的首选顺序）。
     没有有效证据的候选不丢弃，而是按模型给出的顺序排到有证据的候选之后；这样只有录音、
     没有课件和资料的课程仍然能出报告（只是把没有引用的候选放在后面）。
-    stats["demoted"] 记录有多少个候选因为没有有效证据被排到了后面。
+    stats["demoted"] 记录有多少个候选因为没有有效证据被排到了后面；stats["foreign"] 记录模型
+    引用了别的知识点（或没有挂到任何知识点）的证据编号个数，这些编号会被忽略。
     """
     with_evidence: list[RankedEntry] = []
     without_evidence: list[RankedEntry] = []
     seen: set[int] = set()
+    foreign = 0
     for item in output.ranking:
         key = parse_key(item.kp)
         if key not in valid_keys or key in seen:
             continue
         seen.add(key)
-        ids = [eid for eid in dict.fromkeys(normalize_id(text) for text in item.evidence) if eid in valid_ids]
+        owned = set(evidence.of(key))
+        candidates = [eid for eid in dict.fromkeys(normalize_id(text) for text in item.evidence)
+                      if eid in evidence.views]
+        ids = [eid for eid in candidates if eid in owned]
+        foreign += sum(1 for eid in candidates if eid not in owned)
         types = [t.strip() for t in item.question_types if t.strip()]
         if plan is not None:
             types = plan_types(plan, types, keep_order=True) if plan.question_types else types
@@ -310,6 +328,7 @@ def resolve_ranking(output: KPRanking, valid_keys: set[int], valid_ids: set[str]
         (with_evidence if ids else without_evidence).append(entry)
     if stats is not None:
         stats["demoted"] = len(without_evidence)
+        stats["foreign"] = foreign
     return (with_evidence + without_evidence)[:top_n]
 
 

@@ -111,6 +111,7 @@ class ClaudeCodeDriver:
                     env=call_env,
                     stdin_text=stdin_payload,
                     timeout_s=profile.timeout_s,
+                    cancel=request.cancel,
                 )
             except subprocess.TimeoutExpired as exc:
                 raise LLMError(

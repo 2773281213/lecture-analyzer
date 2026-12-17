@@ -2091,6 +2091,233 @@ def test_qa_history_omitted_only_when_session_identity_fully_matches(m1_env, mon
     assert "本会话未覆盖的对话记录" not in answer_call["text"]
 
 
+def test_qa_persistent_broker_fallback_e2e_keeps_full_history(m1_env, monkeypatch, tmp_path):
+    """端到端确认：真实 Broker 持久会话先写入映射，换档案/回落时仍保留完整对话历史。"""
+    from lecture_analyzer.llm import FallbackProvider
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness import discovery as discovery_mod
+    from lecture_analyzer.llm.harness.broker import start_temp_broker
+    from lecture_analyzer.llm.harness_adapter import HarnessProvider
+    from lecture_analyzer.schemas import QAAnswer
+
+    from .test_harness_adapter import _write_py_stub
+
+    stub = """
+import json, os, pathlib, sys
+
+state_dir = pathlib.Path(os.environ["STUB_STATE_DIR"])
+stdin_log = pathlib.Path(os.environ["STUB_STDIN_LOG"])
+refuse_file = pathlib.Path(os.environ["STUB_REFUSE_FILE"])
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    with stdin_log.open("a", encoding="utf-8") as fh:
+        fh.write(line + "\\n")
+    if refuse_file.is_file():
+        emit({"type": "result", "subtype": "success", "is_error": False,
+              "stop_reason": "refusal", "usage": {"input_tokens": 5, "output_tokens": 0}})
+        continue
+    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "tool_use",
+          "structured_output": {"found": True, "answer_md": "第一轮回答", "supplement_md": ""},
+          "usage": {"input_tokens": 5, "output_tokens": 3}})
+"""
+    _, resolved = _write_py_stub(tmp_path, "qa_persistent_stub.py", stub)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    # QA 的会话身份判断也调用 discovery 的解析函数；两边必须解析到同一个假 CLI
+    monkeypatch.setattr(
+        discovery_mod, "resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    state_dir = tmp_path / "qa_states"
+    stdin_log = tmp_path / "qa_stdin.log"
+    refuse_file = tmp_path / "qa_refuse"
+    harness = HarnessChannel(
+        name="qa_claude", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="persistent",
+        workspace_access=False,
+        env={"STUB_STATE_DIR": str(state_dir), "STUB_STDIN_LOG": str(stdin_log),
+             "STUB_REFUSE_FILE": str(refuse_file)},
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, harness.name: harness},
+        "steps": {**m1_env.cfg.steps, "qa": f"harness:{harness.name}"},
+    })
+    backup = make_profile(name="backup_api", adapter="anthropic", model="backup-model")
+
+    class RecordingBackup:
+        profile = backup
+
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def generate_structured(self, parts, schema, *, system=None, effort=None, max_tokens=None,
+                                retry_invalid=True, stateless_parts=None):
+            self.calls.append("\n".join(getattr(part, "text", "") for part in parts))
+            return LLMResult(output=QAAnswer(found=True, answer_md="备用回答", supplement_md=""),
+                             usage=Usage(), model=backup.model, used_profile=backup)
+
+    class RetrievalProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None, **kwargs):
+            return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+
+    recording = RecordingBackup()
+    fallback_provider = FallbackProvider(HarnessProvider(harness), lambda: recording)
+    retrieval = RetrievalProvider()
+
+    def provider_for(profile):
+        if isinstance(profile, HarnessChannel) and profile.name == harness.name:
+            return fallback_provider
+        return retrieval
+
+    monkeypatch.setattr(qa_module, "create_provider", provider_for)
+    broker_mod.clear_broker_env()
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with start_temp_broker(cfg.data_dir) as server:
+            with Library(cfg.data_dir / "lecture.db") as library:
+                course = _seed_course(library, m1_env.media)
+            with Library(cfg.data_dir / "lecture.db") as library:
+                answer_question(cfg, library, library.course_by_id(course.id), "第一轮问题",
+                                report=lambda _: None)
+            ack = broker_mod.pop_last_ack()
+            assert ack and ack.get("request_id")
+            client = broker_mod.client_from_env()
+            assert client is not None
+            assert client.ack_session(course.id, "qa:1", ack["request_id"], 1)
+            refuse_file.write_text("1", encoding="utf-8")
+            history = [QATurn(1, 1, None, 1, "上一轮的问题", {"answer_md": "上一轮的回答"}, ["opus"],
+                              "2026-12-01T00:00:00")]
+            with Library(cfg.data_dir / "lecture.db") as library:
+                second = answer_question(cfg, library, library.course_by_id(course.id), "追问",
+                                         history=history, report=lambda _: None)
+            assert server._store.get(course.id, "qa:1") is not None
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+
+    # 主档案的持久会话已经见过上一轮：第二轮的持久路径输入不带「之前的对话」
+    user_lines = [json.loads(line) for line in stdin_log.read_text(encoding="utf-8").splitlines()
+                  if json.loads(line).get("type") == "user"]
+    assert len(user_lines) >= 2
+    primary_text = "\n".join(block.get("text", "") for block in user_lines[-1]["message"]["content"]
+                             if block.get("type") == "text")
+    assert "之前的对话" not in primary_text and "上一轮的问题" not in primary_text
+    # 回落备用 API 档案收到无状态完整历史版输入
+    assert recording.calls and "之前的对话" in recording.calls[0]
+    assert "上一轮的问题" in recording.calls[0]
+    assert second.get("fallback", {}).get("to") == backup.name
+
+
+def test_qa_switch_profile_e2e_keeps_full_history(m1_env, monkeypatch, tmp_path):
+    """第一轮持久会话用档案 A，第二轮主动把 qa 步骤改为档案 B：B 的首轮输入带完整历史。"""
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod
+    from lecture_analyzer.llm.harness import discovery as discovery_mod
+    from lecture_analyzer.llm.harness.broker import start_temp_broker
+    from lecture_analyzer.llm.harness_adapter import HarnessProvider
+    from lecture_analyzer.schemas import QAAnswer
+
+    from .test_harness_adapter import _write_py_stub
+
+    stub = """
+import json, os, pathlib, sys
+
+stdin_log = pathlib.Path(os.environ["STUB_STDIN_LOG"])
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+    sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    with stdin_log.open("a", encoding="utf-8") as fh:
+        fh.write(line)
+    emit({"type": "result", "subtype": "success", "is_error": False, "stop_reason": "tool_use",          "structured_output": {"found": True, "answer_md": "档案回答", "supplement_md": ""},
+          "usage": {"input_tokens": 5, "output_tokens": 3}})
+"""
+    _, resolved = _write_py_stub(tmp_path, "qa_switch_profile_stub.py", stub)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        discovery_mod, "resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    log_a = tmp_path / "qa_a_stdin.log"
+    log_b = tmp_path / "qa_b_stdin.log"
+    profile_a = HarnessChannel(
+        name="qa_claude_a", harness="claude-code", model="opus", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="persistent",
+        workspace_access=False,
+        env={"STUB_STATE_DIR": str(tmp_path / "qa_a_states"), "STUB_STDIN_LOG": str(log_a)},
+    )
+    profile_b = HarnessChannel(
+        name="qa_claude_b", harness="claude-code", model="sonnet", vision=True,
+        structured="json_schema", supports_effort=True, session_mode="persistent",
+        workspace_access=False,
+        env={"STUB_STATE_DIR": str(tmp_path / "qa_b_states"), "STUB_STDIN_LOG": str(log_b)},
+    )
+    base = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, profile_a.name: profile_a, profile_b.name: profile_b},
+    })
+    cfg_a = base.model_copy(update={"steps": {**base.steps, "qa": f"harness:{profile_a.name}"}})
+    cfg_b = base.model_copy(update={"steps": {**base.steps, "qa": f"harness:{profile_b.name}"}})
+
+    class RetrievalProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None, **kwargs):
+            return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+
+    retrieval = RetrievalProvider()
+    monkeypatch.setattr(
+        qa_module, "create_provider",
+        lambda profile: HarnessProvider(profile) if isinstance(profile, HarnessChannel) else retrieval,
+    )
+    history = [QATurn(1, 1, None, 1, "上一轮的问题", {"answer_md": "上一轮的回答"}, ["opus"],
+                      "2026-12-01T00:00:00")]
+    broker_mod.clear_broker_env()
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with start_temp_broker(cfg_a.data_dir) as server:
+            with Library(cfg_a.data_dir / "lecture.db") as library:
+                course = _seed_course(library, m1_env.media)
+            with Library(cfg_a.data_dir / "lecture.db") as library:
+                first = answer_question(cfg_a, library, library.course_by_id(course.id), "第一轮问题",
+                                        report=lambda _: None)
+            assert first["found"]
+            ack = broker_mod.pop_last_ack()
+            assert ack and ack.get("request_id")
+            client = broker_mod.client_from_env()
+            assert client is not None
+            assert client.ack_session(course.id, "qa:1", ack["request_id"], 1)
+            with Library(cfg_b.data_dir / "lecture.db") as library:
+                second = answer_question(cfg_b, library, library.course_by_id(course.id), "追问",
+                                         history=history, report=lambda _: None)
+            assert second["found"]
+            assert server._store.get(course.id, "qa:1") is not None
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+
+    assert json.loads(log_a.read_text(encoding="utf-8").splitlines()[0])["type"] == "user"
+    b_lines = [json.loads(line) for line in log_b.read_text(encoding="utf-8").splitlines()
+               if line.strip()]
+    user_lines = [line for line in b_lines if line.get("type") == "user"]
+    assert user_lines
+    b_text = "\n".join(block.get("text", "") for block in user_lines[0]["message"]["content"]
+                       if block.get("type") == "text")
+    assert "之前的对话" in b_text and "上一轮的问题" in b_text
+
+
 def test_qa_persistent_harness_fallback_api_receives_full_history(m1_env, monkeypatch):
     """评审修复 1：持久 Harness 拒答回落到 API 时，备用模型拿到带「之前的对话」的完整历史版输入。"""
     from lecture_analyzer.llm import FallbackProvider, RefusalError

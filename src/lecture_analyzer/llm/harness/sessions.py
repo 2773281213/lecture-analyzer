@@ -239,22 +239,73 @@ class SessionStore:
             self.put(course_id, purpose, fields)
             return True
 
-    def courseware_sent(self, course_id: int | None, purpose: str, lecture_id: int) -> bool:
-        """该会话是否已经给原生会话发过本讲课件（用于 extract 分窗：第 2 窗起不重发）。"""
-        record = self.get(course_id, purpose)
-        return isinstance(record, dict) and lecture_id in (record.get("courseware_sent_lectures") or [])
+    @staticmethod
+    def _session_identity_matches(
+        record: dict[str, Any] | None, *, profile_name: str | None, harness_kind: str | None,
+        model: str | None, runtime_fingerprint: str | None, prefix_hash: str | None,
+    ) -> bool:
+        """课件标记只对同一个持久会话身份有效：档案、Harness、型号、运行时指纹、前缀哈希都一致。"""
+        expected = {
+            "profile_name": profile_name,
+            "harness_kind": harness_kind,
+            "model": model,
+            "fingerprint": runtime_fingerprint,
+            "prefix_hash": prefix_hash,
+        }
+        if not isinstance(record, dict) or any(not isinstance(value, str) or not value for value in expected.values()):
+            return False
+        return all(record.get(key) == value for key, value in expected.items())
 
-    def mark_courseware_sent(self, course_id: int | None, purpose: str, request_id: str, lecture_id: int) -> bool:
-        """标记“本轮已把本讲课件发进原生会话”；只有 request_id 仍是最新一轮才生效（防止旧窗口误标）。"""
+    def courseware_sent(
+        self, course_id: int | None, purpose: str, lecture_id: int, fingerprint: str | None = None, *,
+        prefix_hash: str | None = None, runtime_fingerprint: str | None = None,
+        profile_name: str | None = None, harness_kind: str | None = None, model: str | None = None,
+    ) -> bool:
+        """该会话是否已经给同一个原生会话发过本讲课件（用于 extract 分窗：第 2 窗起不重发）。
+
+        课件标记绑定完整会话身份和课件内容指纹：任一字段变化都按「没发过」处理，宁可重发。
+        """
+        record = self.get(course_id, purpose)
+        if not isinstance(record, dict) or lecture_id not in (record.get("courseware_sent_lectures") or []):
+            return False
+        if not self._session_identity_matches(
+            record, profile_name=profile_name, harness_kind=harness_kind, model=model,
+            runtime_fingerprint=runtime_fingerprint, prefix_hash=prefix_hash,
+        ):
+            return False
+        if not isinstance(fingerprint, str) or not fingerprint:
+            return False
+        fingerprints = record.get("courseware_fingerprints")
+        return isinstance(fingerprints, dict) and fingerprints.get(str(lecture_id)) == fingerprint
+
+    def mark_courseware_sent(
+        self, course_id: int | None, purpose: str, request_id: str, lecture_id: int,
+        fingerprint: str | None = None, *, prefix_hash: str | None = None,
+        runtime_fingerprint: str | None = None, profile_name: str | None = None,
+        harness_kind: str | None = None, model: str | None = None,
+    ) -> bool:
+        """标记“本轮已把本讲课件发进同一个原生会话”。
+
+        request_id 必须仍是该会话最新一轮，且完整会话身份与课件指纹都要匹配（防止旧窗口、
+        身份切换后的旧 ack 或备用档案的 ack 误写到当前持久会话）。
+        """
         with self._lock:
             previous = self._read_for(course_id, purpose) or {}
-            if previous.get("last_request_id") != request_id:
+            if previous.get("last_request_id") != request_id or not isinstance(fingerprint, str) or not fingerprint:
+                return False
+            if not self._session_identity_matches(
+                previous, profile_name=profile_name, harness_kind=harness_kind, model=model,
+                runtime_fingerprint=runtime_fingerprint, prefix_hash=prefix_hash,
+            ):
                 return False
             fields = {key: value for key, value in previous.items() if key not in _META_KEYS}
             sent = [int(item) for item in (previous.get("courseware_sent_lectures") or [])]
             if lecture_id not in sent:
                 sent.append(lecture_id)
             fields["courseware_sent_lectures"] = sent
+            fingerprints = dict(previous.get("courseware_fingerprints") or {})
+            fingerprints[str(lecture_id)] = fingerprint
+            fields["courseware_fingerprints"] = fingerprints
             self.put(course_id, purpose, fields)
             return True
 

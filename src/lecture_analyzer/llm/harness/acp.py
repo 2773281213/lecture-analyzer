@@ -842,6 +842,8 @@ class _AcpClient:
         self, proc: subprocess.Popen[bytes], *, timeout_s: float, idle_s: float, label: str,
         warning_prefix: str = "", tool_call_policy: str = "observe",
         cancel_method: str = "session/cancel",
+        cancel_event: threading.Event | None = None,
+        cancel_grace_s: float = 5.0,
     ) -> None:
         self.proc = proc
         self.timeout_s = timeout_s
@@ -850,6 +852,8 @@ class _AcpClient:
         self.warning_prefix = warning_prefix
         self.tool_call_policy = tool_call_policy
         self.cancel_method = cancel_method
+        self.default_cancel_event = cancel_event
+        self.cancel_grace_s = max(float(cancel_grace_s), 0.0)
         self.tool_call_violations = 0
         self._next_id = 0
         self._lines: queue.Queue[str | None] = queue.Queue()
@@ -903,9 +907,14 @@ class _AcpClient:
         collect_text: bool = False,
         timeout_s: float | None = None,
         cancel_event: threading.Event | None = None,
-        cancel_grace_s: float = 5.0,
+        cancel_grace_s: float | None = None,
         tool_guard: ToolCallGuard | None = None,
     ) -> tuple[dict[str, Any], list[AcpChunk]]:
+        # 调用方未显式给取消事件时，沿用客户端构造时登记的默认事件（无状态 Broker 调用用）。
+        if cancel_event is None:
+            cancel_event = getattr(self, "default_cancel_event", None)
+        if cancel_grace_s is None:
+            cancel_grace_s = float(getattr(self, "cancel_grace_s", 5.0))
         self._next_id += 1
         req_id = self._next_id
         self.send({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
@@ -922,20 +931,23 @@ class _AcpClient:
             remaining = deadline - now
             if remaining <= 0:
                 raise TimeoutError(f"{self.label} ACP 调用 {method} 超时")
-            # 取消兜底：session/cancel 发出后最多等 cancel_grace_s，无响应则抛 HarnessCancelled（调用方强杀进程）
+            # 取消兜底：普通 ACP 发 session/cancel 后最多等 cancel_grace_s；无状态路径宽限为 0，立即中止。
             if cancel_event is not None and cancel_event.is_set():
                 if cancel_at is None:
                     cancel_at = now
-                if now - cancel_at > cancel_grace_s:
+                if cancel_grace_s <= 0 or now - cancel_at >= cancel_grace_s:
                     raise HarnessCancelled(
                         f"{self.label} ACP 调用 {method} 在 {cancel_grace_s:g} 秒内未响应取消"
                     )
-            if cancel_event is not None:
-                # 常驻会话：短轮询以便及时响应取消；空闲判定由 last_data 维护，仍遵守 idle_s
-                idle_left = self.idle_s - (now - last_data)
+                grace_left = max(cancel_grace_s - (now - cancel_at), 0.0)
+                wait_s = min(remaining, 1.0, grace_left)
+            elif cancel_event is not None:
+                # 常驻会话：短轮询以便及时响应取消；空闲判定由 last_data 维护，仍遵守 idle_s。
+                idle_left = max(self.idle_s - (now - last_data), 0.0)
                 wait_s = min(remaining, idle_left, 1.0)
             else:
-                wait_s = min(remaining, self.idle_s)
+                idle_left = max(self.idle_s - (now - last_data), 0.0)
+                wait_s = min(remaining, idle_left)
             try:
                 line = self._lines.get(timeout=wait_s)
             except queue.Empty:
@@ -1027,6 +1039,8 @@ def _run_acp_turn(
     session_ref: list[str] | None = None,
 ) -> HarnessResponse:
     profile = request.profile
+    if request.cancel is not None and request.cancel.is_set():
+        raise HarnessCancelled("本机 ACP 请求在启动子进程前已取消")
     proc = popen_command(
         resolved,
         args,
@@ -1039,7 +1053,8 @@ def _run_acp_turn(
     client = _AcpClient(
         proc, timeout_s=profile.timeout_s, idle_s=profile.stream_idle_s, label=spec.display_name,
         warning_prefix=spec.warning_prefix, tool_call_policy=spec.tool_call_policy,
-        cancel_method=spec.cancel_method,
+        cancel_method=spec.cancel_method, cancel_event=request.cancel,
+        cancel_grace_s=0.0,  # 无状态 ACP 不发 session/cancel：取消置位后立即抛错，由 finally 杀进程
     )
     session_id: str | None = None
     try:

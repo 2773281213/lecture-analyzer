@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from typing import Sequence
 
@@ -28,12 +28,14 @@ from ..schemas import CrossReference, IntegrationResult, KnowledgePointMapping, 
 from ..textnorm import normalize_zh, strip_foreign_asides
 from ..timecode import format_ms
 from .extract import instructions_block
-from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
+from .memory import Assembled, Item, Section, assemble, input_budget, snippet, trimmed_note
 
 MAX_RECAP_CUES = 40
 CANDIDATE_CUTOFF = 60  # 名称模糊匹配的最低分（partial_ratio）
 SIGNAL_MATCH_CUTOFF = 80
 _KEY = re.compile(r"^\s*[Kk]\s*(\d+)\s*$")
+_CUE_ID = re.compile(r"^\[S(\d+)\]")
+_CUE_HEADING = "回顾线索（本讲转写中提到以前内容的句子）"
 
 
 @dataclass
@@ -148,6 +150,8 @@ def integrate_through(ctx: IntegrateContext, course: Course, target: Lecture) ->
         if mark_stale(library, course, lecture):
             outcome.stale.append(lecture)
 
+    # 整合日志是当时模型输出的快照，重放不经过当前校验规则（旧记录可能保留无效 S 编号）。
+    # 要修正旧记录，需用 `lec rebuild <课程> --from N` 强制重新整合；普通 rebuild 会跳过已是最新的讲。
     applied: list[Lecture] = []
     for lecture in to_replay:
         log = memory.log(lecture.id)
@@ -252,8 +256,11 @@ def integrate_lecture(ctx: IntegrateContext, course: Course, lecture: Lecture, a
     system = build_system_prompt(course)
     ask = f"请按要求输出第 {lecture.seq} 讲的整合结果。"
     recent = applied[-ctx.recent_lectures:] if ctx.recent_lectures else []
-    sections = build_sections(memory, course, item, tree, recent)
+    cues = recap_pattern(course.settings.spoken_languages)
+    recap_ids = recap_cue_ids(item.segments, cues)
+    sections = build_sections(memory, course, item, tree, recent, recap_ids=recap_ids)
     assembled = assemble(sections, input_budget(profile, ctx.budget), profile, fixed_chars=len(system) + len(ask))
+    kept_recap_ids = _kept_recap_ids(sections, assembled)
     try:
         result = ctx.provider.generate_structured(
             [TextPart(assembled.text), TextPart(ask)], IntegrationResult, system=system, effort=ctx.effort
@@ -262,7 +269,9 @@ def integrate_lecture(ctx: IntegrateContext, course: Course, lecture: Lecture, a
         if exc.usage != Usage():
             library.log_call(lecture.id, "integrate", profile, exc.usage)
         raise
-    resolved, stats = resolve(result.output, notes, lecture.seq, len(item.segments), tree)
+    resolved, stats = resolve(
+        result.output, notes, lecture.seq, len(item.segments), tree, recap_ids=kept_recap_ids
+    )
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手，记账和说明都按实际作答的档案
     memory.save_log(lecture.id, resolved, used)
     memory.apply(course, lecture.id, resolved)
@@ -283,17 +292,21 @@ def build_system_prompt(course: Course) -> str:
 
 
 def build_sections(
-    memory: CourseMemory, course: Course, item: LectureInput, tree: Sequence[KnowledgePoint], recent: Sequence[Lecture]
+    memory: CourseMemory, course: Course, item: LectureInput, tree: Sequence[KnowledgePoint], recent: Sequence[Lecture],
+    *, recap_ids: Collection[int] | None = None,
 ) -> list[Section]:
-    """整合的输入，按显示顺序排列；裁剪顺序见各部分的 trim_rank。"""
+    """整合的输入，按显示顺序排列；裁剪顺序见各部分的 trim_rank。recap_ids 为回顾线索实际收录的 S 编号。"""
     candidates = candidate_keys(item.notes, tree, recent[-1].id if recent else None)
     cache = LectureCache(memory.library)
+    cues = recap_pattern(course.settings.spoken_languages)
+    if recap_ids is None:
+        recap_ids = recap_cue_ids(item.segments, cues)
     return [
         _tree_section(tree, candidates, cache),
         _recent_section(memory, recent, cache),
         _history_section(memory.history_signals(course), tree, candidates, cache),
         _lecture_section(item),
-        _cue_section(item.segments, recap_pattern(course.settings.spoken_languages)),
+        _cue_section(item.segments, cues, recap_ids=recap_ids),
     ]
 
 
@@ -386,30 +399,70 @@ def _signal_line(index: int, checked: CheckedSignal, segments: Sequence[Segment]
     return f"[G{index}] {label}·强度{signal.strength}{when}·知识点「{signal.knowledge_point}」：「{signal.quote}」{mark}"
 
 
-def _cue_section(segments: Sequence[Segment], cues: re.Pattern[str] | None) -> Section:
-    """本讲转写中提到以前内容的句子；授课语言没有回顾词表（cues 为 None）时这一部分为空。"""
-    items = []
-    for index, segment in enumerate(segments if cues is not None else [], start=1):
-        if len(items) >= MAX_RECAP_CUES:
+def recap_cue_ids(segments: Sequence[Segment], cues: re.Pattern[str] | None) -> set[int]:
+    """回顾线索实际会收录的 S 编号（从 1 起，最多 MAX_RECAP_CUES 个；与 _cue_section 同口径）。"""
+    ids: set[int] = set()
+    if cues is None:
+        return ids
+    for index, segment in enumerate(segments, start=1):
+        if len(ids) >= MAX_RECAP_CUES:
             break
         if cues.search(segment.text):
-            line = f"[S{index}][{format_ms(segment.start_ms)}] {segment.text}"
-            items.append(Item(line, "", keep=-len(items)))  # 越靠后的线索越先裁剪
-    return Section("回顾线索（本讲转写中提到以前内容的句子）", items, trim_rank=4)
+            ids.add(index)
+    return ids
+
+
+def _cue_section(
+    segments: Sequence[Segment], cues: re.Pattern[str] | None,
+    *, recap_ids: Collection[int] | None = None,
+) -> Section:
+    """本讲转写中提到以前内容的句子；授课语言没有回顾词表（cues 为 None）时这一部分为空。"""
+    ids = recap_cue_ids(segments, cues) if recap_ids is None else set(recap_ids)
+    items = []
+    for index in sorted(ids):
+        if not 1 <= index <= len(segments):
+            continue
+        segment = segments[index - 1]
+        line = f"[S{index}][{format_ms(segment.start_ms)}] {segment.text}"
+        items.append(Item(line, "", keep=-len(items)))  # 越靠后的线索越先裁剪
+    return Section(_CUE_HEADING, items, trim_rank=4)
+
+
+def _kept_recap_ids(sections: Sequence[Section], assembled: Assembled) -> set[int]:
+    """只取最终组装后仍保留在输入里的回顾线索 S 编号（被预算裁掉的线索不能作为引用依据）。"""
+    for index, section in enumerate(sections):
+        if section.heading != _CUE_HEADING:
+            continue
+        kept_indices = assembled.kept[index] if index < len(assembled.kept) else ()
+        ids: set[int] = set()
+        for item_index in kept_indices:
+            if not 0 <= item_index < len(section.items):
+                continue
+            match = _CUE_ID.match(section.items[item_index].full)
+            if match:
+                ids.add(int(match.group(1)))
+        return ids
+    return set()
 
 
 # ---------- 校验与归一 ----------
 
 
 def resolve(
-    result: IntegrationResult, notes: LectureNotes, seq: int, segment_count: int, tree: Sequence[KnowledgePoint]
+    result: IntegrationResult, notes: LectureNotes, seq: int, segment_count: int, tree: Sequence[KnowledgePoint],
+    *, recap_ids: Collection[int] = (),
 ) -> tuple[ResolvedIntegration, ResolveStats]:
-    """把模型输出变成可写入的整合结果：补全缺漏、纠正无效编号、按笔记顺序分配新编号。"""
+    """把模型输出变成可写入的整合结果：补全缺漏、纠正无效编号、按笔记顺序分配新编号。
+
+    recap_ids 为回顾线索实际提供的 S 编号；跨讲联系只能引用这些句子，没有时回退到知识点出处。
+    """
     stats = ResolveStats()
     kps = _resolve_kps(result.knowledge_points, notes, tree, stats)
     note_keys = {kp.note_index: kp.key for kp in kps}
     signal_keys = _resolve_signals(result, notes, note_keys, stats)
-    references = _resolve_references(result.references, notes, seq, segment_count, tree)
+    references = _resolve_references(
+        result.references, notes, seq, segment_count, tree, recap_ids=recap_ids
+    )
     stats.references = len(references)
     return ResolvedIntegration(kps=kps, signal_keys=signal_keys, references=references), stats
 
@@ -507,7 +560,7 @@ def match_signal_note(signal: Signal, notes: LectureNotes) -> int | None:
 
 def _resolve_references(
     references: Sequence[CrossReference], notes: LectureNotes, seq: int, segment_count: int,
-    tree: Sequence[KnowledgePoint],
+    tree: Sequence[KnowledgePoint], *, recap_ids: Collection[int] = (),
 ) -> list[ResolvedReference]:
     earlier = {kp.key: sorted({a.seq for a in kp.appearances if a.seq < seq}) for kp in tree}
     resolved: list[ResolvedReference] = []
@@ -522,7 +575,7 @@ def _resolve_references(
         if identity in seen:
             continue
         seen.add(identity)
-        ids = [i for i in ref.segment_ids if 1 <= i <= segment_count]
+        ids = [i for i in ref.segment_ids if 1 <= i <= segment_count and i in recap_ids]
         if not ids:
             ids = [i for i in notes.knowledge_points[ref.note_kp - 1].segment_ids if 1 <= i <= segment_count]
         resolved.append(ResolvedReference(note_index=ref.note_kp, key=key, target_seq=target_seq,

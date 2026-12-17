@@ -287,6 +287,7 @@ class CodexDriver:
                         env=call_env,
                         stdin_text="\n\n".join(prompt_chunks),
                         timeout_s=profile.timeout_s,
+                        cancel=request.cancel,
                     )
                 except subprocess.TimeoutExpired as exc:
                     raise LLMError(

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Sequence
 from typing import Any
 
@@ -29,6 +30,7 @@ from .base import (
 )
 from .harness import (
     DEFAULT_MAX_CONCURRENCY,
+    HARNESS_QUEUE_TIMEOUT_CAP_S,
     HarnessDriver,
     HarnessRequest,
     HarnessTransientError,
@@ -181,13 +183,15 @@ class HarnessProvider(LLMProvider):
             client = client_from_env(timeout_s=self.profile.timeout_s)
             if client is not None:
                 # 本次若不会走持久会话（stateless 档案/无用途），Broker 侧也是无状态：带完整历史版
-                broker_parts = parts
-                if stateless_parts is not None and not self._uses_persistent_session_now():
-                    broker_parts = stateless_parts
+                use_persistent = self._uses_persistent_session_now()
+                full_parts = repair_fallback if repair_fallback is not None else stateless_parts
+                broker_parts = parts if use_persistent else (full_parts if full_parts is not None else parts)
+                broker_alt = full_parts if use_persistent else None
                 try:
                     return self._complete_via_broker(
                         client, broker_parts, system=system, schema=schema, effort=effort,
                         max_tokens=max_tokens,
+                        stateless_parts=broker_alt,
                     )
                 except BrokerUnavailable as exc:
                     _LOG.warning("本机 Harness Broker 不可达（%s），回退直连无状态驱动", exc)
@@ -213,6 +217,7 @@ class HarnessProvider(LLMProvider):
         schema: type[BaseModel] | None,
         effort: Effort | None,
         max_tokens: int,
+        stateless_parts: Sequence[Part] | None = None,
     ) -> tuple[str, Usage]:
         from .harness.broker import default_scope
 
@@ -221,7 +226,7 @@ class HarnessProvider(LLMProvider):
         def invoke() -> tuple[str, Usage]:
             return client.complete(
                 self.profile, parts, system=system, schema=schema, effort=effort,
-                max_tokens=max_tokens, scope=scope,
+                max_tokens=max_tokens, scope=scope, stateless_parts=stateless_parts,
             )
 
         return retry_transient(
@@ -258,8 +263,12 @@ class HarnessProvider(LLMProvider):
         schema: type[BaseModel] | None,
         effort: Effort | None,
         max_tokens: int,
+        cancel: threading.Event | None = None,
     ) -> tuple[str, Usage]:
-        """执行一次调用（不重试）。Broker 服务端无状态路径用它，重试只由客户端做，避免双层重试乘积。"""
+        """执行一次调用（不重试）。Broker 服务端无状态路径用它，重试只由客户端做，避免双层重试乘积。
+
+        cancel 由 Broker 的无状态路径传入：取消时子进程会被终止，产出可识别的 HarnessCancelled。
+        """
         request = HarnessRequest(
             profile=self.profile,
             parts=parts,
@@ -267,10 +276,15 @@ class HarnessProvider(LLMProvider):
             schema=schema,
             effort=effort,
             max_tokens=max_tokens,
+            cancel=cancel,
         )
         env = self._clean_env()
         limit = self._max_concurrency()
-        with harness_slot(self.profile.harness_kind, limit):
+        timeout_s = max(float(self.profile.timeout_s), 0.0)
+        queue_deadline = time.monotonic() + min(timeout_s, HARNESS_QUEUE_TIMEOUT_CAP_S)
+        with harness_slot(
+            self.profile.harness_kind, limit, deadline=queue_deadline, cancel=cancel
+        ):
             response = self._driver.complete(self._resolved, request, env)
         return response.text, response.usage
 

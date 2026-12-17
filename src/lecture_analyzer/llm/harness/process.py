@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -205,6 +206,18 @@ class ProcessResult:
     stderr: str
 
 
+_CLI_POLL_INTERVAL_S = 0.2  # 轮询取消标志与总截止时间的间隔
+
+
+def _close_process_streams(proc: subprocess.Popen[bytes]) -> None:
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+
+
 def run_cli_process(
     resolved: ResolvedCommand,
     args: Sequence[str],
@@ -213,8 +226,17 @@ def run_cli_process(
     env: Mapping[str, str],
     stdin_text: str | None = None,
     timeout_s: float = 600.0,
+    cancel: threading.Event | None = None,
 ) -> ProcessResult:
-    """运行一次性 CLI 子进程（无弹窗、UTF-8 管道），超时或取消时强制终止整棵子进程树。"""
+    """运行一次性 CLI 子进程（无弹窗、UTF-8 管道），超时或取消时强制终止整棵子进程树。
+
+    cancel 给出时每 0.2 秒检查一次，置位后立刻结束进程并抛出 HarnessCancelled；
+    总时长超过 timeout_s 时抛出 subprocess.TimeoutExpired（由各驱动转成业务超时提示）。
+    """
+    if cancel is not None and cancel.is_set():
+        from . import HarnessCancelled
+
+        raise HarnessCancelled("本机 Harness 请求在启动子进程前已取消")
     proc = popen_command(
         resolved,
         args,
@@ -225,20 +247,40 @@ def run_cli_process(
         stderr=subprocess.PIPE,
     )
     input_bytes = stdin_text.encode("utf-8") if stdin_text is not None else None
+    deadline = time.monotonic() + timeout_s
+    out_bytes: bytes | None = None
+    err_bytes: bytes | None = None
+    first = True
     try:
-        out_bytes, err_bytes = proc.communicate(input=input_bytes, timeout=timeout_s)
+        while True:
+            if cancel is not None and cancel.is_set():
+                from . import HarnessCancelled
+
+                raise HarnessCancelled("本机 Harness 请求已取消，已终止子进程")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(
+                    proc.args, timeout_s, output=out_bytes, stderr=err_bytes
+                )
+            try:
+                out_bytes, err_bytes = proc.communicate(
+                    input=input_bytes if first else None,
+                    timeout=min(_CLI_POLL_INTERVAL_S, remaining),
+                )
+            except subprocess.TimeoutExpired as exc:
+                first = False
+                out_bytes = exc.output if exc.output is not None else out_bytes
+                err_bytes = exc.stderr if exc.stderr is not None else err_bytes
+                continue
+            first = False
+            break
+        return ProcessResult(
+            returncode=proc.returncode or 0,
+            stdout=(out_bytes or b"").decode("utf-8", errors="replace"),
+            stderr=(err_bytes or b"").decode("utf-8", errors="replace"),
+        )
     except BaseException:
         kill_tree(proc)
         # 排空管道并释放句柄，避免子进程退出后的资源泄漏警告
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except OSError:
-                    pass
+        _close_process_streams(proc)
         raise
-    return ProcessResult(
-        returncode=proc.returncode or 0,
-        stdout=(out_bytes or b"").decode("utf-8", errors="replace"),
-        stderr=(err_bytes or b"").decode("utf-8", errors="replace"),
-    )

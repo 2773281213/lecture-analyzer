@@ -13,6 +13,7 @@ from lecture_analyzer.pipeline import materials as materials_module
 from lecture_analyzer.knowledge import CourseMemory
 from lecture_analyzer.pipeline import report as report_module
 from lecture_analyzer.pipeline import review as review_module
+from lecture_analyzer.pipeline.report_input import Evidence
 from lecture_analyzer.pipeline.report import (
     borda, build_plan, generate_report, normalize_id, parse_numbers, plan_sections, resolve_ranking, save_report,
 )
@@ -37,7 +38,9 @@ def test_resolve_ranking_validates_keys_and_evidence():
         {"kp": "k3", "reason": "第二", "question_types": [], "evidence": ["P1"]},
         {"kp": "K4", "reason": "超出数量", "question_types": [], "evidence": []},
     ]})
-    entries = resolve_ranking(output, {2, 3, 4}, {"Q1", "M2", "P1"}, top_n=2)
+    evidence = Evidence(views={eid: {} for eid in ("Q1", "M2", "P1")},
+                        by_kp={2: ["Q1", "M2"], 3: ["P1"]})
+    entries = resolve_ranking(output, {2, 3, 4}, top_n=2, evidence=evidence)
     assert [(e.key, e.reason, e.types, e.evidence) for e in entries] == [
         (2, "老师说必考", ["简答题"], ["Q1", "M2"]), (3, "第二", [], ["P1"])
     ]
@@ -51,8 +54,9 @@ def test_resolve_ranking_demotes_entries_without_valid_evidence():
         {"kp": "K2", "reason": "有证据", "question_types": [], "evidence": ["Q1"]},
         {"kp": "K9", "reason": "不存在的知识点", "question_types": [], "evidence": ["Q1"]},
     ]})
+    evidence = Evidence(views={"Q1": {}}, by_kp={2: ["Q1"]})
     stats: dict[str, int] = {}
-    entries = resolve_ranking(output, {1, 2}, {"Q1"}, top_n=5, stats=stats)
+    entries = resolve_ranking(output, {1, 2}, top_n=5, evidence=evidence, stats=stats)
     assert [entry.key for entry in entries] == [2, 1]
     assert stats["demoted"] == 1
 
@@ -62,12 +66,34 @@ def test_resolve_ranking_demotes_entries_without_valid_evidence():
         {"kp": "K2", "reason": "二", "question_types": [], "evidence": []},
     ]})
     stats = {}
-    entries = resolve_ranking(no_evidence, {1, 2}, {"Q1"}, top_n=5, stats=stats)
+    entries = resolve_ranking(no_evidence, {1, 2}, top_n=5, evidence=evidence, stats=stats)
     assert [entry.key for entry in entries] == [1, 2] and stats["demoted"] == 2
 
     # 先收集再截断：无证据的 K1 在前，也不会挤掉有证据的 K2
     stats = {}
-    assert [entry.key for entry in resolve_ranking(output, {1, 2}, {"Q1"}, top_n=1, stats=stats)] == [2]
+    assert [entry.key for entry in resolve_ranking(output, {1, 2}, top_n=1, evidence=evidence, stats=stats)] == [2]
+
+
+def test_report_warnings_include_foreign_evidence():
+    warnings = report_module._ranking_warnings([
+        report_module.ModelRun("claude", foreign=2),
+        report_module.ModelRun("gemini", demoted=1),
+    ])
+    assert any("claude 有 2 个证据编号不属于所引用的知识点，已忽略" in warning for warning in warnings)
+    assert any("gemini 有 1 个候选考点没给出有效证据" in warning for warning in warnings)
+
+
+def test_resolve_ranking_rejects_evidence_owned_by_another_kp():
+    """K12 引用属于 K3 的 Q1：Q1 不能算 K12 的证据，K12 按没有证据的候选排到后面。"""
+    output = KPRanking.model_validate({"ranking": [
+        {"kp": "K12", "reason": "想借用别的知识点的原话", "question_types": [], "evidence": ["Q1"]},
+        {"kp": "K3", "reason": "原话确实支持这个知识点", "question_types": [], "evidence": ["Q1"]},
+    ]})
+    evidence = Evidence(views={"Q1": {}}, by_kp={3: ["Q1"]})
+    stats: dict[str, int] = {}
+    entries = resolve_ranking(output, {3, 12}, top_n=5, evidence=evidence, stats=stats)
+    assert [(entry.key, entry.evidence) for entry in entries] == [(3, ["Q1"]), (12, [])]
+    assert stats["demoted"] == 1 and stats["foreign"] == 1
 
 
 def _kp(key, seqs=(1,), minutes=12.0):
