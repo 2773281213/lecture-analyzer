@@ -2730,6 +2730,7 @@ def test_claude_persistent_prefix_change_rebuilds_and_same_prefix_resumes(tmp_pa
 
 def test_claude_persistent_effort_or_output_limit_restarts_with_resume(tmp_path: Path, monkeypatch):
     from lecture_analyzer.llm.harness.claude_persistent import ClaudePersistentSession
+    from lecture_analyzer.llm.harness.process import build_clean_env
 
     _, resolved = _write_py_stub(tmp_path, "fake_claude_effort.py", _CLAUDE_MULTI_STUB)
     argv_log = tmp_path / "argv.jsonl"
@@ -2738,22 +2739,26 @@ def test_claude_persistent_effort_or_output_limit_restarts_with_resume(tmp_path:
         structured="json_schema", supports_effort=True,
         env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_ARGV_LOG": str(argv_log)},
     )
+    # 与生产路径 HarnessPool 一致，用 build_clean_env 补齐 UTF-8 与基础系统环境，避免英文 Windows(cp1252) 乱码崩溃
+    env = build_clean_env(extra_env=profile.env)
     session = ClaudePersistentSession(
-        resolved, profile, dict(profile.env), _SampleSchema,
+        resolved, profile, env, _SampleSchema,
         json.dumps(_SampleSchema.model_json_schema(), ensure_ascii=False), str(uuid.uuid4()),
     )
 
-    def turn(effort: str, max_tokens: int, text: str) -> None:
+    def turn(effort: str, max_tokens: int, text: str) -> HarnessResponse:
         session.set_turn_params("系统", effort, max_tokens)
-        session.turn(HarnessRequest(profile=profile, parts=[TextPart(text)], system="系统",
-                                    schema=_SampleSchema, effort=effort, max_tokens=max_tokens))
+        return session.turn(HarnessRequest(profile=profile, parts=[TextPart(text)], system="系统",
+                                           schema=_SampleSchema, effort=effort, max_tokens=max_tokens))
 
     try:
-        turn("low", 100, "记住：红色")
+        first = turn("low", 100, "记住：红色")
+        assert json.loads(first.text)["answer"] == "OK"
         pid1 = session._proc.pid
         turn("low", 100, "第一问")  # 参数没变：同进程续跑
         assert session._proc.pid == pid1
-        turn("high", 100, "我刚才说什么？")  # effort 变化：关闭后用 --resume 重启
+        recalled = turn("high", 100, "我刚才说什么？")  # effort 变化：关闭后用 --resume 重启
+        assert json.loads(recalled.text)["answer"] == "红色"
         pid2 = session._proc.pid
         assert pid2 != pid1 and session.ready is True
         turn("high", 200, "第二问")  # 输出上限变化：同样重启

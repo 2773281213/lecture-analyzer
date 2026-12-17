@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 import threading
 import time
 from pathlib import Path
@@ -1126,7 +1127,19 @@ def test_concurrent_answers_match_serial_order(m1_env, monkeypatch):
 
 def test_multi_answers_stay_unscoped_keep_job_id_and_overlap(m1_env, monkeypatch):
     """真实多题入口 + 已有 thread + 默认持久档案 + 假 Broker：不设 qa 作用域，job_id 传播且批次并发。"""
-    from lecture_analyzer.llm.harness import broker
+    from lecture_analyzer.llm.harness import broker, discovery
+    from lecture_analyzer.llm.harness.discovery import ResolvedCommand
+
+    # 本用例经假 Broker 拦截调用，不实际启动 CLI；屏蔽本机 CLI 发现，避免未安装 claude 的环境（如 CI）失败
+    fake_resolved = ResolvedCommand(Path(sys.executable), (sys.executable,))
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": fake_resolved if kind == "claude-code" else None,
+    )
+    monkeypatch.setattr(
+        discovery, "resolve_harness_command",
+        lambda kind, explicit="": fake_resolved if kind == "claude-code" else None,
+    )
 
     profile = HarnessChannel(
         name="qa_persistent_broker", harness="claude-code", model="opus", vision=True,
