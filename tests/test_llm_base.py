@@ -110,6 +110,14 @@ def test_audio_rejected_without_audio():
         provider.generate_text([AudioPart(b"flac")])
 
 
+def test_audio_rejected_when_adapter_cannot_transport_even_if_audio_true():
+    """Anthropic 显式写 audio=true：按 can_transcribe_audio 拦截，但错误不再误称 audio=false。"""
+    provider = FakeProvider(["{}"], make_profile(adapter="anthropic", audio=True))
+    with pytest.raises(LLMError, match="当前接入方式不能发送音频") as info:
+        provider.generate_text([AudioPart(b"mp3")])
+    assert "audio = false" not in str(info.value)
+
+
 def test_unconfigured_profile_rejected():
     with pytest.raises(LLMError, match="没有填写 model"):
         FakeProvider([], make_profile(model=""))
@@ -180,3 +188,71 @@ def test_structured_defaults_by_adapter_and_effective_table():
         if group["options"] and group["options"][0]["value"] == "json_schema"
     )
     assert alias_group["label"] == "兼容写法（等同 native，会提示）"
+
+
+# ---------- 阶段三 C-2：三层字段模型、枚举与 options 校验 ----------
+
+def test_target_models_share_common_base_and_forbid_extra_fields():
+    from pydantic import ValidationError
+
+    from lecture_analyzer.llm.base import HarnessChannel, ModelProfile, _TargetBase
+
+    assert issubclass(ModelProfile, _TargetBase) and issubclass(HarnessChannel, _TargetBase)
+    # 公共字段只在公共基类声明一次，两个子类都继承
+    for field in ("name", "model", "vision", "audio", "structured", "supports_effort",
+                  "max_context", "max_output", "tokens_per_char", "timeout_s", "fallback_profile"):
+        assert field in _TargetBase.model_fields
+    with pytest.raises(ValidationError):
+        make_profile(foo=1)
+    with pytest.raises(ValidationError):
+        HarnessChannel(name="c", harness="codex", foo=1)
+    with pytest.raises(ValidationError):
+        HarnessChannel(name="c", harness="codex", stream_idle_s=0)
+    with pytest.raises(ValidationError):
+        make_profile(max_output=0)
+    # Harness 的 env、max_concurrency 等顶层字段仍由 HarnessChannel 自己接受（D8：ApiOptions 不管这些）
+    channel = HarnessChannel(name="c", harness="codex", env={"A": "B"}, max_concurrency=4, max_retries=1)
+    assert channel.env == {"A": "B"} and channel.max_concurrency == 4 and channel.max_retries == 1
+
+
+def test_api_options_are_validated_and_written_defaults_are_kept():
+    """D19：options 保持 dict，exclude_unset=True 回填；显式写默认值与没写必须区分。"""
+    from pydantic import ValidationError
+
+    for bad in ({"max_token_param": "x"}, {"max_tokens_param": "max_new_tokens"},
+                {"stream_idle_s": 0}, {"stream_idle_s": -1}, {"extra_body": "not-a-table"}):
+        with pytest.raises(ValidationError):
+            make_profile(options=bad)
+    explicit = make_profile(options={"stream": False, "include_usage": True})
+    implicit = make_profile()
+    assert explicit.options == {"stream": False, "include_usage": True}  # 显式写的默认值保留
+    assert implicit.options == {}  # 没写的键不补
+    assert explicit.stream_idle_s == implicit.stream_idle_s == 300.0
+
+
+def test_session_mode_and_extract_session_are_literals():
+    from pydantic import ValidationError
+
+    from lecture_analyzer.llm.base import HarnessChannel
+
+    with pytest.raises(ValidationError):
+        HarnessChannel(name="c", harness="claude-code", session_mode="warm")
+    with pytest.raises(ValidationError):
+        HarnessChannel(name="c", harness="claude-code", extract_session="course_all")
+    channel = HarnessChannel(
+        name="c", harness="claude-code", session_mode="stateless", extract_session="course"
+    )
+    assert channel.session_mode == "stateless" and channel.extract_session == "course"
+
+
+def test_can_transcribe_audio_checks_audio_transport():
+    """C-4：anthropic 写 audio=true 也不算能转写；非 antigravity 的 Harness 同样按不支持处理。"""
+    from lecture_analyzer.llm.base import HarnessChannel
+
+    assert make_profile(adapter="anthropic", audio=True).can_transcribe_audio is False
+    assert make_profile(adapter="openai_compat", audio=True).can_transcribe_audio is True
+    assert make_profile(adapter="gemini", audio=True).can_transcribe_audio is True
+    plain = HarnessChannel(name="c", harness="claude-code", audio=True)
+    assert plain.can_transcribe_audio is False
+    antigravity = HarnessChannel(name="a", harness="antigravity", model="gemini-4-neon", audio=True)
+    assert antigravity.can_transcribe_audio is True

@@ -87,6 +87,7 @@ def create_backend(
         from .llm_backend import LLMTranscriber
 
         profile = cfg.resolve_target(arg or cfg.asr.llm_profile)
+        cfg.ensure_target_usable(profile, ref=arg or cfg.asr.llm_profile)
         if isinstance(profile, HarnessChannel) and profile.is_antigravity_gemini and not profile.audio:
             profile = profile.model_copy(update={"audio": True})
         alternate_profiles = [

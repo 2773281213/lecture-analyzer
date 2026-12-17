@@ -98,7 +98,9 @@ STUB = "x"
 
 
 def test_isolate_user_config_is_known_harness_field(tmp_path: Path):
-    """H-2：isolate_user_config 进入 HarnessChannel 字段表与 options，不落入 extra_options。"""
+    """H-2/C-2：isolate_user_config 进入 HarnessChannel 字段表与 options；旧 extra_options 收纳袋已删除。"""
+    from lecture_analyzer.llm.base import HarnessChannel
+
     cfg = load_config(_write_config(tmp_path, """
 [harnesses.codex]
 harness = "codex"
@@ -108,8 +110,8 @@ ignore_user_config = true
 """))
     channel = cfg.channel("codex")
     assert channel.isolate_user_config is True and channel.ignore_user_config is True
-    assert channel.extra_options == {}
     assert channel.options["isolate_user_config"] is True
+    assert "extra_options" not in HarnessChannel.model_fields
 
 
 def test_workspace_access_defaults_only_claude_code(tmp_path: Path):
@@ -147,7 +149,7 @@ def _full_harness_channel() -> HarnessChannel:
         session_mode="stateless", workspace_access=True, fallback="api", fallback_on_quota=False,
         pool_max_processes=7, idle_timeout_s=123.0, extract_session="course",
         cleanup_conversation=False, env={"A": "B"}, max_concurrency=3, max_retries=2,
-        ignore_user_config=True, isolate_user_config=True, stream_idle_s=900.0, extra_options={"foo": "bar"},
+        ignore_user_config=True, isolate_user_config=True, stream_idle_s=900.0,
     )
 
 
@@ -474,7 +476,7 @@ LEC_SMOKE_FLAG = "1"
     assert "# 旧格式行尾注释" in text
     channel = migrated.channel("agy_gemini")
     assert channel.harness == "antigravity" and channel.cleanup_conversation is True
-    assert channel.env == {"LEC_SMOKE_FLAG": "1"} and not channel.extra_options
+    assert channel.env == {"LEC_SMOKE_FLAG": "1"} and "extra_options" not in HarnessChannel.model_fields
     assert migrated.legacy_harness_models == set() and migrated.steps["qa"] == "agy_gemini"
     assert isinstance(migrated.resolve_target("agy_gemini"), HarnessChannel)
 
@@ -1162,3 +1164,27 @@ def test_runtime_fingerprint_fields_and_exclusions(monkeypatch):
         HarnessChannel, "harness_resolved", lambda self: SimpleNamespace(executable="C:/other/claude.exe")
     )
     assert profile.runtime_fingerprint() != fp
+
+def test_legacy_harness_options_env_and_concurrency_still_load(tmp_path: Path):
+    """C-2：旧 [models.x] adapter=harness 的 options 含 env、max_concurrency 时照常提升为 HarnessChannel。"""
+    cfg = load_config(_write_config(tmp_path, """
+[models.legacy_local]
+adapter = "harness"
+model = "opus"
+structured = "native"
+supports_effort = true
+
+[models.legacy_local.options]
+harness = "claude-code"
+session_mode = "stateless"
+workspace_access = false
+env = { LEC_FLAG = "1" }
+max_concurrency = 5
+max_retries = 2
+"""))
+    channel = cfg.channel("legacy_local")
+    assert channel.harness_kind == "claude-code"
+    assert channel.session_mode == "stateless" and channel.workspace_access is False
+    assert channel.env == {"LEC_FLAG": "1"} and channel.max_concurrency == 5 and channel.max_retries == 2
+    assert "legacy_local" in cfg.legacy_harness_models and "legacy_local" not in cfg.models
+    assert not [issue for issue in cfg.issues() if issue.level == "profile_unusable" and "legacy_local" in issue.message]

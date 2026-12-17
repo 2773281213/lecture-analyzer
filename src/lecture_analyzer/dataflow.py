@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-from .config import AppConfig, ConfigError
+from .config import STEP_ORDER, AppConfig, ConfigError
 from .llm import HarnessChannel, ModelProfile
 from .llm.base import LOCAL_HOSTS
 
@@ -26,9 +26,8 @@ STEP_CONTENT = {
     "qa_retrieve": "问题、最近几轮对话、提问附件和课程知识点目录",
     "qa": "问题、最近几轮对话、相关笔记与转写片段、老师原话、课件页和提问附件",
 }
-# 设置页按这个顺序列步骤（与 config_edit.STEP_LABELS 的步骤键一致）
-STEP_ORDER = ("page_digest", "match", "exam_plan", "extract", "integrate", "review", "material", "report",
-              "qa_retrieve", "qa")
+# 设置页按 config.STEP_ORDER 列步骤（与 config_edit.STEP_LABELS 的步骤键一致）
+# （步骤键的单一来源在 config.py；这里保留同名引用供既有调用方使用）
 
 # 已知的官方接口主机（填这些地址时不算中转站）；不在表里的自定义地址按第三方服务提示
 OFFICIAL_HOSTS = {

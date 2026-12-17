@@ -130,10 +130,10 @@
     <h2>模型接入概览</h2>
     <p class="small">档案 {{ access_summary.counts.total }} 个：已就绪 {{ access_summary.counts.ready }} · 未就绪 {{ access_summary.counts.not_ready }}</p>
     <p class="small">步骤 {{ access_summary.steps_ok + access_summary.steps_bad }} 个：{{ access_summary.steps_ok }} 个可用{% if access_summary.steps_bad %}；{{ access_summary.steps_bad }} 个指向未配置或有问题的档案 → <a href="#steps">去「各步骤」</a>{% endif %}</p>
-    {% if access_summary.problems %}
-    <p class="small">配置问题 {{ access_summary.problems | length }} 条：</p>
+    {% if access_summary.issues %}
+    <p class="small">配置问题 {{ access_summary.issues | length }} 条：</p>
     <ul class="plain-list small">
-      {% for problem in access_summary.problems %}<li>{{ problem }}</li>{% endfor %}
+      {% for issue in access_summary.issues %}<li{% if issue.level == 'hint' %} class="muted"{% endif %}>{% set location = (issue.target ~ ' · ' ~ issue.field) if (issue.target and issue.field) else (issue.target or issue.field or '') %}{% if location %}<span class="muted">[{{ location }}]</span> {% endif %}{{ issue.message }}</li>{% endfor %}
     </ul>
     {% else %}
     <p class="small muted">没有配置问题</p>

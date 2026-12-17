@@ -78,8 +78,9 @@ class LLMTranscriber(ASRBackend):
     ) -> None:
         self.providers = [provider, *alternates]
         for candidate in self.providers:
-            if not candidate.profile.audio:
-                raise ASRError(f"模型档案「{candidate.profile.name}」不支持音频输入（audio = false）")
+            if not candidate.profile.can_transcribe_audio:
+                detail = "当前接入方式不能发送音频" if candidate.profile.audio else "audio = false"
+                raise ASRError(f"模型档案「{candidate.profile.name}」不支持音频输入（{detail}）")
         self.provider = provider
         self.work_dir = work_dir
         self.chunk_seconds = chunk_minutes * 60

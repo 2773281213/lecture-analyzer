@@ -175,12 +175,16 @@ def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
 
 
 def _access_summary(cfg: AppConfig, rows: list[dict[str, Any]]) -> dict[str, Any]:
-    """U-1 接入概览：状态计数（U-4 前只分已就绪 / 未就绪）、步骤覆盖、cfg.check() 发现的问题。"""
+    """U-1 接入概览：状态计数（U-4 前只分已就绪 / 未就绪）、步骤覆盖、cfg.issues() 发现的问题。
+
+    第三章口径：C-4 落地后改用 issues()，hint 级也上屏（非 hint 的 message 与旧 check() 一致）。
+    """
     steps_ok = 0
     steps_bad = 0
     for step in config_edit.STEP_LABELS:
         try:
             target = cfg.resolve_target(cfg.steps.get(step, ""))
+            cfg.ensure_target_usable(target)
         except ConfigError:
             steps_bad += 1
             continue
@@ -201,7 +205,7 @@ def _access_summary(cfg: AppConfig, rows: list[dict[str, Any]]) -> dict[str, Any
         },
         "steps_ok": steps_ok,
         "steps_bad": steps_bad,
-        "problems": cfg.check(),
+        "issues": cfg.issues(),
     }
 
 
@@ -214,17 +218,17 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     api_rows = [_profile_row(name, profile, pool_stats, cfg) for name, profile in cfg.models.items()]
     harness_rows = [_harness_row(name, channel, pool_stats, cfg) for name, channel in cfg.harnesses.items()]
     for row in api_rows:
-        row["ref"] = row["name"]
+        row["ref"] = cfg.ref_for_target(cfg.models[row["name"]])
     for row in harness_rows:
-        row["ref"] = f"harness:{row['name']}"
+        row["ref"] = cfg.ref_for_target(cfg.harnesses[row["name"]])
     rows = [*api_rows, *harness_rows]
     compatible_counts = {row["ref"]: sum(1 for _, _, _, usable in steps if row["ref"] in usable) for row in rows}
     for row in rows:
         row["compatible_steps"] = compatible_counts[row["ref"]]
-    # 删除与替代改指交互：为每个卡片预计算引用位置与能力兼容的替代者
+    # 删除与替代改指交互：引用检查、候选与改指都用带命名空间的规范引用
     for row in rows:
-        row["refs"] = config_edit.reference_locations(cfg, row["name"], courses=courses)
-        row["replacements"] = config_edit.compatible_replacements(cfg, row["name"], courses)
+        row["refs"] = config_edit.reference_locations(cfg, row["ref"], courses=courses)
+        row["replacements"] = config_edit.compatible_replacements(cfg, row["ref"], courses)
     slow_harness_steps = []
     for step, label, current, _ in steps:
         if step not in _SLOW_HARNESS_STEPS:
@@ -462,14 +466,15 @@ def _harness_row(
 
 
 def _usable(cfg: AppConfig, step: str) -> list[str]:
-    """能用于这一步的目标引用（API 档案裸名，Harness 渠道 harness:<name>）。"""
+    """能用于这一步的目标引用（由目标对象生成规范引用；同名 API 带 model: 前缀）。"""
     refs: list[str] = []
-    for name in [*cfg.models, *(f"harness:{n}" for n in cfg.harnesses)]:
+    for target in [*cfg.models.values(), *cfg.harnesses.values()]:
+        ref = cfg.ref_for_target(target)
         try:
-            cfg.profile_for_step(step, name)
+            cfg.profile_for_step(step, ref)
         except ValueError:
             continue
-        refs.append(name)
+        refs.append(ref)
     return refs
 
 
@@ -704,15 +709,17 @@ async def _delete_target_from_form(request: Request, name: str, section: str) ->
     form = await read_form(request, SETTINGS_FORM_BYTES)
     if section == "harnesses":
         name = _harness_name(request, name)
+        target_ref = f"harness:{name}"
         anchor = f"/settings#harness-{name}"
     else:
         name = _profile_name(request, name)
+        target_ref = f"model:{name}"
         anchor = f"/settings#model-{name}"
     replacement = form.get("replacement", "").strip()
     try:
         with library_of(request) as library:
             updated = config_edit.delete_target(
-                request.app.state.cfg, name, library=library, replacement=replacement
+                request.app.state.cfg, target_ref, library=library, replacement=replacement
             )
     except ValueError as exc:
         flash(request, str(exc), "error")

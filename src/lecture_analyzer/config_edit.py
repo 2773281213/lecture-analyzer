@@ -14,6 +14,8 @@ import os
 import re
 import shlex
 import tempfile
+import tomllib
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,9 +25,10 @@ import tomlkit
 from dotenv import dotenv_values
 
 from .asr import ASR_BACKENDS
-from .config import AppConfig, ConfigError, _missing_capabilities, load_config
+from .config import AppConfig, ConfigError, _missing_capabilities, load_config, validate_strict
 from .credentials import check_name, set_secret
 from .llm import HarnessChannel, ModelProfile
+from .llm import presets as llm_presets
 from .llm.base import STRUCTURED_MODES
 
 STEP_LABELS = {
@@ -71,24 +74,52 @@ def config_file(cfg: AppConfig) -> Path:
     return cfg.source
 
 
-def _save_document(cfg: AppConfig, doc: Any) -> AppConfig:
-    """把改好的 tomlkit 文档原子写回 config.toml，先写临时文件试读，成功后再替换。"""
+def _read_before(path: Path) -> dict[str, Any] | None:
+    """写入前的原始 TOML，供 validate_strict 识别同路径且值/类型未变的旧未知键。"""
+    try:
+        with path.open("rb") as file:
+            return tomllib.load(file)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+
+
+def _save_document(cfg: AppConfig, doc: Any, touched: set[tuple[str, ...]]) -> AppConfig:
+    """把改好的 tomlkit 文档原子写回 config.toml，先写临时文件试读，成功后再替换。
+
+    C-3/D8：试读走 validate_strict(written, touched, before=原始文档)，只严格校验本次写入
+    涉及的表；被触及表里同路径、值/类型都没变的旧未知键只在校验副本中剥离（原文保留）。
+    不通过就抛 ConfigError，原文件不动。宽容的 load_config 只用于启动和读取。
+    """
     path = config_file(cfg)
+    before = _read_before(path)
     fd, temp = tempfile.mkstemp(prefix=".config-", suffix=".toml", dir=path.parent)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as file:
             file.write(tomlkit.dumps(doc))
-        load_config(Path(temp))  # 试读：配置有误时抛出 ConfigError，原文件不动
+        with Path(temp).open("rb") as file:
+            written = tomllib.load(file)
+        validate_strict(written, touched, before=before)  # 不通过时原文件不动
         os.replace(temp, path)
     finally:
         Path(temp).unlink(missing_ok=True)
     return load_config(path)
 
 
-def update_config(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> AppConfig:
-    """按 {(表, …, 键): 值} 修改 config.toml（值为 None 表示删掉这一项），返回重新读取的配置。"""
-    path = config_file(cfg)
-    doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+def _touched_tables(changes: dict[tuple[str, ...], Any]) -> set[tuple[str, ...]]:
+    """从 update_config 的 changes 键推导本次写入涉及的表路径（供 validate_strict 使用）。"""
+    touched: set[tuple[str, ...]] = set()
+    for keys in changes:
+        if not keys:
+            continue
+        if keys[0] in ("models", "harnesses") and len(keys) >= 2:
+            touched.add((keys[0], keys[1]))
+        else:
+            touched.add((keys[0],))
+    return touched
+
+
+def _apply_changes(doc: Any, changes: dict[tuple[str, ...], Any]) -> None:
+    """把 {(表, …, 键): 值} 应用到 tomlkit 文档（值为 None 表示删掉这一项）。"""
     for keys, value in changes.items():
         table: Any = doc
         for key in keys[:-1]:
@@ -99,16 +130,60 @@ def update_config(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> AppCon
             table.pop(keys[-1], None)
         else:
             table[keys[-1]] = value
-    return _save_document(cfg, doc)
+
+
+def _candidate_raw(doc: Any) -> dict[str, Any]:
+    """把候选 tomlkit 文档重新解析成普通 TOML 数据（与写盘后再试读等价）。"""
+    return tomllib.loads(tomlkit.dumps(doc))
+
+
+def _preflight_document(cfg: AppConfig, doc: Any, touched: set[tuple[str, ...]]) -> None:
+    """在任何外部存储（.env / SQLite）修改前，完整构造候选配置并做严格校验。"""
+    path = config_file(cfg)
+    validate_strict(_candidate_raw(doc), touched, before=_read_before(path))
+
+
+def _preflight_changes(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> None:
+    path = config_file(cfg)
+    doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    _apply_changes(doc, changes)
+    _preflight_document(cfg, doc, _touched_tables(changes))
+
+
+def update_config(cfg: AppConfig, changes: dict[tuple[str, ...], Any]) -> AppConfig:
+    """按 {(表, …, 键): 值} 修改 config.toml（值为 None 表示删掉这一项），返回重新读取的配置。"""
+    path = config_file(cfg)
+    doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    _apply_changes(doc, changes)
+    return _save_document(cfg, doc, _touched_tables(changes))
 
 
 class ChannelInUseError(ConfigError):
     """删除被引用的渠道/档案：detail 携带全部引用位置。"""
 
 
-def _refers_to(ref: str, name: str) -> bool:
+def _same_target(a: ModelProfile | HarnessChannel, b: ModelProfile | HarnessChannel) -> bool:
+    """目标身份 = 所属命名空间 + 名称；同名 API 与 Harness 是两个不同目标。"""
+    return type(a) is type(b) and a.name == b.name
+
+
+def _refers_to(cfg: AppConfig, ref: str, target: ModelProfile | HarnessChannel) -> bool:
+    """引用是否指向指定目标（保留命名空间）。
+
+    显式 model: / harness: 只匹配对应类型；裸名只在命名空间无歧义时匹配。
+    """
     text = (ref or "").strip()
-    return text in (name, f"harness:{name}", f"model:{name}")
+    if not text:
+        return False
+    if text.startswith("harness:"):
+        return isinstance(target, HarnessChannel) and text[len("harness:"):] == target.name
+    if text.startswith("model:"):
+        return isinstance(target, ModelProfile) and text[len("model:"):] == target.name
+    if text != target.name:
+        return False
+    if isinstance(target, ModelProfile):
+        return target.name not in cfg._harness_names
+    return target.name not in cfg._model_names
 
 
 def _iter_courses(library: Any = None, courses: Any = None) -> list[Any]:
@@ -118,70 +193,95 @@ def _iter_courses(library: Any = None, courses: Any = None) -> list[Any]:
     return list(library.courses()) if library is not None else []
 
 
-def reference_locations(cfg: AppConfig, name: str, library: Any = None, *, courses: Any = None) -> list[str]:
-    """删除前全量引用检查：[steps]、所有 fallback、[asr].llm_profile、SQLite courses.asr。"""
+def reference_locations(
+    cfg: AppConfig,
+    target: ModelProfile | HarnessChannel | str,
+    library: Any = None,
+    *,
+    courses: Any = None,
+) -> list[str]:
+    """删除前全量引用检查：[steps]、所有 fallback、[asr].llm_profile、SQLite courses.asr。
+
+    target 可以是目标对象或引用；检查时保留命名空间，显式前缀只匹配对应类型，
+    裸名仅在无歧义时匹配。
+    """
+    target_obj = target if isinstance(target, (ModelProfile, HarnessChannel)) else cfg.resolve_target(target)
     locations: list[str] = []
     for step in STEP_LABELS:
-        if _refers_to(cfg.steps.get(step, ""), name):
+        if _refers_to(cfg, cfg.steps.get(step, ""), target_obj):
             locations.append(f"步骤「{STEP_LABELS[step].split('（')[0]}」")
-    if _refers_to(cfg.asr.llm_profile, name):
+    if _refers_to(cfg, cfg.asr.llm_profile, target_obj):
         locations.append("全局大模型转写 [asr].llm_profile")
     for mname, profile in cfg.models.items():
-        if mname != name and _refers_to(str(profile.options.get("fallback") or ""), name):
+        if _same_target(profile, target_obj):
+            continue
+        if _refers_to(cfg, str(profile.options.get("fallback") or ""), target_obj):
             locations.append(f"档案「{mname}」的 fallback")
     for hname, channel in cfg.harnesses.items():
-        if hname != name and _refers_to(channel.fallback or "", name):
+        if _same_target(channel, target_obj):
+            continue
+        if _refers_to(cfg, channel.fallback or "", target_obj):
             locations.append(f"渠道「{hname}」的 fallback")
     for course in _iter_courses(library, courses):
         spec = (getattr(course, "asr", None) or "").strip()
         if spec.startswith("llm:"):
             arg = spec.split(":", 1)[1]
-            if _refers_to(arg, name):
+            if _refers_to(cfg, arg, target_obj):
                 locations.append(f"课程「{course.name}」的转写方案（{spec}）")
     return locations
 
 
 def _replacement_ref(cfg: AppConfig, replacement: str) -> str:
+    """由解析后的目标对象生成无歧义引用（修复 harness:swap 被写成 harness:harness:swap）。"""
     target = cfg.resolve_target(replacement)
-    return f"harness:{replacement}" if isinstance(target, HarnessChannel) else replacement
+    return cfg.ref_for_target(target)
 
 
 def _iter_targets(cfg: AppConfig):
-    """按展示口径枚举所有可配置目标；旧 [models.x] adapter="harness" 只以 HarnessChannel 出现一次。"""
+    """枚举所有可配置目标；同名 API 与 Harness 是两个独立目标，均保留（旧格式 harness 只在 harnesses 出现一次）。"""
     for name, profile in cfg.models.items():
-        if name in cfg.harnesses:
-            continue
         yield name, profile
     for name, channel in cfg.harnesses.items():
         yield name, channel
 
 
-def compatible_replacements(cfg: AppConfig, name: str, courses: Any = ()) -> list[dict[str, Any]]:
-    """筛选可替代 name 的目标：排除自己、已配置且不缺地址、满足所有被引用步骤的能力要求，
-    并且当 name 被 [asr].llm_profile 或任意课程转写引用时还必须支持听音频。"""
-    referenced_steps = [step for step in STEP_LABELS if _refers_to(cfg.steps.get(step, ""), name)]
-    audio_required = _refers_to(cfg.asr.llm_profile, name) or any(
+def compatible_replacements(
+    cfg: AppConfig,
+    target: ModelProfile | HarnessChannel | str,
+    courses: Any = (),
+) -> list[dict[str, Any]]:
+    """筛选可替代 target 的目标：排除自己、已配置且不缺地址、可用且满足所有被引用步骤的能力要求，
+    并且当 target 被 [asr].llm_profile 或任意课程转写引用时还必须支持听音频。"""
+    target_obj = target if isinstance(target, (ModelProfile, HarnessChannel)) else cfg.resolve_target(target)
+    referenced_steps = [
+        step for step in STEP_LABELS if _refers_to(cfg, cfg.steps.get(step, ""), target_obj)
+    ]
+    audio_required = _refers_to(cfg, cfg.asr.llm_profile, target_obj) or any(
         (getattr(course, "asr", None) or "").strip().startswith("llm:")
-        and _refers_to((getattr(course, "asr", None) or "").split(":", 1)[1], name)
+        and _refers_to(cfg, (getattr(course, "asr", None) or "").split(":", 1)[1], target_obj)
         for course in _iter_courses(courses=courses)
     )
     result: list[dict[str, Any]] = []
-    for candidate_name, target in _iter_targets(cfg):
-        if candidate_name == name:
+    for candidate_name, candidate in _iter_targets(cfg):
+        if _same_target(candidate, target_obj):
             continue
-        if not target.is_configured:
+        try:
+            cfg.ensure_target_usable(candidate)
+        except ConfigError:
+            continue  # 零/负预算等硬性不可用目标不能作为替代者
+        if not candidate.is_configured:
             continue
-        if isinstance(target, ModelProfile) and target.missing_base_url:
+        if isinstance(candidate, ModelProfile) and candidate.missing_base_url:
             continue
-        if any(_missing_capabilities(step, target) for step in referenced_steps):
+        if any(_missing_capabilities(step, candidate) for step in referenced_steps):
             continue
-        if audio_required and not target.can_transcribe_audio:
+        if audio_required and not candidate.can_transcribe_audio:
             continue
         result.append({
-            "ref": _ref_for(cfg, candidate_name),
+            "ref": cfg.ref_for_target(candidate),  # 直接由目标对象生成，不再拿裸名重新解析
             "name": candidate_name,
-            "label": f"{candidate_name}（{target.model}）",
-            "is_harness": isinstance(target, HarnessChannel),
+            "label": f"{candidate_name}（{candidate.model}）",
+            "is_harness": isinstance(candidate, HarnessChannel),
         })
     return result
 
@@ -311,99 +411,145 @@ def delete_target(
     - 先改数据库 courses.asr 引用，再经 tomlkit + 临时文件试读原子删盘；配置写盘成功后由路由层清理运行态；
     - API 档案不默认删凭据管理器里的密钥（设置页单独提示）。
     """
-    target = cfg.resolve_target(name)
+    raw_ref = (name or "").strip()
+    try:
+        target = cfg.resolve_target(raw_ref)
+    except ConfigError:
+        # 名称同时被一个有效目标和一个被隔离声明占用时，裸名解析按歧义拒绝是执行路径的正确行为；
+        # 删除面板明确针对当前可见的有效目标，这里仍允许按裸名删除它（另一张表按原始 adapter 决定是否连带）。
+        if raw_ref.startswith(("model:", "harness:")):
+            raise
+        valid = []
+        if raw_ref in cfg.models:
+            valid.append(cfg.models[raw_ref])
+        if raw_ref in cfg.harnesses:
+            valid.append(cfg.harnesses[raw_ref])
+        if len(valid) != 1 or not (raw_ref in cfg.isolated_models or raw_ref in cfg.isolated_harnesses):
+            raise
+        target = valid[0]
+    name = target.name  # 支持显式 harness:/model: 前缀（同名隔离档案存在时据此消歧）
     courses = _iter_courses(library)
-    locations = reference_locations(cfg, name, courses=courses)
+    locations = reference_locations(cfg, target, courses=courses)
     replacement_value = clean_value(replacement) if replacement else ""
     if locations and not replacement_value:
         raise ChannelInUseError("该档案/渠道正在被引用：" + "、".join(locations))
     replacement_ref = ""
     replacement_target = None
     if replacement_value:
-        if replacement_value == name:
-            raise ConfigError("替代者不能是被删除的渠道本身")
         replacement_target = cfg.resolve_target(replacement_value)
-        replacement_ref = _replacement_ref(cfg, replacement_value)
+        if _same_target(replacement_target, target):
+            raise ConfigError("替代者不能是被删除的渠道本身")
+        cfg.ensure_target_usable(replacement_target)  # 零预算等不可用目标不得作为替代者
+        replacement_ref = cfg.ref_for_target(replacement_target)
         if not replacement_target.is_configured:
             raise ConfigError(f"替代者「{replacement_value}」还没有填写型号")
         if isinstance(replacement_target, ModelProfile) and replacement_target.missing_base_url:
             raise ConfigError(f"替代者「{replacement_value}」还没有填写接口地址（/v1）")
         for step in STEP_LABELS:
-            if _refers_to(cfg.steps.get(step, ""), name):
+            if _refers_to(cfg, cfg.steps.get(step, ""), target):
                 missing = _missing_capabilities(step, replacement_target)
                 if missing:
                     raise ConfigError(
                         f"替代者「{replacement_value}」不具备步骤「{STEP_LABELS[step].split('（')[0]}」"
                         f"需要的能力：{', '.join(missing)}"
                     )
-        if _refers_to(cfg.asr.llm_profile, name) and not replacement_target.can_transcribe_audio:
+        if _refers_to(cfg, cfg.asr.llm_profile, target) and not replacement_target.can_transcribe_audio:
             raise ConfigError(f"替代者「{replacement_value}」不支持音频输入，不能接替大模型转写")
         for course in courses:
             spec = (getattr(course, "asr", None) or "").strip()
             if spec.startswith("llm:"):
                 arg = spec.split(":", 1)[1]
-                if _refers_to(arg, name) and not replacement_target.can_transcribe_audio:
+                if _refers_to(cfg, arg, target) and not replacement_target.can_transcribe_audio:
                     raise ConfigError(
                         f"替代者「{replacement_value}」不支持音频输入，"
                         f"不能接替课程「{course.name}」的大模型转写"
                     )
 
-    # 1) 先改 SQLite 课程转写引用，再改配置：有替代者时课程先指向替代者，被删目标不会再被课程引用，
-    #    不会留下死链；这一步失败就不会继续改配置，避免课程与配置不一致。
-    for course in courses:
-        spec = (getattr(course, "asr", None) or "").strip()
-        if spec.startswith("llm:"):
-            arg = spec.split(":", 1)[1]
-            if _refers_to(arg, name):
-                library.update_course(course.id, asr=f"llm:{replacement_ref}")
-
-    # 2) 改配置引用并原子删盘
+    # 1) 先在内存中完整构造候选 TOML 并严格预检（此时 .env / SQLite 都还没动）
     path = config_file(cfg)
     doc = tomlkit.parse(path.read_text(encoding="utf-8"))
+    touched: set[tuple[str, ...]] = set()
     if replacement_value:
         steps_table = doc.get("steps")
         for step in STEP_LABELS:
             # DEFAULT_STEPS 隐式指向被删目标的步骤也要显式写进 [steps]，否则删盘后仍会解析回默认值
-            if _refers_to(cfg.steps.get(step, ""), name):
+            if _refers_to(cfg, cfg.steps.get(step, ""), target):
                 if steps_table is None:
                     steps_table = tomlkit.table()
                     doc["steps"] = steps_table
                 steps_table[step] = replacement_ref
+                touched.add(("steps",))
         asr_table = doc.get("asr")
-        if asr_table is not None and "llm_profile" in asr_table and _refers_to(str(asr_table["llm_profile"]), name):
+        if (asr_table is not None and "llm_profile" in asr_table
+                and _refers_to(cfg, str(asr_table["llm_profile"]), target)):
             asr_table["llm_profile"] = replacement_ref
+            touched.add(("asr",))
         models_table = doc.get("models")
         if models_table is not None:
             for mname in list(models_table):
-                if mname == name:
+                if isinstance(target, ModelProfile) and mname == target.name:
                     continue
-                options = models_table[mname].get("options")
-                if options is not None and "fallback" in options and _refers_to(str(options["fallback"]), name):
+                profile_table = models_table[mname]
+                options = profile_table.get("options") if hasattr(profile_table, "get") else None
+                if (options is not None and "fallback" in options
+                        and _refers_to(cfg, str(options["fallback"]), target)):
                     # 替代者恰好就是这个档案自身时，删掉它的 fallback，避免改成指向自己
                     if isinstance(replacement_target, ModelProfile) and mname == replacement_target.name:
                         options.pop("fallback", None)
                     else:
                         options["fallback"] = replacement_ref
+                    touched.add(("models", str(mname)))
         harnesses_table = doc.get("harnesses")
         if harnesses_table is not None:
             for hname in list(harnesses_table):
-                if hname == name:
+                if isinstance(target, HarnessChannel) and hname == target.name:
                     continue
-                if "fallback" in harnesses_table[hname] and _refers_to(str(harnesses_table[hname]["fallback"]), name):
+                if ("fallback" in harnesses_table[hname]
+                        and _refers_to(cfg, str(harnesses_table[hname]["fallback"]), target)):
                     if isinstance(replacement_target, HarnessChannel) and hname == replacement_target.name:
                         harnesses_table[hname].pop("fallback", None)
                     else:
                         harnesses_table[hname]["fallback"] = replacement_ref
+                    touched.add(("harnesses", str(hname)))
 
     if isinstance(target, HarnessChannel):
         if name in (doc.get("harnesses") or {}):
             _delete_table_with_comments(doc, ("harnesses", name))
-        if name in (doc.get("models") or {}):
-            _delete_table_with_comments(doc, ("models", name))  # 旧格式 [models.x] adapter="harness" 一并删掉
+            touched.add(("harnesses", name))
+        models_table = doc.get("models")
+        raw_model = models_table[name] if models_table is not None and name in models_table else None
+        # 只有原始 [models.x] 明确是旧格式 adapter="harness" 才连带删除；同名 API 档案保留
+        if isinstance(raw_model, Mapping) and str(raw_model.get("adapter") or "") == "harness":
+            _delete_table_with_comments(doc, ("models", name))
+            touched.add(("models", name))
     else:
         if name in (doc.get("models") or {}):
             _delete_table_with_comments(doc, ("models", name))
-    return _save_document(cfg, doc)
+            touched.add(("models", name))
+
+    _preflight_document(cfg, doc, touched)
+
+    # 2) 预检通过后才改 SQLite 课程转写引用；保存失败时回滚已改的课程
+    course_updates: list[tuple[Any, str]] = []
+    for course in courses:
+        spec = (getattr(course, "asr", None) or "").strip()
+        if spec.startswith("llm:"):
+            arg = spec.split(":", 1)[1]
+            if _refers_to(cfg, arg, target):
+                course_updates.append((course.id, spec))
+    applied: list[tuple[Any, str]] = []
+    try:
+        for course_id, old_spec in course_updates:
+            library.update_course(course_id, asr=f"llm:{replacement_ref}")
+            applied.append((course_id, old_spec))
+        return _save_document(cfg, doc, touched)
+    except Exception:
+        for course_id, old_spec in reversed(applied):
+            try:
+                library.update_course(course_id, asr=old_spec)
+            except Exception:
+                pass
+        raise
 
 
 def _toml_subitem(container: Any, key: str) -> Any:
@@ -478,14 +624,20 @@ def migrate_legacy_harnesses(cfg: AppConfig) -> tuple[AppConfig, list[str]]:
             _flatten_options_into(table, options_item)
         moved.append(name)
 
-    return _save_document(cfg, doc), moved
+    return _save_document(cfg, doc, {("harnesses", moved_name) for moved_name in moved}), moved
 
 
 def set_steps(cfg: AppConfig, steps: dict[str, str]) -> AppConfig:
-    """各步骤用哪个模型档案；档案必须存在并具备这一步需要的能力。"""
+    """各步骤用哪个模型档案；新指定的档案必须存在并具备这一步需要的能力。
+
+    未修改的步骤（提交值与当前值相同）原样保留，即使当前引用已不可用，也不会因保存其他步骤
+    被连带拒绝或被静默改指（与设置页的不可用占位项配合）。
+    """
     for step, name in steps.items():
         if step not in STEP_LABELS:
             raise ConfigError(f"未知的步骤：{step}")
+        if cfg.steps.get(step) == name:
+            continue
         cfg.profile_for_step(step, name)
     return update_config(cfg, {("steps", step): name for step, name in steps.items()})
 
@@ -501,9 +653,9 @@ def _table_for(cfg: AppConfig, target: ModelProfile | HarnessChannel) -> str:
 
 
 def _ref_for(cfg: AppConfig, name: str) -> str:
-    """把目标引用写成规范形式：Harness 渠道写 harness:<name>，API 档案保持裸名。"""
+    """把目标引用写成规范形式：由解析后的对象生成（Harness 写 harness:<name>，API 同名占用写 model:<name>）。"""
     target = cfg.resolve_target(name)
-    return f"harness:{target.name}" if isinstance(target, HarnessChannel) else target.name
+    return cfg.ref_for_target(target)
 
 
 def normalize_step_selection(steps: list[str] | None) -> list[str]:
@@ -544,11 +696,12 @@ def apply_single_model(
     返回（新配置，已更新的步骤键列表，因能力不满足而跳过的步骤键列表）。
     """
     target = cfg.resolve_target(name)
+    cfg.ensure_target_usable(target)  # 零/负预算等硬性不可用目标不允许一键套用
     if not target.is_configured:
         raise ConfigError(f"模型档案「{name}」还没有填写型号，无法一键套用")
     if isinstance(target, ModelProfile) and target.missing_base_url:
         raise ConfigError(f"模型档案「{name}」还没有填写接口地址（/v1），请先填写并保存")
-    ref = _ref_for(cfg, name)
+    ref = cfg.ref_for_target(target)
     changes: dict[tuple[str, ...], Any] = {}
     applied: list[str] = []
     skipped: list[str] = []
@@ -584,11 +737,12 @@ def set_asr(cfg: AppConfig, values: dict[str, str]) -> AppConfig:
             raise ConfigError("设备只能是 auto、cpu 或 cuda:0 这样的写法")
         if key == "llm_profile":
             target = cfg.resolve_target(value)
+            cfg.ensure_target_usable(target)  # 零/负预算等不可用目标不能设为转写档案
             if not target.can_transcribe_audio:
                 raise ConfigError(f"模型档案「{value}」不支持音频输入，不能用来转写")
             if not target.audio:
                 changes[(_table_for(cfg, target), target.name, "audio")] = True
-            value = _ref_for(cfg, value) if isinstance(target, HarnessChannel) else value
+            value = cfg.ref_for_target(target)
         if key not in (*choices, "device", "llm_profile", "model_dir"):
             raise ConfigError(f"不能在这里修改 [asr] {key}")
         changes[("asr", key)] = value
@@ -608,88 +762,16 @@ def _validate_base_url(url: str) -> str:
     return value
 
 
-_HARNESS_PRESETS: dict[str, dict[str, Any]] = {
-    "claude-code": {
-        "base_name": "claude_local",
-        "default_model": "opus",
-        "vision": True,
-        "audio": False,
-        "structured": "native",  # C-7/D14：Claude Code 原生 --json-schema，一键添加不带别名告警
-        "supports_effort": True,
-        "max_context": 1_000_000,
-        "max_output": 64_000,
-        "tokens_per_char": 1.2,
-        "session_mode": "persistent",
-        "workspace_access": True,  # 唯一具备 --restricted 工具级沙箱的渠道
-    },
-    "antigravity": {
-        "base_name": "agy_gemini",
-        "default_model": "gemini-4-neon",
-        "vision": True,
-        "audio": True,
-        "structured": "prompt",
-        "supports_effort": True,
-        "max_context": 1_000_000,
-        "max_output": 32_768,
-        "tokens_per_char": 0.85,
-        "session_mode": "persistent",
-        # agy 文件读写不经权限回调且不受工作区限制，默认绝不开启工作区访问
-        "workspace_access": False,
-        "cleanup_conversation": True,
-    },
-    "deepseek-harness": {
-        "base_name": "dsh_deepseek",
-        "default_model": "deepseek-flash",
-        "vision": False,
-        "audio": False,
-        "structured": "prompt",
-        "supports_effort": True,
-        "max_context": 128_000,
-        "max_output": 16_000,
-        "tokens_per_char": 1.0,
-        "session_mode": "persistent",
-        "workspace_access": False,  # 默认关闭，客户端拒绝所有 session/request_permission
-        "cleanup_conversation": False,
-    },
-    "codex": {
-        "base_name": "codex_local",
-        "default_model": "gpt-6.2-sol",
-        "vision": True,
-        "audio": False,
-        "structured": "native",  # C-7/D14：Codex 原生 --output-schema，一键添加不带别名告警
-        "supports_effort": True,
-        "max_context": 256_000,
-        "max_output": 32_000,
-        "tokens_per_char": 1.2,
-        "session_mode": "stateless",  # codex exec 无状态只读，实验性
-        "workspace_access": False,
-    },
-    "custom-acp": {
-        "base_name": "custom_acp",
-        "default_model": "",
-        "vision": False,
-        "audio": False,
-        "structured": "prompt",
-        "supports_effort": False,
-        "max_context": 128_000,
-        "max_output": 16_000,
-        "tokens_per_char": 1.0,
-        "session_mode": "persistent",
-        "workspace_access": False,
-        "cleanup_conversation": False,
-    },
-}
-
-
 def harness_preset(kind: str) -> dict[str, Any]:
-    """返回内置支持的本机 Harness 默认档案参数。"""
-    if kind not in _HARNESS_PRESETS:
-        raise ConfigError(f"不支持的本机 Harness：{kind or '空'}")
-    return _HARNESS_PRESETS[kind]
-
+    """返回内置支持的本机 Harness 默认档案参数（定义在 llm/presets.py，C-6 整体搬过去）。"""
+    try:
+        return llm_presets.harness_preset(kind).as_dict()
+    except KeyError:
+        raise ConfigError(f"不支持的本机 Harness：{kind or '空'}") from None
 
 def _next_profile_name(cfg: AppConfig, base: str) -> str:
-    existing = set(cfg.models) | set(cfg.harnesses)
+    # 被隔离档案仍占用名字，避免新档案合并进坏表或覆盖同名声明
+    existing = cfg._model_names | cfg._harness_names
     if base not in existing:
         return base
     index = 2
@@ -786,10 +868,13 @@ def add_api_profile(
     name_value = clean_value(name)
     if not _API_NAME.fullmatch(name_value):
         raise ConfigError("档案名只能用字母、数字、下划线和连字符")
-    if name_value in cfg.models or name_value in cfg.harnesses:
+    if name_value in cfg._model_names or name_value in cfg._harness_names:
         raise ConfigError(f"档案名「{name_value}」已经存在")
     if adapter not in _API_ADAPTERS:
         raise ConfigError(f"adapter 只能是 {'、'.join(_API_ADAPTERS)} 之一")
+    if adapter == "anthropic" and audio:
+        # C-4：Anthropic 接口不能发送音频，建档时就拒绝（与 set_profile 的能力判定一致）
+        raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听音频」")
     structured_value = (structured or "").strip()
     if structured_value and structured_value not in _STRUCTURED_MODES:
         raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
@@ -809,6 +894,32 @@ def add_api_profile(
     if structured_value:
         changes[("models", name_value, "structured")] = structured_value
     return update_config(cfg, changes)
+
+
+def check_fallback_value(
+    cfg: AppConfig, name: str, value: str, *, owner: ModelProfile | HarnessChannel | None = None,
+) -> str:
+    """C-5：校验备用档案引用（存在、已填型号、不能指向自己）；返回清理后的引用文本，空串表示清除。
+
+    供 set_harness_channel 与之后的 API 档案 fallback 编辑共用；成环由 _save_document 的
+    validate_strict 拒绝（写入时拒绝自指和成环）。owner 是正在编辑的目标对象，用于按命名空间
+    判断自指（同名 API 与 Harness 是两个目标）。
+    """
+    text = clean_value(value)
+    if not text:
+        return ""
+    owner_obj = owner
+    if owner_obj is None:
+        try:
+            owner_obj = cfg.resolve_target(name)
+        except ConfigError:
+            owner_obj = None
+    if owner_obj is not None and _refers_to(cfg, text, owner_obj):
+        raise ConfigError("备用档案不能指向自己")
+    target = cfg.resolve_target(text)
+    if not target.is_configured:
+        raise ConfigError(f"备用档案「{text}」不存在或还没有填写型号")
+    return text
 
 
 def set_harness_channel(
@@ -842,11 +953,7 @@ def set_harness_channel(
     if workspace_access is not None:
         changes[("harnesses", name, "workspace_access")] = bool(workspace_access)
     if fallback is not None:
-        value = clean_value(fallback)
-        if value:
-            target = cfg.resolve_target(value)
-            if not target.is_configured:
-                raise ConfigError(f"备用档案「{value}」不存在或还没有填写型号")
+        value = check_fallback_value(cfg, name, fallback, owner=channel)
         changes[("harnesses", name, "fallback")] = value or None
     if command is not None or args is not None:
         if channel.harness_kind != "custom-acp":
@@ -884,18 +991,19 @@ def set_profile(
         check_name(profile.model_env)
     if profile.base_url_env:
         check_name(profile.base_url_env)
-    toml_changes = {}
+    toml_changes: dict[tuple[str, ...], Any] = {}
+    env_writes: list[tuple[str, str]] = []
     if key_env_value:
         toml_changes[("models", name, "api_key_env")] = key_env_value
     if profile.model_env:
-        set_env(cfg, profile.model_env, model_value)
+        env_writes.append((profile.model_env, model_value))
         if not model_value:
             # C-11/D17：用户明确清空绑定环境变量的字段时，同时删掉 TOML 里的旧值，避免未设置时弹回
             toml_changes[("models", name, "model")] = None
     else:
         toml_changes[("models", name, "model")] = model_value
     if profile.base_url_env:
-        set_env(cfg, profile.base_url_env, url_value)
+        env_writes.append((profile.base_url_env, url_value))
         if not url_value:
             toml_changes[("models", name, "base_url")] = None
     else:
@@ -903,8 +1011,20 @@ def set_profile(
     if audio is not None and profile.supports_audio_transport:
         toml_changes[("models", name, "audio")] = bool(audio)
     if toml_changes:
-        return update_config(cfg, toml_changes)
-    return load_config(config_file(cfg))
+        # 评审：先完整构造候选 TOML 并严格预检，再写 .env，避免 TOML 保存失败但环境变量已变
+        _preflight_changes(cfg, toml_changes)
+    env_state = _env_rollback_state(cfg, [env_name for env_name, _ in env_writes]) if env_writes else None
+    try:
+        for env_name, value in env_writes:
+            set_env(cfg, env_name, value)
+        if toml_changes:
+            return update_config(cfg, toml_changes)
+        return load_config(config_file(cfg))
+    except Exception:
+        # 跨存储（.env → TOML）失败时分别恢复 .env 原文件与进程环境原值
+        if env_state is not None:
+            _restore_env_rollback(cfg, env_state)
+        raise
 
 
 def set_profile_model(cfg: AppConfig, name: str, model: str) -> AppConfig:
@@ -912,11 +1032,19 @@ def set_profile_model(cfg: AppConfig, name: str, model: str) -> AppConfig:
     profile = cfg.profile(name)
     value = clean_value(model)
     if profile.model_env:
-        set_env(cfg, profile.model_env, value)
-        # C-11/D17：明确清空时删掉 TOML 里的旧值
+        # 清空时会同时删 TOML 旧值：先预检，成功后才改 .env
         if not value:
-            return update_config(cfg, {("models", name, "model"): None})
-        return load_config(config_file(cfg))
+            _preflight_changes(cfg, {("models", name, "model"): None})
+        state = _env_rollback_state(cfg, [profile.model_env])
+        try:
+            set_env(cfg, profile.model_env, value)
+            # C-11/D17：明确清空时删掉 TOML 里的旧值
+            if not value:
+                return update_config(cfg, {("models", name, "model"): None})
+            return load_config(config_file(cfg))
+        except Exception:
+            _restore_env_rollback(cfg, state)
+            raise
     return update_config(cfg, {("models", name, "model"): value})
 
 
@@ -925,10 +1053,17 @@ def set_profile_base_url(cfg: AppConfig, name: str, url: str) -> AppConfig:
     profile = cfg.profile(name)
     value = _validate_base_url(url)
     if profile.base_url_env:
-        set_env(cfg, profile.base_url_env, value)
         if not value:
-            return update_config(cfg, {("models", name, "base_url"): None})
-        return load_config(config_file(cfg))
+            _preflight_changes(cfg, {("models", name, "base_url"): None})
+        state = _env_rollback_state(cfg, [profile.base_url_env])
+        try:
+            set_env(cfg, profile.base_url_env, value)
+            if not value:
+                return update_config(cfg, {("models", name, "base_url"): None})
+            return load_config(config_file(cfg))
+        except Exception:
+            _restore_env_rollback(cfg, state)
+            raise
     return update_config(cfg, {("models", name, "base_url"): value or None})
 
 
@@ -1008,7 +1143,7 @@ def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> tuple[AppConfig, 
             options = tomlkit.table()
             table["options"] = options
         _options_insert_stream(options)
-    return _save_document(cfg, doc), old_url
+    return _save_document(cfg, doc, {("models", name)}), old_url
 
 
 # ---------- .env 与密钥 ----------
@@ -1016,6 +1151,43 @@ def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> tuple[AppConfig, 
 
 def env_file(cfg: AppConfig) -> Path:
     return cfg.root / ".env"
+
+
+def _snapshot_env_file(cfg: AppConfig) -> bytes | None:
+    path = env_file(cfg)
+    return path.read_bytes() if path.is_file() else None
+
+
+def _restore_env_file(cfg: AppConfig, snapshot: bytes | None) -> None:
+    """把 .env 恢复到快照原状：原先不存在则删除，不留下空行/空项。"""
+    path = env_file(cfg)
+    if snapshot is None:
+        path.unlink(missing_ok=True)
+        return
+    fd, temp = tempfile.mkstemp(prefix=".env-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as file:
+            file.write(snapshot)
+        os.replace(temp, path)
+    finally:
+        Path(temp).unlink(missing_ok=True)
+
+
+def _env_rollback_state(cfg: AppConfig, names: list[str]) -> tuple[bytes | None, dict[str, str | None]]:
+    """分别保存 .env 文件原状态与进程环境原状态（None 表示原先不存在该键）。"""
+    return _snapshot_env_file(cfg), {name: os.environ.get(name) for name in names}
+
+
+def _restore_env_rollback(cfg: AppConfig, state: tuple[bytes | None, dict[str, str | None]]) -> None:
+    snapshot, process_values = state
+    try:
+        _restore_env_file(cfg, snapshot)
+    finally:
+        for name, value in process_values.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def set_env(cfg: AppConfig, name: str, value: str) -> None:
@@ -1054,7 +1226,11 @@ def _quoted(value: str) -> str:
 
 
 def key_names(cfg: AppConfig) -> list[str]:
-    return sorted({profile.api_key_env for profile in cfg.models.values() if profile.api_key_env})
+    # 被隔离/无效档案声明过的密钥变量名也占位，避免新建档案重名覆盖旧值
+    return sorted(
+        {profile.api_key_env for profile in cfg.models.values() if profile.api_key_env}
+        | set(cfg.reserved_api_key_envs)
+    )
 
 
 def suggest_api_key_env(cfg: AppConfig, name: str, preferred: str = "") -> str:

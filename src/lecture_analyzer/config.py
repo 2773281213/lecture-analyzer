@@ -10,20 +10,23 @@
 
 from __future__ import annotations
 
+import difflib
 import logging
 import os
 import threading
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import dotenv_values
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
 
 from .credentials import is_valid_name
-from .llm.base import Effort, HarnessChannel, ModelProfile
+from .llm.base import ApiOptions, Effort, HarnessChannel, ModelProfile, effective_structured
+from .llm.error_hints import Issue
+from .pipeline.memory import SAFETY_TOKENS
 
 _LOG = logging.getLogger(__name__)
 
@@ -66,7 +69,11 @@ def _reset_env_state() -> None:
         _ENV_STATE.clear()
         _ACTIVE_ENV_PATH = None
 
-# 各步骤对模型能力的要求
+# 各步骤对模型能力的要求；步骤键的单一来源（dataflow.STEP_ORDER 与 config_edit.STEP_LABELS 使用同一顺序）
+STEP_ORDER: tuple[str, ...] = (
+    "page_digest", "match", "exam_plan", "extract", "integrate", "review", "material",
+    "report", "qa_retrieve", "qa",
+)
 STEP_REQUIREMENTS: dict[str, tuple[str, ...]] = {
     "page_digest": ("vision",),
 }
@@ -76,11 +83,17 @@ class ConfigError(ValueError):
     """配置缺失或不一致。"""
 
 
-class PathsConfig(BaseModel):
+class _StrictConfig(BaseModel):
+    """所有配置表的基础：未知键一律拒绝（加载时先由 load_config 剥离并给出 hint）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PathsConfig(_StrictConfig):
     data_dir: Path = Path("data")
 
 
-class AsrConfig(BaseModel):
+class AsrConfig(_StrictConfig):
     backend: Literal["auto", "funasr", "qwen3", "llm"] = "auto"  # auto：按课程的授课语言选本地模型
     funasr_preset: str = "paraformer"
     qwen3_size: str = "1.7b"
@@ -94,7 +107,7 @@ class AsrConfig(BaseModel):
     fallback: str = "auto"  # 换型号、对半切之后仍被拦截的片段用什么补转：auto / none / 具体方案
 
 
-class MemoryConfig(BaseModel):
+class MemoryConfig(_StrictConfig):
     """课程记忆与总复习的输入预算（token）；实际预算还受所选模型的上下文上限约束。"""
 
     integrate_budget: int = 60_000
@@ -103,14 +116,14 @@ class MemoryConfig(BaseModel):
     review_workers: int = 2  # 总复习同时生成几章；1 表示串行（中转站限流时调小）
 
 
-class MaterialsConfig(BaseModel):
+class MaterialsConfig(_StrictConfig):
     """课程资料（课件、教材、试题……）的处理。"""
 
     digest_workers: int = 4  # 逐页识别时同时发出的请求数
     digest_batch: int = 6  # 每次请求识别几页
 
 
-class ScoringConfig(BaseModel):
+class ScoringConfig(_StrictConfig):
     """考点打分的权重；signals、materials 只写要改的项，其余用默认值（见 pipeline/scoring.py）。"""
 
     signals: dict[str, float] = {}  # 课堂信号类型 → 权重（乘以强度）
@@ -124,7 +137,7 @@ class ScoringConfig(BaseModel):
     question_type_fit: float = 6  # 题型匹配：权重 × 知识点适合的各题型在考试方案里的分值占比之和（最多算 1）
 
 
-class ExamPlanConfig(BaseModel):
+class ExamPlanConfig(_StrictConfig):
     """考试方案（先于知识点分析）。分析来源讲的转写时只送和考试有关的部分：开头若干分钟，加上提到考试、题型、
     分值等关键词的句子前后各若干分钟。"""
 
@@ -134,7 +147,7 @@ class ExamPlanConfig(BaseModel):
     budget: int = 40_000  # 分析请求的输入上限（token），还受模型上下文约束
 
 
-class ReportConfig(BaseModel):
+class ReportConfig(_StrictConfig):
     """考前报告一律用中文写（M4 修订）；旧配置里的 language、disagreement_gap 两项读取时忽略。"""
 
     top_n: int = 15  # 每个模型排出前几个考点
@@ -151,7 +164,7 @@ DEFAULT_EFFORT: dict[str, Effort] = {
 }
 
 
-class AppConfig(BaseModel):
+class AppConfig(_StrictConfig):
     root: Path = Path(".")  # 配置文件所在目录，相对路径以它为基准
     source: Path | None = None  # 读取的配置文件（后台任务的子进程用它重新读取配置）
     paths: PathsConfig = PathsConfig()
@@ -166,6 +179,15 @@ class AppConfig(BaseModel):
     legacy_harness_models: set[str] = Field(default_factory=set)  # 从旧 [models.x] adapter="harness" 提升而来
     steps: dict[str, str] = {}
     effort: dict[str, Effort] = {}
+    # C-3/C-4：加载阶段产生的 hint / profile_unusable（未知键、被隔离的档案等），由 issues() 合并输出
+    load_issues: list[Issue] = Field(default_factory=list)
+    # C-3 评审：被隔离档案仍占用名称、命名空间、密钥变量名，并可查回原始诊断
+    declared_models: set[str] = Field(default_factory=set)  # 有效模型命名空间（含被隔离的 API 档案）
+    declared_harnesses: set[str] = Field(default_factory=set)  # 有效 Harness 命名空间（含旧格式与隔离档案）
+    isolated_models: dict[str, Issue] = Field(default_factory=dict)
+    isolated_harnesses: dict[str, Issue] = Field(default_factory=dict)
+    reserved_api_key_envs: set[str] = Field(default_factory=set)  # 被隔离/无效档案声明过的密钥变量名
+    _warned_broken_fallbacks: set[str] = PrivateAttr(default_factory=set)
 
     @property
     def data_dir(self) -> Path:
@@ -179,12 +201,25 @@ class AppConfig(BaseModel):
         path = Path(self.asr.model_dir.strip())
         return path if path.is_absolute() else (self.root / path).resolve()
 
+    @property
+    def _model_names(self) -> set[str]:
+        """模型命名空间：有效字典 + 加载时声明的被隔离档案（评审：隔离后仍占名）。"""
+        return set(self.declared_models) | set(self.models)
+
+    @property
+    def _harness_names(self) -> set[str]:
+        return set(self.declared_harnesses) | set(self.harnesses)
+
     def profile(self, name: str) -> ModelProfile:
         """取 API / 中转站档案（[models]）；本机 Harness 渠道请用 channel() 或 resolve_target()。"""
         try:
             return self.models[name]
         except KeyError:
-            if name in self.harnesses:
+            if name in self.isolated_models:
+                raise ConfigError(self.isolated_models[name].message) from None
+            if name in self._harness_names:
+                if name in self.isolated_harnesses:
+                    raise ConfigError(self.isolated_harnesses[name].message) from None
                 raise ConfigError(
                     f"「{name}」是本机 Harness 渠道，请引用为 harness:{name}"
                 ) from None
@@ -195,6 +230,8 @@ class AppConfig(BaseModel):
         try:
             return self.harnesses[name]
         except KeyError:
+            if name in self.isolated_harnesses:
+                raise ConfigError(self.isolated_harnesses[name].message) from None
             raise ConfigError(f"config.toml 里没有名为「{name}」的 Harness 渠道") from None
 
     def resolve_target(self, ref: str) -> ModelProfile | HarnessChannel:
@@ -202,18 +239,56 @@ class AppConfig(BaseModel):
         text = (ref or "").strip()
         if not text:
             raise ConfigError("没有指定模型档案或 Harness 渠道")
-        target = _find_target(text, self.models, self.harnesses)
+        model_names = self._model_names
+        harness_names = self._harness_names
+        target = _find_target(
+            text, self.models, self.harnesses,
+            declared_models=model_names, declared_harnesses=harness_names,
+        )
         if target is not None:
             return target
         if text.startswith("harness:"):
-            raise ConfigError(f"config.toml 里没有名为「{text[len('harness:'):]}」的 Harness 渠道")
+            name = text[len("harness:"):]
+            isolated = self.isolated_harnesses.get(name)
+            if isolated is not None:
+                raise ConfigError(isolated.message)
+            raise ConfigError(f"config.toml 里没有名为「{name}」的 Harness 渠道")
         if text.startswith("model:"):
-            raise ConfigError(f"config.toml 里没有名为「{text[len('model:'):]}」的模型档案")
-        if text in self.models and text in self.harnesses:
+            name = text[len("model:"):]
+            isolated = self.isolated_models.get(name)
+            if isolated is not None:
+                raise ConfigError(isolated.message)
+            raise ConfigError(f"config.toml 里没有名为「{name}」的模型档案")
+        in_models = text in model_names
+        in_harnesses = text in harness_names
+        if in_models and in_harnesses:
             raise ConfigError(
                 f"「{text}」在 [models] 与 [harnesses] 里重名，请改写为 harness:{text} 或 model:{text}"
             )
+        isolated = (
+            self.isolated_harnesses.get(text) if in_harnesses
+            else self.isolated_models.get(text) if in_models else None
+        )
+        if isolated is not None:
+            raise ConfigError(isolated.message)
         raise ConfigError(f"config.toml 里没有名为「{text}」的模型档案或 Harness 渠道")
+
+    def _isolated_ref_issue(self, ref: str) -> Issue | None:
+        """引用若指向被隔离档案，返回它的原始诊断（找不到/重名则返回 None）。"""
+        text = (ref or "").strip()
+        if text.startswith("harness:"):
+            return self.isolated_harnesses.get(text[len("harness:"):])
+        if text.startswith("model:"):
+            return self.isolated_models.get(text[len("model:"):])
+        in_models = text in self._model_names
+        in_harnesses = text in self._harness_names
+        if in_models and in_harnesses:
+            return None
+        if in_harnesses:
+            return self.isolated_harnesses.get(text)
+        if in_models:
+            return self.isolated_models.get(text)
+        return None
 
     def _resolve_optional_target(self, ref: str) -> ModelProfile | HarnessChannel | None:
         text = (ref or "").strip()
@@ -224,6 +299,32 @@ class AppConfig(BaseModel):
         except ConfigError:
             return None
 
+    def ref_for_target(self, target: ModelProfile | HarnessChannel) -> str:
+        """把已取得的目标对象生成无歧义引用：Harness 写 harness:x；API 同名占用时写 model:x。"""
+        if isinstance(target, HarnessChannel):
+            return f"harness:{target.name}"
+        return f"model:{target.name}" if target.name in self._harness_names else target.name
+
+    def ensure_target_usable(self, target: ModelProfile | HarnessChannel, *, ref: str = "") -> None:
+        """实际选用目标前检查硬性不可用原因（零/负预算、被隔离已由 resolve 报原始诊断）；阻止进入执行路径。"""
+        issue = _target_budget_issue(target)
+        if issue is not None:
+            raise ConfigError(issue.message)
+        if ref and _fallback_ref(target):
+            self._warn_broken_fallback(ref)
+
+    def _warn_broken_fallback(self, ref: str) -> None:
+        """相关任务里对失效备用链只记一次警告（不影响无关的坏档案与正常任务）。"""
+        broken = [i for i in fallback_chain(self, ref)[1] if i.level == "profile_unusable"]
+        if not broken:
+            return
+        message = broken[0].message
+        key = f"{ref}|{message}"
+        if key in self._warned_broken_fallbacks:
+            return
+        self._warned_broken_fallbacks.add(key)
+        _LOG.warning("%s", message)
+
     def profile_for_step(self, step: str, override: str | None = None) -> ModelProfile | HarnessChannel:
         """取某一步要用的目标（命令行 --model 优先），并检查能力是否满足；兼容旧调用名。"""
         return self.target_for_step(step, override)
@@ -233,6 +334,7 @@ class AppConfig(BaseModel):
         if not name:
             raise ConfigError(f"[steps] 没有为「{step}」指定模型档案")
         target = self.resolve_target(name)
+        self.ensure_target_usable(target, ref=name)
         missing = _missing_capabilities(step, target)
         if missing:
             raise ConfigError(f"步骤「{step}」需要模型能力 {', '.join(missing)}，档案「{name}」不具备")
@@ -241,73 +343,234 @@ class AppConfig(BaseModel):
     def effort_for_step(self, step: str) -> Effort | None:
         return self.effort.get(step)
 
-    def check(self) -> list[str]:
-        """不发请求，只检查配置本身的问题。"""
-        problems: list[str] = []
-        for name in sorted(set(self.models) & set(self.harnesses)):
-            problems.append(
-                f"「{name}」同时出现在 [models] 和 [harnesses]，请改写为 harness:{name} 或 model:{name}"
-            )
+    def issues(self) -> list[Issue]:
+        """C-4：返回当前配置的全部问题（加载期 hint、步骤/引用不可用、数值与跨字段建议）。
+
+        级别：parse_error（解析失败时 load_config 直接抛错）、profile_unusable（档案或步骤引用不可用）、
+        hint（建议修改，不影响使用）。check() 只取非 hint 的 message，保持旧调用语义不变。
+        """
+        found: list[Issue] = list(self.load_issues)
+        for name in sorted(self._model_names & self._harness_names):
+            found.append(Issue(
+                "profile_unusable", "config.duplicate_name", name, "name",
+                f"「{name}」同时出现在 [models] 和 [harnesses]，请改写为 harness:{name} 或 model:{name}",
+            ))
         for step, name in self.steps.items():
             try:
                 target = self.resolve_target(name)
             except ConfigError as exc:
-                problems.append(str(exc))
+                found.append(Issue("profile_unusable", "step.unresolved", name, f"steps.{step}", str(exc)))
                 continue
             if not target.is_configured:
-                problems.append(f"步骤「{step}」使用的档案「{name}」还没有填写 model")
+                found.append(Issue(
+                    "profile_unusable", "step.unconfigured", name, "model",
+                    f"步骤「{step}」使用的档案「{name}」还没有填写 model",
+                ))
             elif isinstance(target, ModelProfile) and target.missing_base_url:
-                problems.append(f"步骤「{step}」使用的档案「{name}」是 OpenAI 兼容接口但还没有填写接口地址（/v1）")
+                found.append(Issue(
+                    "profile_unusable", "step.missing_base_url", name, "base_url",
+                    f"步骤「{step}」使用的档案「{name}」是 OpenAI 兼容接口但还没有填写接口地址（/v1）",
+                ))
             missing = _missing_capabilities(step, target)
             if missing:
-                problems.append(f"步骤「{step}」需要 {', '.join(missing)}，档案「{name}」不具备")
+                found.append(Issue(
+                    "profile_unusable", "step.missing_capability", name, "",
+                    f"步骤「{step}」需要 {', '.join(missing)}，档案「{name}」不具备",
+                ))
         if self.asr.backend == "llm":
-            target = self._resolve_optional_target(self.asr.llm_profile)
+            try:
+                target = self.resolve_target(self.asr.llm_profile)
+                asr_resolve_error = None
+            except ConfigError as exc:
+                target = None
+                asr_resolve_error = str(exc)
             if target is None:
-                problems.append(f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在")
+                message = (
+                    asr_resolve_error
+                    if asr_resolve_error and "没有名为" not in asr_resolve_error and "重名" not in asr_resolve_error
+                    else f"[asr] llm_profile 指向的档案「{self.asr.llm_profile}」不存在"
+                )
+                found.append(Issue(
+                    "profile_unusable", "asr.unresolved", self.asr.llm_profile, "llm_profile", message,
+                ))
             elif not target.can_transcribe_audio:
-                problems.append(f"[asr] llm_profile 档案「{target.name}」不支持音频输入（audio = false）")
+                detail = "当前接入方式不能发送音频" if target.audio else "audio = false"
+                found.append(Issue(
+                    "profile_unusable", "asr.no_audio", _target_ref(target), "audio",
+                    f"[asr] llm_profile 档案「{target.name}」不支持音频输入（{detail}）",
+                ))
             elif isinstance(target, ModelProfile) and target.missing_base_url:
-                problems.append(f"[asr] llm_profile 档案「{target.name}」还没有填写接口地址（/v1）")
+                found.append(Issue(
+                    "profile_unusable", "asr.missing_base_url", _target_ref(target), "base_url",
+                    f"[asr] llm_profile 档案「{target.name}」还没有填写接口地址（/v1）",
+                ))
         for name, profile in self.models.items():
             for field_name in ("api_key_env", "model_env", "base_url_env"):
                 env_name = getattr(profile, field_name)
                 if env_name and not is_valid_name(env_name):
-                    problems.append(
-                        f"档案「{name}」的 {field_name}（{env_name}）格式不合法：只能用大写字母、数字和下划线"
-                    )
+                    found.append(Issue(
+                        "profile_unusable", "profile.invalid_env_name", name, field_name,
+                        f"档案「{name}」的 {field_name}（{env_name}）格式不合法：只能用大写字母、数字和下划线",
+                    ))
         for name, channel in self.harnesses.items():
             from .llm.harness.discovery import get_harness_spec, supported_harnesses
 
+            ref = _target_ref(channel)
             if not channel.harness_kind or get_harness_spec(channel.harness_kind) is None:
-                problems.append(
-                    f"渠道「{name}」的 harness 无效（可选：{' / '.join(supported_harnesses())}）"
-                )
+                found.append(Issue(
+                    "profile_unusable", "harness.invalid_harness", ref, "harness",
+                    f"渠道「{name}」的 harness 无效（可选：{' / '.join(supported_harnesses())}）",
+                ))
             if channel.harness_command.lower().endswith(".ps1"):
-                problems.append(f"渠道「{name}」的 command 不支持 .ps1，请改填 .exe 或 .cmd")
+                found.append(Issue(
+                    "profile_unusable", "harness.ps1_command", ref, "command",
+                    f"渠道「{name}」的 command 不支持 .ps1，请改填 .exe 或 .cmd",
+                ))
             if channel.harness_kind == "custom-acp" and not channel.harness_command:
-                problems.append(f"渠道「{name}」的自定义 ACP 需要填写 command")
+                found.append(Issue(
+                    "profile_unusable", "harness.missing_command", ref, "command",
+                    f"渠道「{name}」的自定义 ACP 需要填写 command",
+                ))
             if channel.max_concurrency < 1:
-                problems.append(f"渠道「{name}」的 max_concurrency 必须是正整数")
+                found.append(Issue(
+                    "profile_unusable", "harness.max_concurrency", ref, "max_concurrency",
+                    f"渠道「{name}」的 max_concurrency 必须是正整数",
+                ))
+        # 备用档案缺失/未填型号：保持旧 check() 的遍历顺序与文案（profile_unusable）
         for name, profile in self.models.items():
             wanted = str(profile.options.get("fallback") or "").strip()
             if not wanted:
                 continue
             target = self._resolve_optional_target(wanted)
             if target is None:
-                problems.append(f"档案「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）")
+                isolated = self._isolated_ref_issue(wanted)
+                message = (
+                    f"档案「{name}」的备用模型「{wanted}」当前不可用：{isolated.message}"
+                    "（拒答时不会自动换模型）"
+                    if isolated is not None
+                    else f"档案「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）"
+                )
+                found.append(Issue(
+                    "profile_unusable", "fallback.missing", name, "options.fallback", message,
+                ))
             elif not target.is_configured:
-                problems.append(f"档案「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）")
+                found.append(Issue(
+                    "profile_unusable", "fallback.unconfigured", name, "options.fallback",
+                    f"档案「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）",
+                ))
         for name, channel in self.harnesses.items():
             wanted = (channel.fallback or "").strip()
             if not wanted:
                 continue
             target = self._resolve_optional_target(wanted)
             if target is None:
-                problems.append(f"渠道「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）")
+                isolated = self._isolated_ref_issue(wanted)
+                message = (
+                    f"渠道「{name}」的备用模型「{wanted}」当前不可用：{isolated.message}"
+                    "（拒答时不会自动换模型）"
+                    if isolated is not None
+                    else f"渠道「{name}」的备用模型「{wanted}」不存在（拒答时不会自动换模型）"
+                )
+                found.append(Issue(
+                    "profile_unusable", "fallback.missing", _target_ref(channel), "fallback", message,
+                ))
             elif not target.is_configured:
-                problems.append(f"渠道「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）")
-        return problems
+                found.append(Issue(
+                    "profile_unusable", "fallback.unconfigured", _target_ref(channel), "fallback",
+                    f"渠道「{name}」的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）",
+                ))
+        # 备用链的成环 / 层数 / 能力（hint）；缺失与未填型号已在上面的旧规则里报过，跳过并去重
+        seen_fallback: set[tuple[str, str, str, str, str]] = set()
+        for ref in (*(f"model:{name}" for name in self.models), *(f"harness:{name}" for name in self.harnesses)):
+            for issue in fallback_chain(self, ref)[1]:
+                if issue.code in ("fallback.missing", "fallback.unconfigured", "fallback.invalid"):
+                    continue
+                key = (issue.level, issue.code, issue.target, issue.field, issue.message)
+                if key in seen_fallback:
+                    continue
+                seen_fallback.add(key)
+                found.append(issue)
+        # 数值与跨字段约束：≤0 已由 Field(gt=0) 在加载时单档案隔离，其余规则都在这里给出
+        for target in (*self.models.values(), *self.harnesses.values()):
+            ref = _target_ref(target)
+            owner = _target_owner(target)
+            budget = target.max_context - target.max_output - SAFETY_TOKENS
+            budget_issue = _target_budget_issue(target)
+            if budget_issue is not None:
+                found.append(budget_issue)
+            elif budget < 16_000:
+                found.append(Issue(
+                    "hint", "profile.input_budget_small", ref, "max_output",
+                    f"{owner}的输入预算只有 {budget} token（小于 16000，长课会被切得过碎）",
+                ))
+            idle = target.stream_idle_s
+            if idle > target.timeout_s:
+                idle_field = "options.stream_idle_s" if isinstance(target, ModelProfile) else "stream_idle_s"
+                found.append(Issue(
+                    "hint", "profile.stream_idle", ref, idle_field,
+                    f"{owner}的 stream_idle_s（{idle:g} 秒）大于 timeout_s（{target.timeout_s:g} 秒），"
+                    "流式请求会在总超时处先被中止",
+                ))
+            if isinstance(target, ModelProfile):
+                if target.adapter == "anthropic" and target.audio:
+                    found.append(Issue(
+                        "hint", "cap.audio_unsupported", ref, "audio",
+                        f"档案「{target.name}」使用 Anthropic 接口，不能发送音频：audio = true 不会生效，请取消勾选",
+                    ))
+                if target.adapter in ("anthropic", "gemini") and "stream" in target.options:
+                    found.append(Issue(
+                        "hint", "config.option_ignored", ref, "options.stream",
+                        f"档案「{target.name}」使用 {target.adapter} 适配器，options.stream 不生效",
+                    ))
+            else:
+                kind = target.harness_kind
+                if kind != "antigravity" and target.audio:
+                    found.append(Issue(
+                        "hint", "cap.audio_unsupported", ref, "audio",
+                        f"渠道「{target.name}」（{kind or '未填写 harness'}）不能发送音频：audio = true 不会生效",
+                    ))
+                elif kind == "antigravity" and target.audio and "claude" in target.model.lower():
+                    found.append(Issue(
+                        "hint", "cap.audio_unsupported", ref, "audio",
+                        f"渠道「{target.name}」使用 Antigravity 的 Claude 型号：audio = true 是兼容性写法，"
+                        "是否支持听音频待实测，建议确认或改回 audio = false",
+                    ))
+                if target.supports_effort and kind == "custom-acp":
+                    found.append(Issue(
+                        "hint", "cap.effort_unsupported", ref, "supports_effort",
+                        f"渠道「{target.name}」（custom-acp）不支持思考档位：supports_effort = true 不会生效",
+                    ))
+                if (kind == "codex" and target.session_mode == "persistent"
+                        and "session_mode" in target.model_fields_set):
+                    found.append(Issue(
+                        "hint", "cap.session_mode_ignored", ref, "session_mode",
+                        f"渠道「{target.name}」是 codex，实际按 stateless 运行：session_mode = persistent 不会生效",
+                    ))
+                if target.workspace_access and not target.uses_persistent_session:
+                    found.append(Issue(
+                        "hint", "cap.workspace_ignored", ref, "workspace_access",
+                        f"渠道「{target.name}」不走常驻会话，workspace_access = true 不会生效（仅常驻会话的单题问答生效）",
+                    ))
+                if target.workspace_access and kind != "claude-code":
+                    found.append(Issue(
+                        "hint", "cap.workspace_risk", ref, "workspace_access",
+                        f"渠道「{target.name}」（{kind or '未填写 harness'}）开启工作区访问有风险："
+                        "文件工具可能不经权限确认或不受目录限制，只有 claude-code 有只读工具沙箱",
+                    ))
+            effective = effective_structured(target)
+            if target.structured != effective:
+                owner_label = "模型档案" if isinstance(target, ModelProfile) else "渠道"
+                found.append(Issue(
+                    "hint", "cap.structured_alias", ref, "structured",
+                    f"{owner_label}「{target.name}」的 structured={target.structured} 实际按 {effective} 发送，"
+                    f"建议改为 {effective}",
+                    suggested=effective,
+                ))
+        return found
+
+    def check(self) -> list[str]:
+        """不发请求，只检查配置本身的问题（保持旧调用语义：issues() 里非 hint 的 message）。"""
+        return [issue.message for issue in self.issues() if issue.level != "hint"]
 
 
 def _missing_capabilities(step: str, target: ModelProfile | HarnessChannel) -> list[str]:
@@ -318,8 +581,14 @@ def _find_target(
     ref: str,
     models: dict[str, ModelProfile],
     harnesses: dict[str, HarnessChannel],
+    *,
+    declared_models: Collection[str] | None = None,
+    declared_harnesses: Collection[str] | None = None,
 ) -> ModelProfile | HarnessChannel | None:
-    """按 resolve_target 的规则查找目标；找不到或两套重名时返回 None（提示由调用方给出）。"""
+    """按 resolve_target 的规则查找目标；找不到或两套重名时返回 None（提示由调用方给出）。
+
+    declared_* 包含被隔离、未进入有效字典的声明名：它们仍占用命名空间（裸名歧义、不可当作不存在）。
+    """
     text = (ref or "").strip()
     if not text:
         return None
@@ -327,15 +596,166 @@ def _find_target(
         return harnesses.get(text[len("harness:"):])
     if text.startswith("model:"):
         return models.get(text[len("model:"):])
-    in_models = text in models
-    in_harnesses = text in harnesses
+    model_names = set(models) if declared_models is None else (set(models) | set(declared_models))
+    harness_names = (
+        set(harnesses) if declared_harnesses is None else (set(harnesses) | set(declared_harnesses))
+    )
+    in_models = text in model_names
+    in_harnesses = text in harness_names
     if in_harnesses and in_models:
         return None  # 重名：裸名歧义，必须写 harness: / model: 前缀（check() 会报出）
     if in_harnesses:
-        return harnesses[text]
+        return harnesses.get(text)
     if in_models:
-        return models[text]
+        return models.get(text)
     return None
+
+
+def _target_ref(target: ModelProfile | HarnessChannel) -> str:
+    """Issue 里的档案引用：API 档案用裸名，Harness 渠道用 harness:<name>。"""
+    return f"harness:{target.name}" if isinstance(target, HarnessChannel) else target.name
+
+
+def _target_owner(target: ModelProfile | HarnessChannel) -> str:
+    """提示文案里的档案称呼：档案「x」/ 渠道「x」。"""
+    return f"渠道「{target.name}」" if isinstance(target, HarnessChannel) else f"档案「{target.name}」"
+
+
+def _target_budget_issue(target: ModelProfile | HarnessChannel) -> Issue | None:
+    """硬性不可用原因：上下文减输出上限与余量后没有输入预算（issues() 与执行前检查共用）。"""
+    budget = target.max_context - target.max_output - SAFETY_TOKENS
+    if budget > 0:
+        return None
+    return Issue(
+        "profile_unusable", "profile.input_budget", _target_ref(target), "max_output",
+        f"{_target_owner(target)}的输入预算为 {budget}（max_context − max_output − {SAFETY_TOKENS}），"
+        "没有可用的输入预算：请调大 max_context 或调小 max_output",
+    )
+
+
+def _fallback_field(target: ModelProfile | HarnessChannel) -> str:
+    return "fallback" if isinstance(target, HarnessChannel) else "options.fallback"
+
+
+def _fallback_ref(target: ModelProfile | HarnessChannel) -> str:
+    if isinstance(target, HarnessChannel):
+        return (target.fallback or "").strip()
+    return str((target.options or {}).get("fallback") or "").strip()
+
+
+_CAPABILITY_LABELS = {"vision": "看图", "audio": "听音频"}
+
+
+def _capability_labels(caps: Collection[str]) -> str:
+    return "、".join(_CAPABILITY_LABELS.get(cap, cap) for cap in caps)
+
+
+def fallback_chain(cfg: AppConfig, ref: str) -> tuple[list[ModelProfile | HarnessChannel], list[Issue]]:
+    """C-5：解析 ref 的备用链，返回（实际会生效的目标链，问题列表）。
+
+    首项是 ref 本身；之后按 options.fallback（Harness 顶层 fallback）逐层追加，执行链最多
+    MAX_FALLBACK_DEPTH 个备用节点。引用写法与 resolve_target 一致（裸名 / harness:x / model:x）：
+    - 目标不存在或没填型号：保持旧 check() 的 profile_unusable 文案；
+    - 自指或成环：诊断遍历一直走到重复节点/终点，给出完整路径（即使环在第 4 层之后）；
+    - 超过 MAX_FALLBACK_DEPTH 层：hint，提示第 MAX_FALLBACK_DEPTH+1 层起不会生效；
+    - 能力匹配：沿实际生效链逐层检查 cfg.steps 中实际使用 ref 的各步骤要求，以及 [asr].llm_profile 的音频要求。
+    纯函数：不修改 cfg，不发请求；issues() 与页面步骤矩阵共用。
+    """
+    declared_models = cfg._model_names
+    declared_harnesses = cfg._harness_names
+
+    def resolve(text: str) -> ModelProfile | HarnessChannel | None:
+        return _find_target(
+            text, cfg.models, cfg.harnesses,
+            declared_models=declared_models, declared_harnesses=declared_harnesses,
+        )
+
+    primary = resolve(ref)
+    if primary is None:
+        return [], []
+    chain: list[ModelProfile | HarnessChannel] = [primary]
+    issues: list[Issue] = []
+    diag_path = [_target_ref(primary)]
+    diag_seen = {id(primary)}
+
+    # ref 被哪些步骤/转写实际使用：能力检查只针对这些用途（按每个实际使用的步骤）
+    step_uses: list[tuple[str, tuple[str, ...]]] = []
+    for step, step_ref in cfg.steps.items():
+        if resolve(step_ref) is primary:
+            requirements = STEP_REQUIREMENTS.get(step, ())
+            if requirements:
+                step_uses.append((step, requirements))
+    asr_uses = cfg.asr.backend == "llm" and resolve(cfg.asr.llm_profile) is primary
+
+    current = primary
+    depth = 0  # 已进入执行链的备用节点数（primary 不算）
+    depth_reported = False
+    while True:
+        wanted = _fallback_ref(current)
+        if not wanted:
+            break
+        owner = _target_owner(current)
+        field = _fallback_field(current)
+        current_ref = _target_ref(current)
+        next_target = resolve(wanted)
+        if next_target is None:
+            isolated = cfg._isolated_ref_issue(wanted)
+            issues.append(Issue(
+                "profile_unusable", "fallback.missing", current_ref, field,
+                f"{owner}的备用模型「{wanted}」当前不可用：{isolated.message}（拒答时不会自动换模型）"
+                if isolated is not None
+                else f"{owner}的备用模型「{wanted}」不存在（拒答时不会自动换模型）",
+            ))
+            break
+        if not next_target.is_configured:
+            issues.append(Issue(
+                "profile_unusable", "fallback.unconfigured", current_ref, field,
+                f"{owner}的备用模型「{wanted}」还没有填写 model（拒答时不会自动换模型）",
+            ))
+            break
+        if _target_budget_issue(next_target) is not None:
+            issues.append(Issue(
+                "profile_unusable", "fallback.invalid", current_ref, field,
+                f"{owner}的备用模型「{wanted}」当前不可用（输入预算不足），拒答时不会自动换模型",
+            ))
+            break
+        next_ref = _target_ref(next_target)
+        diag_path.append(next_ref)
+        if id(next_target) in diag_seen:
+            issues.append(Issue(
+                "hint", "fallback.cycle", _target_ref(primary), _fallback_field(primary),
+                f"{_target_owner(primary)}的备用链成环：{' → '.join(diag_path)}"
+                "（运行时会在成环处截断，后面的备用档案不会生效）",
+            ))
+            break
+        diag_seen.add(id(next_target))
+        if depth >= MAX_FALLBACK_DEPTH:
+            if not depth_reported:
+                depth_reported = True
+                issues.append(Issue(
+                    "hint", "fallback.depth", _target_ref(primary), _fallback_field(primary),
+                    f"{_target_owner(primary)}的备用链超过 {MAX_FALLBACK_DEPTH} 层："
+                    f"第 {MAX_FALLBACK_DEPTH + 1} 层起不会生效（{' → '.join(diag_path)}）",
+                ))
+            # 诊断继续沿链走，才能发现第 4 层之后的成环 / 终点；执行链不再追加
+            current = next_target
+            continue
+        chain.append(next_target)
+        depth += 1
+        for step, requirements in step_uses:
+            missing = [cap for cap in requirements if not getattr(next_target, cap, False)]
+            if missing:
+                issues.append(Issue(
+                    "hint", "fallback.capability", current_ref, field,
+                    f"步骤「{step}」回落到「{next_ref}」时缺少{_capability_labels(missing)}能力，回落会直接失败",
+                ))
+        if asr_uses and not next_target.can_transcribe_audio:
+            issues.append(Issue(
+                "hint", "fallback.capability", current_ref, field,
+                f"[asr] llm_profile 回落到「{next_ref}」时不支持听音频，回落会直接失败",
+            ))
+        current = next_target
+    return chain, issues
 
 
 def find_config_path(explicit: Path | None = None) -> Path:
@@ -561,7 +981,8 @@ def _with_fallback(
     if not wanted or depth >= MAX_FALLBACK_DEPTH:
         return target
     next_target = resolver(wanted)
-    if next_target is None or not next_target.is_configured:
+    if (next_target is None or not next_target.is_configured
+            or _target_budget_issue(next_target) is not None):
         return target
     if id(next_target) == id(target) or id(next_target) in seen:
         return target
@@ -569,28 +990,149 @@ def _with_fallback(
     return target.model_copy(update={"fallback_profile": chained})
 
 
-def _normalize_harness_values(values: dict) -> dict:
-    """把 [harnesses.<name>] 的原始字段转成 HarnessChannel 构造参数（扁平字段，其余归入 extra_options）。
+def _field_names(model_cls: type[BaseModel]) -> set[str]:
+    """模型可接受的字段名（含别名，如 Harness 的 stream_idle_s）。"""
+    names = set(model_cls.model_fields)
+    for field in model_cls.model_fields.values():
+        if field.alias:
+            names.add(field.alias)
+    return names
 
+
+# TOML 不接受的内部运行字段：name 由表名注入，fallback_profile 由加载时的备用链解析生成
+_TOML_INTERNAL_FIELDS = frozenset({"name", "fallback_profile"})
+
+
+def _toml_field_names(model_cls: type[BaseModel]) -> set[str]:
+    """TOML 可写字段集合：在模型字段表基础上排除内部字段（Broker 序列化仍用完整模型）。"""
+    return _field_names(model_cls) - _TOML_INTERNAL_FIELDS
+
+
+def _suggest_field(key: str, choices: Collection[str]) -> str:
+    """给拼错的字段名找一个最接近的合法字段（difflib 近似匹配）。"""
+    matches = difflib.get_close_matches(str(key), sorted(choices), n=1, cutoff=0.6)
+    return matches[0] if matches else ""
+
+
+def _unknown_field_issue(
+    key: str, names: Collection[str], *, target: str, field: str,
+) -> Issue:
+    """未知字段 hint（加载与严格写入放行旧键共用同一文案）。"""
+    suggestion = _suggest_field(str(key), names)
+    if suggestion:
+        message = f"未知字段 {key}，是否想写 {suggestion}？"
+    else:
+        message = f"未知字段 {key}（已忽略）"
+    return Issue(
+        "hint", "config.unknown_field", target, field, message, suggested=suggestion or None,
+    )
+
+
+def _split_unknown(
+    raw: Mapping[str, Any],
+    model_cls: type[BaseModel],
+    path: str,
+    issues: list[Issue],
+    *,
+    target: str = "",
+    ignore: Collection[str] = (),
+    allowed: Collection[str] | None = None,
+) -> dict[str, Any]:
+    """C-3 加载侧预检：按 model_cls 的字段表剥离未知键，每个未知键记一条 hint（带拼写建议）。
+
+    ignore 里的键静默丢弃（例如 [report] 已废弃的 language / disagreement_gap）；
+    allowed 可覆盖合法字段集合（顶层配置节只允许 AppConfig 里对应 TOML 的那几节）。
+    """
+    names = set(allowed) if allowed is not None else _toml_field_names(model_cls)
+    cleaned: dict[str, Any] = {}
+    for key, value in raw.items():
+        if key in ignore:
+            continue
+        if key in names:
+            cleaned[key] = value
+            continue
+        field = f"{path}.{key}" if path else str(key)
+        issues.append(_unknown_field_issue(str(key), names, target=target, field=field))
+    return cleaned
+
+
+def _unknown_step_issue(section: str, key: str) -> Issue:
+    suggestion = _suggest_field(str(key), STEP_ORDER)
+    if suggestion:
+        message = f"[{section}] 里的未知步骤 {key}，是否想写 {suggestion}？"
+    else:
+        message = f"[{section}] 里的未知步骤 {key}（已忽略）"
+    return Issue(
+        "hint", "config.unknown_step", "", f"{section}.{key}", message, suggested=suggestion or None,
+    )
+
+
+def _split_step_table(values: Any, section: str, issues: list[Issue]) -> dict[str, Any]:
+    """[steps] / [effort]：只保留步骤表里的键，未知键记 hint 并忽略。"""
+    if not isinstance(values, Mapping):
+        raise TypeError(f"[{section}] 不是表")
+    kept: dict[str, Any] = {}
+    for key, value in values.items():
+        if key in STEP_ORDER:
+            kept[str(key)] = value
+        else:
+            issues.append(_unknown_step_issue(section, str(key)))
+    return kept
+
+
+def _first_validation_error(exc: ValidationError) -> tuple[str, str]:
+    """取 pydantic ValidationError 的第一条错误：（字段路径, 原因）。"""
+    errors = exc.errors()
+    if not errors:
+        return "", str(exc)
+    first = errors[0]
+    loc = ".".join(str(part) for part in first.get("loc", ()))
+    return loc, str(first.get("msg", "")) or str(exc)
+
+
+def _invalid_profile_issue(
+    section: str, name: str, exc: ValidationError, *, legacy_harness: bool = False,
+) -> Issue:
+    """C-3 单档案隔离：一条 profile_unusable，写明原因与出错字段。"""
+    loc, reason = _first_validation_error(exc)
+    prefix = f"{section}.{name}"
+    field = f"{prefix}.{loc}" if loc else prefix
+    is_harness = section == "harnesses" or legacy_harness
+    target = f"harness:{name}" if is_harness else name
+    owner = "渠道" if is_harness else "档案"
+    detail = f"{loc}：{reason}" if loc else reason
+    return Issue(
+        "profile_unusable", "config.invalid_profile", target, field,
+        f"{owner}「{name}」配置无效，已忽略：{detail or '配置格式不正确'}",
+    )
+
+
+def _deprecated_allow_empty_key_issue(
+    section: str, name: str, value: Any, *, target: str,
+) -> Issue:
+    """[models.x] 顶层 allow_empty_key 已废弃：给 hint 提示移到 options 下，不自动迁移（C-15）。"""
+    return Issue(
+        "hint", "config.deprecated_field", target, f"{section}.{name}.allow_empty_key",
+        f"档案「{name}」顶层的 allow_empty_key 已废弃，请移到 options 下"
+        f"（options.allow_empty_key = {str(bool(value)).lower()}）",
+        suggested="options.allow_empty_key",
+    )
+
+
+def _normalize_harness_values(values: Mapping[str, Any]) -> dict[str, Any]:
+    """把 [harnesses.<name>] 的原始字段转成 HarnessChannel 构造参数（只保留本表字段）。
+
+    未知键已由 load_config / validate_strict 处理（extra_options 已删除）；
     没写 workspace_access 时按安全默认值：只有 claude-code（唯一具备工具级只读沙箱）默认开启。
     """
-    known = {
-        "harness", "model", "command", "args", "vision", "audio", "structured", "supports_effort",
-        "max_context", "max_output", "tokens_per_char", "timeout_s", "session_mode", "workspace_access",
-        "fallback", "fallback_on_quota", "pool_max_processes", "idle_timeout_s", "extract_session",
-        "cleanup_conversation", "env", "max_concurrency", "max_retries", "ignore_user_config", "stream_idle_s",
-        "isolate_user_config",
-    }
+    known = _toml_field_names(HarnessChannel)
     result = {key: value for key, value in values.items() if key in known}
     if "workspace_access" not in result:
         result["workspace_access"] = str(result.get("harness") or "").strip().lower() == "claude-code"
-    extra = {key: value for key, value in values.items() if key not in known}
-    if extra:
-        result["extra_options"] = extra
     return result
 
 
-def _promote_legacy_harness(name: str, values: dict) -> HarnessChannel:
+def _promote_legacy_harness(name: str, values: Mapping[str, Any]) -> HarnessChannel:
     """旧 [models.x] adapter="harness" 档案在内存里提升为 HarnessChannel（不写盘）。
 
     旧格式不再实例化为 ModelProfile（ModelProfile 已是纯 API 类型），直接把能力字段与 options
@@ -616,48 +1158,153 @@ def _promote_legacy_harness(name: str, values: dict) -> HarnessChannel:
         "price_in", "price_out", "price_cache_read",
     ):
         flat.pop(api_field, None)
-    env = flat.get("env")
-    if env is not None and not isinstance(env, dict):
-        flat["env"] = {}
     return HarnessChannel(name=name, **_normalize_harness_values(flat))
 
 
-def _log_structured_alias(label: str, target: ModelProfile | HarnessChannel) -> None:
-    """C-7：档案写的 structured 是兼容别名（实际按另一种方式发送）时记一条告警日志。"""
-    from .llm.base import effective_structured
-
-    effective = effective_structured(target)
-    if target.structured != effective:
-        _LOG.warning(
-            "%s 的 structured=%s 实际按 %s 发送（cap.structured_alias）：建议改为 %s",
-            label, target.structured, effective, effective,
-        )
+# 配置 TOML 允许的顶层小节（AppConfig 的 root / source / load_issues 等内部字段不算配置字段）
+_SECTION_MODELS: dict[str, type[BaseModel]] = {
+    "paths": PathsConfig,
+    "asr": AsrConfig,
+    "memory": MemoryConfig,
+    "materials": MaterialsConfig,
+    "scoring": ScoringConfig,
+    "report": ReportConfig,
+    "exam_plan": ExamPlanConfig,
+}
+_CONFIG_TOP_LEVEL = frozenset({*_SECTION_MODELS, "models", "harnesses", "steps", "effort"})
+# C-3：[report] 的这两个旧键静默忽略（不产生 hint，也不挡保存）
+_DEPRECATED_REPORT_FIELDS = frozenset({"language", "disagreement_gap"})
 
 
 def load_config(path: Path | None = None) -> AppConfig:
     config_path = find_config_path(path)
-    load_env_file(config_path.parent / ".env")
+    env_path = config_path.parent / ".env"
+    load_env_file(env_path)
     try:
         with config_path.open("rb") as f:
             raw = tomllib.load(f)
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"配置文件 {config_path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
+    except (tomllib.TOMLDecodeError, OSError) as exc:
+        # TOML 语法错误 / 读不到文件：整份加载失败（parse_error，维持现状）
+        raise ConfigError(f"配置文件 {config_path} 有误：\n{exc}") from exc
+    try:
+        issues: list[Issue] = []
+        # 1) 顶层与各小节先剥离未知键并记 hint（宽容加载）
+        raw = _split_unknown(raw, AppConfig, "", issues, allowed=_CONFIG_TOP_LEVEL)
+        for section, model_cls in _SECTION_MODELS.items():
+            values = raw.get(section, {})
+            if not isinstance(values, Mapping):
+                raise TypeError(f"[{section}] 不是表")
+            ignored = _DEPRECATED_REPORT_FIELDS if section == "report" else ()
+            raw[section] = _split_unknown(values, model_cls, section, issues, ignore=ignored)
+        raw["steps"] = _split_step_table(raw.get("steps", {}), "steps", issues)
+        raw["effort"] = _split_step_table(raw.get("effort", {}), "effort", issues)
+
+        models_raw = raw.get("models", {})
+        harnesses_raw = raw.get("harnesses", {})
+        if not isinstance(models_raw, Mapping):
+            raise TypeError("[models] 不是表")
+        if not isinstance(harnesses_raw, Mapping):
+            raise TypeError("[harnesses] 不是表")
+
         models: dict[str, ModelProfile] = {}
-        harnesses = {
-            name: HarnessChannel(name=name, **_normalize_harness_values(values))
-            for name, values in raw.get("harnesses", {}).items()
-        }
+        harnesses: dict[str, HarnessChannel] = {}
         legacy: set[str] = set()
-        for name, values in raw.get("models", {}).items():
-            if str(values.get("adapter") or "") == "harness":
-                # 旧格式不再滞留 cfg.models：直接提升为 HarnessChannel（不写盘）
-                harnesses.setdefault(name, _promote_legacy_harness(name, values))
-                legacy.add(name)
+        # 评审修复：隔离档案仍保留名称、命名空间、密钥变量名与原始诊断
+        declared_models: set[str] = set()
+        declared_harnesses: set[str] = set()
+        isolated_models: dict[str, Issue] = {}
+        isolated_harnesses: dict[str, Issue] = {}
+        reserved_api_key_envs: set[str] = {
+            str(values.get("api_key_env") or "")
+            for values in models_raw.values()
+            if isinstance(values, Mapping) and str(values.get("api_key_env") or "")
+        }
+
+        # 2) [harnesses.*]：[harnesses] 顶层未知键先剥离，再按单档案隔离
+        for name, values in harnesses_raw.items():
+            declared_harnesses.add(str(name))
+            target = f"harness:{name}"
+            if not isinstance(values, Mapping):
+                issue = Issue(
+                    "profile_unusable", "config.invalid_profile", target, f"harnesses.{name}",
+                    f"渠道「{name}」配置无效，已忽略：不是表",
+                )
+                issues.append(issue)
+                isolated_harnesses[str(name)] = issue
                 continue
-            models[name] = _apply_model_env(ModelProfile(name=name, **values), config_path.parent / ".env")
+            cleaned = _split_unknown(values, HarnessChannel, f"harnesses.{name}", issues, target=target)
+            try:
+                harnesses[name] = HarnessChannel(name=name, **_normalize_harness_values(cleaned))
+            except ValidationError as exc:
+                issue = _invalid_profile_issue("harnesses", name, exc)
+                issues.append(issue)
+                isolated_harnesses[str(name)] = issue
+
+        # 3) [models.*]：API 档案严格校验并单档案隔离；旧 adapter="harness" 提升为渠道
+        for name, values in models_raw.items():
+            if not isinstance(values, Mapping):
+                issue = Issue(
+                    "profile_unusable", "config.invalid_profile", name, f"models.{name}",
+                    f"档案「{name}」配置无效，已忽略：不是表",
+                )
+                issues.append(issue)
+                declared_models.add(str(name))
+                isolated_models[str(name)] = issue
+                continue
+            work = dict(values)
+            is_legacy = str(work.get("adapter") or "") == "harness"
+            if is_legacy:
+                declared_harnesses.add(str(name))
+            else:
+                declared_models.add(str(name))
+            target = f"harness:{name}" if is_legacy else name
+            if "allow_empty_key" in work:
+                value = work.pop("allow_empty_key")
+                issues.append(_deprecated_allow_empty_key_issue("models", name, value, target=target))
+            if is_legacy:
+                work = _split_unknown(work, ModelProfile, f"models.{name}", issues, target=target)
+                options = work.get("options")
+                if options is not None and not isinstance(options, Mapping):
+                    issue = Issue(
+                        "profile_unusable", "config.invalid_profile", target, f"models.{name}.options",
+                        f"渠道「{name}」配置无效，已忽略：options 必须是表（dict）",
+                    )
+                    issues.append(issue)
+                    isolated_harnesses[str(name)] = issue
+                    continue
+                if isinstance(options, Mapping):
+                    work["options"] = _split_unknown(
+                        options, HarnessChannel, f"models.{name}.options", issues, target=target,
+                    )
+                try:
+                    harnesses.setdefault(name, _promote_legacy_harness(name, work))
+                    legacy.add(name)
+                except ValidationError as exc:
+                    issue = _invalid_profile_issue("models", name, exc, legacy_harness=True)
+                    issues.append(issue)
+                    isolated_harnesses[str(name)] = issue
+                continue
+            work = _split_unknown(work, ModelProfile, f"models.{name}", issues, target=name)
+            options = work.get("options")
+            if isinstance(options, Mapping):
+                work["options"] = _split_unknown(
+                    options, ApiOptions, f"models.{name}.options", issues, target=name,
+                )
+            try:
+                models[name] = _apply_model_env(ModelProfile(name=name, **work), env_path)
+            except ValidationError as exc:
+                issue = _invalid_profile_issue("models", name, exc)
+                issues.append(issue)
+                isolated_models[str(name)] = issue
+
         # 登记所有档案声明过的变量名（仅变量名，不含值），供本机 Harness 子进程清洗环境时剥离中转配置。
         # 旧 [models.x] adapter="harness" 上的 model_env/base_url_env/api_key_env 也一并登记（虽然 API 字段被丢掉）。
         env_names = list(dict.fromkeys(
             str(values.get(field_name) or "")
-            for values in raw.get("models", {}).values()
+            for values in models_raw.values()
+            if isinstance(values, Mapping)
             for field_name in ("api_key_env", "base_url_env", "model_env")
             if str(values.get(field_name) or "")
         ))
@@ -670,16 +1317,17 @@ def load_config(path: Path | None = None) -> AppConfig:
         # 第二个推导解析到已经带 fallback_profile 的副本，导致环链多绕一层
         models_original = models
         harnesses_original = harnesses
-        # C-7：别名（如 anthropic 写 json_schema）照常加载，先记日志告警；issues()/check() 的 hint 属于后续阶段
-        for name, profile in models_original.items():
-            _log_structured_alias(f"模型档案「{name}」", profile)
-        for name, channel in harnesses_original.items():
-            _log_structured_alias(f"渠道「{name}」", channel)
 
         def resolve_ref(text: str) -> ModelProfile | HarnessChannel | None:
-            return _find_target(text, models_original, harnesses_original)
+            return _find_target(
+                text, models_original, harnesses_original,
+                declared_models=declared_models, declared_harnesses=declared_harnesses,
+            )
 
-        models = {name: _with_fallback(profile, resolve_ref, frozenset(), 0) for name, profile in models_original.items()}
+        models = {
+            name: _with_fallback(profile, resolve_ref, frozenset(), 0)
+            for name, profile in models_original.items()
+        }
         harnesses = {
             name: _with_fallback(channel, resolve_ref, frozenset(), 0)
             for name, channel in harnesses_original.items()
@@ -704,8 +1352,385 @@ def load_config(path: Path | None = None) -> AppConfig:
             legacy_harness_models=legacy,
             steps=steps,
             effort={**DEFAULT_EFFORT, **raw.get("effort", {})},
+            load_issues=issues,
+            declared_models=declared_models,
+            declared_harnesses=declared_harnesses,
+            isolated_models=isolated_models,
+            isolated_harnesses=isolated_harnesses,
+            reserved_api_key_envs=reserved_api_key_envs,
         )
-    except UnicodeDecodeError as exc:
-        raise ConfigError(f"配置文件 {config_path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
-    except (ValidationError, tomllib.TOMLDecodeError, OSError, TypeError, AttributeError) as exc:
+    except ValidationError as exc:
+        loc, reason = _first_validation_error(exc)
+        detail = f"{loc}：{reason}" if loc else reason
+        raise ConfigError(f"配置文件 {config_path} 有误：\n{detail}") from exc
+    except (tomllib.TOMLDecodeError, OSError, TypeError, AttributeError) as exc:
         raise ConfigError(f"配置文件 {config_path} 有误：\n{exc}") from exc
+
+
+# ---------- C-3 写入侧严格校验 ----------
+
+
+def _plain(value: Any) -> Any:
+    """把 tomlkit 文档（Mapping / 数组）转成普通 dict/list，便于按与 load_config 相同的规则校验。"""
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
+
+
+def _same_typed(a: Any, b: Any) -> bool:
+    """比较值和类型都未变（bool 与 int、int 与 float 视为不同）。"""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        return set(a) == set(b) and all(_same_typed(a[key], b[key]) for key in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same_typed(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _before_at(before: Mapping[str, Any] | None, path: tuple[str, ...]) -> Mapping[str, Any] | None:
+    """取写入前基准文档里同一路径的表；不存在或不是表返回 None。"""
+    if not isinstance(before, Mapping):
+        return None
+    current: Any = before
+    for part in path:
+        if not isinstance(current, Mapping) or part not in current:
+            return None
+        current = current[part]
+    return current if isinstance(current, Mapping) else None
+
+
+def _strict_clean_unknown(
+    values: Mapping[str, Any],
+    model_cls: type[BaseModel],
+    label: str,
+    *,
+    before_values: Mapping[str, Any] | None,
+    path_prefix: str,
+    target: str,
+    hints: list[Issue],
+    ignore: Collection[str] = (),
+) -> dict[str, Any]:
+    """严格校验副本里处理未知键：只有写入前同路径、值/类型都没变的旧未知键放行并记 hint。
+
+    放行仅发生在校验副本（返回的 cleaned），原始 TOML 文档不删除任何键；新增、修改、移动
+    的未知键仍然拒绝。TOML 内部字段（name / fallback_profile）同样不在合法字段表里。
+    """
+    names = _toml_field_names(model_cls)
+    cleaned: dict[str, Any] = {}
+    for key, value in values.items():
+        if key in ignore:
+            continue
+        if key in names:
+            cleaned[key] = value
+            continue
+        if isinstance(before_values, Mapping) and key in before_values and _same_typed(before_values[key], value):
+            field = f"{path_prefix}.{key}" if path_prefix else str(key)
+            hints.append(_unknown_field_issue(str(key), names, target=target, field=field))
+            continue
+        suggestion = _suggest_field(str(key), names)
+        hint = f"，是否想写 {suggestion}？" if suggestion else ""
+        raise ConfigError(f"{label} 的未知字段 {key}{hint}")
+    return cleaned
+
+
+def _raise_strict_validation(label: str, exc: ValidationError) -> None:
+    loc, reason = _first_validation_error(exc)
+    where = f"{label} 的 {loc}" if loc else label
+    raise ConfigError(f"{where}：{reason}") from exc
+
+
+def _strict_validate_steps(
+    values: Any,
+    *,
+    before_values: Mapping[str, Any] | None = None,
+    hints: list[Issue] | None = None,
+) -> None:
+    if not isinstance(values, Mapping):
+        raise ConfigError("[steps] 不是表")
+    for key, value in values.items():
+        if key not in STEP_ORDER:
+            if (isinstance(before_values, Mapping) and key in before_values
+                    and _same_typed(before_values[key], value)):
+                if hints is not None:
+                    hints.append(_unknown_step_issue("steps", str(key)))
+                continue
+            suggestion = _suggest_field(str(key), STEP_ORDER)
+            hint = f"，是否想写 {suggestion}？" if suggestion else ""
+            raise ConfigError(f"[steps] 的未知步骤 {key}{hint}")
+        if not isinstance(value, str):
+            raise ConfigError(f"[steps] 的 {key} 必须是字符串")
+
+
+def _strict_validate_effort(
+    values: Any,
+    *,
+    before_values: Mapping[str, Any] | None = None,
+    hints: list[Issue] | None = None,
+) -> None:
+    if not isinstance(values, Mapping):
+        raise ConfigError("[effort] 不是表")
+    allowed = ("low", "medium", "high", "xhigh", "max")
+    for key, value in values.items():
+        if key not in STEP_ORDER:
+            if (isinstance(before_values, Mapping) and key in before_values
+                    and _same_typed(before_values[key], value)):
+                if hints is not None:
+                    hints.append(_unknown_step_issue("effort", str(key)))
+                continue
+            raise ConfigError(f"[effort] 的未知步骤 {key}")
+        if value not in allowed:
+            raise ConfigError(f"[effort] 的 {key} 取值不对：{value}（可选 {' / '.join(allowed)}）")
+
+
+def _strict_fallback_cycle(
+    raw: Mapping[str, Any],
+    paths: Collection[tuple[str, str]],
+) -> None:
+    """写入时拒绝自指和成环：从本次涉及的档案出发沿备用链走一遍，遇到已访问节点就报完整路径。
+
+    统一新旧 Harness 的引用读取：新 [harnesses.x] 读顶层 fallback；旧 [models.x]
+    adapter="harness" 的备用引用在 options.fallback（与加载提升后的读取一致）。
+    """
+    models_raw = raw.get("models") or {}
+    harnesses_raw = raw.get("harnesses") or {}
+    if not isinstance(models_raw, Mapping) or not isinstance(harnesses_raw, Mapping):
+        return
+    models: dict[str, Mapping[str, Any]] = {}
+    # harnesses[name] = (原始表, 是否旧格式 models 提升)；新格式优先（与加载 setdefault 一致）
+    harnesses: dict[str, tuple[Mapping[str, Any], bool]] = {}
+    for name, values in harnesses_raw.items():
+        if isinstance(values, Mapping):
+            harnesses[str(name)] = (values, False)
+    for name, values in models_raw.items():
+        if not isinstance(values, Mapping):
+            continue
+        if str(values.get("adapter") or "") == "harness":
+            harnesses.setdefault(str(name), (values, True))  # 旧格式在内存里按 Harness 渠道解析
+        else:
+            models[str(name)] = values
+
+    def resolve(ref: str) -> tuple[str, str] | None:
+        text = (ref or "").strip()
+        if not text:
+            return None
+        if text.startswith("harness:"):
+            name = text[len("harness:"):]
+            return ("harness", name) if name in harnesses else None
+        if text.startswith("model:"):
+            name = text[len("model:"):]
+            return ("model", name) if name in models else None
+        in_models, in_harnesses = text in models, text in harnesses
+        if in_models and in_harnesses:
+            return None
+        if in_harnesses:
+            return ("harness", text)
+        if in_models:
+            return ("model", text)
+        return None
+
+    def fallback_ref(node: tuple[str, str]) -> str:
+        section, name = node
+        if section == "harness":
+            values, is_legacy = harnesses[name]
+            if is_legacy:
+                options = values.get("options")
+                return str(options.get("fallback") or "").strip() if isinstance(options, Mapping) else ""
+            return str(values.get("fallback") or "").strip()
+        options = models[name].get("options")
+        if not isinstance(options, Mapping):
+            return ""
+        return str(options.get("fallback") or "").strip()
+
+    def label(node: tuple[str, str]) -> str:
+        section, name = node
+        return f"harness:{name}" if section == "harness" else name
+
+    for section, name in paths:
+        if section == "models":
+            node = ("model", name) if name in models else (("harness", name) if name in harnesses else None)
+        else:
+            node = ("harness", name) if name in harnesses else None
+        if node is None:
+            continue  # 本次删除了这张表：不校验
+        seen = {node}
+        path = [label(node)]
+        current = node
+        while True:
+            wanted = fallback_ref(current)
+            if not wanted:
+                break
+            next_node = resolve(wanted)
+            if next_node is None:
+                break
+            path.append(label(next_node))
+            if next_node in seen:
+                raise ConfigError(f"备用链成环：{' → '.join(path)}（请修改备用档案引用）")
+            seen.add(next_node)
+            current = next_node
+
+
+def validate_strict(
+    doc: Mapping[str, Any],
+    touched: Collection[tuple[str, ...]] | None = None,
+    *,
+    before: Mapping[str, Any] | None = None,
+) -> list[Issue]:
+    """C-3 写入侧：只严格校验本次写入涉及的表；未知键、枚举、数值不合法抛 ConfigError。
+
+    touched 是表路径集合：("models", 档案名) / ("harnesses", 渠道名) / ("steps",) / ("effort",) /
+    ("asr",) 等；None 表示校验整份文档（并检查实际顶层键与非法表结构）。其他表里残留的旧问题
+    只由 load_config 的 issues() 报告，不挡本次保存。已知废弃键只返回 hint（不挡保存）：
+    [models.x] 顶层 allow_empty_key；[report] 的 language / disagreement_gap 静默忽略。
+    before 是写入前的原始 TOML：被触及表里同路径、值/类型均未变的旧未知键只在本次校验副本中
+    剥离并记 hint，原文档保留；新增/修改/移动的非法键仍拒绝。不传 before 时维持整表严格校验。
+    备用链的自指/成环在这里拒绝。
+    """
+    raw = _plain(doc)
+    if not isinstance(raw, Mapping):
+        raise ConfigError("配置文档格式不正确")
+    before_raw = _plain(before) if before is not None else None
+    if before_raw is not None and not isinstance(before_raw, Mapping):
+        before_raw = None
+    hints: list[Issue] = []
+    normalized: set[tuple[str, ...]] = set()
+    full = touched is None
+    if full:
+        unknown_top = sorted(str(key) for key in raw if key not in _CONFIG_TOP_LEVEL)
+        if unknown_top:
+            raise ConfigError(f"未知配置节：{'、'.join(unknown_top)}")
+        normalized = {
+            ("steps",), ("effort",), *((section,) for section in _SECTION_MODELS),
+            ("models",), ("harnesses",),
+        }
+    else:
+        for path in touched:
+            if isinstance(path, str):  # 也接受 "models.gemini" / "steps" 这样的点号路径
+                parts = tuple(part for part in path.split(".") if part)
+            else:
+                parts = tuple(str(part) for part in path)
+            if not parts:
+                continue
+            if parts[0] in ("models", "harnesses") and len(parts) >= 2:
+                normalized.add((parts[0], parts[1]))
+            else:
+                normalized.add((parts[0],))
+
+    touched_sections = {path[0] for path in normalized}
+    unknown_sections = touched_sections - _CONFIG_TOP_LEVEL
+    if unknown_sections:
+        raise ConfigError(f"未知配置节：{'、'.join(sorted(unknown_sections))}")
+
+    # 区分「本次删除整张表」与「非法表结构」：键存在但不是表必须拒绝
+    for section in ("models", "harnesses"):
+        if section in touched_sections and section in raw and not isinstance(raw[section], Mapping):
+            raise ConfigError(f"[{section}] 不是表")
+
+    # 展开整节写入（"models" / "harnesses"）
+    profile_paths: list[tuple[str, str]] = [
+        (path[0], path[1]) for path in normalized if len(path) == 2
+    ]
+    for section in ("models", "harnesses"):
+        if (section,) not in normalized:
+            continue
+        table = raw.get(section, {})
+        if isinstance(table, Mapping):
+            profile_paths.extend((section, str(name)) for name in table)
+
+    # 1) 单档案严格校验
+    for section, name in sorted(set(profile_paths)):
+        table = raw.get(section)
+        if not isinstance(table, Mapping) or name not in table:
+            continue  # 本次删除了这张表
+        values = table[name]
+        label = f"[{section}.{name}]"
+        if not isinstance(values, Mapping):
+            raise ConfigError(f"{label} 不是表")
+        values = dict(values)
+        before_profile = _before_at(before_raw, (section, name))
+        if section == "models":
+            is_legacy = str(values.get("adapter") or "") == "harness"
+            target = f"harness:{name}" if is_legacy else name
+            if "allow_empty_key" in values:
+                value = values.pop("allow_empty_key")
+                hints.append(_deprecated_allow_empty_key_issue("models", name, value, target=target))
+            cleaned = _strict_clean_unknown(
+                values, ModelProfile, label,
+                before_values=before_profile, path_prefix=f"models.{name}",
+                target=target, hints=hints,
+            )
+            options = cleaned.get("options")
+            if options is not None and not isinstance(options, Mapping):
+                raise ConfigError(f"{label} 的 options 必须是表（dict）")
+            if is_legacy:
+                if options is not None:
+                    before_options = _before_at(before_raw, ("models", name, "options"))
+                    cleaned["options"] = _strict_clean_unknown(
+                        options, HarnessChannel, f"{label} 的 options",
+                        before_values=before_options, path_prefix=f"models.{name}.options",
+                        target=target, hints=hints,
+                    )
+                try:
+                    _promote_legacy_harness(name, cleaned)
+                except ValidationError as exc:
+                    _raise_strict_validation(label, exc)
+            else:
+                if options is not None:
+                    before_options = _before_at(before_raw, ("models", name, "options"))
+                    cleaned["options"] = _strict_clean_unknown(
+                        options, ApiOptions, f"{label} 的 options",
+                        before_values=before_options, path_prefix=f"models.{name}.options",
+                        target=name, hints=hints,
+                    )
+                try:
+                    ModelProfile.model_validate({"name": name, **cleaned})
+                except ValidationError as exc:
+                    _raise_strict_validation(label, exc)
+        else:
+            target = f"harness:{name}"
+            cleaned = _strict_clean_unknown(
+                values, HarnessChannel, label,
+                before_values=before_profile, path_prefix=f"harnesses.{name}",
+                target=target, hints=hints,
+            )
+            try:
+                HarnessChannel(name=name, **_normalize_harness_values(cleaned))
+            except ValidationError as exc:
+                _raise_strict_validation(label, exc)
+
+    # 2) 普通小节（只校验本次涉及的）
+    for section, model_cls in _SECTION_MODELS.items():
+        if section not in touched_sections:
+            continue
+        values = raw.get(section, {})
+        if not isinstance(values, Mapping):
+            raise ConfigError(f"[{section}] 不是表")
+        ignored = _DEPRECATED_REPORT_FIELDS if section == "report" else ()
+        before_values = _before_at(before_raw, (section,))
+        filtered = _strict_clean_unknown(
+            values, model_cls, f"[{section}]",
+            before_values=before_values, path_prefix=section,
+            target="", hints=hints, ignore=ignored,
+        )
+        try:
+            model_cls.model_validate(filtered)
+        except ValidationError as exc:
+            _raise_strict_validation(f"[{section}]", exc)
+
+    # 3) [steps] / [effort]
+    if "steps" in touched_sections:
+        _strict_validate_steps(
+            raw.get("steps", {}),
+            before_values=_before_at(before_raw, ("steps",)), hints=hints,
+        )
+    if "effort" in touched_sections:
+        _strict_validate_effort(
+            raw.get("effort", {}),
+            before_values=_before_at(before_raw, ("effort",)), hints=hints,
+        )
+
+    # 4) 备用链：本次涉及的档案不能自指或成环（含旧格式 Harness 的 options.fallback）
+    _strict_fallback_cycle(raw, profile_paths)
+    return hints

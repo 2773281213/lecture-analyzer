@@ -436,8 +436,18 @@ def test_openai_compat_forwards_extra_body_and_rejects_non_dict():
         provider.generate_text([TextPart("问题")])
         assert "extra_body" not in completions.calls[0][1]
 
+    from pydantic import ValidationError
+
     for bad in ("num_ctx=32768", ["num_ctx", 32768], 32768):
-        provider, completions = _stub_provider(_completion('{"ok": true}'), options={"extra_body": bad})
+        # C-2：ApiOptions 在构造档案时就拒绝非表 extra_body（加载/保存当场暴露）
+        with pytest.raises(ValidationError):
+            make_profile(options={"extra_body": bad})
+        # 绕过校验的旧对象（model_copy）仍由适配器兜底给出清晰报错，不把坏参数发给 SDK
+        completions = StubCompletions(_completion('{"ok": true}'))
+        client = SimpleNamespace(chat=SimpleNamespace(completions=completions))
+        provider = OpenAICompatProvider(
+            make_profile().model_copy(update={"options": {"extra_body": bad}}), client=client
+        )
         with pytest.raises(LLMError, match=r"options\.extra_body 必须是表"):
             provider.generate_text([TextPart("问题")])
         assert completions.calls == []  # 配置不对时不发请求
@@ -663,7 +673,7 @@ def test_local_server_non_stream_structured_forwards_extra_body(fake_ollama):
 
 
 def test_settings_page_probes_work_against_local_server(example_config, fake_ollama):
-    """在设置页把现有 qwen 档案的地址改成本机、不填密钥：测试连接、检测能力、获取可用型号都能用。"""
+    """示例 qwen 显式 streaming：旧网关拒绝 stream_options 时测试失败；关掉 include_usage 后恢复。"""
     cfg = config_edit.set_profile(load_config(example_config), "qwen", "qwen3:14b", fake_ollama.url)
     client = TestClient(create_app(cfg), base_url=BASE)
     data = {"csrf": client.app.state.csrf_token}
@@ -671,9 +681,20 @@ def test_settings_page_probes_work_against_local_server(example_config, fake_oll
 
     remote = client.post("/settings/models/qwen/remote", data=data, headers=headers).json()
     assert remote == {"ok": True, "models": sorted(FakeOllama.MODELS)}
-    tested = client.post("/settings/models/qwen/test", data=data, headers=headers).json()
+
+    # 旧版 llama.cpp / 极简网关收到 stream_options 返回 400：设置页测试连接应如实失败
+    failed = client.post("/settings/models/qwen/test", data=data, headers=headers).json()
+    assert failed["ok"] is False
+    assert "stream_options" in str(failed) or "400" in str(failed)
+    assert any((request.get("body") or {}).get("stream_options") for request in fake_ollama.chats())
+
+    # 在设置里关掉 include_usage 后恢复：测试连接、检测能力、获取可用型号都能用
+    cfg2 = config_edit.update_config(cfg, {("models", "qwen", "options", "include_usage"): False})
+    client2 = TestClient(create_app(cfg2), base_url=BASE)
+    data2 = {"csrf": client2.app.state.csrf_token}
+    tested = client2.post("/settings/models/qwen/test", data=data2, headers=headers).json()
     assert tested["ok"] is True, tested
-    capabilities = client.post("/settings/models/qwen/capabilities", data=data, headers=headers).json()
+    capabilities = client2.post("/settings/models/qwen/capabilities", data=data2, headers=headers).json()
     assert [item["status"] for item in capabilities["results"]] == ["skipped", "skipped", "ok"]
     assert {request["auth"] for request in fake_ollama.requests} == {"Bearer local"}
 

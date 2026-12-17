@@ -135,6 +135,7 @@ tokens_per_char = 0.85          # 实测：约 0.82–0.85 token/字
 
 [models.gemini.options]
 stream = true                  # 流式请求：中转站前面有 Cloudflare 时，长请求不会因 120 秒等待上限返回 524
+max_tokens_param = "max_tokens"  # 与 llm/presets.py 的 gemini_relay 预设一致
 
 [models.gpt]
 adapter = "openai_compat"
@@ -158,8 +159,12 @@ model = ""
 base_url = "https://api.deepseek.com"
 api_key_env = "DEEPSEEK_API_KEY"
 structured = "json_object"     # Chat Completions 接口只保证输出合法 JSON
-max_context = 128000
-max_output = 8000
+max_context = 1000000          # 与 llm/presets.py 的 deepseek 预设一致（官方文档：上下文 1M）
+max_output = 393216            # 官方文档：最大输出 384K；适用于 deepseek-flash / deepseek-v4-pro（旧名 deepseek-chat / deepseek-reasoner 已于 2026-07 停用）
+
+[models.deepseek.options]
+stream = true                  # 远程服务显式开启流式，避免 Cloudflare 120 秒等待上限返回 524
+max_tokens_param = "max_tokens"
 
 [models.qwen]
 adapter = "openai_compat"
@@ -168,8 +173,12 @@ base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"   # 百炼北京�
 api_key_env = "DASHSCOPE_API_KEY"
 structured = "json_object"
 vision = false                 # 选用视觉模型（VL 系列）时改为 true
-max_context = 128000
-max_output = 8000
+max_context = 1000000          # 与 llm/presets.py 的 qwen 预设一致（官方文档：上下文 1M）
+max_output = 8000              # 通用保守值，长课会多分段；qwen-plus 可调到 32768，qwen3.7-plus / qwen3.8-flash 可调到 131072
+
+[models.qwen.options]
+stream = true
+max_tokens_param = "max_tokens"
 
 [models.kimi]
 adapter = "openai_compat"
@@ -177,8 +186,12 @@ model = ""
 base_url = "https://api.moonshot.cn/v1"   # 国际站为 https://api.moonshot.ai/v1
 api_key_env = "MOONSHOT_API_KEY"
 structured = "json_object"
-max_context = 128000
-max_output = 8000
+max_context = 1048576          # 与 llm/presets.py 的 kimi 预设一致（官方文档：K3 系列上下文 1M）
+max_output = 131072            # 官方文档：max_completion_tokens 默认 131072（预设取官方默认值）
+
+[models.kimi.options]
+stream = true
+max_tokens_param = "max_completion_tokens"
 
 [models.glm]
 adapter = "openai_compat"
@@ -186,8 +199,12 @@ model = ""
 base_url = "https://open.bigmodel.cn/api/paas/v4/"   # 官方要求保留末尾斜杠
 api_key_env = "ZHIPUAI_API_KEY"
 structured = "json_object"
-max_context = 128000
-max_output = 8000
+max_context = 128000           # 与 llm/presets.py 的 glm 预设一致（通用保守值；glm-4.6 / 4.7 / 5.4 可用更大上下文）
+max_output = 8000              # 通用保守值，长课会多分段；glm-4.6 / 4.7 / 5.4 可调到 131072，旧 glm-4-plus / air / flash 只有 4095
+
+[models.glm.options]
+stream = true
+max_tokens_param = "max_tokens"
 
 # ---------- 本地模型（Ollama / LM Studio，按需取消注释） ----------
 # 本机回环地址（127.0.0.1 / localhost / ::1）默认不需要密钥；Ollama 默认端口 11434，LM Studio 默认 1234。
@@ -207,6 +224,7 @@ max_output = 8000
 # stream = true
 # stream_idle_s = 600                      # 流式请求 10 分钟收不到任何数据才当作卡住
 # max_retries = 0
+# max_tokens_param = "max_tokens"
 # # num_ctx 太小会让 Ollama 静默截断前半节课；keep_alive 太长会在本地语音识别时继续占着显存。
 # extra_body = { options = { num_ctx = 32768 }, keep_alive = "1m" }
 

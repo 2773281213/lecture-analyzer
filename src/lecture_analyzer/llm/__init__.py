@@ -1,9 +1,11 @@
 """模型层：统一接口 + 各厂商适配器。"""
 
 from .base import (
+    ApiOptions,
     AudioPart,
     ContentBlockedError,
     EmptyResponseError,
+    ExtractSession,
     HarnessChannel,
     ImagePart,
     LLMError,
@@ -13,6 +15,7 @@ from .base import (
     Part,
     QuotaExhaustedError,
     RefusalError,
+    SessionMode,
     StructuredOutputError,
     TextPart,
     TruncatedOutputError,
@@ -26,9 +29,11 @@ from .fallback import FallbackProvider
 from .registry import adapter_types, create_provider
 
 __all__ = [
+    "ApiOptions",
     "AudioPart",
     "ContentBlockedError",
     "EmptyResponseError",
+    "ExtractSession",
     "FallbackProvider",
     "HarnessChannel",
     "ImagePart",
@@ -39,6 +44,7 @@ __all__ = [
     "Part",
     "QuotaExhaustedError",
     "RefusalError",
+    "SessionMode",
     "StructuredOutputError",
     "TextPart",
     "TruncatedOutputError",

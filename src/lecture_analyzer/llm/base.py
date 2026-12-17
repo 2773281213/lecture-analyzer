@@ -13,17 +13,20 @@ import os
 import re
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
 StructuredMode = Literal["native", "json_schema", "json_object", "prompt"]
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# C-2：会话模式与 extract 会话范围的合法取值（不再接受任意字符串）
+SessionMode = Literal["persistent", "stateless"]
+ExtractSession = Literal["lecture", "course"]
 
 # C-7：加载、写入、下拉框接受同一组 structured 取值（别名照常加载，生效时按下面的表折算）
 STRUCTURED_MODES: tuple[str, ...] = ("native", "json_schema", "json_object", "prompt")
@@ -105,37 +108,79 @@ class Usage:
         )
 
 
-class ModelProfile(BaseModel):
-    """模型档案：一个可调用模型的连接信息与能力声明，来自 config.toml 的 [models.<名称>]。"""
+class _TargetBase(BaseModel):
+    """C-2 公共层：API 档案与 Harness 渠道共用的字段和校验规则。
+
+    三层模型：本类是公共字段；ModelProfile 加 API 专属字段（adapter、地址、密钥、options 等）；
+    HarnessChannel 加渠道专属字段（harness、command、顶层会话/并发/隔离等）。三张表都开启
+    extra="forbid"（加载时先由 config.load_config 剥离未知键，写入时由 validate_strict 严格拒绝）。
+    populate_by_name=True 保留 C-1 的别名往返：stream_idle_s 与 stream_idle_override 两种写法都接受。
+    """
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     name: str = ""
-    adapter: AdapterType
     model: str = ""
-    model_env: str = ""  # 从该环境变量（.env）读取型号，优先于 model；中转站共用一个地址时靠它区分模型
-    api_key_env: str = ""
-    base_url: str | None = None
-    base_url_env: str = ""  # 从该环境变量（.env）读取接口地址，优先于 base_url；用于中转站
     vision: bool = False
     audio: bool = False
     structured: StructuredMode = "prompt"
     supports_effort: bool = False
-    max_context: int = 128_000
-    max_output: int = 16_000
+    max_context: int = Field(128_000, gt=0)
+    max_output: int = Field(16_000, gt=0)
+    tokens_per_char: float = Field(1.0, gt=0)
+    timeout_s: float = Field(600.0, gt=0)
+    # 主模型拒答时自动改用这个档案重跑同一次请求（config.toml 里写 options.fallback = "档案名"）；
+    # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py；跨体系可回落到本机 Harness 渠道
+    fallback_profile: "ModelProfile | HarnessChannel | None" = None
+
+
+class ApiOptions(BaseModel):
+    """C-2/D8：API 档案 options 的白名单，只约束 ModelProfile.options（不约束 Harness 顶层字段）。
+
+    取值来自全仓实际读取过的 options 键。默认值只用于类型校验；回填时用 exclude_unset=True，
+    保留「键不存在」和「显式写了默认值」的区别（D19）。
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    stream: bool = False
+    include_usage: bool = True
+    max_tokens_param: Literal["max_tokens", "max_completion_tokens"] = "max_tokens"
+    stream_idle_s: float = Field(default=300.0, gt=0)
+    max_retries: int | None = Field(default=None, ge=0)
+    extra_body: dict[str, Any] | None = None
+    fallback: str = ""
+    fallback_on_quota: bool = False
+    refusal_fallback: bool = True
+    allow_empty_key: bool = False
+
+
+class ModelProfile(_TargetBase):
+    """模型档案：一个可调用模型的连接信息与能力声明，来自 config.toml 的 [models.<名称>]。"""
+
+    adapter: AdapterType
+    model_env: str = ""  # 从该环境变量（.env）读取型号，优先于 model；中转站共用一个地址时靠它区分模型
+    api_key_env: str = ""
+    base_url: str | None = None
+    base_url_env: str = ""  # 从该环境变量（.env）读取接口地址，优先于 base_url；用于中转站
     price_in: float = 0.0  # 美元 / 百万输入 token
     price_out: float = 0.0  # 美元 / 百万输出 token
     price_cache_read: float = 0.0  # 美元 / 百万缓存命中 token；0 或未填表示未知，沿用 price_in
-    tokens_per_char: float = 1.0  # 中文字符到 token 的换算比例，M0 实测后填写
-    timeout_s: float = 600.0
-    options: dict[str, Any] = {}  # 适配器专属选项
-    # 主模型拒答时自动改用这个档案重跑同一次请求（config.toml 里写 options.fallback = "档案名"）；
-    # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py；跨体系可回落到本机 Harness 渠道
-    fallback_profile: ModelProfile | HarnessChannel | None = None
+    options: dict[str, Any] = {}  # 适配器专属选项（先用 ApiOptions 校验并只回填显式写出的键）
+
+    @field_validator("options", mode="before")
+    @classmethod
+    def _check_options(cls, value: Any) -> dict[str, Any]:
+        """用 ApiOptions 严格校验 options，再用 exclude_unset=True 回填，保留「键不存在」语义。"""
+        if not isinstance(value, Mapping):
+            raise ValueError("options 必须是表（dict）")
+        return ApiOptions.model_validate(value).model_dump(exclude_unset=True)
 
     @model_validator(mode="before")
     @classmethod
     def _structured_default_by_adapter(cls, values: Any) -> Any:
-        """D14：输入里没有 structured 时按 adapter 给缺省值；显式写的值（含别名）一律保留。"""
-        if isinstance(values, dict) and not values.get("structured"):
+        """D14：输入里确实没有 structured 时才按 adapter 给缺省值；显式写的值（含空串/false）原样交给校验。"""
+        if isinstance(values, dict) and "structured" not in values:
             default = _STRUCTURED_DEFAULTS.get(str(values.get("adapter") or ""))
             if default:
                 return {**values, "structured": default}
@@ -278,8 +323,8 @@ class ModelProfile(BaseModel):
 
     @property
     def can_transcribe_audio(self) -> bool:
-        """是否可用于大模型转写：显式声明 audio = true。"""
-        return bool(self.audio)
+        """是否可用于大模型转写：显式声明 audio = true，且底层适配器能发送音频（C-4）。"""
+        return bool(self.audio) and self.supports_audio_transport
 
     @property
     def fallback_on_quota(self) -> bool:
@@ -341,47 +386,34 @@ class ModelProfile(BaseModel):
         ) / 1_000_000
 
 
-class HarnessChannel(BaseModel):
+class HarnessChannel(_TargetBase):
     """本机 Harness 渠道：来自 config.toml 的 [harnesses.<名称>]，字段扁平化，不复用 [models] 的密钥/地址体系。
 
     与 ModelProfile 的对齐接口（name / model / vision / audio / structured / supports_effort /
     max_context / max_output / tokens_per_char / is_configured / estimate_cost 等）保证流水线、
     计费与 FallbackProvider 可以统一处理两类目标；本机行为（发现 CLI、登录提示、工作区）只在这里实现。
+    公共字段由 _TargetBase 提供，本类只声明 Harness 专属字段。
     """
 
-    # 别名（stream_idle_s）和字段名（stream_idle_override）都能校验：Broker 用 model_dump 按字段名传回，
-    # 服务端只认别名的旧配置会把它静默丢掉（900 往返后变成 300）。
-    model_config = ConfigDict(populate_by_name=True)
-
-    name: str = ""
+    # 别名（stream_idle_s）和字段名（stream_idle_override）都能校验（populate_by_name 继承自公共基类）：
+    # Broker 用 model_dump 按字段名传回，服务端只认别名的旧配置会把它静默丢掉（900 往返后变成 300）。
     harness: str = ""  # claude-code / antigravity / deepseek-harness / codex / custom-acp / acp
-    model: str = ""
     command: str = ""  # 显式可执行文件（发现不到 CLI 时覆盖）
     args: list[str] = []  # custom-acp 等追加的启动参数
-    vision: bool = False
-    audio: bool = False
-    structured: StructuredMode = "prompt"
-    supports_effort: bool = False
-    max_context: int = 128_000
-    max_output: int = 16_000
-    tokens_per_char: float = 1.0
-    timeout_s: float = 600.0
-    session_mode: str = "persistent"  # persistent / stateless
+    session_mode: SessionMode = "persistent"  # persistent / stateless
     workspace_access: bool = False  # 仅作用于单题问答（qa:*）；非 claude-code 默认关闭
     fallback: str = ""  # 拒答/额度用尽时回落的 API 档案或 Harness 渠道
     fallback_on_quota: bool = True
     pool_max_processes: int = 4
     idle_timeout_s: float = 600.0
-    extract_session: str = "lecture"  # extract 按讲（lecture）或整门课（course）共享会话
+    extract_session: ExtractSession = "lecture"  # extract 按讲（lecture）或整门课（course）共享会话
     cleanup_conversation: bool = True
     env: dict[str, str] = {}
-    max_concurrency: int = 2
-    max_retries: int | None = None
+    max_concurrency: int = Field(2, ge=1)
+    max_retries: int | None = Field(default=None, ge=0)
     ignore_user_config: bool = False  # 仅 codex：屏蔽 ~/.codex/config.toml（与隔离共存）
     isolate_user_config: bool = False  # 仅 codex：每次调用使用独立 CODEX_HOME，只复用登录与 provider
-    stream_idle_override: float | None = Field(default=None, alias="stream_idle_s")
-    extra_options: dict[str, Any] = {}  # 兼容旧 options 里未能扁平化的其余项
-    fallback_profile: ModelProfile | HarnessChannel | None = None
+    stream_idle_override: float | None = Field(default=None, alias="stream_idle_s", gt=0)
 
     @property
     def adapter(self) -> str:
@@ -518,7 +550,6 @@ class HarnessChannel(BaseModel):
             "ignore_user_config": self.ignore_user_config,
             "isolate_user_config": self.isolate_user_config,
             "stream_idle_s": self.stream_idle_override,
-            **self.extra_options,
         }
 
     def request_url(self) -> str:
@@ -581,8 +612,11 @@ class HarnessChannel(BaseModel):
 
     @property
     def can_transcribe_audio(self) -> bool:
-        """是否可用于大模型转写：显式声明 audio = true，或为 Antigravity Gemini 渠道（兼容旧配置）。"""
-        return bool(self.audio) or self.is_antigravity_gemini
+        """是否可用于大模型转写：底层驱动支持音频，且显式声明 audio = true 或为 Antigravity Gemini。
+
+        C-4：非 antigravity 渠道即使写了 audio = true 也不能发送音频（按不支持处理）。
+        """
+        return self.supports_audio_transport and (bool(self.audio) or self.is_antigravity_gemini)
 
     def estimate_cost(self, usage: Usage) -> float | None:
         """本机订阅额度没有单价，费用统计返回 None（界面显示「未填单价」）。"""
@@ -1062,5 +1096,15 @@ class LLMProvider(ABC):
     def _check_parts(self, parts: Sequence[Part]) -> None:
         if not self.profile.vision and any(isinstance(p, ImagePart) for p in parts):
             raise LLMError(f"模型档案「{self.profile.name}」不支持图片输入（vision = false）")
-        if not self.profile.audio and any(isinstance(p, AudioPart) for p in parts):
-            raise LLMError(f"模型档案「{self.profile.name}」不支持音频输入（audio = false）")
+        if not self.profile.can_transcribe_audio and any(isinstance(p, AudioPart) for p in parts):
+            if self.profile.audio:
+                detail = "当前接入方式不能发送音频"
+            else:
+                detail = "audio = false"
+            raise LLMError(f"模型档案「{self.profile.name}」不支持音频输入（{detail}）")
+
+
+# C-2：公共基类的 fallback_profile 前向引用到两个子类，两个子类都定义完成后再解析。
+_TargetBase.model_rebuild()
+ModelProfile.model_rebuild()
+HarnessChannel.model_rebuild()

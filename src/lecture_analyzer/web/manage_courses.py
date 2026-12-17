@@ -9,7 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from ..asr import ASR_BACKENDS, language_problem
-from ..config import AppConfig
+from ..config import AppConfig, ConfigError
 from ..course import LANGUAGE_NAMES, CourseSettings, SettingsError, build_settings
 from ..jobs import JobStore
 from ..library import Course, Library
@@ -38,17 +38,34 @@ LOCAL_ASR = {
 
 
 def asr_choices(cfg: AppConfig) -> dict[str, str]:
-    """课程可选的转写方案：空表示用设置页的默认方案。API 档案写 llm:<name>，Harness 渠道写 llm:harness:<name>。
+    """课程可选的大模型转写方案：API 档案写 llm:<规范引用>，Harness 渠道写 llm:harness:<name>。
 
-    同时保留旧课程记录里的 llm:<name>（legacy harness 或 API 档案），保证编辑课程页保存时不会报 400。
+    与设置页共用 ensure_target_usable() 判断：必须有音频能力且当前可用（零/负预算等过滤掉）。
+    白名单直接用 cfg.ref_for_target() 生成，与下拉框的规范引用一致（同名并存时 API 写 model:<name>）。
+    旧课程记录的当前不可用值由 _settings_fields 的“未修改原样保留”逻辑处理。
     """
     choices = {"": f"默认（设置页的方案：{ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend)}）",
                "auto": ASR_BACKENDS["auto"]}
-    choices.update({f"llm:{name}": f"大模型转写：{name}（{profile.model or '未填型号'}）"
-                    for name, profile in cfg.models.items() if profile.can_transcribe_audio})
-    choices.update({f"llm:harness:{name}": f"大模型转写：{name}（{channel.model or '未填型号'}）"
-                    for name, channel in cfg.harnesses.items()
-                    if channel.can_transcribe_audio})
+    for profile in cfg.models.values():
+        if not profile.can_transcribe_audio:
+            continue
+        try:
+            cfg.ensure_target_usable(profile)
+        except ConfigError:
+            continue
+        choices[f"llm:{cfg.ref_for_target(profile)}"] = (
+            f"大模型转写：{profile.name}（{profile.model or '未填型号'}）"
+        )
+    for channel in cfg.harnesses.values():
+        if not channel.can_transcribe_audio:
+            continue
+        try:
+            cfg.ensure_target_usable(channel)
+        except ConfigError:
+            continue
+        choices[f"llm:{cfg.ref_for_target(channel)}"] = (
+            f"大模型转写：{channel.name}（{channel.model or '未填型号'}）"
+        )
     choices.update(LOCAL_ASR)
     return choices
 
@@ -97,11 +114,32 @@ def _form_context(request: Request, course: Course | None, **extra: Any) -> dict
             "spine": spine_color(course) if course else "var(--accent)", **extra}
 
 
-def _settings_fields(form: Form, cfg: AppConfig) -> dict[str, Any]:
+def _settings_fields(
+    form: Form, cfg: AppConfig, *, current_asr: str = "",
+) -> dict[str, Any]:
     """表单里的课程设置：勾选的授课语言加上填写的其他语言代码；取值由 build_settings 校验，
-    转写方案不支持课程的语言时拦下。"""
+    转写方案不支持课程的语言时拦下。
+
+    课程转写新指定的目标必须是 asr_choices() 里的当前可用方案；编辑课程时，未修改的当前
+    不可用引用（含旧规范写法）原样保留到数据库，不因保存其他字段被静默改指或拒绝。
+    """
     asr = form.get("asr", "")
-    if asr not in asr_choices(cfg):
+    choices = asr_choices(cfg)
+    current_display = _canonical_course_asr(cfg, current_asr) if current_asr else ""
+    preserve_current = bool(current_asr) and asr in (current_asr, current_display)
+    if asr not in choices and not preserve_current:
+        if asr.startswith("llm:"):
+            try:
+                target = cfg.resolve_target(asr.split(":", 1)[1])
+            except ConfigError:
+                target = None
+            if target is not None:
+                try:
+                    cfg.ensure_target_usable(target)
+                except ConfigError as exc:
+                    raise HTTPException(400, f"转写方案不可用：{exc}") from None
+                if not target.can_transcribe_audio:
+                    raise HTTPException(400, f"转写方案不可用：档案「{target.name}」不支持音频输入")
         raise HTTPException(400, f"未知的转写方案：{asr}")
     other = text_field(form, "teaching_other", "其他授课语言", 60)
     fields = {"subject": text_field(form, "subject", "学科", 40) or "医学",
@@ -114,7 +152,8 @@ def _settings_fields(form: Form, cfg: AppConfig) -> dict[str, Any]:
     problem = language_problem(cfg, asr or None, settings)
     if problem:
         raise HTTPException(400, problem)
-    return {**fields, "asr": asr or None, "instructions": form.get("instructions", "")}
+    stored_asr = current_asr if preserve_current and asr not in choices else (asr or None)
+    return {**fields, "asr": stored_asr, "instructions": form.get("instructions", "")}
 
 
 @router.get("/courses/new", response_class=HTMLResponse)
@@ -153,10 +192,11 @@ def course_settings(request: Request, course_id: int, saved: str = "") -> HTMLRe
 async def save_course_settings(request: Request, course_id: int) -> RedirectResponse:
     from .app import sync_cfg_from_disk
 
+    cfg = sync_cfg_from_disk(request.app)
     form = await read_form(request, LONG_FORM_BYTES)
-    fields = _settings_fields(form, sync_cfg_from_disk(request.app))
     with library_of(request) as library:
         old = library.course_by_id(course_id)
+        fields = _settings_fields(form, cfg, current_asr=old.asr or "")
         new = library.update_course(course_id, **fields)
         processed = any(lecture.status for lecture in library.lectures(new))
     step = rerun_step_for_settings(old, new) if processed else None

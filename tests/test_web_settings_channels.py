@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -398,6 +399,143 @@ def test_course_form_renders_asr_optgroups_and_legacy_course_asr(example_config:
     assert res.status_code == 303
     with Library(load_config(example_config).data_dir / "lecture.db") as library:
         assert library.course_by_id(course_id).asr == "llm:harness:legacy_agy"
+
+
+def test_course_form_rejects_zero_budget_asr_and_preserves_existing_invalid_value(tmp_path: Path):
+    from lecture_analyzer.web import manage_courses
+
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[paths]
+data_dir = "data"
+
+[models.good]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://good.example/v1"
+audio = true
+
+[models.zero]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://zero.example/v1"
+audio = true
+max_context = 20000
+max_output = 16000
+""", encoding="utf-8")
+    cfg = load_config(path)
+    client = _client_for(path)
+    choices = manage_courses.asr_choices(cfg)
+    assert "llm:good" in choices
+    assert "llm:zero" not in choices
+    new_page = client.get("/courses/new").text
+    assert 'value="llm:good"' in new_page
+    assert 'value="llm:zero"' not in new_page
+
+    # 新建课程指定零预算档案：400，SQLite 不新增课程
+    bad_new = _post(client, "/courses", name="零预算课", subject="药理学", teaching=["zh"],
+                    interpreted_to="", asr="llm:zero", instructions="")
+    assert bad_new.status_code == 400 and "输入预算" in bad_new.text
+    with Library(cfg.data_dir / "lecture.db") as library:
+        assert not [c for c in library.courses() if c.name == "零预算课"]
+
+    # 正常档案仍可保存（新建 + 编辑）
+    good_new = _post(client, "/courses", name="正常课", subject="药理学", teaching=["zh"],
+                     interpreted_to="", asr="llm:good", instructions="")
+    assert good_new.status_code == 303
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = next(c for c in library.courses() if c.name == "正常课")
+        course_id = course.id
+        assert course.asr == "llm:good"
+    good_edit = _post(client, f"/courses/{course_id}/settings", subject="临床药理学", teaching=["zh"],
+                      interpreted_to="", asr="llm:good", instructions="")
+    assert good_edit.status_code == 303
+    with Library(cfg.data_dir / "lecture.db") as library:
+        assert library.course_by_id(course_id).asr == "llm:good"
+
+    # 编辑课程改成零预算档案：400，SQLite 保持原引用
+    bad_edit = _post(client, f"/courses/{course_id}/settings", subject="临床药理学", teaching=["zh"],
+                     interpreted_to="", asr="llm:zero", instructions="")
+    assert bad_edit.status_code == 400 and "输入预算" in bad_edit.text
+    with Library(cfg.data_dir / "lecture.db") as library:
+        assert library.course_by_id(course_id).asr == "llm:good"
+
+    # 当前值已经是不可用的零预算引用：编辑页保留明确选中占位；保存其他字段时原样保留
+    with Library(cfg.data_dir / "lecture.db") as library:
+        library.update_course(course_id, asr="llm:zero")
+    edit_page = client.get(f"/courses/{course_id}/settings").text
+    assert 'value="llm:zero" selected' in edit_page and "不可用" in edit_page
+    preserved = _post(client, f"/courses/{course_id}/settings", subject="药理学", teaching=["zh"],
+                      interpreted_to="", asr="llm:zero", instructions="")
+    assert preserved.status_code == 303
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(course_id)
+        assert course.asr == "llm:zero" and course.settings.subject == "药理学"
+
+
+def test_course_form_uses_canonical_refs_when_api_and_harness_share_name(tmp_path: Path):
+    from lecture_analyzer.web import manage_courses
+
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[paths]
+data_dir = "data"
+
+[models.dupe]
+adapter = "openai_compat"
+model = "api-model"
+base_url = "https://dupe.example/v1"
+audio = true
+
+[harnesses.dupe]
+harness = "antigravity"
+model = "gemini-4-neon"
+audio = true
+""", encoding="utf-8")
+    cfg = load_config(path)
+    choices = manage_courses.asr_choices(cfg)
+    assert "llm:model:dupe" in choices and "llm:harness:dupe" in choices
+    assert "llm:dupe" not in choices
+    client = _client_for(path)
+    new_page = client.get("/courses/new").text
+    assert 'value="llm:model:dupe"' in new_page
+    assert 'value="llm:harness:dupe"' in new_page
+    created = _post(client, "/courses", name="同名课", subject="药理学", teaching=["zh"],
+                    interpreted_to="", asr="llm:model:dupe", instructions="")
+    assert created.status_code == 303
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = next(c for c in library.courses() if c.name == "同名课")
+        course_id = course.id
+        assert course.asr == "llm:model:dupe"
+    edited = _post(client, f"/courses/{course_id}/settings", subject="药理学", teaching=["zh"],
+                   interpreted_to="", asr="llm:harness:dupe", instructions="")
+    assert edited.status_code == 303
+    with Library(cfg.data_dir / "lecture.db") as library:
+        assert library.course_by_id(course_id).asr == "llm:harness:dupe"
+
+
+def test_replacement_candidates_include_same_name_api_profile(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[models.dupe]
+adapter = "openai_compat"
+model = "api-model"
+base_url = "https://dupe.example/v1"
+
+[harnesses.dupe]
+harness = "antigravity"
+model = "gemini-4-neon"
+""", encoding="utf-8")
+    cfg = load_config(path)
+    refs = {item["ref"] for item in config_edit.compatible_replacements(cfg, "harness:dupe")}
+    assert "model:dupe" in refs
+    from lecture_analyzer.web import settings_page as settings_page_module
+
+    view = settings_page_module.settings_view(cfg)
+    row = next(r for r in view["harness_profiles"] if r["name"] == "dupe")
+    assert "model:dupe" in {item["ref"] for item in row["replacements"]}
+    options = row["replacement_groups"].api + row["replacement_groups"].harness
+    assert "model:dupe" in {opt["value"] for opt in options}
 
 
 def test_example_config_parses_cleanly_and_has_harnesses_docs(example_config: Path):
@@ -1247,3 +1385,325 @@ def test_profile_card_shows_system_env_still_in_effect(example_config: Path, mon
         assert "系统环境变量仍在生效" in card and "GEMINI_MODEL" in card
     finally:
         os.environ.pop("GEMINI_MODEL", None)
+
+
+def test_access_overview_shows_warning_level_issues(tmp_path: Path):
+    """U-1/C-4：C-4 落地后概览改用 cfg.issues()，hint 级也上屏（旧 check() 不含 hint）。"""
+    from lecture_analyzer.config import load_config
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[paths]
+data_dir = "data"
+
+[models.m]
+adapter = "anthropic"
+model = "m"
+vision = true
+structured = "json_object"
+
+[steps]
+page_digest = "m"
+match = "m"
+exam_plan = "m"
+extract = "m"
+integrate = "m"
+review = "m"
+material = "m"
+report = "m"
+qa_retrieve = "m"
+qa = "m"
+""", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    assert cfg.check() == []  # 只有 hint：旧 check() 为空
+    hint = next(i for i in cfg.issues() if i.code == "cap.structured_alias")
+    assert hint.level == "hint"
+    page = _client_for(cfg_path).get("/settings").text
+    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
+    assert hint.message in access
+    assert f"[{hint.target} · {hint.field}]" in access  # 评审：上屏补齐档案与字段定位
+    assert "配置问题 1 条" in access and "没有配置问题" not in access
+
+
+def test_access_overview_issue_location_shows_step_for_duplicate_messages(tmp_path: Path):
+    """两个步骤引用同一个被隔离档案时，消息可能相同，但界面必须显示各自步骤定位。"""
+    from lecture_analyzer.config import load_config
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[models.k]
+adapter = "nope"
+model = "m"
+
+[steps]
+extract = "k"
+report = "k"
+""", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    steps = {i.field: i for i in cfg.issues() if i.code == "step.unresolved"}
+    assert "steps.extract" in steps and "steps.report" in steps
+    page = _client_for(cfg_path).get("/settings").text
+    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
+    assert "[k · steps.extract]" in access
+    assert "[k · steps.report]" in access
+
+
+def test_access_overview_does_not_count_zero_budget_profile_as_usable_step(tmp_path: Path):
+    from lecture_analyzer.config import load_config
+    from lecture_analyzer.web import settings_page
+
+    cfg_path = tmp_path / "config.toml"
+    cfg_path.write_text("""
+[models.m]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://m.example/v1"
+max_context = 20000
+max_output = 16000
+
+[steps]
+qa = "m"
+""", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    view = settings_page.settings_view(cfg)
+    assert view["access_summary"]["steps_ok"] == 0  # 零预算档案不能算作可用步骤
+    assert view["access_summary"]["steps_bad"] >= 1
+    assert any(i.code == "profile.input_budget" for i in view["access_summary"]["issues"])
+
+
+# ---------- 3A 复核修复：命名空间引用、不可用目标、步骤占位 ----------
+
+
+@pytest.mark.parametrize("api_dupe_valid", [True, False], ids=["valid-api-dupe", "isolated-api-dupe"])
+def test_delete_harness_with_same_name_api_preserves_namespaced_refs(
+    tmp_path: Path, api_dupe_valid: bool,
+):
+    """删除 harness:dupe 时 model:dupe 的步骤 / fallback / ASR / SQLite 引用都不被误改。"""
+    api_block = (
+        """
+[models.dupe]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://dupe.example/v1"
+audio = true
+"""
+        if api_dupe_valid
+        else """
+[models.dupe]
+adapter = "nope"
+model = "m"
+"""
+    )
+    path = tmp_path / "config.toml"
+    path.write_text(f"""
+[paths]
+data_dir = "data"
+{api_block}
+[models.keep]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://keep.example/v1"
+
+[models.keep.options]
+fallback = "model:dupe"
+
+[harnesses.dupe]
+harness = "codex"
+model = "m"
+
+[harnesses.hkeep]
+harness = "codex"
+model = "m"
+fallback = "harness:dupe"
+
+[harnesses.swap]
+harness = "antigravity"
+model = "gemini-4-neon"
+audio = true
+
+[steps]
+extract = "model:dupe"
+report = "harness:dupe"
+
+[asr]
+backend = "llm"
+llm_profile = "model:dupe"
+""", encoding="utf-8")
+    cfg = load_config(path)
+    with Library(cfg.data_dir / "lecture.db") as library:
+        keep_course = library.add_course("保留模型引用", CourseSettings(subject="药理学"))
+        library.update_course(keep_course.id, asr="llm:model:dupe")
+        swap_course = library.add_course("改指 Harness 引用", CourseSettings(subject="药理学"))
+        library.update_course(swap_course.id, asr="llm:harness:dupe")
+    client = _client_for(path)
+    # 同名 API 与 Harness 并存，/settings 仍应正常渲染（候选/引用检查不拿裸名重新解析）
+    page = client.get("/settings")
+    assert page.status_code == 200
+    assert "harness:dupe" in page.text and "model:dupe" in page.text
+
+    res = _post(client, "/settings/harnesses/dupe/delete", replacement="harness:swap")
+    assert res.status_code == 303
+    assert "harness:harness:" not in path.read_text(encoding="utf-8")
+    reloaded = load_config(path)
+    assert "dupe" not in reloaded.harnesses
+    assert "dupe" in reloaded.models if api_dupe_valid else "dupe" in reloaded.isolated_models
+    assert "dupe" not in reloaded.models if not api_dupe_valid else True
+    # 显式 model:dupe 引用保持；harness:dupe 引用改指到 harness:swap（前缀只出现一次）
+    assert reloaded.steps["extract"] == "model:dupe"
+    assert reloaded.steps["report"] == "harness:swap"
+    assert reloaded.profile("keep").options["fallback"] == "model:dupe"
+    assert reloaded.harnesses["hkeep"].fallback == "harness:swap"
+    assert reloaded.asr.llm_profile == "model:dupe"
+    with Library(reloaded.data_dir / "lecture.db") as library:
+        assert library.course_by_id(keep_course.id).asr == "llm:model:dupe"
+        assert library.course_by_id(swap_course.id).asr == "llm:harness:swap"
+
+
+class _StepSelects(HTMLParser):
+    """收集页面各步骤 <select> 的选项与当前选中值。"""
+
+    def __init__(self, names: set[str]) -> None:
+        super().__init__(convert_charrefs=True)
+        self.names = names
+        self.selects: dict[str, list[dict]] = {}
+        self._select: str | None = None
+        self._option: dict | None = None
+
+    def handle_starttag(self, tag, attrs):
+        data = dict(attrs)
+        if tag == "select" and data.get("name") in self.names:
+            self._select = data["name"]
+            self.selects[self._select] = []
+        elif tag == "option" and self._select is not None:
+            self._option = {
+                "value": data.get("value", ""),
+                "selected": "selected" in data,
+                "label": "",
+            }
+
+    def handle_data(self, data):
+        if self._option is not None:
+            self._option["label"] += data
+
+    def handle_endtag(self, tag):
+        if tag == "option" and self._select is not None and self._option is not None:
+            self._option["label"] = self._option["label"].strip()
+            self.selects[self._select].append(self._option)
+            self._option = None
+        elif tag == "select" and self._select is not None:
+            self._select = None
+
+
+def test_step_select_keeps_zero_current_value_and_saving_other_step_preserves_it(tmp_path: Path):
+    from lecture_analyzer.web import settings_page
+
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[models.zero]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://zero.example/v1"
+max_context = 20000
+max_output = 16000
+
+[models.good]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://good.example/v1"
+vision = true
+
+[steps]
+page_digest = "good"
+match = "good"
+exam_plan = "good"
+extract = "zero"
+integrate = "good"
+review = "good"
+material = "good"
+report = "good"
+qa_retrieve = "good"
+qa = "zero"
+""", encoding="utf-8")
+    client = _client_for(path)
+    res = client.get("/settings")
+    assert res.status_code == 200
+    parser = _StepSelects(set(settings_page.config_edit.STEP_LABELS))
+    parser.feed(res.text)
+    assert set(parser.selects) == set(settings_page.config_edit.STEP_LABELS)
+    qa_selected = next(opt for opt in parser.selects["qa"] if opt["selected"])
+    assert qa_selected["value"] == "zero"
+    assert "不可用" in qa_selected["label"] and "输入预算为 0" in qa_selected["label"]
+    extract_selected = next(opt for opt in parser.selects["extract"] if opt["selected"])
+    assert extract_selected["value"] == "zero"
+    # 按页面上实际选中的值提交表单，只显式改 extract → good
+    form = {step: next(opt["value"] for opt in options if opt["selected"])
+            for step, options in parser.selects.items()}
+    form["extract"] = "good"
+    posted = _post(client, "/settings/steps", **form)
+    assert posted.status_code == 303
+    reloaded = load_config(path)
+    assert reloaded.steps["extract"] == "good"
+    assert reloaded.steps["qa"] == "zero"  # 未被修改的无效引用原样保留，不静默改指
+
+
+def test_zero_budget_profile_cannot_be_replacement_asr_or_quick_target(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text("""
+[paths]
+data_dir = "data"
+
+[models.victim]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://victim.example/v1"
+audio = true
+
+[models.zero]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://zero.example/v1"
+audio = true
+max_context = 20000
+max_output = 16000
+
+[models.good]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://good.example/v1"
+audio = true
+
+[steps]
+qa = "victim"
+
+[asr]
+backend = "llm"
+llm_profile = "victim"
+""", encoding="utf-8")
+    cfg = load_config(path)
+    with Library(cfg.data_dir / "lecture.db") as library:
+        course = library.add_course("药理学", CourseSettings(subject="药理学"))
+        library.update_course(course.id, asr="llm:victim")
+    # 候选筛选直接排除零预算档案
+    refs = [item["ref"] for item in config_edit.compatible_replacements(cfg, "victim")]
+    assert "zero" not in refs and "good" in refs
+
+    client = _client_for(path)
+    before = path.read_bytes()
+    # 删除替代提交被拒绝，TOML 与 SQLite 均保持原值
+    res = _post(client, "/settings/models/victim/delete", replacement="zero")
+    assert res.status_code == 303
+    assert "输入预算" in client.get(res.headers["location"]).text
+    assert path.read_bytes() == before
+    with Library(cfg.data_dir / "lecture.db") as library:
+        assert library.course_by_id(course.id).asr == "llm:victim"
+    # 转写设置被拒绝
+    res_asr = _post(client, "/settings/asr", backend="llm", llm_profile="zero",
+                    funasr_preset="sensevoice", qwen3_size="0.6b", device="cpu", model_dir="models")
+    assert "输入预算" in client.get(res_asr.headers["location"]).text
+    assert path.read_bytes() == before
+    # 快速配置直接调用被拒绝
+    with pytest.raises(ValueError, match="输入预算"):
+        config_edit.apply_single_model(cfg, "zero", steps=["qa"])
+    res_quick = _post(client, "/settings/steps/quick", profile="zero", steps_present="1", steps="qa")
+    assert "输入预算" in client.get(res_quick.headers["location"]).text
+    assert path.read_bytes() == before
