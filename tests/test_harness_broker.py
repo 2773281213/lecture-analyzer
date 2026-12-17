@@ -4687,3 +4687,35 @@ def test_delete_if_permission_error_reports_failure(tmp_path: Path, monkeypatch)
     pool = HarnessPool(store)
     assert pool.reset_scope(1, "qa:1") == (0, 0)  # 删除失败不得计入成功数量、也不算忙碌
     assert store.get(1, "qa:1") is not None
+
+
+def test_broker_send_json_ignores_client_disconnect_and_propagates_other_errors(caplog):
+    """客户端已断开时 _send_json 忽略 ConnectionResetError/BrokenPipeError 并记 debug，其他异常照常抛出。"""
+    class FailingWfile:
+        def __init__(self, exc: BaseException, *, fail_on: int = 1) -> None:
+            self._exc = exc
+            self._fail_on = fail_on
+            self.calls = 0
+
+        def write(self, data: bytes) -> int:
+            self.calls += 1
+            if self.calls >= self._fail_on:
+                raise self._exc
+            return len(data)
+
+    def make_handler(exc: BaseException, *, fail_on: int = 1) -> broker._BrokerHandler:
+        handler = broker._BrokerHandler.__new__(broker._BrokerHandler)
+        handler.request_version = "HTTP/1.1"
+        handler.requestline = "POST /v1/complete HTTP/1.1"
+        handler.client_address = ("127.0.0.1", 0)
+        handler.wfile = FailingWfile(exc, fail_on=fail_on)
+        return handler
+
+    with caplog.at_level("DEBUG", logger="lecture_analyzer.llm.harness.broker"):
+        # 在 end_headers() 阶段与正文回写阶段都覆盖断连异常
+        make_handler(ConnectionResetError("peer reset"), fail_on=1)._send_json(200, {"ok": True})
+        make_handler(BrokenPipeError("broken pipe"), fail_on=2)._send_json(200, {"ok": True})
+    assert "客户端已断开" in caplog.text
+
+    with pytest.raises(RuntimeError, match="unexpected write error"):
+        make_handler(RuntimeError("unexpected write error"))._send_json(200, {"ok": True})

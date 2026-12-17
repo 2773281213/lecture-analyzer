@@ -1528,6 +1528,15 @@ def _redacted_results(
     return safe
 
 
+def _brief_ping_reason(detail: str, limit: int = 120) -> str:
+    """把 ping_detailed 返回的 detail 精简成无 JS flash 用的简短原因：去异常类名前缀并截断。"""
+    text = " ".join((detail or "").split())
+    text = re.sub(r"^[A-Za-z_][A-Za-z0-9_]*:\s+", "", text).strip()
+    if not text:
+        return ""
+    return text if len(text) <= limit else text[:limit] + "……"
+
+
 async def _probe_test(request: Request, target_ref: str) -> Response:
     """测试连接：只记录规范引用；快照在 _ENV_LOCK 内经单次读取重新解析目标并固定请求。"""
     from .app import sync_cfg_from_disk
@@ -1608,7 +1617,14 @@ async def _probe_test(request: Request, target_ref: str) -> Response:
             "ok": ok, "message": msg, "detail": safe_text, "status": status,
             "discarded": False, "fix": fix_payload,
         })
-    flash(request, msg, "ok" if ok else "error", link=flash_link)
+    flash_message = msg
+    if not ok and issue is None:
+        # 有 JS 时前端会把 detail 放进折叠的「原始错误」，JSON 的 message 保持不含原始错误（U-12）；
+        # 无 JS 的 flash 没有折叠区，未命中诊断规则时附上简短原因，避免只看到「连接失败」。
+        reason = _brief_ping_reason(safe_text)
+        if reason:
+            flash_message = snapshot.redact(f"{msg}：{reason}")
+    flash(request, flash_message, "ok" if ok else "error", link=flash_link)
     return redirect(f"/settings#{anchor}")
 
 

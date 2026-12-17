@@ -452,3 +452,54 @@ def test_app_js_has_generic_reveal_and_render_fix_hooks():
     assert "function renderFix(card, fix, detail)" in source
     assert "data-fix-box" in source
     assert "is-field-error" in source
+
+
+def _flash_box(html: str) -> str:
+    start = html.index('class="flash ')
+    text = html[start:]
+    return text[:text.index("</div>")]
+
+
+def test_nojs_ping_without_issue_includes_brief_reason_in_flash(
+    example_config: Path, monkeypatch, memory_keyring
+):
+    """未填 base_url 的 openai_compat 档案在无 JS 测试连接时，flash 带上简短原因并去掉异常前缀。"""
+    monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
+    _append(example_config, """
+[models.no_url_nojs]
+adapter = "openai_compat"
+model = "m"
+api_key_env = "NO_URL_NOJS_KEY"
+""")
+    memory_keyring.store[("lecture-analyzer", "NO_URL_NOJS_KEY")] = "sk-third-party"
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.openai_compat.openai.OpenAI",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("不应构造客户端")),
+    )
+    client = _client_for(example_config)
+
+    # 无 JS 表单提交：flash 包含去掉 LLMError: 前缀后的具体原因
+    nojs = _post(client, "/settings/models/no_url_nojs/test")
+    assert nojs.status_code == 303
+    flash_html = _flash_box(client.get(nojs.headers["location"]).text)
+    assert "「no_url_nojs」（m）连接失败：" in flash_html
+    assert "未填写接口地址" in flash_html
+    assert "LLMError:" not in flash_html
+
+    # JSON 响应保持 U-12 约定：原始错误只在 detail，不放进 message
+    payload = _post_json(client, "/settings/models/no_url_nojs/test").json()
+    assert payload["ok"] is False
+    assert "未填写接口地址" in payload["detail"]
+    assert "未填写接口地址" not in payload["message"]
+
+    # 超长 detail 在无 JS flash 里截断到 120 字并去前缀
+    long_reason = "原因" * 80
+    monkeypatch.setattr(
+        settings_page, "ping_detailed",
+        lambda target: (False, f"RuntimeError: {long_reason}", None),
+    )
+    nojs_long = _post(client, "/settings/models/no_url_nojs/test")
+    flash_long = _flash_box(client.get(nojs_long.headers["location"]).text)
+    assert "RuntimeError:" not in flash_long
+    assert ("原因" * 60 + "……") in flash_long
+    assert ("原因" * 61) not in flash_long

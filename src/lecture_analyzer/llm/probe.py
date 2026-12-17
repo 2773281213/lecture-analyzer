@@ -326,14 +326,46 @@ def _cn_to_number(token: str) -> str:
     return str(total)
 
 
+_CN_NUMBER_SEP = r"[\s、,，.．·\-]+"  # 中文数字分隔符（保持原样）
+_ARABIC_NUMBER_SEP = r"[\s、,，·\-]+"  # 阿拉伯数字分隔符：不含小数点
+_CN_DIGIT_CHAR = "[零〇一二三四五六七八九两十百千]"
+_CN_QUANTITY_NEXT = "[个位种次共]"  # 后面跟这些字的中文数字是数量说明（如「三个数字」「一共」）
+_DIGIT_SEQ_RE = re.compile(rf"\d+(?:{_ARABIC_NUMBER_SEP}\d+)*")
+
+
+def _join_single_digits(text: str) -> str:
+    """找出最长的阿拉伯数字分组序列；整段都是单个数字且两端不紧邻小数或中文数字时才拼接。"""
+    def repl(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        before = text[max(0, start - 2):start]
+        after = text[end:end + 2]
+        # 前面是「数字+小数点」或后面是「小数点+数字」：属于小数，整段不拼
+        if re.fullmatch(r".?\d[.．]", before) or re.match(r"[.．]\d", after):
+            return match.group(0)
+        # 两端直接或经分隔符连着中文数字：属于中阿混排的数字序列，整段不拼；
+        # 右侧中文数字若紧跟量词/「共」（如「三个数字」「一共」），属于数量说明，豁免
+        if re.search(rf"{_CN_DIGIT_CHAR}(?:{_ARABIC_NUMBER_SEP})?$", text[:start]) or re.match(
+            rf"(?:{_ARABIC_NUMBER_SEP})?{_CN_DIGIT_CHAR}(?!{_CN_QUANTITY_NEXT})", text[end:]
+        ):
+            return match.group(0)
+        groups = re.split(_ARABIC_NUMBER_SEP, match.group(0))
+        # 整段都是单个数字（至少两个）才拼；含多位数分组则整段原样保留
+        if len(groups) >= 2 and all(len(group) == 1 for group in groups):
+            return "".join(groups)
+        return match.group(0)
+
+    return _DIGIT_SEQ_RE.sub(repl, text)
+
+
 def _spoken_numbers(text: str) -> list[str]:
     text = (text or "").strip()
-    # 把「四、八、二」这样的分隔写法先拼成连续的「四八二」，再按片段解析
+    # 先把「四、八、二」这类分隔中文数字拼成连续的「四八二」，再处理分隔开的单个阿拉伯数字
     text = re.sub(
-        r"(?<=[零〇一二三四五六七八九两])[\s、,，.．·\-]+(?=[零〇一二三四五六七八九两])",
+        rf"(?<=[零〇一二三四五六七八九两]){_CN_NUMBER_SEP}(?=[零〇一二三四五六七八九两])",
         "",
         text,
     )
+    text = _join_single_digits(text)
     tokens = re.findall(r"\d+|[零〇一二三四五六七八九两十百千]+", text)
     values: list[str] = []
     for token in tokens:

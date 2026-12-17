@@ -13,6 +13,7 @@ from lecture_analyzer.llm.probe import (
     _audio_reply_matches,
     _band_png,
     _random_band_sequence,
+    _spoken_numbers,
     _vision_reply_matches,
     check_capabilities,
     ping,
@@ -100,7 +101,7 @@ def test_vision_band_sequence_has_24_permutations_and_parsing_avoids_echo():
 
 
 def test_audio_sample_and_chinese_number_parsing():
-    from lecture_analyzer.llm.probe import PROBE_AUDIO_PATH, _spoken_numbers
+    from lecture_analyzer.llm.probe import PROBE_AUDIO_PATH
 
     assert PROBE_AUDIO_PATH.is_file() and PROBE_AUDIO_PATH.name == "probe_482.wav"
     data = PROBE_AUDIO_PATH.read_bytes()
@@ -118,6 +119,54 @@ def test_audio_sample_and_chinese_number_parsing():
     prompt_area = source[source.index("请计算 17 + 25"):]
     prompt_area = prompt_area[:prompt_area.index("按要求的 JSON 结构")]
     assert "sum_7f" not in prompt_area and "sky_k2" not in prompt_area
+
+
+@pytest.mark.parametrize(("reply", "expected_numbers", "matched"), [
+    # 必须通过
+    ("4 8 2", ["482"], True),
+    ("4、8、2", ["482"], True),
+    ("4, 8, 2", ["482"], True),
+    ("4-8-2", ["482"], True),
+    ("482", ["482"], True),
+    ("四八二", ["482"], True),
+    ("四 八 二", ["482"], True),
+    ("I heard 4 8 2.", ["482"], True),
+    ("4 8 2（482）", ["482", "482"], True),
+    ("482。", ["482"], True),
+    ("数字是 482", ["482"], True),
+    ("482（三个数字）", ["482", "3"], True),
+    ("数字是 4 8 2", ["482"], True),
+    ("4 8 2（三个数字）", ["482", "3"], True),
+    ("答案：4 8 2，共三位", ["482", "3"], True),
+    ("我听到了 4、8、2 三个数字。", ["482", "3"], True),
+    ("4、8、2，一共三个数字。", ["482", "1", "3"], True),
+    ("4 8 2，三个数字。", ["482", "3"], True),
+    ("4 8 2 三位数", ["482", "3"], True),
+    ("三个数字：4 8 2", ["3", "482"], True),
+    ("听到 4、8、2 这三个数", ["482", "3"], True),
+    # 必须拒绝（含小数、多位数分组与中阿混排数字序列）
+    ("4.8 2", ["4", "8", "2"], False),
+    ("4 8.2", ["4", "8", "2"], False),
+    ("4 8 2.50", ["4", "8", "2", "50"], False),
+    ("12.4 8 2", ["12", "4", "8", "2"], False),
+    ("12 4 8 2", ["12", "4", "8", "2"], False),
+    ("4 8 2 10", ["4", "8", "2", "10"], False),
+    ("4、8、2、零", ["4", "8", "2", "0"], False),
+    ("零、4、8、2", ["0", "4", "8", "2"], False),
+    ("4 8 2 十", ["4", "8", "2", "10"], False),
+    ("零4 8 2", ["0", "4", "8", "2"], False),
+    ("4 8 2三", ["4", "8", "2", "3"], False),
+    ("1 4 8 2", ["1482"], False),
+    ("48 2", ["48", "2"], False),
+    ("4 82", ["4", "82"], False),
+    ("4 8", ["48"], False),
+    ("4 8 3", ["483"], False),
+    ("8 2 4", ["824"], False),
+])
+def test_spoken_numbers_and_audio_reply_matches_separated_digits(reply, expected_numbers, matched):
+    """听音频探针按完整序列拼接单个阿拉伯数字，小数与含多位数分组的序列整段不拼。"""
+    assert _spoken_numbers(reply) == expected_numbers
+    assert _audio_reply_matches(reply) is matched
 
 
 def test_ping_success_is_connectivity_and_ok_only_adds_hint(monkeypatch):
