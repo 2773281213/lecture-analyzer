@@ -869,25 +869,23 @@ def load_env_file(path: Path) -> None:
 
 
 def env_origin(name: str, env_path: Path | None = None) -> str:
-    """变量名的来源：'dotenv'（.env 有非空值）/ 'dotenv_empty'（.env 显式为空）/ 'system' / ''（未设置）。
+    """变量名的来源：'dotenv'（.env 有非空值）/ 'system' / ''（未设置或 .env 为空）。
 
+    .env 里的空值等同于未设置，继续沿用系统环境变量或 config.toml。
     env_path 缺省用最近一次 load_env_file 的那份 .env（与其配置根目录一致）。
     """
     if not name:
         return ""
     target = Path(env_path).resolve() if env_path is not None else _ACTIVE_ENV_PATH
-    in_dotenv = False
     dotenv_value: Any = None
     if target is not None:
         try:
             values = dotenv_values(target) if target.is_file() else {}
         except (OSError, UnicodeDecodeError):
             values = {}
-        if name in values:
-            in_dotenv = True
-            dotenv_value = values.get(name)
-    if in_dotenv:
-        return "dotenv" if str(dotenv_value or "").strip() else "dotenv_empty"
+        dotenv_value = values.get(name)
+    if str(dotenv_value or "").strip():
+        return "dotenv"
     return "system" if os.environ.get(name, "").strip() else ""
 
 
@@ -926,21 +924,17 @@ def _env_value_and_origin(
 ) -> tuple[str, str]:
     """纯函数：按 C-10 注入结果返回 (生效值, 来源 kind)。
 
-    .env 非空值覆盖系统环境变量；.env 显式为空且系统变量为空时算 dotenv_empty；
-    .env 空项不覆盖已有的系统变量。
+    .env 非空值覆盖系统环境变量；.env 空项等同于未设置，继续看系统环境变量。
     """
     if not name:
         return "", ""
-    env_has = name in env_view
-    env_raw = env_view.get(name) if env_has else None
+    env_raw = env_view.get(name)
     env_text = "" if env_raw is None else str(env_raw)
-    if env_has and env_text:
-        return env_text, ("dotenv" if env_text.strip() else "dotenv_empty")
+    if env_text.strip():
+        return env_text, "dotenv"
     system_text = str(os_environ_view.get(name, "") or "")
     if system_text.strip():
         return system_text, "system"
-    if env_has:
-        return env_text, ("dotenv" if env_text.strip() else "dotenv_empty")
     return "", ""
 
 
@@ -970,11 +964,6 @@ def resolve_request_endpoint(
                     "system_env", target.base_url_env,
                     f"系统环境变量 {target.base_url_env}",
                 )
-        elif env_origin_kind == "dotenv_empty":
-            url_source = Source(
-                "dotenv", target.base_url_env,
-                f".env 的 {target.base_url_env}（已清空）",
-            )
         elif (target.base_url or "").strip():
             resolved_url = (target.base_url or "").strip()
             url_source = Source("toml", "", "config.toml")
@@ -1011,15 +1000,10 @@ def resolve_request_endpoint(
                 except ValueError:
                     host = ""
                 missing = host == "api.openai.com"
-        # 档案里生效的显式地址（base_url 或 base_url_env 非空）始终按用户明确指定放行；
-        # 已被 .env 显式清空的历史 TOML base_url 不算有效显式地址。
+        # 档案里生效的显式地址（base_url 或 base_url_env 非空）始终按用户明确指定放行。
 
     if missing:
-        if url_source is not None and url_source.label.endswith("（已清空）"):
-            source = url_source
-        else:
-            source = Source("unset", target.base_url_env or "", "未填写接口地址")
-        return "", True, source
+        return "", True, Source("unset", target.base_url_env or "", "未填写接口地址")
 
     if resolved_url:
         return resolved_url, False, url_source or Source("toml", "", "config.toml")
@@ -1034,17 +1018,14 @@ def resolve_request_endpoint(
 
 
 def _env_field_source(name: str, env_path: Path | None) -> Source | None:
-    """环境变量提供值（或 .env 显式清空）时返回来源；完全未设置返回 None。"""
+    """环境变量提供非空值时返回来源；未设置或 .env 为空返回 None。"""
     if not name:
         return None
     origin = env_origin(name, env_path)
     if origin == "dotenv":
         return Source("dotenv", name, f".env 的 {name}")
     if os.environ.get(name, "").strip():
-        # .env 为空但系统环境变量有值（load_env_file 不覆盖空项）：系统值仍在生效
         return Source("system_env", name, f"系统环境变量 {name}")
-    if origin == "dotenv_empty":
-        return Source("dotenv", name, f".env 的 {name}（已清空）")
     return None
 
 
@@ -1076,7 +1057,7 @@ def field_sources(
             # SDK 自己读取的环境变量；口径与 request_url / endpoint_label 一致
             sdk_var = _SDK_BASE_URL_VARS.get(profile.adapter, "")
             sdk_source = _env_field_source(sdk_var, env_path) if sdk_var else None
-            if sdk_source is not None and not sdk_source.label.endswith("（已清空）"):
+            if sdk_source is not None:
                 if sdk_source.kind == "system_env":
                     url_source = Source("sdk_env", sdk_var, f"系统环境变量 {sdk_var}（SDK 读取）")
                 else:
@@ -1124,18 +1105,15 @@ def _apply_model_env(
     *,
     env_view: Mapping[str, str] | None = None,
 ) -> ModelProfile:
-    """model_env 三态（C-11）：环境有非空值就用它；.env 显式为空按空处理；变量未设置才沿用 config.toml。"""
+    """model_env：环境有非空值就覆盖；未设置或 .env 为空都沿用 config.toml 的 model。"""
     if not profile.model_env:
         return profile
     value = os.environ.get(profile.model_env, "").strip()
+    if not value and env_view is not None:
+        raw = env_view.get(profile.model_env)
+        value = str(raw).strip() if raw is not None else ""
     if value:
         return profile.model_copy(update={"model": value})
-    if env_view is not None:
-        origin = _env_value_and_origin(profile.model_env, env_view, os.environ)[1]
-    else:
-        origin = env_origin(profile.model_env, env_path)
-    if origin == "dotenv_empty":
-        return profile.model_copy(update={"model": ""})
     return profile
 
 

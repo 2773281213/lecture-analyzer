@@ -246,9 +246,9 @@ class ModelProfile(_TargetBase):
         raise LLMError(f"模型档案「{self.name}」缺少密钥：请在设置页填写（{where}）")
 
     def resolved_base_url(self) -> str | None:
-        """实际使用的接口地址：环境变量里设置了就用它，否则用档案里的 base_url，都没有时由适配器决定默认地址。
+        """实际使用的接口地址：环境变量有非空值就用它，否则用档案里的 base_url，都没有时由适配器决定默认地址。
 
-        C-11 三态：.env 里显式留空的变量按「空」处理，不回落 config.toml；变量完全未设置时才回落。
+        .env 里的空值等同于未设置，继续沿用 config.toml 的 base_url。
         """
         if self._probe_base_url_overridden:
             return self._probe_base_url
@@ -256,10 +256,6 @@ class ModelProfile(_TargetBase):
             value = os.environ.get(self.base_url_env, "").strip()
             if value:
                 return value
-            from ..config import env_origin  # 延迟导入：config 依赖 base，避免循环导入
-
-            if env_origin(self.base_url_env) == "dotenv_empty":
-                return None
         return self.base_url or None
 
     def request_url(self) -> str:
@@ -302,8 +298,7 @@ class ModelProfile(_TargetBase):
         if not self.requires_explicit_base_url:
             return False
         if self.resolved_base_url():
-            # 档案里生效的显式地址（base_url / base_url_env 非空）按用户明确指定放行；
-            # .env 显式清空后的历史 TOML base_url 不参与放行（resolved_base_url 返回 None）。
+            # 档案里生效的显式地址（base_url / base_url_env 非空）按用户明确指定放行。
             return False
         sdk_url = os.environ.get("OPENAI_BASE_URL", "").strip()
         if not sdk_url:

@@ -1,11 +1,12 @@
 import os
+import shutil
 from pathlib import Path
 
 import pytest
 
 from lecture_analyzer.config import ConfigError, fallback_chain, find_config_path, load_config
 
-from .conftest import make_profile
+from .conftest import REPO_ROOT, make_profile
 
 
 def test_example_config_loads(example_config: Path):
@@ -173,9 +174,8 @@ def test_model_from_env_overrides_config(tmp_path: Path, monkeypatch):
     try:
         cfg = load_config(path)
         assert cfg.profile("a").model == "relay-model-x"  # .env 填了型号：覆盖
-        # C-11/D17：.env 里显式留空按「明确清空」处理，不回落 config.toml 里的旧值
-        assert cfg.profile("b").model == ""
-        # 变量从 .env 里删掉（未设置）时才回落到 config.toml
+        assert cfg.profile("b").model == "default-b"  # .env 空值等同于未设置，沿用 config.toml
+        # 变量从 .env 里删掉（未设置）时同样回落到 config.toml
         (tmp_path / ".env").write_text("LEC_TEST_MODEL=relay-model-x\n", encoding="utf-8")
         assert load_config(path).profile("b").model == "default-b"
     finally:
@@ -357,6 +357,16 @@ def test_field_sources_report_credential_dotenv_system_sdk_toml_default(
                                 base_url="http://127.0.0.1:11434/v1")
         local = field_sources(profile4, env_file)["api_key"]
         assert local.kind == "local_free" and local.label == "不需要密钥"
+
+        # 老式 .env 的空 *_API_KEY= 不覆盖本机免密状态，也不显示成「已清空」。
+        monkeypatch.delenv("LEC_FS_EMPTY_KEY", raising=False)
+        env_file.write_text("LEC_FS_MODEL=dotenv-model\nLEC_FS_EMPTY_KEY=\n", encoding="utf-8")
+        profile5 = make_profile(
+            name="p5", adapter="openai_compat", model="m",
+            base_url="http://127.0.0.1:11434/v1", api_key_env="LEC_FS_EMPTY_KEY",
+        )
+        empty_key = field_sources(profile5, env_file)["api_key"]
+        assert empty_key.kind == "local_free" and "已清空" not in empty_key.label
     finally:
         os.environ.pop("LEC_FS_MODEL", None)
 
@@ -379,18 +389,21 @@ def test_profile_model_env_clear_removes_toml_old_value_and_stays_empty(tmp_path
         assert "old-model" not in path.read_text(encoding="utf-8")  # TOML 里的旧值已删除
         assert "LEC_CLEAR_MODEL=\n" in (tmp_path / ".env").read_text(encoding="utf-8")
         assert load_config(path).profile("m").model == ""  # 重新加载不会弹回
-        # 变量从 .env 删除（未设置）时才回落到 TOML 的值
+        # 变量在 .env 里删除或留空都回落到 TOML 的值
         path.write_text(
             '[models.m]\nadapter = "anthropic"\nmodel = "toml-model"\nmodel_env = "LEC_CLEAR_MODEL"\n',
             encoding="utf-8",
         )
         (tmp_path / ".env").write_text("", encoding="utf-8")
         assert load_config(path).profile("m").model == "toml-model"
+        (tmp_path / ".env").write_text("LEC_CLEAR_MODEL=\n", encoding="utf-8")
+        assert load_config(path).profile("m").model == "toml-model"
     finally:
         os.environ.pop("LEC_CLEAR_MODEL", None)
 
 
-def test_dotenv_empty_base_url_env_does_not_fall_back_to_toml(tmp_path: Path, monkeypatch):
+def test_dotenv_empty_base_url_env_falls_back_to_toml(tmp_path: Path, monkeypatch):
+    """老式 .env 里留空的变量等同于未设置，config.toml 的中转地址仍生效。"""
     monkeypatch.delenv("LEC_EMPTY_URL", raising=False)
     path = tmp_path / "config.toml"
     path.write_text(
@@ -400,11 +413,20 @@ def test_dotenv_empty_base_url_env_does_not_fall_back_to_toml(tmp_path: Path, mo
     )
     (tmp_path / ".env").write_text("LEC_EMPTY_URL=\n", encoding="utf-8")
     try:
-        assert load_config(path).profile("m").resolved_base_url() is None  # 显式为空按空处理
+        assert load_config(path).profile("m").resolved_base_url() == "https://toml.example"
         (tmp_path / ".env").write_text("", encoding="utf-8")
-        assert load_config(path).profile("m").resolved_base_url() == "https://toml.example"  # 未设置才回落
+        assert load_config(path).profile("m").resolved_base_url() == "https://toml.example"
     finally:
         os.environ.pop("LEC_EMPTY_URL", None)
+
+
+def test_example_env_blank_values_keep_example_config(tmp_path: Path, monkeypatch):
+    """按 README 直接复制 config.example.toml 与 .env.example：空键不能让示例型号失效。"""
+    monkeypatch.delenv("CLAUDE_MODEL", raising=False)
+    shutil.copy(REPO_ROOT / "config.example.toml", tmp_path / "config.toml")
+    shutil.copy(REPO_ROOT / ".env.example", tmp_path / ".env")
+    cfg = load_config(tmp_path / "config.toml")
+    assert cfg.profile("claude").model == "claude-opus-5-5"
 
 
 # ---------- 阶段三 C-3：宽容加载（剥离未知键、拼写建议、单档案隔离） ----------

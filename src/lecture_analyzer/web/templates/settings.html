@@ -228,7 +228,7 @@
 
   <section class="block" id="models">
     <h2>API / 中转站模型</h2>
-    <p class="muted small">提示：.env 中写成 <code>X=</code>（空值）表示明确清空该字段；想回落到 config.toml，请删除 .env 里的这一行。</p>
+    <p class="muted small">提示：.env 中写成 <code>X=</code>（空值）或保持注释都表示沿用 config.toml 的值；只有填写非空值才覆盖。</p>
     {% if env_keys %}
     <form method="post" action="/settings/keys/move" class="notice form-actions" data-confirm="把 .env 里的这些密钥移到 Windows 凭据管理器，并清空 .env 里的值？">
       {{ csrf_field() }}

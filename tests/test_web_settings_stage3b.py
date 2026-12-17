@@ -957,7 +957,7 @@ def test_snapshot_waiting_for_lock_sees_full_b_reload_capabilities(
 def test_external_env_edit_to_dotenv_empty_blocks_default_openai(
     example_config: Path, monkeypatch
 ):
-    """C-9/D-1：外部把 .env 地址从未设置改为显式清空且不调用 load_env_file，两个入口都不得走官方地址。"""
+    """C-9/D-1：TOML 没有 base_url 时，.env 地址从有效值被外部改成空，仍不得把非 OpenAI 密钥发往官方地址。"""
     from lecture_analyzer import config as config_module
 
     profile = "ext_empty_guard"
@@ -966,12 +966,12 @@ def test_external_env_edit_to_dotenv_empty_blocks_default_openai(
     monkeypatch.delenv(addr_env, raising=False)
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     env_path = example_config.parent / ".env"
-    env_path.write_text(f"{key_env}=sk-third-party\n", encoding="utf-8")
+    # 启动时地址有效，之后在程序外置空，覆盖「有效 → 外部置空」的状态切换
+    env_path.write_text(f"{key_env}=sk-third-party\n{addr_env}=https://old-relay.example/v1\n", encoding="utf-8")
     _append(example_config, f"""
 [models.{profile}]
 adapter = "openai_compat"
 model = "m"
-base_url = "https://old-relay.example/v1"
 base_url_env = "{addr_env}"
 api_key_env = "{key_env}"
 vision = true
@@ -986,7 +986,7 @@ structured = "prompt"
 
     monkeypatch.setattr("lecture_analyzer.llm.openai_compat.openai.OpenAI", fake_openai)
     revision_before = config_module.env_revision()
-    # 外部编辑 .env：地址变量从未出现变为显式空项；不调用 load_env_file，修订号不变
+    # 外部编辑 .env：地址变量从有效值改为空项；不调用 load_env_file，修订号不变
     env_path.write_text(f"{key_env}=sk-third-party\n{addr_env}=\n", encoding="utf-8")
     assert config_module.env_revision() == revision_before
 
@@ -1062,10 +1062,10 @@ structured = "prompt"
     assert fallback.profile(profile).base_url == "https://b.example/v1"
 
 
-def test_stale_toml_base_url_does_not_allow_sdk_official_env(
+def test_empty_env_without_toml_base_url_does_not_allow_sdk_official_env(
     example_config: Path, monkeypatch
 ):
-    """C-9/D-1：旧 TOML 中转地址被 .env 清空后，全局 OPENAI_BASE_URL 指官方仍须拦截第三方密钥。"""
+    """C-9/D-1：TOML 没有接口地址、.env 地址为空时，全局 OPENAI_BASE_URL 指官方仍须拦截第三方密钥。"""
     profile = "stale_toml_guard"
     addr_env = "STALE_TOML_ADDR"
     key_env = "STALE_TOML_KEY"
@@ -1079,7 +1079,6 @@ def test_stale_toml_base_url_does_not_allow_sdk_official_env(
 [models.{profile}]
 adapter = "openai_compat"
 model = "m"
-base_url = "https://old-relay.example/v1"
 base_url_env = "{addr_env}"
 api_key_env = "{key_env}"
 vision = true
@@ -1110,7 +1109,7 @@ structured = "prompt"
 def test_snapshot_missing_base_url_guard_blocks_before_client_construction(
     example_config: Path, monkeypatch
 ):
-    """C-9/D-1：旧中转地址 + base_url_env 显式清空 + 第三方密钥，补齐默认地址前先冻结缺地址判定。"""
+    """C-9/D-1：TOML 没有接口地址 + .env 地址为空 + 第三方密钥，补齐默认地址前先冻结缺地址判定。"""
     monkeypatch.delenv("OPENAI_BASE_URL", raising=False)
     monkeypatch.delenv("RELAY_OLD_ADDR", raising=False)
     monkeypatch.setenv("THIRD_PARTY_KEY", "sk-third-party")
@@ -1121,7 +1120,6 @@ def test_snapshot_missing_base_url_guard_blocks_before_client_construction(
 [models.legacy_missing_base]
 adapter = "openai_compat"
 model = "m"
-base_url = "https://old-relay.example/v1"
 base_url_env = "RELAY_OLD_ADDR"
 api_key_env = "THIRD_PARTY_KEY"
 vision = true

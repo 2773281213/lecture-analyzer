@@ -39,7 +39,7 @@
 uv sync                      # 基础依赖
 uv sync --extra asr          # 本地语音识别（PyTorch CUDA 版 + FunASR，约 3GB）
 copy config.example.toml config.toml
-copy .env.example .env       # 填入要用的模型密钥；.env 和 config.toml 不会被提交
+copy .env.example .env       # 填入要用的模型密钥；接口地址和型号等可选项取消注释后才生效；.env 和 config.toml 不会被提交
 uv run lec models            # 查看模型档案、能力和状态
 uv run lec models --ping     # 给已配置的模型各发一个最小请求，检查密钥和端点
 uv run lec models --remote gemini   # 列出服务端可用型号，用来填写 config.toml
@@ -112,7 +112,7 @@ uv run lec cost                               # 按步骤和模型汇总 token �
 
 ## 使用中转站
 
-在设置页填写，或在 `.env` 里填写接口地址和各接口的型号，填了的值会覆盖 `config.toml` 和系统环境变量里的同名设置：
+在设置页填写，或在 `.env` 里填写接口地址和各接口的型号。中转地址写在 `.env` 或 config.toml 的 `base_url` 都可以；`.env` 里留空或注释掉，都表示沿用 config.toml。填了的值会覆盖 `config.toml` 和系统环境变量里的同名设置：
 
 ```
 ANTHROPIC_BASE_URL=https://你的中转站/
