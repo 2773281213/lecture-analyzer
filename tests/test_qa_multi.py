@@ -1562,9 +1562,17 @@ def test_missed_history_items_compacts_long_multi_question_turn():
 
 
 def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_env, monkeypatch):
+    from types import SimpleNamespace
+
     from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod
 
     calls: list[dict] = []
+    # H-8/D10：工作区只在 Broker 可达且同步成功时挂载；测试里给出一个不退出的 Broker 客户端替身
+    monkeypatch.setattr(
+        broker_mod, "client_from_env",
+        lambda: SimpleNamespace(session_last_seen=lambda *args: None),
+    )
 
     class CapturingProvider:
         def generate_structured(self, parts, schema, *, system=None, effort=None):
@@ -1613,6 +1621,224 @@ def test_workspace_candidates_appends_matching_transcript_and_material_paths(m1_
     finally:
         qa_module._QA_THREAD.reset(tok)
 
+
+
+@pytest.mark.parametrize("case", ["stateless", "no_broker", "sync_failed", "sync_missing"])
+def test_qa_workspace_hints_only_when_workspace_really_mounted(m1_env, monkeypatch, case):
+    """H-8/D10：无状态、Broker 不可达、同步失败或目录不存在时，系统提示与候选文件提示都不注入。"""
+    from types import SimpleNamespace
+
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod, workspace as ws_mod
+    from lecture_analyzer.pipeline.qa import WORKSPACE_HINT
+
+    calls: list[dict] = []
+
+    class CapturingProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            text = "\n".join(getattr(part, "text", "") for part in parts)
+            calls.append({"schema": schema.__name__, "text": text, "system": system or ""})
+            if schema.__name__ == "QARetrieval":
+                return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="opus")
+            return LLMResult(output=schema(found=True, answer_md="回答", supplement_md=""), usage=Usage(), model="opus")
+
+    monkeypatch.setattr(qa_module, "create_provider", lambda _profile: CapturingProvider())
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+        lec = next(x for x in library.lectures(course) if x.seq == 1)
+        library.replace_segments(lec.id, [Segment(0, 1000, "老师口头补充了罕见指标XYZ的具体阈值。")])
+
+    harness_qa = HarnessChannel(
+        name="claude_local",
+        harness="claude-code",
+        model="opus",
+        vision=True,
+        structured="json_schema",
+        supports_effort=True,
+        session_mode="stateless" if case == "stateless" else "persistent",
+        workspace_access=True,
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "harness:claude_local"},
+    })
+    if case == "no_broker":
+        monkeypatch.setattr(broker_mod, "client_from_env", lambda: None)
+    else:
+        monkeypatch.setattr(
+            broker_mod, "client_from_env",
+            lambda: SimpleNamespace(session_last_seen=lambda *args: None),
+        )
+    if case == "sync_failed":
+        def fail_sync(*args, **kwargs):
+            raise RuntimeError("工作区同步失败")
+        monkeypatch.setattr(ws_mod, "sync_course_workspace", fail_sync)
+    elif case == "sync_missing":
+        monkeypatch.setattr(ws_mod, "sync_course_workspace", lambda *args, **kwargs: m1_env.tmp_path / "missing-ws")
+
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(cfg.data_dir / "lecture.db") as library:
+            answer_question(cfg, library, library.course_by_id(course.id), "什么是罕见指标XYZ和水杨酸盐类？",
+                            report=lambda _: None)
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+    answer_call = next(c for c in calls if c["schema"] == "QAAnswer")
+    assert WORKSPACE_HINT not in answer_call["system"]
+    assert "工作区可能包含相关内容的资料文件" not in answer_call["text"]
+
+
+def test_workspace_mounted_checks_thread_broker_profile_and_directory(tmp_path, monkeypatch):
+    """H-8/D10 的完整条件表：thread、Harness 渠道、常驻会话、workspace_access、Broker、同步目录都要满足。"""
+    from types import SimpleNamespace
+
+    from lecture_analyzer.llm.harness import broker as broker_mod, workspace as ws_mod
+    from lecture_analyzer.pipeline.qa import _workspace_mounted
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+    sync_calls: list[tuple] = []
+
+    def ok_sync(data_dir, course_id):
+        sync_calls.append((data_dir, course_id))
+        return root
+
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", ok_sync)
+    monkeypatch.setattr(broker_mod, "client_from_env", lambda: SimpleNamespace())
+    ctx = SimpleNamespace(thread=1, cfg=SimpleNamespace(data_dir=tmp_path), course=SimpleNamespace(id=3))
+    harness = HarnessChannel(name="c", harness="claude-code", model="opus", workspace_access=True)
+    assert _workspace_mounted(ctx, harness) == root
+
+    no_thread = SimpleNamespace(thread=None, cfg=ctx.cfg, course=ctx.course)
+    assert _workspace_mounted(no_thread, harness) is None
+    assert _workspace_mounted(ctx, make_profile(adapter="openai_compat")) is None
+    assert _workspace_mounted(ctx, harness.model_copy(update={"session_mode": "stateless"})) is None
+    assert _workspace_mounted(ctx, harness.model_copy(update={"workspace_access": False})) is None
+    assert len(sync_calls) == 1  # 前面这些不满足条件的情况都不做工作区同步
+
+    monkeypatch.setattr(broker_mod, "client_from_env", lambda: None)
+    assert _workspace_mounted(ctx, harness) is None and len(sync_calls) == 1
+
+    monkeypatch.setattr(broker_mod, "client_from_env", lambda: SimpleNamespace())
+
+    def bad_sync(*args, **kwargs):
+        raise OSError("磁盘不可写")
+
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", bad_sync)
+    assert _workspace_mounted(ctx, harness) is None
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", lambda *args, **kwargs: tmp_path / "not-there")
+    assert _workspace_mounted(ctx, harness) is None
+
+
+def test_qa_workspace_hints_stripped_after_broker_falls_back_to_direct(m1_env, monkeypatch, tmp_path):
+    """H-8 竞态：QA 预检时 Broker 可达并注入工作区提示，随后 Broker 不可达回退直连，最终提示不得残留。"""
+    from lecture_analyzer.llm.base import LLMResult
+    from lecture_analyzer.llm.harness import broker as broker_mod, workspace as ws_mod
+    from lecture_analyzer.llm.harness.broker import BrokerUnavailable
+    from lecture_analyzer.llm.harness_adapter import HarnessProvider
+    from lecture_analyzer.pipeline.qa import WORKSPACE_CANDIDATES_NOTE, WORKSPACE_HINT
+
+    from .test_harness_adapter import _CLAUDE_STUB, _write_py_stub
+
+    _, resolved = _write_py_stub(tmp_path, "fake_claude_fallback.py", _CLAUDE_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "claude-code" else None,
+    )
+    # 预检同步成功：工作区里放一份命中的转写，确保 QA 真的会注入候选文件提示
+    ws_root = tmp_path / "workspace"
+    transcript = ws_root / "lectures" / "01_测试" / "转写.txt"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text("阿司匹林小剂量抑制血小板聚集。", encoding="utf-8")
+    sync_calls: list[int] = []
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", lambda data_dir, cid: sync_calls.append(cid) or ws_root)
+
+    answer_json = json.dumps({"found": True, "answer_md": "回答", "supplement_md": ""}, ensure_ascii=False)
+    dump = tmp_path / "dump.json"
+    harness_qa = HarnessChannel(
+        name="claude_local",
+        harness="claude-code",
+        model="opus",
+        vision=True,
+        structured="prompt",
+        supports_effort=True,
+        session_mode="persistent",
+        workspace_access=True,
+        env={"STUB_MODE": "text", "STUB_TEXT": answer_json, "STUB_DUMP": str(dump)},
+    )
+    cfg = m1_env.cfg.model_copy(update={
+        "harnesses": {**m1_env.cfg.harnesses, "claude_local": harness_qa},
+        "steps": {**m1_env.cfg.steps, "qa": "harness:claude_local"},
+    })
+
+    class DeadBroker:
+        def __init__(self) -> None:
+            self.complete_calls = 0
+
+        def session_last_seen(self, *args):
+            return None
+
+        def complete(self, *args, **kwargs):
+            self.complete_calls += 1
+            raise BrokerUnavailable("Broker 在预检之后退出")
+
+    dead = DeadBroker()
+    monkeypatch.setattr(broker_mod, "client_from_env", lambda *args, **kwargs: dead)
+
+    class RetrievalProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            return LLMResult(output=schema(knowledge_points=[], lectures=[]), usage=Usage(), model="fake")
+
+    harness_calls: list[dict] = []
+    real_harness = HarnessProvider(harness_qa)
+
+    class RecordingHarnessProvider:
+        def generate_structured(self, parts, schema, *, system=None, effort=None):
+            harness_calls.append({
+                "schema": schema.__name__,
+                "system": system or "",
+                "text": "\n".join(getattr(part, "text", "") for part in parts),
+            })
+            return real_harness.generate_structured(parts, schema, system=system, effort=effort)
+
+    retrieval_provider = RetrievalProvider()
+
+    def provider_for(profile):
+        if isinstance(profile, HarnessChannel) and profile.name == "claude_local":
+            return RecordingHarnessProvider()
+        return retrieval_provider
+
+    monkeypatch.setattr(qa_module, "create_provider", provider_for)
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = _seed_course(library, m1_env.media)
+        lec = next(x for x in library.lectures(course) if x.seq == 1)
+        library.replace_segments(lec.id, [Segment(0, 1000, "阿司匹林小剂量抑制血小板聚集。")])
+
+    tok = qa_module._QA_THREAD.set(1)
+    try:
+        with Library(cfg.data_dir / "lecture.db") as library:
+            answer_question(cfg, library, library.course_by_id(course.id), "阿司匹林小剂量怎么用？",
+                            report=lambda _: None)
+    finally:
+        qa_module._QA_THREAD.reset(tok)
+
+    # 预检阶段确实注入了（否则本测试没有验证到剥离）
+    assert sync_calls
+    qa_call = next(call for call in harness_calls if call["schema"] == "QAAnswer")
+    assert WORKSPACE_HINT in qa_call["system"]
+    assert WORKSPACE_CANDIDATES_NOTE in qa_call["text"]
+    # 最终回退直连：驱动实际收到的系统提示和问题里都没有工作区提示
+    assert dead.complete_calls == 1
+    captured = json.loads(dump.read_text(encoding="utf-8"))
+    assert "本会话可在课程工作区中按需查阅资料" not in captured["system_text"]
+    assert "课程的助教" in captured["system_text"]  # 系统提示本体保留
+    stdin_text = "\n".join(
+        block.get("text", "")
+        for block in captured["stdin"]["message"]["content"]
+        if block.get("type") == "text"
+    )
+    assert WORKSPACE_CANDIDATES_NOTE not in stdin_text
+    assert "阿司匹林小剂量" in stdin_text
 
 
 def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch):

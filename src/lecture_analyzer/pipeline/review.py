@@ -37,7 +37,7 @@ from ..render import ROLE_LABELS, SIGNAL_LABELS, display_aliases, group_by_chapt
 from ..schemas import LectureNotes, ReviewChapter, WorkedExample
 from ..textnorm import demote_headings, normalize_zh, strip_citations, strip_foreign_asides
 from ..timecode import format_ms
-from .extract import instructions_block
+from .extract import instructions_block, instructions_fingerprint_block
 from .integrate import parse_key
 from .materials import ITEM_TYPES, MaterialHit, material_hits
 from .memory import Assembled, Item, Section, assemble, input_budget, snippet, trimmed_note
@@ -489,7 +489,7 @@ def course_material_text(course: Course, exam_plan: str = "") -> str:
         settings.teaching_description,
         settings.note_language_name,
         settings.term_rule,
-        instructions_block(course.instructions),
+        instructions_fingerprint_block(course.instructions),
         exam_plan,
     ])
 
@@ -502,7 +502,7 @@ def _render_template(template: str, course: Course, exam_plan: str = "") -> str:
         "teaching": settings.teaching_description,
         "note_language": settings.note_language_name,
         "term_rule": settings.term_rule,
-        "instructions": instructions_block(course.instructions),
+        "instructions": instructions_fingerprint_block(course.instructions),
         "exam_plan": exam_plan,
     }
 

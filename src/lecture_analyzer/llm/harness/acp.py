@@ -53,6 +53,7 @@ from . import (
     is_generic_cli_failure,
     is_session_uuid,
     short_detail,
+    truncated_error,
 )
 from .discovery import ResolvedCommand
 from .process import popen_command, run_cli_process
@@ -501,14 +502,17 @@ def _has_audio(parts: Any) -> bool:
     return any(isinstance(part, AudioPart) for part in parts)
 
 
-def _build_prompt_blocks(request: HarnessRequest, *, audio_dir: Path | None = None) -> list[dict[str, Any]]:
+def _build_prompt_blocks(
+    request: HarnessRequest, *, audio_dir: Path | None = None, has_workspace: bool = False
+) -> list[dict[str, Any]]:
     has_audio = _has_audio(request.parts)
     if has_audio and audio_dir is None:
         raise LLMError("ACP 驱动缺少音频临时目录")
     prefix_parts: list[str] = []
     if request.system and request.system.strip():
         prefix_parts.append(f"<system_instructions>\n{request.system.strip()}\n</system_instructions>")
-    if bool(request.profile.options.get("workspace_access", False)):
+    # 工作区规则只在驱动确实以课程工作区为 cwd 时注入（由驱动显式传入，不再看档案开关）
+    if has_workspace:
         prefix_parts.append(_AUDIO_WORKSPACE_GUARD if has_audio else _WORKSPACE_GUARD)
     else:
         prefix_parts.append(_AUDIO_NO_TOOL_GUARD if has_audio else _NO_TOOL_GUARD)
@@ -542,15 +546,15 @@ def _build_prompt_blocks(request: HarnessRequest, *, audio_dir: Path | None = No
 
 @contextmanager
 def _prepare_prompt_blocks(
-    request: HarnessRequest, *, parent_dir: str | Path | None = None
+    request: HarnessRequest, *, parent_dir: str | Path | None = None, has_workspace: bool = False
 ) -> Iterator[list[dict[str, Any]]]:
     """构建 ACP prompt 块；含音频时把音频落盘到本轮临时目录供工具 read_file 读取，结束后清理。"""
     if not _has_audio(request.parts):
-        yield _build_prompt_blocks(request)
+        yield _build_prompt_blocks(request, has_workspace=has_workspace)
         return
     base = str(parent_dir) if parent_dir is not None else None
     with tempfile.TemporaryDirectory(prefix="lec-acp-audio-", dir=base) as audio_tmp:
-        yield _build_prompt_blocks(request, audio_dir=Path(audio_tmp))
+        yield _build_prompt_blocks(request, audio_dir=Path(audio_tmp), has_workspace=has_workspace)
 
 
 def _parse_acp_usage(raw: Any) -> Usage:
@@ -783,7 +787,8 @@ def _run_acp_turn(
                 _check_rpc_error(thought_resp, profile, client.stderr_text)
 
         warnings: list[str] = []
-        with _prepare_prompt_blocks(request, parent_dir=cwd) as prompt_blocks:
+        # 无状态 ACP 的 cwd 永远是空临时目录：即使档案勾了 workspace_access 也不注入工作区规则
+        with _prepare_prompt_blocks(request, parent_dir=cwd, has_workspace=False) as prompt_blocks:
             prompt_resp, text = client.call(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},
@@ -808,10 +813,7 @@ def _run_acp_turn(
         if stop_reason == "refusal":
             raise RefusalError(f"模型档案「{profile.name}」拒绝了这次请求", usage, "refusal")
         if stop_reason in ("max_tokens", "length"):
-            raise LLMError(
-                f"输出达到上限（{request.max_tokens} token）被截断，请调大模型档案「{profile.name}」的 max_output",
-                usage,
-            )
+            raise truncated_error(profile, request.max_tokens, usage)
         if stop_reason == "cancelled":
             raise LLMError(f"模型档案「{profile.name}」的请求被取消", usage)
         if not text.strip():

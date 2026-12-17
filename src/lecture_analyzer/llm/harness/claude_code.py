@@ -32,7 +32,7 @@ from ..base import (
     Usage,
     schema_instruction,
 )
-from . import HarnessRequest, HarnessResponse, classify_cli_error, quota_error
+from . import HarnessRequest, HarnessResponse, classify_cli_error, quota_error, truncated_error
 from .discovery import ResolvedCommand
 from .process import run_cli_process
 
@@ -235,10 +235,7 @@ def _parse_stream_output(
         )
 
     if stop_reason == "max_tokens" or subtype == "error_max_tokens":
-        raise LLMError(
-            f"输出达到上限（{request.max_tokens} token）被截断，请调大模型档案「{request.profile.name}」的 max_output",
-            usage,
-        )
+        raise truncated_error(request.profile, request.max_tokens, usage)
 
     error_detail = _collect_error_detail(result_event, stderr, stdout)
     if rate_limit_rejected and (is_error or returncode != 0):

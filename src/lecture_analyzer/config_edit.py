@@ -817,20 +817,27 @@ def set_harness_channel(
 
 
 def set_profile(
-    cfg: AppConfig, name: str, model: str, url: str, *, audio: bool | None = None
+    cfg: AppConfig, name: str, model: str, url: str, *, audio: bool | None = None,
+    api_key_env: str | None = None,
 ) -> AppConfig:
-    """同时保存 API / 中转站档案的型号、接口地址与音频能力：全部校验通过后才落盘，避免半写入。
+    """同时保存 API / 中转站档案的型号、接口地址、密钥变量名与音频能力：全部校验通过后才落盘，避免半写入。
 
+    api_key_env 只在需要补填变量名（档案原来没有）时传入；None 表示不改。
     本机 Harness 渠道（[harnesses]）走 set_harness_channel，不接受接口地址。
     """
     profile = cfg.profile(name)
     model_value = clean_value(model)
     url_value = _validate_base_url(url)
+    key_env_value = clean_value(api_key_env) if api_key_env is not None else ""
+    if key_env_value:
+        check_name(key_env_value)
     if profile.model_env:
         check_name(profile.model_env)
     if profile.base_url_env:
         check_name(profile.base_url_env)
     toml_changes = {}
+    if key_env_value:
+        toml_changes[("models", name, "api_key_env")] = key_env_value
     if profile.model_env:
         set_env(cfg, profile.model_env, model_value)
     else:
@@ -895,15 +902,19 @@ def _options_insert_stream(options: Any) -> None:
     options["stream"] = stream
 
 
-def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> AppConfig:
+def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> tuple[AppConfig, str]:
     """切换 Gemini 类档案的接入方式，保留 config.toml 的注释和顺序。
 
     - relay：adapter=openai_compat、structured=json_object；只在 options 里没有 stream 时补
       stream=true（带示例注释），用户自己设置的 stream 值不覆盖；
     - official：adapter=gemini、structured=native；只删中转站默认的 options.stream=true，
       stream=false 的用户设置保留。options 表和其中被注释掉的自定义项都不删除；
+      同时删掉档案的 base_url 和 base_url_env 两个键（解除地址绑定，否则 genai SDK 会在
+      /v1 中转地址后面再拼 v1beta）；.env 里的值不动，因为它可能被别的档案共用；
     - 已经是目标 adapter 且 structured 也一致时直接返回，不写盘（重复点“切换”是幂等的）。
     其他档案和 config.example.toml 的默认值都不动。
+
+    返回（新配置，被清除的旧地址）；没有清除地址时旧地址为空串。
     """
     if mode not in GEMINI_ACCESS_MODES:
         raise ConfigError("接入方式只能是 relay（中转站）或 official（Google 官方直连）")
@@ -911,9 +922,11 @@ def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> AppConfig:
     if not is_gemini_profile(profile):
         raise ConfigError(f"「{name}」不是 Gemini 类档案，不能切换接入方式")
     values = GEMINI_ACCESS_MODES[mode]
-    if profile.adapter == values["adapter"]:
-        if profile.structured == values["structured"]:
-            return cfg  # 已经是这个接入方式：不覆盖用户选项
+    has_address = bool((profile.base_url or "").strip() or (profile.base_url_env or "").strip())
+    if profile.adapter == values["adapter"] and profile.structured == values["structured"]:
+        if mode == "relay" or not has_address:
+            return cfg, ""  # 已经是这个接入方式：不覆盖用户选项
+    old_url = (profile.resolved_base_url() or "").strip()
     path = config_file(cfg)
     doc = tomlkit.parse(path.read_text(encoding="utf-8"))
     models = doc.get("models")
@@ -928,13 +941,15 @@ def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> AppConfig:
             stream = options.get("stream")
             if stream is not None and bool(getattr(stream, "value", stream)):
                 options.pop("stream", None)
+        table.pop("base_url", None)
+        table.pop("base_url_env", None)
         # 空的 [models.gemini.options] 也保留：里面可能有用户写的注释或被注释掉的备用项
     elif options is None or options.get("stream") is None:
         if options is None:
             options = tomlkit.table()
             table["options"] = options
         _options_insert_stream(options)
-    return _save_document(cfg, doc)
+    return _save_document(cfg, doc), old_url
 
 
 # ---------- .env 与密钥 ----------
@@ -981,6 +996,36 @@ def _quoted(value: str) -> str:
 
 def key_names(cfg: AppConfig) -> list[str]:
     return sorted({profile.api_key_env for profile in cfg.models.values() if profile.api_key_env})
+
+
+def suggest_api_key_env(cfg: AppConfig, name: str, preferred: str = "") -> str:
+    """推导一个还没被其他档案使用的密钥变量名（U-2、U-3、C-6 共用，只保留这一个推导函数）。
+
+    preferred（预设的变量名，如 DEEPSEEK_API_KEY）优先；否则取「档案名转大写 + _API_KEY」，
+    - 换成 _，首字符不是字母时加前缀 LEC_。与已有档案重名时加 _2、_3，总长截断到 64 字
+    （截名称部分、保留后缀）。用户手填已有变量名时视为有意共用，不走这里。
+    """
+    def clean(value: str) -> str:
+        return re.sub(r"[^A-Za-z0-9_]", "_", value.strip()).upper()
+
+    base = clean(preferred) if preferred.strip() else f"{clean(name)}_API_KEY"
+    if not base:
+        base = "LEC_API_KEY"
+    if not base[0].isalpha():
+        base = f"LEC_{base}"
+    if len(base) < 2:  # credentials.is_valid_name 要求至少 2 位
+        base += "_API_KEY"
+    base = base[:64]
+    used = set(key_names(cfg))
+    if base not in used:
+        return base
+    index = 2
+    while True:
+        suffix = f"_{index}"
+        candidate = base[: 64 - len(suffix)] + suffix
+        if candidate not in used:
+            return candidate
+        index += 1
 
 
 def env_keys(cfg: AppConfig) -> list[str]:

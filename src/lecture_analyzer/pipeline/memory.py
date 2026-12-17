@@ -16,6 +16,8 @@ from ..textnorm import normalize_zh
 OUTPUT_RATIO = 0.35  # 笔记输出约为转写输入的 0.3 倍（药理学、病毒学实测），留些余量
 OUTPUT_BASE = 1500  # 笔记里与长度无关的部分（标题、大纲等）
 SAFETY_TOKENS = 4000  # 估算误差与格式说明的余量
+# 被裁剪的部分没写 trim_note 时的默认说明（{count} 替换为裁掉的条数）；只有真的裁过才出现
+DEFAULT_TRIM_NOTE = "（本部分另有 {count} 条因篇幅被精简或省略）"
 
 
 class BudgetError(RuntimeError):
@@ -149,6 +151,21 @@ class Assembled:
     trimmed: dict[str, int]  # 部分标题 → 被裁剪的条数
 
 
+def _trim_note_text(section: Section, count: int) -> str:
+    """这一部分裁掉 count 条后的说明；没写 trim_note 时用默认说明（含裁剪条数）。"""
+    if not count:
+        return ""
+    return (section.trim_note or DEFAULT_TRIM_NOTE).format(count=count)
+
+
+def _trim_summary(trimmed: dict[str, int]) -> str:
+    """全部裁剪完成后附在资料末尾的汇总句；没有裁剪时为空串。"""
+    if not trimmed:
+        return ""
+    detail = "、".join(f"{name} {count} 条" for name, count in trimmed.items())
+    return f"（以上资料因篇幅有删节：{detail}。被省略的内容不代表课程里没有。）"
+
+
 def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fixed_chars: int = 0) -> Assembled:
     """按预算拼出输入文本。超出预算时按 (trim_rank, keep) 从小到大逐条裁剪；全部裁完仍超出就报错。"""
     fixed = math.ceil(fixed_chars * profile.tokens_per_char)
@@ -159,8 +176,11 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
     trim_counts = [0] * len(sections)
 
     def trim_note(index: int) -> str:
-        section = sections[index]
-        return section.trim_note.format(count=trim_counts[index]) if section.trim_note and trim_counts[index] else ""
+        return _trim_note_text(sections[index], trim_counts[index])
+
+    def summary_chars() -> int:
+        summary = _trim_summary(trimmed)
+        return len(summary) + 2 if summary else 0
 
     def section_chars(index: int) -> int:
         section = sections[index]
@@ -182,7 +202,7 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
     )
     trimmed: dict[str, int] = {}
     for _, _, si, ii in order:
-        if fixed + math.ceil(total_chars * profile.tokens_per_char) <= budget:
+        if fixed + math.ceil((total_chars + summary_chars()) * profile.tokens_per_char) <= budget:
             break
         old = current[si][ii]
         new = sections[si].items[ii].short
@@ -198,6 +218,9 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
         current[si][ii] = new
         trimmed[sections[si].heading] = trimmed.get(sections[si].heading, 0) + 1
     text = "\n\n".join(_render(s, texts, trim_counts[i]) for i, (s, texts) in enumerate(zip(sections, current)))
+    summary = _trim_summary(trimmed)
+    if summary:
+        text = f"{text}\n\n{summary}" if text else summary
     tokens = fixed + estimate_tokens(text, profile)
     if tokens > budget:
         raise BudgetError(
@@ -209,8 +232,8 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
 def _render(section: Section, texts: Sequence[str], trim_count: int = 0) -> str:
     lines = [text for text in texts if text]
     body = "\n".join(lines) if lines else section.empty_text
-    if section.trim_note and trim_count:
-        note = section.trim_note.format(count=trim_count)
+    note = _trim_note_text(section, trim_count)
+    if note:
         body = note if not lines else f"{body}\n{note}"
     return f"## {section.heading}\n{body}"
 

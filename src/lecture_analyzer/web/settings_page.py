@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import os
 import shlex
 from collections.abc import Callable
 from datetime import datetime
@@ -39,18 +40,19 @@ def _wants_json(request: Request) -> bool:
     return "application/json" in request.headers.get("accept", "").lower()
 
 
-def _detected_harnesses() -> list[dict[str, str]]:
-    """离线探测本机可用的 Harness CLI，只返回文件名与默认参数。"""
+_BUILTIN_HARNESS_KINDS = ("claude-code", "antigravity", "deepseek-harness", "codex")
+
+
+def _harness_cli_status() -> list[dict[str, Any]]:
+    """离线探测四种内置 Harness CLI：是否检测到、文件名与添加表单的默认参数（不启动进程、不发请求）。"""
     from ..llm.harness.discovery import get_harness_spec, resolve_harness_command
 
-    items: list[dict[str, str]] = []
-    for kind in ("claude-code", "antigravity", "deepseek-harness", "codex"):
+    items: list[dict[str, Any]] = []
+    for kind in _BUILTIN_HARNESS_KINDS:
         spec = get_harness_spec(kind)
         if spec is None:
             continue
         resolved = resolve_harness_command(kind)
-        if resolved is None:
-            continue
         preset = config_edit.harness_preset(kind)
         display_name = spec.display_name
         if kind == "codex":
@@ -58,11 +60,18 @@ def _detected_harnesses() -> list[dict[str, str]]:
         items.append({
             "kind": kind,
             "display_name": display_name,
-            "cli": resolved.filename,
+            "found": resolved is not None,
+            "cli": resolved.filename if resolved else "",
             "default_model": str(preset["default_model"]),
             "login_hint": spec.login_hint,
         })
     return items
+
+
+def _detected_harnesses(status: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """本机检测到的 Harness CLI（一键添加表单的选项）；未找到的结果不会进这里，也不缓存。"""
+    rows = status if status is not None else _harness_cli_status()
+    return [item for item in rows if item["found"]]
 
 
 def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
@@ -74,8 +83,9 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     from ..llm.harness.broker import read_pool_stats
 
     pool_stats = read_pool_stats(cfg.data_dir)
+    harness_status = _harness_cli_status()
     steps = [(step, label, cfg.steps.get(step, ""), _usable(cfg, step)) for step, label in config_edit.STEP_LABELS.items()]
-    api_rows = [_profile_row(name, profile, pool_stats) for name, profile in cfg.models.items()]
+    api_rows = [_profile_row(name, profile, pool_stats, cfg) for name, profile in cfg.models.items()]
     harness_rows = [_harness_row(name, channel, pool_stats, cfg) for name, channel in cfg.harnesses.items()]
     for row in api_rows:
         row["ref"] = row["name"]
@@ -132,7 +142,8 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "step_groups": step_groups,
         "asr_llm_groups": asr_llm_groups,
         "fallback_groups": fallback_groups,
-        "detected_harnesses": _detected_harnesses(),
+        "detected_harnesses": _detected_harnesses(harness_status),
+        "harness_status": harness_status,
         "api_profiles": list(cfg.models),
         "harness_names": list(cfg.harnesses),
         "legacy_harness_models": sorted(cfg.legacy_harness_models),
@@ -166,12 +177,14 @@ def _download_state(cfg: AppConfig, spec: str) -> dict[str, int]:
 
 
 def _profile_row(
-    name: str, profile: ModelProfile, pool_stats: dict[str, dict[str, int]] | None = None
+    name: str, profile: ModelProfile, pool_stats: dict[str, dict[str, int]] | None = None,
+    cfg: AppConfig | None = None,
 ) -> dict[str, Any]:
     source = secret_source(profile.api_key_env) if profile.api_key_env else "none"
     missing_url = profile.missing_base_url
     key_invalid = source == "invalid"
     allows_empty = profile.allows_empty_api_key
+    key_env_missing = not profile.api_key_env.strip() and not allows_empty
     if source in ("credential", "env"):
         key_source = SOURCE_LABELS[source]
     elif key_invalid:
@@ -196,6 +209,10 @@ def _profile_row(
         "requires_base_url": profile.requires_explicit_base_url,
         "missing_base_url": missing_url,
         "key_env": profile.api_key_env, "key_source": key_source,
+        "key_env_missing": key_env_missing,
+        "suggested_key_env": (
+            config_edit.suggest_api_key_env(cfg, name) if cfg is not None and key_env_missing else ""
+        ),
         "key_set": source in ("credential", "env"), "key_in_credential": source == "credential",
         "key_invalid": key_invalid,
         "key_optional": bool(profile.api_key_env.strip()) and allows_empty and source not in ("credential", "env"),
@@ -407,6 +424,22 @@ async def migrate_harnesses(request: Request) -> RedirectResponse:
     return redirect("/settings#harnesses")
 
 
+@router.post("/settings/harnesses/refresh")
+async def refresh_harness_discovery(request: Request) -> RedirectResponse:
+    """重新解析本机 CLI 路径（清掉发现缓存）：不检查登录，也不发模型请求。
+
+    路由必须注册在 /settings/harnesses/{name} 之前，否则会被当成名为 refresh 的渠道。
+    """
+    from .app import sync_cfg_from_disk
+    from ..llm.harness.discovery import clear_discovery_cache
+
+    sync_cfg_from_disk(request.app)
+    await read_form(request)
+    clear_discovery_cache()
+    flash(request, "已刷新本机 CLI 检测")
+    return redirect("/settings#harnesses")
+
+
 @router.post("/settings/models/{name}")
 async def save_profile(request: Request, name: str) -> RedirectResponse:
     from .app import set_app_cfg, sync_cfg_from_disk
@@ -420,25 +453,34 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     audio_override = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     cfg = request.app.state.cfg
     profile = cfg.profile(name)
+    # 档案还没有密钥变量名时，允许在卡片上补填（已有变量名时不覆盖，避免无意改掉正在用的名字）。
+    # 表单缺这个字段或留空但填了密钥时，采用页面显示的建议变量名，避免静默丢弃用户粘贴的密钥。
+    new_key_env = form.get("api_key_env", "").strip() if not profile.api_key_env else ""
+    if raw_key.strip() and not profile.api_key_env and not new_key_env:
+        new_key_env = config_edit.suggest_api_key_env(cfg, name)
     try:
         # 写盘前先校验密钥变量名，避免型号/地址已写盘而密钥因变量名不合法报错导致半写入
         if raw_key.strip() and profile.api_key_env:
             check_name(profile.api_key_env)
+        if new_key_env:
+            check_name(new_key_env)
         updated = config_edit.set_profile(
-            cfg, name, form.get("model", ""), form.get("base_url", ""), audio=audio_override
+            cfg, name, form.get("model", ""), form.get("base_url", ""), audio=audio_override,
+            api_key_env=new_key_env or None,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect(f"/settings#model-{name}")
     # 型号和地址已成功落盘：先同步内存配置，即使后续写凭据管理器失败也不致内存与磁盘分裂
     set_app_cfg(request.app, updated)
-    if raw_key.strip() and profile.api_key_env:
+    key_env = profile.api_key_env or new_key_env
+    if raw_key.strip() and key_env:
         try:
-            config_edit.save_key(updated, profile.api_key_env, raw_key)
+            config_edit.save_key(updated, key_env, raw_key)
         except ValueError as exc:
             flash(request, f"已保存「{name}」的型号和接口地址，但密钥保存失败：{exc}", "error")
             return redirect(f"/settings#model-{name}")
-        flash(request, f"已保存「{name}」的型号、接口地址，并将 {profile.api_key_env} 存入凭据管理器")
+        flash(request, f"已保存「{name}」的型号、接口地址，并将 {key_env} 存入凭据管理器")
     else:
         flash(request, f"已保存「{name}」的型号和接口地址")
     return redirect(f"/settings#model-{name}")
@@ -519,6 +561,24 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
     return redirect(f"/settings#harness-{name}")
 
 
+@router.post("/settings/harnesses/{name}/reset")
+async def reset_harness_sessions(request: Request, name: str) -> RedirectResponse:
+    """手动重置某个本机 Harness 渠道的常驻会话（会中断这个渠道正在进行的问答或整理）。"""
+    from .app import sync_cfg_from_disk
+    from ..llm.harness.broker import reset_channel_harness
+
+    sync_cfg_from_disk(request.app)
+    await read_form(request)
+    name = _harness_name(request, name)
+    try:
+        cleaned = await run_in_threadpool(reset_channel_harness, request.app.state.cfg.data_dir, name)
+    except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只提示，不改配置
+        flash(request, f"重置本机 Harness 渠道「{name}」的会话失败：{short_error(exc)}", "error")
+        return redirect(f"/settings#harness-{name}")
+    flash(request, f"已清理 {cleaned} 个关联会话")
+    return redirect(f"/settings#harness-{name}")
+
+
 @router.post("/settings/harnesses/{name}/delete")
 async def delete_harness(request: Request, name: str) -> RedirectResponse:
     """删除本机 Harness 渠道：写盘成功后清理运行态；被引用时默认阻止并列出全部引用。"""
@@ -548,10 +608,23 @@ async def set_profile_access(request: Request, name: str) -> RedirectResponse:
     labels = {"relay": "中转站（OpenAI 兼容 /v1）", "official": "Google 官方直连"}
     if mode not in labels:
         raise HTTPException(400, "接入方式只能是中转站或 Google 官方直连")
-    _apply(request, lambda cfg: (
-        config_edit.set_gemini_access(cfg, name, mode),
-        f"已切换「{name}」为{labels[mode]}；请重新「测试连接」和「检测能力」",
-    ))
+
+    def change(cfg: AppConfig) -> tuple[AppConfig, str]:
+        updated, cleared = config_edit.set_gemini_access(cfg, name, mode)
+        message = f"已切换「{name}」为{labels[mode]}；请重新「测试连接」和「检测能力」"
+        if cleared:
+            message = f"已清除中转地址 {cleared}。{message}"
+        if mode == "official":
+            # 档案里的地址删了，但 SDK 自己会读这个环境变量；它仍指向中转时官方直连不会生效
+            sdk_url = os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
+            if sdk_url:
+                message += (
+                    f" 环境变量 GOOGLE_GEMINI_BASE_URL 仍指向 {sdk_url}，官方直连不会生效，"
+                    "请到 .env 或系统环境里删除"
+                )
+        return updated, message
+
+    _apply(request, change)
     return redirect(f"/settings#model-{name}")
 
 

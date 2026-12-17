@@ -21,6 +21,7 @@ from .base import (
     ModelProfile,
     Part,
     TextPart,
+    TruncatedOutputError,
     Usage,
     looks_content_blocked,
     retry_transient,
@@ -103,7 +104,7 @@ class GeminiProvider(LLMProvider):
             raise EmptyResponseError(f"Gemini 没有返回结果（拦截原因：{reason}）", usage)
         finish = response.candidates[0].finish_reason
         if finish == types.FinishReason.MAX_TOKENS:
-            raise LLMError(
+            raise TruncatedOutputError(
                 f"输出达到 max_output_tokens（{max_tokens}）被截断，请调大模型档案「{self.profile.name}」的 max_output",
                 usage,
             )

@@ -11,8 +11,8 @@ import httpx2
 from pydantic import BaseModel
 
 from .base import (
-    Effort, ImagePart, LLMError, LLMProvider, ModelProfile, Part, RefusalError, TextPart, Usage,
-    refusal_from_error, retry_transient,
+    Effort, ImagePart, LLMError, LLMProvider, ModelProfile, Part, RefusalError, TextPart,
+    TruncatedOutputError, Usage, refusal_from_error, retry_transient,
 )
 
 # 服务端拒答回退（Anthropic 推荐默认开启）：请求被安全分类器拒绝时，由服务端换模型重跑。
@@ -90,7 +90,7 @@ class AnthropicProvider(LLMProvider):
                 usage, category,
             )
         if message.stop_reason == "max_tokens":
-            raise LLMError(
+            raise TruncatedOutputError(
                 f"输出达到 max_tokens（{max_tokens}）被截断，请调大模型档案「{self.profile.name}」的 max_output",
                 usage,
             )
@@ -101,13 +101,17 @@ class AnthropicProvider(LLMProvider):
         return [model.id for model in self._client.models.list()]
 
     def _use_refusal_fallback(self) -> bool:
-        """拒答回退是 Anthropic 官方接口的功能；走中转站等其他地址时自动关闭（实测中转站会拒绝该参数）。"""
+        """拒答回退是 Anthropic 官方接口的功能；按实际请求地址判断，走中转站时自动关闭（实测中转站会拒绝该参数）。"""
         if not self.profile.options.get("refusal_fallback", True):
             return False
-        base_url = self.profile.resolved_base_url()
-        if base_url is None:
+        url = self.profile.request_url()
+        if not url:
             return True
-        return (urlsplit(base_url).hostname or "").lower() == OFFICIAL_HOST
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return False
+        return host == OFFICIAL_HOST
 
 
 def _fallback_hint(profile: ModelProfile) -> str:

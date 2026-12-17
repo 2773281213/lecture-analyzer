@@ -211,6 +211,11 @@
           {% if p.key_env %}
           <label class="field"><span class="field-label">密钥 {{ p.key_env }} <span class="muted small">{% if p.key_set %}（已设置（{{ p.key_source }}））{% elif p.key_invalid %}（{{ p.key_source }}）{% elif p.key_optional %}{{ p.key_source }}{% else %}（未设置）{% endif %}</span></span>
             <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="{{ '留空保留原密钥，填新值覆盖' if p.key_set else '粘贴密钥（保存到凭据管理器）' }}" aria-label="{{ p.name }} 的密钥"></label>
+          {% elif p.key_env_missing %}
+          <label class="field"><span class="field-label">密钥变量名 <span class="muted small">（填好后保存，卡片就有密钥输入框）</span></span>
+            <input name="api_key_env" value="{{ p.suggested_key_env }}" maxlength="100" placeholder="如 OPENROUTER_API_KEY"></label>
+          <label class="field"><span class="field-label">密钥 <span class="muted small">（保存到凭据管理器）</span></span>
+            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="粘贴密钥（保存到凭据管理器）" aria-label="{{ p.name }} 的密钥"></label>
           {% endif %}
         </div>
         {% if p.missing_base_url %}
@@ -259,8 +264,14 @@
   </section>
 
   <section class="block" id="harnesses">
-    <h2>本机 Harness 工具</h2>
+    <h2>本机 Harness 工具
+      <form method="post" action="/settings/harnesses/refresh" class="inline-form">
+        {{ csrf_field() }}
+        <button class="button button-quiet small">刷新本机 CLI 检测</button>
+      </form>
+    </h2>
     <p class="muted small">复用本机已登录的 CLI（Claude Code / Antigravity / DeepSeek Harness / Codex / 自定义 ACP）直连模型，不经 API 密钥与中转站。</p>
+    <p class="muted small" data-harness-status>内置 CLI 检测：{% for h in harness_status %}{{ h.display_name }} {{ "检测到" if h.found else "未检测到" }}{% if not loop.last %}；{% endif %}{% endfor %}。</p>
     {% if legacy_harness_models %}
     <form method="post" action="/settings/harnesses/migrate" class="notice form-actions"
           data-confirm="将上述旧格式 Harness 迁移到 [harnesses.*]？会保留注释并原子替换 config.toml。">
@@ -373,7 +384,7 @@
         {% endif %}
         <p class="small muted">本机 Harness（复用本地登录）{% if p.harness_cli %} · 已检测到 CLI：<code>{{ p.harness_cli }}</code>{% endif %}{% if p.harness_login_hint %} · 如未登录，请先在终端运行 <code>{{ p.harness_login_hint }}</code>{% endif %}。</p>
         {% if p.has_pool_stats %}
-        <p class="small muted" data-pool-stats>当前 {{ p.harness_name }} 进程池：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
+        <p class="small muted" data-pool-stats>当前 {{ p.harness_name }} 进程池（全部渠道合计）：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
         {% endif %}
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
@@ -389,6 +400,9 @@
         </form>
         <form method="post" action="/settings/harnesses/{{ p.name }}/capabilities" class="inline-form" data-check-capabilities="{{ p.name }}">
           {{ csrf_field() }}<button class="button button-quiet" data-busy="检测中…">检测能力</button>
+        </form>
+        <form method="post" action="/settings/harnesses/{{ p.name }}/reset" class="inline-form" data-confirm="会中断这个渠道正在进行的问答或整理，确定重置会话？">
+          {{ csrf_field() }}<button class="button button-quiet">重置会话</button>
         </form>
         {{ delete_controls(p, '/settings/harnesses/' ~ p.name ~ '/delete') }}
         <span class="muted small" data-probe-status>当前方式：{{ p.endpoint_label }}</span>

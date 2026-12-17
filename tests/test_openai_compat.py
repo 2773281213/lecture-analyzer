@@ -4,7 +4,8 @@ import pytest
 from pydantic import BaseModel
 
 from lecture_analyzer.llm import (
-    AudioPart, ContentBlockedError, EmptyResponseError, ImagePart, LLMError, StructuredOutputError, TextPart, Usage,
+    AudioPart, ContentBlockedError, EmptyResponseError, ImagePart, LLMError, StructuredOutputError, TextPart,
+    TruncatedOutputError, Usage,
 )
 from lecture_analyzer.llm.openai_compat import OpenAICompatProvider
 
@@ -135,7 +136,7 @@ def test_empty_choices_twice_raise_llm_error():
 
 def test_length_finish_reason_raises():
     provider, _ = _provider(_completion(finish="length"))
-    with pytest.raises(LLMError, match="截断"):
+    with pytest.raises(TruncatedOutputError, match="截断"):
         provider.generate_text([TextPart("问题")])
 
 
@@ -229,7 +230,7 @@ def test_streaming_strict_schema_tolerates_code_fence():
 
 def test_streaming_truncation_and_empty_stream():
     provider, _ = _streaming_provider(_Stream([_chunk('{"answer": "很长', finish="length")]))
-    with pytest.raises(LLMError, match="截断"):
+    with pytest.raises(TruncatedOutputError, match="截断"):
         provider.generate_text([TextPart("问题")])
     provider, completions = _streaming_provider(_Stream([_chunk(usage=None)]))
     with pytest.raises(LLMError, match="没有返回任何结果"):
@@ -247,7 +248,7 @@ def test_streaming_block_notice_counts_as_blocked():
 
 def test_streaming_strict_schema_truncation_and_empty_stream():
     provider, _ = _streaming_provider(_Stream([_chunk('{"answer": "很长', finish="length")]), structured="json_schema")
-    with pytest.raises(LLMError, match="截断"):
+    with pytest.raises(TruncatedOutputError, match="截断"):
         provider.generate_structured([TextPart("问题")], Answer)
     provider, _ = _streaming_provider(_Stream([]), structured="json_schema")  # 一个数据块都没有
     with pytest.raises(LLMError, match="没有返回任何结果"):

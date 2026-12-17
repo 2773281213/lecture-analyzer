@@ -207,7 +207,8 @@ def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
     scoped_sys = qa_system_with_workspace("BASE", harness_qa, True, lecture_seq=4)
     assert "lectures/04_*/" in scoped_sys and "严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/`" in scoped_sys
     unscoped_sys = qa_system_with_workspace("BASE", harness_qa, True)
-    assert unscoped_sys == "BASE\n\n" + WORKSPACE_HINT
+    from lecture_analyzer.llm.harness.workspace import wrap_workspace_hint
+    assert unscoped_sys == "BASE" + wrap_workspace_hint(WORKSPACE_HINT)
 
     # 预览在 qa 为 Harness 时暴露订阅标识与并发上限，app.js 中区分 Harness 与未填 API 单价
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:

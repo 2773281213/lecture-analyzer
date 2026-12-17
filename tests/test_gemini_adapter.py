@@ -4,7 +4,9 @@ import pytest
 from google.genai import types
 from pydantic import BaseModel
 
-from lecture_analyzer.llm import AudioPart, ContentBlockedError, EmptyResponseError, LLMError, TextPart, Usage
+from lecture_analyzer.llm import (
+    AudioPart, ContentBlockedError, EmptyResponseError, LLMError, TextPart, TruncatedOutputError, Usage,
+)
 from lecture_analyzer.llm.gemini_adapter import GeminiProvider
 
 from .conftest import make_profile
@@ -71,7 +73,7 @@ def test_usage_counts_thoughts_as_output():
 @pytest.mark.parametrize(
     ("response", "error", "pattern"),
     [
-        (_response(finish=types.FinishReason.MAX_TOKENS), LLMError, "截断"),
+        (_response(finish=types.FinishReason.MAX_TOKENS), TruncatedOutputError, "截断"),
         (_response(finish=types.FinishReason.SAFETY), EmptyResponseError, "拦截了这次输出"),
         (_response(finish=types.FinishReason.PROHIBITED_CONTENT), EmptyResponseError, "拦截了这次输出"),
         (_response(finish=types.FinishReason.OTHER), LLMError, "未正常结束"),

@@ -83,8 +83,39 @@ def test_evidence_budget_trimming_preserves_earlier_higher_ranked_evidence():
         "N3": {"text": "lowest relevance " + "C" * 60},
     })
     items = evidence_items(evidence, "N", lambda view: view["text"])
-    result = assemble([Section("笔记", items, trim_rank=1)], budget=190, profile=_profile())
+    # 裁剪说明和末尾汇总也计入预算（H-13）：230 只裁掉 N3，保住 N1、N2
+    result = assemble([Section("笔记", items, trim_rank=1)], budget=230, profile=_profile())
 
     assert "[N1]" in result.text
     assert "[N2]" in result.text
     assert "[N3]" not in result.text
+    assert "本部分另有 1 条因篇幅被精简或省略" in result.text
+    assert "以上资料因篇幅有删节：笔记 1 条" in result.text
+
+
+def test_assemble_without_trim_keeps_text_unchanged_and_has_no_notes():
+    """H-13：没有裁剪时不得出现默认裁剪说明或末尾汇总，文本与旧版逐字一致。"""
+    sections = [
+        Section("必带", [Item("第一段正文"), Item("第二段正文")]),
+        Section("证据", [Item("证据一")]),
+    ]
+    result = assemble(sections, budget=1000, profile=_profile())
+    assert result.trimmed == {}
+    assert result.text == "## 必带\n第一段正文\n第二段正文\n\n## 证据\n证据一"
+    assert "精简或省略" not in result.text and "因篇幅有删节" not in result.text
+
+
+def test_assemble_adds_default_trim_note_and_summary_within_budget():
+    """H-13/D21①：没写 trim_note 的 Section 被裁后也有默认说明，末尾汇总列出各部分条数。"""
+    sections = [
+        Section("笔记要点", [Item("笔记" * 60, "", keep=1), Item("要点" * 10, "", keep=2)], trim_rank=1),
+        Section("证据", [Item("证据" * 60, "证据短", keep=1), Item("保留" * 10, "", keep=2)],
+                trim_rank=2, trim_note="（证据略 {count} 条）"),
+    ]
+    result = assemble(sections, budget=160, profile=_profile())
+    assert result.trimmed == {"笔记要点": 2, "证据": 1}
+    assert "## 笔记要点\n（本部分另有 2 条因篇幅被精简或省略）" in result.text
+    assert "（证据略 1 条）" in result.text
+    assert "本部分另有" not in result.text.split("## 证据", 1)[1]  # 写了 trim_note 的部分不被默认说明覆盖
+    assert result.text.endswith("（以上资料因篇幅有删节：笔记要点 2 条、证据 1 条。被省略的内容不代表课程里没有。）")
+    assert result.tokens <= 160  # 说明与汇总句都计入了预算

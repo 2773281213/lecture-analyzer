@@ -20,6 +20,7 @@ from ..base import (
     Part,
     QuotaExhaustedError,
     RefusalError,
+    TruncatedOutputError,
     Usage,
     looks_content_blocked,
 )
@@ -38,6 +39,33 @@ class HarnessTransientError(RuntimeError):
 
 class HarnessSessionLost(LLMError):
     """原生会话在服务端已不存在（被清理/过期），应作废映射并新建会话；QA 由漏轮补齐兜底历史。"""
+
+
+# 能由本程序设置输出上限的 Harness 渠道（Claude Code 经 CLAUDE_CODE_MAX_OUTPUT_TOKENS）；
+# 其余渠道的 CLI 不接受本程序设置的上限，max_output 只参与分段规划。
+_NATIVE_OUTPUT_LIMIT = {"claude-code"}
+
+
+def truncated_error(
+    profile: ModelProfile | HarnessChannel,
+    max_tokens: int,
+    usage: Usage | None = None,
+) -> TruncatedOutputError:
+    """构造统一的输出截断异常：能设置上限的渠道提示调大 max_output，不能设置的说明是 CLI 自身上限。"""
+    if profile.harness_kind in _NATIVE_OUTPUT_LIMIT:
+        return TruncatedOutputError(
+            f"输出达到上限（{max_tokens} token）被截断。"
+            f"请调大档案「{profile.name}」的 max_output，或调低本步骤的 effort。",
+            usage,
+        )
+    spec = get_harness_spec(profile.harness_kind)
+    label = spec.display_name if spec else (profile.harness_kind or profile.name)
+    return TruncatedOutputError(
+        f"本机 {label} 的输出被 CLI 自身的上限截断（这个 CLI 不接受本程序设置的输出上限）。"
+        f"可以调小档案「{profile.name}」的 max_output，整理笔记会把长讲切成更小的段；"
+        "也可以调低本步骤的 effort，或改用 API 档案。",
+        usage,
+    )
 
 
 class HarnessCancelled(LLMError):
@@ -210,9 +238,7 @@ def classify_cli_error(
             f"模型档案「{profile.name}」的这次输入被上游的内容审核拦下：{snippet}", usage
         )
     if _TRUNCATED_PATTERNS.search(detail):
-        return LLMError(
-            f"输出达到上限被截断，请调大模型档案「{profile.name}」的 max_output：{snippet}", usage
-        )
+        return truncated_error(profile, profile.max_output, usage)
     if _CLI_FLAG_PATTERNS.search(detail):
         explicit = str(profile.options.get("command") or "").strip()
         resolved = resolve_harness_command(profile.harness_kind, explicit) if profile.harness_kind else None

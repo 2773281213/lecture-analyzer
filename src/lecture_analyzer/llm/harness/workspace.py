@@ -11,11 +11,93 @@ import hashlib
 import json
 import os
 import shutil
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 from ...apphome import harness_cache_root
 from ...library import Library, LibraryError, safe_name
+from ..base import Part, TextPart
+
+# QA 问答的工作区提示（只在实际挂载工作区时注入；未挂载的最终执行路径会用 strip_workspace_hints 剥掉）
+WORKSPACE_HINT = """本会话可在课程工作区中按需查阅资料：工作区根目录的 INDEX.md 是导览，lectures/ 下每讲有 笔记.md 与 转写.txt（[S编号][时间]），materials/ 下有页面文字、拆出的题目与页面图片。可以用 Read / Glob / Grep 查阅这些文件。
+重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在工作区检索问题里的关键词或专有名词，把查到的原文写进 answer_md 并按下面格式注明出处；在检索之前不得回答「课程内容里没有提到」。只有确实检索不到时才说明「课程内容里没有提到」。
+从工作区自行查到的内容，在句末用「〔第 X 讲 HH:MM〕」或「〔《资料名》第 P 页〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格，也不要新造输入里没有的证据编号。
+"""
+SCOPED_WORKSPACE_HINT = """本会话限定只用第 {seq} 讲，可在课程工作区中只读查阅这一讲的文件：只限 `lectures/{seq:02d}_*/` 下的 `笔记.md` 与 `转写.txt`（[S编号][时间]），可以用 Read / Glob / Grep 查阅该文件夹；**严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/` 资料目录**。
+重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在第 {seq} 讲工作区文件夹里检索关键词，把查到的原文写进 answer_md，并在句末用「〔第 {seq} 讲 HH:MM〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格；在查阅第 {seq} 讲之前不得回答「课程内容里没有提到」。不要新造输入里没有的证据编号。
+"""
+WORKSPACE_CANDIDATES_NOTE = "工作区可能包含相关内容的资料文件（建议优先用 Read / Grep 查阅）："
+# QA 注入工作区提示时的专用边界标记：正常提示词和资料里不会自然出现，剥离时只删这一对标记及其内容
+WORKSPACE_HINT_BEGIN = "⟦LEC_WORKSPACE_HINT_BEGIN⟧"
+WORKSPACE_HINT_END = "⟦LEC_WORKSPACE_HINT_END⟧"
+
+
+def wrap_workspace_hint(text: str) -> str:
+    """把 QA 追加的工作区提示段包进专用标记，供最终按是否挂载精确剥离或还原。"""
+    return f"\n\n{WORKSPACE_HINT_BEGIN}{text}{WORKSPACE_HINT_END}"
+
+
+def _workspace_hint_suffix_bounds(text: str) -> tuple[int, int, int] | None:
+    """定位文本末尾由 wrap_workspace_hint() 追加的最后一段。
+
+    返回 (段起点, 内容起点, 结束标记起点)；只认以 END 结尾、最后一个 "\\n\\nBEGIN"
+    与结尾之间没有别的 END 的一段。原文里的标记对及其后续文字不参与定位。
+    """
+    if not text.endswith(WORKSPACE_HINT_END):
+        return None
+    prefix = "\n\n" + WORKSPACE_HINT_BEGIN
+    start = text.rfind(prefix)
+    if start < 0:
+        return None
+    content_start = start + len(prefix)
+    end = len(text) - len(WORKSPACE_HINT_END)
+    if end < content_start or WORKSPACE_HINT_END in text[content_start:end]:
+        return None
+    return start, content_start, end
+
+
+def _rewrite_workspace_hint_suffix(text: str, *, keep_content: bool) -> str:
+    bounds = _workspace_hint_suffix_bounds(text)
+    if bounds is None:
+        return text
+    start, content_start, end = bounds
+    if keep_content:
+        return text[:start] + "\n\n" + text[content_start:end]
+    return text[:start]
+
+
+def _rewrite_workspace_hints(
+    system: str | None, parts: Sequence[Part], *, keep_content: bool
+) -> tuple[str | None, list[Part]]:
+    if system:
+        system = _rewrite_workspace_hint_suffix(system, keep_content=keep_content)
+    cleaned: list[Part] = []
+    for part in parts:
+        if isinstance(part, TextPart):
+            text = _rewrite_workspace_hint_suffix(part.text, keep_content=keep_content)
+            if text != part.text:
+                cleaned.append(TextPart(text))
+                continue
+        cleaned.append(part)
+    return system, cleaned
+
+
+def strip_workspace_hints(system: str | None, parts: Sequence[Part]) -> tuple[str | None, list[Part]]:
+    """整段删除 QA 追加在文本末尾的工作区提示标记段（最终未挂载工作区时使用）。"""
+    return _rewrite_workspace_hints(system, parts, keep_content=False)
+
+
+def unwrap_workspace_hints(system: str | None, parts: Sequence[Part]) -> tuple[str | None, list[Part]]:
+    """去掉 QA 追加段的专用标记但保留提示内容（最终已挂载工作区时使用）。"""
+    return _rewrite_workspace_hints(system, parts, keep_content=True)
+
+
+def sanitize_workspace_hints(
+    system: str | None, parts: Sequence[Part], *, mounted: bool
+) -> tuple[str | None, list[Part]]:
+    """按最终是否挂载统一处理 QA 追加段：挂载就去掉标记保留内容，未挂载就整段删除。"""
+    return _rewrite_workspace_hints(system, parts, keep_content=mounted)
 
 
 def workspace_dir(data_dir: Path, course_id: int) -> Path:

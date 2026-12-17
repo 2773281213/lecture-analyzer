@@ -29,7 +29,7 @@ from ..prompts import load_prompt
 from ..render import display_aliases
 from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import demote_headings, normalize_zh
-from .extract import instructions_block
+from .extract import instructions_block, instructions_fingerprint_block
 from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
 from .report_render import type_brief
@@ -309,13 +309,22 @@ def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType]) -> l
     return [target.name for target in targets if target in resolved]
 
 
-def build_classify_system_prompt(course: Course, targets: Sequence[TargetType]) -> str:
-    """轻量归类用的系统提示词。"""
+def build_classify_system_prompt(
+    course: Course, targets: Sequence[TargetType], *, for_fingerprint: bool = False
+) -> str:
+    """轻量归类用的系统提示词。
+
+    for_fingerprint=True 时只用于计算归类指纹：instructions 沿用旧包装语，与复习材料指纹同口径，
+    使升级提示词措辞不会让有补充要求的课程归类缓存失效（实际调用始终用新措辞）。
+    """
+    instructions = (
+        instructions_fingerprint_block(course.instructions) if for_fingerprint else instructions_block(course.instructions)
+    )
     return load_prompt(
         "review_classify",
         subject=course.settings.subject,
         teaching=course.settings.teaching_description,
-        instructions=instructions_block(course.instructions),
+        instructions=instructions,
         target_types="、".join(target.name for target in targets),
     )
 
@@ -348,8 +357,11 @@ def _classify_item(material: CourseMaterial, kp: KnowledgePoint) -> Item:
 
 
 def _classify_fingerprint(course: Course, targets: Sequence[TargetType], items: Sequence[Item]) -> str:
-    """归类指纹 = 系统提示词 + 全部未归类知识点的输入；材料或提示词变了就变。"""
-    text = build_classify_system_prompt(course, targets) + "\n".join(item.full for item in items)
+    """归类指纹 = 系统提示词 + 全部未归类知识点的输入；材料或提示词变了就变。
+
+    提示词部分使用旧包装语口径（只影响指纹），实际归类调用仍用新措辞。
+    """
+    text = build_classify_system_prompt(course, targets, for_fingerprint=True) + "\n".join(item.full for item in items)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 

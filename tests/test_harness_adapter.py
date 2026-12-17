@@ -34,6 +34,7 @@ from lecture_analyzer.llm import (
     QuotaExhaustedError,
     RefusalError,
     TextPart,
+    TruncatedOutputError,
     Usage,
     create_provider,
 )
@@ -155,6 +156,27 @@ def test_discovery_uses_in_process_cache(tmp_path: Path, monkeypatch):
     assert calls == 2
 
 
+def test_discovery_does_not_cache_missing_cli(tmp_path: Path, monkeypatch):
+    """U-9/D21③：未找到不缓存，装好 CLI 后重新渲染页面就能看到；找到的结果仍缓存。"""
+    calls: list[str] = []
+    first = ResolvedCommand(tmp_path / "agy.exe", (str(tmp_path / "agy.exe"),))
+    second = ResolvedCommand(tmp_path / "agy-new.exe", (str(tmp_path / "agy-new.exe"),))
+    state: dict[str, Any] = {"result": None}
+
+    def fake_uncached(spec, cmd):
+        calls.append("discover")
+        return state["result"]
+
+    monkeypatch.setattr(discovery, "_discover_uncached", fake_uncached)
+    assert resolve_harness_command("antigravity") is None
+    state["result"] = first
+    assert resolve_harness_command("antigravity") == first  # 不需要清缓存就重新解析到
+    assert calls == ["discover", "discover"]
+    state["result"] = second
+    assert resolve_harness_command("antigravity") == first  # 找到的结果已缓存
+    assert calls == ["discover", "discover"]
+
+
 # ---------- 2. 环境隔离与中文/空格路径 ----------
 
 
@@ -224,20 +246,108 @@ def test_complete_entry_clears_stale_ack(tmp_path: Path, monkeypatch):
     assert broker.pop_last_ack() is None
 
 
-def test_qa_workspace_hint_only_when_workspace_enabled():
+def test_qa_workspace_hint_only_when_workspace_mounted():
+    """qa_system_with_workspace 的第三个参数是「工作区是否真的挂载」，不再由档案开关单独推断。"""
+    from lecture_analyzer.llm.harness.workspace import wrap_workspace_hint
     from lecture_analyzer.pipeline.qa import WORKSPACE_HINT, qa_system_with_workspace
 
     claude = HarnessChannel(name="c", harness="claude-code", model="opus", workspace_access=True)
-    agy = HarnessChannel(name="a", harness="antigravity", model="gemini-4-neon")
-    api = make_profile(name="api", adapter="anthropic", model="x")
     base = "SYS"
-    expected = base + "\n\n" + WORKSPACE_HINT
-    assert qa_system_with_workspace(base, claude, True) == expected  # Claude 默认开启工作区
-    assert qa_system_with_workspace(base, claude, False) == base  # 无 thread（无持久会话）不追加
-    assert qa_system_with_workspace(base, agy, True) == base  # agy 默认关闭
-    assert qa_system_with_workspace(base, api, True) == base  # 非 harness 档案
-    agy_on = agy.model_copy(update={"workspace_access": True})
-    assert qa_system_with_workspace(base, agy_on, True) == expected  # 用户显式开启 agy 工作区
+    expected = base + wrap_workspace_hint(WORKSPACE_HINT)
+    assert qa_system_with_workspace(base, claude, True) == expected
+    assert qa_system_with_workspace(base, claude, False) == base  # 没挂载（无 thread/无 Broker/同步失败等）不追加
+    assert qa_system_with_workspace(base, make_profile(name="api", adapter="anthropic", model="x"), True) == expected
+    scoped = qa_system_with_workspace(base, claude, True, lecture_seq=4)
+    assert "lectures/04_*/" in scoped
+
+
+def test_strip_workspace_hints_only_removes_marked_suffix():
+    """H-8：只处理文本末尾的专用标记段；原文里的提示文案或已有标记对及后续内容完整保留。"""
+    from lecture_analyzer.llm.harness.workspace import (
+        SCOPED_WORKSPACE_HINT, WORKSPACE_CANDIDATES_NOTE, WORKSPACE_HINT,
+        sanitize_workspace_hints, strip_workspace_hints, unwrap_workspace_hints, wrap_workspace_hint,
+    )
+
+    user_system = (
+        "用户系统提示开头\n\n" + WORKSPACE_HINT + "用户系统提示后续原文\n\n"
+        + SCOPED_WORKSPACE_HINT.format(seq=4) + "用户系统提示结尾原文"
+    )
+    user_question = (
+        "用户问题开头\n\n" + WORKSPACE_CANDIDATES_NOTE + "`lectures/01_测试/转写.txt`\n用户问题后续原文"
+    )
+    system, parts = strip_workspace_hints(user_system, [TextPart(user_question)])
+    assert system == user_system and [part.text for part in parts] == [user_question]
+    system_u, parts_u = unwrap_workspace_hints(user_system, [TextPart(user_question)])
+    assert system_u == user_system and [part.text for part in parts_u] == [user_question]
+
+    # 原文先有一对完整标记和后续文字，再追加 QA 段：strip/unwrap 都只动最后一段
+    original_system = "user" + wrap_workspace_hint(WORKSPACE_HINT) + "后续系统原文"
+    qa_system = original_system + wrap_workspace_hint(WORKSPACE_HINT)
+    original_question = "问题" + wrap_workspace_hint(WORKSPACE_CANDIDATES_NOTE + "`old.md`") + "问题后续原文"
+    qa_question = original_question + wrap_workspace_hint(WORKSPACE_CANDIDATES_NOTE + "`new.md`")
+    trailing = TextPart("后面的其他 part 原文")
+    stripped_system, stripped_parts = strip_workspace_hints(
+        qa_system, [TextPart(qa_question), trailing]
+    )
+    assert stripped_system == original_system
+    assert [part.text for part in stripped_parts] == [original_question, trailing.text]
+    assert stripped_parts[1] is trailing  # 其他 part 原样不变（同一对象）
+    unwrapped_system, unwrapped_parts = unwrap_workspace_hints(
+        qa_system, [TextPart(qa_question), trailing]
+    )
+    assert unwrapped_system == original_system + "\n\n" + WORKSPACE_HINT
+    assert [part.text for part in unwrapped_parts] == [
+        original_question + "\n\n" + WORKSPACE_CANDIDATES_NOTE + "`new.md`", trailing.text,
+    ]
+    assert unwrapped_parts[1] is trailing
+
+    # 统一入口：挂载 = unwrap，未挂载 = strip
+    assert sanitize_workspace_hints(qa_system, [TextPart(qa_question)], mounted=True)[0] == unwrapped_system
+    assert sanitize_workspace_hints(qa_system, [TextPart(qa_question)], mounted=False)[0] == original_system
+
+    # 真实附加段带标记时精确剥离/还原，原文（即使本身含提示文案）保持不变
+    base_system = "用户系统提示\n\n" + WORKSPACE_HINT + "原文末尾"
+    base_question = "用户问题\n\n" + WORKSPACE_CANDIDATES_NOTE + "原文末尾"
+    marked_system = base_system + wrap_workspace_hint(WORKSPACE_HINT)
+    marked_question = base_question + wrap_workspace_hint(WORKSPACE_CANDIDATES_NOTE + "`materials/x/pages.md`")
+    system2, parts2 = strip_workspace_hints(marked_system, [TextPart(marked_question)])
+    assert system2 == base_system and [part.text for part in parts2] == [base_question]
+    system3, parts3 = unwrap_workspace_hints(marked_system, [TextPart(marked_question)])
+    assert system3 == base_system + "\n\n" + WORKSPACE_HINT
+    assert [part.text for part in parts3] == [base_question + "\n\n" + WORKSPACE_CANDIDATES_NOTE + "`materials/x/pages.md`"]
+
+
+def test_acp_prompt_workspace_guard_only_when_has_workspace():
+    """H-8：ACP 的工作区规则由驱动显式传入 has_workspace 决定，不再只看档案里的 workspace_access。"""
+    from lecture_analyzer.llm.harness import HarnessRequest
+    from lecture_analyzer.llm.harness.acp import _NO_TOOL_GUARD, _WORKSPACE_GUARD, _build_prompt_blocks
+
+    profile = HarnessChannel(name="a", harness="antigravity", model="m", workspace_access=True)
+    request = HarnessRequest(profile=profile, parts=[TextPart("hi")], system=None, schema=None, effort=None,
+                             max_tokens=100)
+
+    def prompt_text(has_workspace: bool) -> str:
+        blocks = _build_prompt_blocks(request, has_workspace=has_workspace)
+        return "\n".join(str(block.get("text", "")) for block in blocks if block.get("type") == "text")
+
+    with_guard = prompt_text(True)
+    without_guard = prompt_text(False)
+    assert _WORKSPACE_GUARD in with_guard and _WORKSPACE_GUARD not in without_guard
+    assert _NO_TOOL_GUARD in without_guard and _NO_TOOL_GUARD not in with_guard
+
+
+def test_persistent_acp_workspace_flag_matches_cwd(tmp_path: Path):
+    """H-8：常驻 ACP 提示里的工作区规则与 _cwd() 使用同一个判断；目录不存在时退回临时目录。"""
+    from lecture_analyzer.llm.harness.acp import AGY_SPEC
+    from lecture_analyzer.llm.harness.acp_persistent import AcpPersistentSession
+
+    channel = HarnessChannel(name="a", harness="antigravity", model="m", workspace_access=True)
+    resolved = ResolvedCommand(tmp_path / "agy.exe", (str(tmp_path / "agy.exe"),))
+    workspace = tmp_path / "workspace"
+    session = AcpPersistentSession(AGY_SPEC, resolved, channel, {}, "sid", workspace_dir=workspace)
+    assert session._has_workspace() is False and session._cwd() == "."
+    workspace.mkdir()
+    assert session._has_workspace() is True and session._cwd() == str(workspace)
 
 
 def test_doctor_bundle_never_leaks_broker_token(tmp_path: Path):
@@ -304,14 +414,15 @@ if dump:
     }, ensure_ascii=False), encoding="utf-8")
 
 if mode == "text":
+    stub_text = os.environ.get("STUB_TEXT", "MARKER_OK")
     print(json.dumps({"type": "system", "subtype": "init", "tools": [], "mcp_servers": []}))
     print(json.dumps({
         "type": "assistant",
-        "message": {"role": "assistant", "content": [{"type": "text", "text": "MARKER_OK"}], "stop_reason": "end_turn"},
+        "message": {"role": "assistant", "content": [{"type": "text", "text": stub_text}], "stop_reason": "end_turn"},
     }))
     print(json.dumps({
         "type": "result", "subtype": "success", "is_error": False, "stop_reason": "end_turn",
-        "result": "MARKER_OK",
+        "result": stub_text,
         "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 30, "output_tokens": 7},
     }))
 elif mode == "structured":
@@ -443,10 +554,12 @@ def test_claude_driver_text_usage_and_errors(tmp_path: Path, monkeypatch):
         p_refusal.generate_text([TextPart("hi")])
     assert exc_info.value.category == "bio" and exc_info.value.usage.input_tokens == 15
 
-    # max_tokens 截断
+    # max_tokens 截断：Claude 能设置输出上限，文案提示调大 max_output
     p_trunc = _claude_provider(tmp_path, monkeypatch, stub_mode="max_tokens")
-    with pytest.raises(LLMError, match="被截断"):
+    with pytest.raises(TruncatedOutputError, match="被截断") as trunc_info:
         p_trunc.generate_structured([TextPart("hi")], _SampleSchema)
+    assert "调大档案「claude_local」的 max_output" in str(trunc_info.value)
+    assert "调低本步骤的 effort" in str(trunc_info.value)
 
     # 订阅额度耗尽（未配备用档案时提示配置 fallback）
     p_quota = _claude_provider(tmp_path, monkeypatch, stub_mode="quota")
@@ -556,7 +669,8 @@ for line in sys.stdin:
             {"id": "thought_level", "currentValue": val if cid == "thought_level" else "medium", "options": thoughts},
         ]}})
     elif method == "session/prompt":
-        log({"prompt_parts": [{"type": p.get("type"), "len": len(p.get("text", p.get("data", "")))} for p in params.get("prompt", [])]})
+        log({"prompt_parts": [{"type": p.get("type"), "len": len(p.get("text", p.get("data", "")))} for p in params.get("prompt", [])],
+             "prompt_text": "".join(p.get("text", "") for p in params.get("prompt", []) if p.get("type") == "text")})
         if mode in ("permission_and_ok", "set_model_error"):
             # 模拟服务端发权限申请和提问请求，验证客户端自动拒绝
             send({"jsonrpc": "2.0", "id": 500, "method": "session/request_permission", "params": {"tool": "run_command"}})
@@ -602,7 +716,7 @@ for line in sys.stdin:
 """
 
 
-def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_and_ok", model: str = "claude-opus-5-5", log_path: Path | None = None, cleanup: bool = True, extra_env: dict[str, str] | None = None, timeout_s: float = 600.0) -> HarnessProvider:
+def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_and_ok", model: str = "claude-opus-5-5", log_path: Path | None = None, cleanup: bool = True, extra_env: dict[str, str] | None = None, timeout_s: float = 600.0, workspace_access: bool = False) -> HarnessProvider:
     _, resolved = _write_py_stub(tmp_path, "fake_agy.py", _AGY_STUB)
     monkeypatch.setattr(
         "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
@@ -620,9 +734,24 @@ def _agy_provider(tmp_path: Path, monkeypatch, *, stub_mode: str = "permission_a
         supports_effort=True,
         timeout_s=timeout_s,
         cleanup_conversation=cleanup,
+        workspace_access=workspace_access,
         env=env_map,
     )
     return HarnessProvider(profile)
+
+
+def test_stateless_agy_never_injects_workspace_guard(tmp_path: Path, monkeypatch):
+    """H-8：无状态 ACP 的 cwd 永远是空临时目录，即使勾了 workspace_access 也不得注入工作区规则。"""
+    from lecture_analyzer.llm.harness.acp import _WORKSPACE_GUARD
+
+    log_path = tmp_path / "agy.jsonl"
+    provider = _agy_provider(tmp_path, monkeypatch, stub_mode="permission_and_ok", log_path=log_path,
+                             cleanup=False, workspace_access=True)
+    provider.generate_text([TextPart("hi")])
+    records = [json.loads(line) for line in log_path.read_text("utf-8").splitlines()]
+    prompt_text = next(r["prompt_text"] for r in records if "prompt_text" in r)
+    assert _WORKSPACE_GUARD not in prompt_text and "本会话带只读课程工作区" not in prompt_text
+    assert "请勿调用任何工具" in prompt_text
 
 
 def test_agy_acp_full_handshake_permission_reject_effort_clamp_and_cleanup(tmp_path: Path, monkeypatch):
@@ -666,8 +795,10 @@ def test_agy_models_parsing_and_error_mapping(tmp_path: Path, monkeypatch):
     provider = _agy_provider(tmp_path, monkeypatch, cleanup=False)
     assert provider.list_remote_models() == ["claude-opus-5-5", "gemini-4-neon", "solo-model-medium"]
 
-    with pytest.raises(LLMError, match="被截断"):
+    with pytest.raises(TruncatedOutputError) as agy_trunc:
         _agy_provider(tmp_path, monkeypatch, stub_mode="max_tokens", cleanup=False).generate_text([TextPart("hi")])
+    # ACP 不接受本程序设置的输出上限：文案不能叫用户「调大」
+    assert "调大" not in str(agy_trunc.value) and "CLI 自身的上限截断" in str(agy_trunc.value)
     with pytest.raises(RefusalError):
         _agy_provider(tmp_path, monkeypatch, stub_mode="refusal", cleanup=False).generate_text([TextPart("hi")])
     with pytest.raises(QuotaExhaustedError, match="重置时间"):
@@ -812,6 +943,9 @@ if mode == "ok":
 elif mode == "incomplete":
     print(json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": '{"ok":'}}))
     print(json.dumps({"type": "turn.completed", "status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}, "usage": {"input_tokens": 80, "output_tokens": 500}}))
+elif mode == "content_filter":
+    print(json.dumps({"type": "item.completed", "item": {"id": "i1", "type": "agent_message", "text": '{"ok":'}}))
+    print(json.dumps({"type": "turn.completed", "status": "incomplete", "incomplete_details": {"reason": "content_filter"}, "usage": {"input_tokens": 80, "output_tokens": 5}}))
 elif mode == "quota":
     print(json.dumps({"type": "turn.failed", "error": {"message": "usage_limit_reached: resets at 2026-12-02 04:00"}}))
     sys.exit(1)
@@ -868,8 +1002,9 @@ def test_codex_driver_stdin_schema_image_cleanup_and_models(tmp_path: Path, monk
     assert provider.list_remote_models() == ["gpt-6-astra", "gpt-6.2-sol"]
 
     # 错误与截断映射
-    with pytest.raises(LLMError, match="被截断"):
+    with pytest.raises(TruncatedOutputError) as codex_trunc:
         _codex_provider(tmp_path, monkeypatch, stub_mode="incomplete").generate_text([TextPart("hi")])
+    assert "调大" not in str(codex_trunc.value) and "CLI 自身的上限截断" in str(codex_trunc.value)
     with pytest.raises(QuotaExhaustedError, match="重置时间"):
         _codex_provider(tmp_path, monkeypatch, stub_mode="quota").generate_text([TextPart("hi")])
     with pytest.raises(LLMError, match="codex login"):
@@ -877,6 +1012,16 @@ def test_codex_driver_stdin_schema_image_cleanup_and_models(tmp_path: Path, monk
 
 
 # ---------- 6. 超时强杀进程树 & 进程内并发信号量 ----------
+
+
+def test_codex_incomplete_content_filter_is_not_reported_as_truncation(tmp_path: Path, monkeypatch):
+    """H-9/D7：incomplete 但原因不是输出上限时，交给统一分类，不报成 max_output 问题。"""
+    with pytest.raises(LLMError) as info:
+        _codex_provider(tmp_path, monkeypatch, stub_mode="content_filter").generate_text([TextPart("hi")])
+    assert not isinstance(info.value, TruncatedOutputError)
+    message = str(info.value)
+    assert "content_filter" in message
+    assert "max_output" not in message and "调大" not in message and "输出上限" not in message
 
 
 def test_timeout_kills_entire_process_tree(tmp_path: Path, monkeypatch):
@@ -1378,7 +1523,7 @@ session_mode = "persistent"
         finally:
             hb._pool._sessions.clear()
             hb._pool._busy.clear()
-        assert "当前 Claude Code 进程池：活跃 1 / 空闲 1" in settings_html
+        assert "当前 Claude Code 进程池（全部渠道合计）：活跃 1 / 空闲 1" in settings_html
         assert "slow-harness-steps-warning" in settings_html and "2–5 秒/次" in settings_html
         assert "上下文：4 轮 · 最近输入 2890 token" in qa_live_html
         assert hb.token not in settings_html and hb.token not in qa_live_html

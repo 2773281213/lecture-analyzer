@@ -31,6 +31,7 @@ from lecture_analyzer.llm import (
     QuotaExhaustedError,
     RefusalError,
     TextPart,
+    TruncatedOutputError,
     Usage,
 )
 from lecture_analyzer.llm.base import LLMResult
@@ -59,6 +60,7 @@ memory = {}
 current_model = "gemini-4-neon"
 current_mode = "auto"
 current_thought = "high"
+cancel_handled = False
 
 
 def send(obj):
@@ -75,7 +77,10 @@ def config_options():
     ]
 
 
-for line in sys.stdin:
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
     line = line.strip()
     if not line:
         continue
@@ -109,6 +114,27 @@ for line in sys.stdin:
     elif method == "session/prompt":
         sid = params.get("sessionId")
         mode = os.environ.get("STUB_MODE", "")
+        prompt_text = "".join(p.get("text", "") for p in params.get("prompt") or [] if p.get("type") == "text")
+        if mode == "cancelable" and not cancel_handled and "挂起" in prompt_text:
+            # H-11：挂起本轮等 session/cancel。带 id 的 cancel 视为未知请求并报错（不结束本轮）；
+            # 不带 id 的通知才以 stopReason=cancelled 收尾，进程保持存活供下一轮复用。
+            pathlib.Path(os.environ["STUB_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
+            while True:
+                cancel_line = sys.stdin.readline()
+                if not cancel_line:
+                    sys.exit(0)
+                cancel_msg = json.loads(cancel_line)
+                if cancel_msg.get("method") != "session/cancel":
+                    continue
+                if "id" in cancel_msg:
+                    send({"jsonrpc": "2.0", "id": cancel_msg["id"],
+                          "error": {"code": -32601, "message": "session/cancel must be a notification"}})
+                    continue
+                cancel_handled = True
+                send({"jsonrpc": "2.0", "id": rid,
+                      "result": {"stopReason": "cancelled", "usage": {"inputTokens": 10, "outputTokens": 0}}})
+                break
+            continue
         if mode == "hang":
             pathlib.Path(os.environ["STUB_PID_FILE"]).write_text(str(os.getpid()), encoding="utf-8")
             import time
@@ -298,6 +324,10 @@ def test_broker_relays_business_errors_without_fallback(tmp_path: Path, monkeypa
         with pytest.raises(RefusalError) as refusal:
             HarnessProvider(_claude_profile("refusal")).generate_text([TextPart("hi")])
         assert refusal.value.category == "bio"
+        with pytest.raises(TruncatedOutputError) as trunc:
+            HarnessProvider(_claude_profile("max_tokens")).generate_text([TextPart("hi")])
+        # H-9：经 Broker 往返后异常类型不丢，过「能设置上限」的渠道仍提示调大 max_output
+        assert "调大档案「claude_local」的 max_output" in str(trunc.value)
 
 
 def test_transient_error_retries_through_broker(tmp_path: Path, monkeypatch):
@@ -1166,6 +1196,58 @@ def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
         assert not job.pid_alive(pid)  # session/cancel 5 秒无响应后强杀进程
 
 
+def test_agy_cancel_is_notification_and_keeps_session_proc(tmp_path: Path, monkeypatch):
+    """H-11：session/cancel 以不带 id 的通知发送；已就绪的常驻会话进程保持存活，下一轮还能复用。"""
+    _, resolved = _write_py_stub(tmp_path, "fake_agy_multi.py", _AGY_MULTI_STUB)
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness_adapter.resolve_harness_command",
+        lambda kind, explicit="": resolved if kind == "antigravity" else None,
+    )
+    pid_file = tmp_path / "agy-cancel.pid"
+    profile = HarnessChannel(
+        name="agy", harness="antigravity", model="gemini-4-neon", vision=True,
+        structured="prompt", supports_effort=True, timeout_s=30,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_MODE": "cancelable",
+             "STUB_PID_FILE": str(pid_file)},
+    )
+    with start_temp_broker(tmp_path / "data") as server:
+        provider = HarnessProvider(profile)
+        # 第一轮先正常完成，让常驻会话进入 ready 状态（取消已就绪会话才保留进程）
+        with broker.harness_scope(7, "qa:1"):
+            first = provider.generate_structured([TextPart("记住：红色")], _SampleSchema)
+        assert first.output == _SampleSchema(ok=True, answer="OK")
+
+        holder: dict[str, Exception] = {}
+
+        def slow_call() -> None:
+            try:
+                with broker.harness_scope(7, "qa:1"):
+                    provider.generate_structured([TextPart("请挂起本轮")], _SampleSchema)
+            except Exception as exc:  # noqa: BLE001
+                holder["exc"] = exc
+
+        thread = threading.Thread(target=slow_call)
+        thread.start()
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            with server._pool._inflight_lock:
+                inflight = bool(server._pool._scope_requests.get((7, "qa:1")))
+            if inflight and pid_file.is_file():
+                break
+            time.sleep(0.05)
+        assert pid_file.is_file() and server.cancel_scope(7, "qa:1") >= 1
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert isinstance(holder.get("exc"), HarnessCancelled) and "取消" in str(holder["exc"])
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        assert job.pid_alive(pid)  # 通知被正确收尾，没有走 5 秒宽限强杀进程
+        # 同一轮之后不重建进程也能继续问答，且原生会话里的记忆仍在
+        with broker.harness_scope(7, "qa:1"):
+            third = provider.generate_structured([TextPart("我刚才说什么？")], _SampleSchema)
+        assert third.output == _SampleSchema(ok=True, answer="红色")
+        assert job.pid_alive(pid)
+
+
 def test_qa_retrieve_propagates_harness_cancelled(m1_env, monkeypatch):
     from lecture_analyzer.pipeline import qa as qa_mod
 
@@ -1743,6 +1825,163 @@ def test_workspace_only_mounted_for_qa_not_extract(m1_env, tmp_path: Path, monke
         qa_tools_idx = qa_args.index("--tools")
         assert qa_args[qa_tools_idx + 1] == "Read,Glob,Grep"
         assert "--restricted" in qa_args
+
+
+@pytest.mark.parametrize(
+    ("session_mode", "purpose", "workspace_access", "sync_ok"),
+    [
+        (mode, purpose, access, ok)
+        for mode in ("stateless", "persistent")
+        for purpose in ("qa:1", "extract:1")
+        for access in (True, False)
+        for ok in (True, False)
+    ],
+)
+def test_workspace_prompt_rule_matrix(
+    tmp_path: Path, monkeypatch, session_mode: str, purpose: str, workspace_access: bool, sync_ok: bool
+):
+    """H-8 验证矩阵：prompt 里有工作区规则，当且仅当工作区真的挂载且 cwd 就是该工作区。"""
+    from lecture_analyzer.llm.harness import workspace as ws_mod
+    from lecture_analyzer.llm.harness.acp import AGY_SPEC, _NO_TOOL_GUARD, _WORKSPACE_GUARD, _build_prompt_blocks
+    from lecture_analyzer.llm.harness.acp_persistent import AcpPersistentSession
+    from lecture_analyzer.llm.harness.discovery import ResolvedCommand
+
+    root = tmp_path / "workspace"
+    root.mkdir()
+
+    def fake_sync(data_dir, course_id):
+        if not sync_ok:
+            raise RuntimeError("工作区同步失败")
+        return root
+
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", fake_sync)
+    server = HarnessBrokerServer(tmp_path / "data", write_global=False)
+    channel = HarnessChannel(
+        name="agy", harness="antigravity", model="gemini-4-neon",
+        session_mode=session_mode, workspace_access=workspace_access,
+    )
+    mounted = server.workspace_for(channel, {"course_id": 7, "purpose": purpose})
+    resolved = ResolvedCommand(root / "agy.exe", (str(root / "agy.exe"),))
+    session = AcpPersistentSession(AGY_SPEC, resolved, channel, {}, "sid", workspace_dir=mounted)
+    # 常驻 ACP 驱动按 _has_workspace 选择规则；无状态驱动恒为 False（其 cwd 总是临时目录）
+    has_workspace = channel.uses_persistent_session and session._has_workspace()
+    request = HarnessRequest(
+        profile=channel, parts=[TextPart("hi")], system=None, schema=None, effort=None, max_tokens=100
+    )
+    blocks = _build_prompt_blocks(request, has_workspace=has_workspace)
+    prompt_text = "\n".join(str(block.get("text", "")) for block in blocks if block.get("type") == "text")
+    assert (_WORKSPACE_GUARD in prompt_text) is has_workspace
+    assert (_NO_TOOL_GUARD in prompt_text) is (not has_workspace)
+    assert (session._cwd() == str(root)) is has_workspace
+
+
+def test_broker_workspace_sync_failure_strips_workspace_hints(tmp_path: Path, monkeypatch):
+    """H-8 竞态：QA 预检成功后 Broker 侧同步失败，传给常驻会话的系统提示与问题里不得残留工作区提示。"""
+    _patch_claude_multi_stub(tmp_path, monkeypatch)
+    from lecture_analyzer.llm.harness import workspace as ws_mod
+    from lecture_analyzer.llm.harness.workspace import (
+        WORKSPACE_CANDIDATES_NOTE, WORKSPACE_HINT, wrap_workspace_hint,
+    )
+
+    def fail_sync(*args, **kwargs):
+        raise RuntimeError("工作区同步失败")
+
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", fail_sync)
+    dump = tmp_path / "dump.json"
+    stdin_log = tmp_path / "stdin.log"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="prompt", supports_effort=True, session_mode="persistent", workspace_access=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump),
+             "STUB_STDIN_LOG": str(stdin_log)},
+    )
+    ask = "学生的问题：阿司匹林" + wrap_workspace_hint(
+        WORKSPACE_CANDIDATES_NOTE + "`lectures/01_测试/转写.txt`"
+    )
+    with start_temp_broker(tmp_path / "data"):
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            result = provider.generate_text([TextPart(ask)], system="BASE系统提示" + wrap_workspace_hint(WORKSPACE_HINT))
+        assert result.output == "收到"
+    captured = json.loads(dump.read_text(encoding="utf-8"))
+    assert captured["system_text"].strip() == "BASE系统提示"
+    stdin_text = stdin_log.read_text(encoding="utf-8")
+    assert WORKSPACE_CANDIDATES_NOTE not in stdin_text
+    assert "本会话可在课程工作区中按需查阅资料" not in stdin_text
+    assert "阿司匹林" in stdin_text
+
+
+def test_broker_stateless_path_strips_workspace_hints(tmp_path: Path, monkeypatch):
+    """H-8：Broker 无状态路径（未挂载工作区）也要剥离带标记的工作区系统提示和候选文件提示。"""
+    _patch_claude_stub(tmp_path, monkeypatch)
+    from lecture_analyzer.llm.harness.workspace import (
+        WORKSPACE_CANDIDATES_NOTE, WORKSPACE_HINT, wrap_workspace_hint,
+    )
+
+    dump = tmp_path / "dump.json"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="prompt", supports_effort=True, session_mode="stateless", workspace_access=True,
+        env={"STUB_MODE": "text", "STUB_DUMP": str(dump)},
+    )
+    ask = "学生的问题：阿司匹林" + wrap_workspace_hint(WORKSPACE_CANDIDATES_NOTE + "`lectures/01_测试/转写.txt`")
+    with start_temp_broker(tmp_path / "data"):
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            result = provider.generate_text(
+                [TextPart(ask)], system="BASE无状态提示" + wrap_workspace_hint(WORKSPACE_HINT)
+            )
+        assert result.output == "MARKER_OK"
+    captured = json.loads(dump.read_text(encoding="utf-8"))
+    assert captured["system_text"].strip() == "BASE无状态提示"
+    stdin_text = "\n".join(
+        block.get("text", "")
+        for block in captured["stdin"]["message"]["content"]
+        if block.get("type") == "text"
+    )
+    assert WORKSPACE_CANDIDATES_NOTE not in stdin_text
+    assert "本会话可在课程工作区中按需查阅资料" not in stdin_text
+    assert "学生的问题：阿司匹林" in stdin_text
+
+
+def test_broker_mounted_workspace_unwraps_hints_before_driver(tmp_path: Path, monkeypatch):
+    """H-8：工作区真实挂载时，驱动收到的系统提示和问题不含专用标记，但提示内容仍在。"""
+    _patch_claude_multi_stub(tmp_path, monkeypatch)
+    from lecture_analyzer.llm.harness import workspace as ws_mod
+    from lecture_analyzer.llm.harness.workspace import (
+        WORKSPACE_CANDIDATES_NOTE, WORKSPACE_HINT, WORKSPACE_HINT_BEGIN, WORKSPACE_HINT_END,
+        wrap_workspace_hint,
+    )
+
+    ws_root = tmp_path / "workspace"
+    ws_root.mkdir()
+    monkeypatch.setattr(ws_mod, "sync_course_workspace", lambda data_dir, cid: ws_root)
+    dump = tmp_path / "dump.json"
+    stdin_log = tmp_path / "stdin.log"
+    profile = HarnessChannel(
+        name="claude_local", harness="claude-code", model="opus", vision=True,
+        structured="prompt", supports_effort=True, session_mode="persistent", workspace_access=True,
+        env={"STUB_STATE_DIR": str(tmp_path / "states"), "STUB_DUMP": str(dump),
+             "STUB_STDIN_LOG": str(stdin_log)},
+    )
+    ask = "学生的问题：阿司匹林" + wrap_workspace_hint(
+        WORKSPACE_CANDIDATES_NOTE + "`lectures/01_测试/转写.txt`"
+    )
+    with start_temp_broker(tmp_path / "data"):
+        provider = HarnessProvider(profile)
+        with broker.harness_scope(7, "qa:1"):
+            result = provider.generate_text(
+                [TextPart(ask)], system="BASE已挂载系统提示" + wrap_workspace_hint(WORKSPACE_HINT)
+            )
+        assert result.output == "收到"
+    captured = json.loads(dump.read_text(encoding="utf-8"))
+    system_text = captured["system_text"]
+    assert "BASE已挂载系统提示" in system_text and WORKSPACE_HINT.strip() in system_text
+    assert WORKSPACE_HINT_BEGIN not in system_text and WORKSPACE_HINT_END not in system_text
+    stdin_text = stdin_log.read_text(encoding="utf-8")
+    assert WORKSPACE_CANDIDATES_NOTE in stdin_text and "`lectures/01_测试/转写.txt`" in stdin_text
+    assert WORKSPACE_HINT_BEGIN not in stdin_text and WORKSPACE_HINT_END not in stdin_text
+    assert "学生的问题：阿司匹林" in stdin_text
 
 
 def test_claude_persistent_cancel_during_start_before_stdin(tmp_path: Path, monkeypatch):

@@ -238,12 +238,14 @@ def test_chapter_input_marks_priority_and_protects_high_priority_on_trim(tmp_pat
     assert chapter.sections[1].items[0].keep == 3
     assert chapter.sections[1].items[1].keep == 1
 
+    # H-13 起裁剪说明与末尾汇总也计入预算，条目要够长才有「只裁掉低优先级一条」的预算区间
     assembled = assemble([Section("各讲讲解", [
-        Item("高优先级讲解", "高优先级短", keep=3),
-        Item("低优先级讲解", "低优先级短", keep=1),
-    ], trim_rank=1)], 20, make_profile())
+        Item("高优先级讲解" * 10, "高优先级短", keep=3),
+        Item("低优先级讲解" * 30, "低优先级短", keep=1),
+    ], trim_rank=1)], 140, make_profile())
     assert "高优先级讲解" in assembled.text and "低优先级短" in assembled.text
     assert "低优先级讲解" not in assembled.text
+    assert assembled.trimmed == {"各讲讲解": 1}
 
 
 def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
@@ -528,6 +530,30 @@ def test_generate_review_switches_to_backup_profile_on_refusal(course_env):  # n
     [review_cost] = [row for row in library.cost_summary(course) if row["step"] == "review"]
     assert (review_cost["model"], review_cost["calls"], review_cost["input_tokens"], review_cost["output_tokens"]) == (
         "gpt-x", 1, 110, 5)
+
+
+def test_instructions_wording_new_in_prompt_and_old_in_material_fingerprint():
+    """H-13：给模型的包装语不再说「上面」；材料指纹沿用旧包装语，避免已有复习被标成待更新。"""
+    from types import SimpleNamespace
+
+    from lecture_analyzer.pipeline.extract import instructions_block, instructions_fingerprint_block
+    from lecture_analyzer.pipeline.review import course_material_text
+
+    old = (
+        "\n用户对本课程的补充要求如下（请遵守；与上面的格式要求冲突时以格式要求为准，"
+        "例如 quote 仍须逐字照抄）：\n补充要求\n"
+    )
+    new = instructions_block("补充要求")
+    assert "上面" not in new
+    assert "与本提示词中的格式要求冲突时，以格式要求为准，例如 quote 仍须逐字照抄" in new
+    assert instructions_fingerprint_block("补充要求") == old
+    assert instructions_block("   ") == "" and instructions_fingerprint_block("   ") == ""
+
+    course = SimpleNamespace(settings=CourseSettings(subject="药理学"), instructions="补充要求")
+    material = course_material_text(course)
+    assert old.strip() in material and new.strip() not in material
+    prompt = build_system_prompt(course)
+    assert new.strip() in prompt and old.strip() not in prompt
 
 
 

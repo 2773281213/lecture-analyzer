@@ -77,14 +77,28 @@ SLIDE_SIGNALS = ("off_slide", "skipped_slide")
 NO_SLIDES = "（本讲没有课件：不要输出 off_slide、skipped_slide 信号，slide_pages 都填空列表）"
 
 
-def instructions_block(instructions: str) -> str:
-    """用户对本课程的补充要求（课程提示词），附加在各步骤的提示词里。"""
+_INSTRUCTIONS_OPEN = "\n用户对本课程的补充要求如下（请遵守；"
+_INSTRUCTIONS_CLOSE = "）：\n"
+_INSTRUCTIONS_RULE = "与本提示词中的格式要求冲突时，以格式要求为准，例如 quote 仍须逐字照抄"
+# 材料指纹兼容：review 的材料指纹把包装语算了进去，改措辞不能让有补充要求的课程的复习变成「待更新」；
+# 指纹仍按改措辞前的旧包装语计算（只用于算指纹，不进提示词）。
+_INSTRUCTIONS_RULE_FINGERPRINT = "与上面的格式要求冲突时以格式要求为准，例如 quote 仍须逐字照抄"
+
+
+def _instructions_wrapped(instructions: str, rule: str) -> str:
     if not instructions.strip():
         return ""
-    return (
-        "\n用户对本课程的补充要求如下（请遵守；与上面的格式要求冲突时以格式要求为准，例如 quote 仍须逐字照抄）：\n"
-        f"{instructions.strip()}\n"
-    )
+    return f"{_INSTRUCTIONS_OPEN}{rule}{_INSTRUCTIONS_CLOSE}{instructions.strip()}\n"
+
+
+def instructions_block(instructions: str) -> str:
+    """用户对本课程的补充要求（课程提示词），附加在各步骤的提示词里。"""
+    return _instructions_wrapped(instructions, _INSTRUCTIONS_RULE)
+
+
+def instructions_fingerprint_block(instructions: str) -> str:
+    """材料指纹里的 instructions 部分：沿用旧包装语，保证已有复习的指纹不变。"""
+    return _instructions_wrapped(instructions, _INSTRUCTIONS_RULE_FINGERPRINT)
 
 
 def interpretation_block(settings: CourseSettings) -> str:

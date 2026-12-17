@@ -213,3 +213,19 @@ def test_clean_citations_and_excerpt():
     excerpt, start = transcript_excerpt(segments, 5, limit=12)
     assert excerpt == "第3句话。 第4句话。" and start == 3000  # 从前一句开始，到字数上限为止
     assert transcript_excerpt(segments, 1, limit=3)[0] == "第0句话。"  # 至少取一句
+
+
+def test_qa_schema_descriptions_leave_conditional_rules_to_prompts():
+    """H-13：schema 描述只写类型和取值，留空条件与编号格式规则只写在系统提示词里。"""
+    from lecture_analyzer.schemas import QAAnswer, QAItemAnswer
+
+    choice = QAItemAnswer.model_fields["choice"].description
+    assert "客观题填答案" in choice and "何时留空见系统提示词" in choice
+    assert "basis" not in choice and "不是客观题" not in choice and "留空" not in choice.replace("何时留空", "")
+
+    found = QAAnswer.model_fields["found"].description
+    assert "课程内容或附件" in found  # 与 prompts/qa_answer.md 的 found 口径一致
+
+    answer_md = QAAnswer.model_fields["answer_md"].description
+    assert "回答正文（Markdown）" in answer_md and "证据编号的写法见系统提示词" in answer_md
+    assert "方括号" not in answer_md and "每处依据" not in answer_md and "每段" not in answer_md

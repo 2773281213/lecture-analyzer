@@ -937,6 +937,68 @@ def test_generate_type_review_switches_to_backup_profile_mid_batches(tmp_path):
     assert (review_cost["gpt-x"]["calls"], review_cost["gpt-x"]["input_tokens"]) == (1, 110)
 
 
+def test_classify_cache_written_by_old_instructions_wrapper_still_hits(tmp_path):
+    """H-13：有补充要求的课程，旧版（旧包装语）写入的归类缓存仍命中，已有题型不变成 stale。"""
+    import hashlib
+
+    from lecture_analyzer.pipeline.extract import instructions_block, instructions_fingerprint_block
+    from lecture_analyzer.prompts import load_prompt
+
+    library, course = _course_with_points(tmp_path, [[
+        (1, "阿司匹林", ["简答题"]),
+        (2, "布洛芬", []),
+        (3, "对乙酰氨基酚", []),
+    ]])
+    course = library.update_course(course.id, instructions="老师常考名词解释")
+    material = CourseMaterial(library, course)
+    plan = build_assignment_plan(library, course, material)
+    assert plan.note_map == {1: ["简答题"]}
+    assert [kp.key for kp in plan.unclassified] == [2, 3]
+    assert instructions_block(course.instructions) != instructions_fingerprint_block(course.instructions)
+
+    # 旧版本归类指纹：同一模板，但 instructions 用旧包装语（当时 instructions_block 的原文）
+    old_system = load_prompt(
+        "review_classify",
+        subject=course.settings.subject,
+        teaching=course.settings.teaching_description,
+        instructions=instructions_fingerprint_block(course.instructions),
+        target_types="、".join(target.name for target in plan.targets),
+    )
+    old_items = [review_types._classify_item(material, kp) for kp in plan.unclassified]
+    old_fp = hashlib.sha256(
+        (old_system + "\n".join(item.full for item in old_items)).encode("utf-8")
+    ).hexdigest()[:16]
+    assert plan.classify_fp == old_fp  # 新代码算出的归类指纹与旧版一致
+
+    # 实际归类调用仍使用新措辞
+    assert instructions_block(course.instructions) in review_types.build_classify_system_prompt(course, plan.targets)
+    assert instructions_fingerprint_block(course.instructions) in review_types.build_classify_system_prompt(
+        course, plan.targets, for_fingerprint=True
+    )
+
+    memory = CourseMemory(library)
+    assignments = {2: ["填空题"], 3: ["名词解释", "简答题"]}
+    memory.save_type_map(
+        course.id, old_fp, StoredTypeAssignments(assignments=assignments).model_dump_json(), make_profile()
+    )
+    provider = RoutingProvider({}, make_profile())  # 若误触发重新归类会因缺少响应而失败
+    merged, count = ensure_type_assignments(ReviewContext(library, provider), course, plan, material)
+    assert merged == {1: ["简答题"], **assignments} and count == 2
+    assert provider.calls == []
+
+    # 已有题型记录的材料指纹匹配：归类缓存命中后不应被 860 行强制标成 stale
+    planned = plan_type_review(library, course, assignments=merged, material=material, include_batches=False)
+    chosen = next(p for p in planned if p.input.target.name == "简答题" and p.input.primary)
+    memory.save_type_review(
+        course.id, chosen.input.target.name, chosen.input.target.key, chosen.fingerprint,
+        StoredTypeGroup(strategy_md="旧思路", entries=[]).model_dump_json(), make_profile(),
+    )
+    book, _, book_plan, _ = type_review_book_with_plan(library, course)
+    assert book_plan.classify_fp == old_fp and book.unclassified_pending == 0
+    group = next(g for g in book.groups if g.question_type == "简答题")
+    assert group.state in ("ready", "upgradable")
+
+
 
 
 

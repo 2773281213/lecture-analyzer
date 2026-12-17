@@ -38,7 +38,7 @@ from lecture_analyzer.pipeline import exam_plan as exam_plan_module
 from lecture_analyzer.pipeline import extract as extract_module
 from lecture_analyzer.pipeline import slides as slides_module
 from lecture_analyzer.pipeline.exam_plan import to_plan
-from lecture_analyzer.pipeline.memory import Item, Section, assemble
+from lecture_analyzer.pipeline.memory import BudgetError, Item, Section, assemble
 from lecture_analyzer.pipeline.organize import delete_course
 from lecture_analyzer.pipeline.report_render import render_report_markdown
 from lecture_analyzer.qa_attachments import (
@@ -431,10 +431,14 @@ def test_memory_assemble_exact_budget_with_empty_text():
     profile = make_profile(tokens_per_char=1.0)
     # 第一段唯一条目裁掉后换成较长的 empty_text，第二段还有可裁条目：旧估算会提前跳出导致误报 BudgetError
     s1 = Section("A", [Item("xx", "", keep=1)], trim_rank=1, empty_text="（这里有很长的空占位说明文字）")
-    s2 = Section("B", [Item("y" * 40, "", keep=1)], trim_rank=2, empty_text="无")
-    assembled = assemble([s1, s2], budget=30, profile=profile)
-    assert assembled.tokens <= 30
+    # 条目足够长，裁完两段后（含 H-13 的裁剪说明和末尾汇总）仍有「只裁一段不够、两段都裁正好」的精确预算
+    s2 = Section("B", [Item("y" * 100, "", keep=1)], trim_rank=2, empty_text="无")
+    assembled = assemble([s1, s2], budget=94, profile=profile)
+    assert assembled.tokens <= 94
     assert assembled.trimmed == {"A": 1, "B": 1}
+    assert "以上资料因篇幅有删节：A 1 条、B 1 条" in assembled.text
+    with pytest.raises(BudgetError):
+        assemble([s1, s2], budget=93, profile=profile)  # 差 1 token 也不得不报错，不能估算漂移
 
 
 def test_report_render_escapes_table_cells_and_render_edge_cases():

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.config import load_config
@@ -292,7 +293,9 @@ model = "gemini-4-neon"
         "/settings/harnesses/add",
         "/settings/harnesses/add-custom",
         "/settings/harnesses/migrate",
+        "/settings/harnesses/refresh",
         "/settings/harnesses/agy_test",
+        "/settings/harnesses/agy_test/reset",
         "/settings/harnesses/agy_test/delete",
     ]
     for url in routes:
@@ -484,6 +487,201 @@ model = "gemini-4-neon"
     last = path3.read_text(encoding="utf-8")
     assert "# 旧格式 agy 说明" not in last and "# my_acp 说明" in last
     assert "[models.agy_old]" not in last and "[harnesses.my_acp]" in last
+
+
+def test_profile_without_key_env_offers_suggestion_and_saves_key(example_config: Path, memory_keyring):
+    """U-2：档案没有 api_key_env 时，卡片显示建议变量名与密钥框；保存后写 TOML 并存进凭据管理器。"""
+    _append(example_config, """
+[models.relay_nokey]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://relay.example/v1"
+api_key_env = ""
+""")
+    client = _client_for(example_config)
+
+    def card(html: str, name: str) -> str:
+        text = html[html.index(f'id="model-{name}"'):]
+        return text[:text.index("</article>")]
+
+    page = card(client.get("/settings").text, "relay_nokey")
+    assert 'name="api_key_env"' in page and 'value="RELAY_NOKEY_API_KEY"' in page
+    assert 'name="key"' in page
+    assert "缺少密钥" in page
+
+    # 变量名不合法：先校验后写盘，config.toml 一个字都不能变
+    before = example_config.read_text(encoding="utf-8")
+    bad = _post(client, "/settings/models/relay_nokey", model="changed", base_url="https://relay.example/v1",
+                api_key_env="bad-name", key="sk-x")
+    assert bad.status_code == 303
+    assert "变量名不合法" in client.get(bad.headers["location"]).text
+    assert example_config.read_text(encoding="utf-8") == before
+    assert memory_keyring.store == {}
+
+    res = _post(client, "/settings/models/relay_nokey", model="m", base_url="https://relay.example/v1",
+                api_key_env="RELAY_NOKEY_API_KEY", key="sk-x")
+    assert res.status_code == 303 and res.headers["location"] == "/settings#model-relay_nokey"
+    saved = load_config(example_config)
+    assert saved.profile("relay_nokey").api_key_env == "RELAY_NOKEY_API_KEY"
+    assert memory_keyring.store[("lecture-analyzer", "RELAY_NOKEY_API_KEY")] == "sk-x"
+    page = card(client.get("/settings").text, "relay_nokey")
+    assert "就绪" in page and "缺少密钥" not in page
+    assert "RELAY_NOKEY_API_KEY" in page and "已设置（凭据管理器）" in page
+
+
+@pytest.mark.parametrize("extra", [{}, {"api_key_env": ""}, {"api_key_env": "   "}])
+def test_save_profile_key_without_env_field_uses_suggested_name(example_config: Path, memory_keyring, extra):
+    """U-2 回归：档案没有 api_key_env、POST 缺字段或留空但填了密钥，自动用建议变量名保存，不静默丢密钥。"""
+    _append(example_config, """
+[models.relay_missing_env]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://relay.example/v1"
+api_key_env = ""
+""")
+    client = _client_for(example_config)
+    res = _post(client, "/settings/models/relay_missing_env", model="m", base_url="https://relay.example/v1",
+                key="sk-keep-me", **extra)
+    assert res.status_code == 303
+    saved = load_config(example_config)
+    assert saved.profile("relay_missing_env").api_key_env == "RELAY_MISSING_ENV_API_KEY"
+    assert memory_keyring.store[("lecture-analyzer", "RELAY_MISSING_ENV_API_KEY")] == "sk-keep-me"
+    page = client.get(res.headers["location"]).text
+    assert "RELAY_MISSING_ENV_API_KEY" in page and "已设置（凭据管理器）" in page
+
+
+def test_suggested_key_env_gets_suffix_when_name_collides(example_config: Path):
+    """U-2：自动建议的变量名与已有档案重名时带 _2 后缀。"""
+    _append(example_config, """
+[models.dup_key]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://relay.example/v1"
+api_key_env = ""
+
+[models.other_key]
+adapter = "openai_compat"
+model = "m"
+base_url = "https://relay.example/v1"
+api_key_env = "DUP_KEY_API_KEY"
+""")
+    page = _client_for(example_config).get("/settings").text
+    card = page[page.index('id="model-dup_key"'):]
+    card = card[:card.index("</article>")]
+    assert 'name="api_key_env"' in card and 'value="DUP_KEY_API_KEY_2"' in card
+
+
+def test_save_profile_does_not_replace_existing_key_env(example_config: Path, memory_keyring):
+    """U-2：已有变量名的档案不在卡片上改名（改名会让凭据管理器里的旧密钥失效）。"""
+    client = _client_for(example_config)
+    res = _post(client, "/settings/models/deepseek", model="deepseek-chat", base_url="https://api.deepseek.com",
+                api_key_env="EVIL_NEW_KEY", key="sk-new")
+    assert res.status_code == 303
+    saved = load_config(example_config)
+    assert saved.profile("deepseek").api_key_env == "DEEPSEEK_API_KEY"
+    assert ("lecture-analyzer", "DEEPSEEK_API_KEY") in memory_keyring.store
+    assert ("lecture-analyzer", "EVIL_NEW_KEY") not in memory_keyring.store
+
+
+def test_harness_status_refresh_updates_discovery_without_probing(example_config: Path, monkeypatch):
+    """U-9：未找到不缓存（重新渲染即可看到新装的 CLI）；已找到的路径变了要点刷新才更新，且不探测登录/模型。"""
+    from lecture_analyzer.llm.harness import discovery
+
+    discovery.clear_discovery_cache()
+    state: dict[str, str | None] = {"path": None}
+
+    def fake_discover(spec, explicit):
+        path = state["path"]
+        if spec.kind == "deepseek-harness" and path:
+            return ResolvedCommand(Path(path), (path,))
+        return None
+
+    monkeypatch.setattr(discovery, "_discover_uncached", fake_discover)
+    for name in ("ping", "check_capabilities", "list_remote_models"):
+        monkeypatch.setattr(settings_page, name, lambda *a, _n=name, **k: (_ for _ in ()).throw(
+            AssertionError(f"刷新检测不应调用 {_n}")))
+    try:
+        client = _client_for(example_config)
+
+        def status_line(page: str) -> str:
+            text = page.split('data-harness-status>', 1)[1]
+            return text.split("</p>", 1)[0]
+
+        page = client.get("/settings").text
+        status = status_line(page)
+        assert "Claude Code 未检测到" in status and "Antigravity 未检测到" in status
+        assert "DeepSeek Harness 未检测到" in status and "Codex" in status and "未检测到" in status
+        assert "刷新本机 CLI 检测" in page
+
+        # 不点刷新，重新渲染页面就能看到新装的 CLI（未找到没有进缓存）
+        state["path"] = "C:/tools/old-dsh.exe"
+        page = client.get("/settings").text
+        assert "DeepSeek Harness 检测到" in status_line(page)
+        assert "old-dsh.exe" in page and 'id="add-harness-form"' in page
+
+        # 已找到结果被缓存：路径变了也要点刷新才更新
+        state["path"] = "C:/tools/new-dsh.exe"
+        page = client.get("/settings").text
+        assert "old-dsh.exe" in page and "new-dsh.exe" not in page
+        res = _post(client, "/settings/harnesses/refresh")
+        assert res.status_code == 303 and res.headers["location"] == "/settings#harnesses"
+        page = client.get(res.headers["location"]).text
+        assert "已刷新本机 CLI 检测" in page
+        assert "new-dsh.exe" in page and "old-dsh.exe" not in page
+    finally:
+        discovery.clear_discovery_cache()
+
+
+def test_harness_refresh_route_wins_over_channel_named_refresh(example_config: Path, monkeypatch):
+    """U-9：/settings/harnesses/refresh 必须注册在 /settings/harnesses/{name} 之前。"""
+    from lecture_analyzer.llm.harness import discovery
+
+    _append(example_config, """
+[harnesses.refresh]
+harness = "custom-acp"
+command = "gemini"
+model = "m"
+""")
+    clear_calls = []
+    original_clear = discovery.clear_discovery_cache
+
+    def spy_clear():
+        clear_calls.append(1)
+        original_clear()
+
+    monkeypatch.setattr(discovery, "clear_discovery_cache", spy_clear)
+    client = _client_for(example_config)
+    res = _post(client, "/settings/harnesses/refresh")
+    assert res.status_code == 303 and res.headers["location"] == "/settings#harnesses"
+    assert len(clear_calls) == 1
+    assert load_config(example_config).channel("refresh").model == "m"  # 没被当成保存渠道的表单
+    assert "已刷新本机 CLI 检测" in client.get(res.headers["location"]).text
+
+
+def test_harness_reset_sessions_route_calls_cleanup(example_config: Path, monkeypatch):
+    """U-9：卡片有带确认的「重置会话」按钮，路由调用统一清理函数并 flash 清理数量。"""
+    _append(example_config, """
+[harnesses.agy_reset]
+harness = "antigravity"
+model = "gemini-4-neon"
+""")
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        "lecture_analyzer.llm.harness.broker.reset_channel_harness",
+        lambda data_dir, name: calls.append((data_dir, name)) or 4,
+    )
+    client = _client_for(example_config)
+    page = client.get("/settings").text
+    card = page[page.index('id="harness-agy_reset"'):]
+    card = card[:card.index("</article>")]
+    assert 'action="/settings/harnesses/agy_reset/reset"' in card
+    assert 'data-confirm="会中断这个渠道正在进行的问答或整理' in card
+    assert "重置会话" in card
+    res = _post(client, "/settings/harnesses/agy_reset/reset")
+    assert res.status_code == 303
+    data_dir = load_config(example_config).data_dir
+    assert calls == [(data_dir, "agy_reset")]
+    assert "已清理 4 个关联会话" in client.get(res.headers["location"]).text
 
 
 def test_delete_target_inline_table_falls_back_to_plain_delete(tmp_path: Path):

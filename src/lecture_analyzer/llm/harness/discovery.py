@@ -144,13 +144,13 @@ HARNESS_SPECS: dict[str, HarnessSpec] = {
 }
 
 _CACHE_LOCK = threading.Lock()
-_CACHE: dict[tuple[str, str], ResolvedCommand | None] = {}
+_CACHE: dict[tuple[str, str], ResolvedCommand] = {}  # 只缓存找到的结果；「未找到」不缓存，装好 CLI 后刷新页面就能看到
 _VERSION_LOCK = threading.Lock()
 _VERSION_CACHE: dict[tuple[str, int], str] = {}
 
 
 def clear_discovery_cache() -> None:
-    """清空可执行文件发现与版本探测缓存（供单元测试使用）。"""
+    """清空可执行文件发现与版本探测缓存（设置页「刷新本机 CLI 检测」和单元测试用）。"""
     with _CACHE_LOCK:
         _CACHE.clear()
     with _VERSION_LOCK:
@@ -349,7 +349,7 @@ def resolve_harness_command(kind: str, explicit_command: str = "", *, use_cache:
                 return _CACHE[cache_key]
 
     result = _discover_uncached(spec, cmd)
-    if use_cache:
+    if use_cache and result is not None:
         with _CACHE_LOCK:
             _CACHE[cache_key] = result
     return result

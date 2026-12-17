@@ -43,6 +43,7 @@ from .base import (
     Part,
     RefusalError,
     TextPart,
+    TruncatedOutputError,
     Usage,
     looks_content_blocked,
     refusal_from_error,
@@ -148,7 +149,7 @@ class OpenAICompatProvider(LLMProvider):
     def _content(self, choice: Any, usage: Usage, max_tokens: int) -> str:
         """检查结束原因和拒绝，返回正文。"""
         if choice.finish_reason == "length":
-            raise LLMError(self._truncated_message(max_tokens), usage)
+            raise TruncatedOutputError(self._truncated_message(max_tokens), usage)
         if choice.finish_reason == "content_filter":
             raise RefusalError(f"模型档案「{self.profile.name}」的输出被内容过滤拦截", usage, "content_filter")
         refusal = getattr(choice.message, "refusal", None)

@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 from pydantic import BaseModel
 
-from lecture_analyzer.llm import ImagePart, LLMError, TextPart, Usage
+from lecture_analyzer.llm import ImagePart, LLMError, RefusalError, TextPart, TruncatedOutputError, Usage
 from lecture_analyzer.llm.anthropic_adapter import FALLBACK_BETA, AnthropicProvider
 
 from .conftest import make_profile
@@ -76,6 +76,24 @@ def test_refusal_fallback_skipped_for_relay():
     assert "fallbacks" not in client.messages.calls[0] and client.beta.messages.calls == []
 
 
+def test_refusal_fallback_skipped_when_env_points_to_relay(monkeypatch):
+    """C-13：档案 base_url 留空、仅由 ANTHROPIC_BASE_URL 指向中转站时，实际请求地址也算中转。"""
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://relay.example/")
+    provider, client = _provider()
+    provider.generate_text([TextPart("你好")])
+    assert client.beta.messages.calls == []
+    kwargs = client.messages.calls[0]
+    assert "betas" not in kwargs and "fallbacks" not in kwargs
+
+
+def test_refusal_fallback_enabled_for_official_env(monkeypatch):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://api.anthropic.com/")
+    provider, client = _provider()
+    provider.generate_text([TextPart("你好")])
+    assert client.beta.messages.calls[0]["betas"] == [FALLBACK_BETA]
+    assert client.messages.calls == []
+
+
 def test_schema_and_effort_go_into_output_config():
     provider, client = _provider()
     result = provider.generate_structured([TextPart("问题")], Answer, system="系统", effort="medium")
@@ -99,10 +117,13 @@ def test_image_becomes_base64_block():
     assert block["source"] == {"type": "base64", "media_type": "image/png", "data": "YWJj"}
 
 
-@pytest.mark.parametrize(("stop_reason", "pattern"), [("refusal", "拒绝"), ("max_tokens", "截断")])
-def test_abnormal_stop_raises(stop_reason, pattern):
+@pytest.mark.parametrize(("stop_reason", "error_type", "pattern"), [
+    ("refusal", RefusalError, "拒绝"),
+    ("max_tokens", TruncatedOutputError, "截断"),
+])
+def test_abnormal_stop_raises(stop_reason, error_type, pattern):
     provider, _ = _provider(_message(stop_reason=stop_reason))
-    with pytest.raises(LLMError, match=pattern) as info:
+    with pytest.raises(error_type, match=pattern) as info:
         provider.generate_text([TextPart("你好")])
     assert info.value.usage.output_tokens == 20
 

@@ -123,6 +123,53 @@ workspace_access = false
     assert cfg.channel("claude_off").workspace_access is False
 
 
+def _full_harness_channel() -> HarnessChannel:
+    """所有字段都取非默认值的渠道，用于检查序列化往返不丢字段。"""
+    return HarnessChannel(
+        name="c", harness="claude-code", model="opus", command="C:/bin/claude.exe", args=["--x"],
+        vision=True, audio=True, structured="json_schema", supports_effort=True,
+        max_context=200_000, max_output=32_000, tokens_per_char=1.2, timeout_s=900.0,
+        session_mode="stateless", workspace_access=True, fallback="api", fallback_on_quota=False,
+        pool_max_processes=7, idle_timeout_s=123.0, extract_session="course",
+        cleanup_conversation=False, env={"A": "B"}, max_concurrency=3, max_retries=2,
+        ignore_user_config=True, stream_idle_s=900.0, extra_options={"foo": "bar"},
+    )
+
+
+@pytest.mark.parametrize(
+    "field", [name for name in HarnessChannel.model_fields if name != "fallback_profile"]
+)
+def test_harness_channel_roundtrip_keeps_every_field(field: str):
+    """C-1：Broker 客户端 model_dump 按字段名发送，服务端 model_validate 必须接受字段名与别名两种写法。"""
+    sample = _full_harness_channel()
+    restored = HarnessChannel.model_validate(
+        json.loads(json.dumps(sample.model_dump(exclude={"fallback_profile"}), ensure_ascii=False))
+    )
+    assert getattr(restored, field) == getattr(sample, field)
+
+
+def test_harness_channel_roundtrip_keeps_stream_idle_s_override():
+    """复现 C-1：stream_idle_s=900 往返后不能变回默认的 300。"""
+    restored = HarnessChannel.model_validate(
+        _full_harness_channel().model_dump(exclude={"fallback_profile"})
+    )
+    assert restored.stream_idle_override == 900.0 and restored.stream_idle_s == 900.0
+
+
+@pytest.mark.parametrize(("session_mode", "purpose"), [
+    (mode, purpose) for mode in ("stateless", "persistent") for purpose in ("qa:1", "extract:1", "")
+])
+@pytest.mark.parametrize("workspace_access", [True, False])
+def test_mounts_workspace_matrix(session_mode: str, purpose: str, workspace_access: bool):
+    """H-8：只有常驻会话、qa: 用途且开启 workspace_access 才挂载课程工作区。"""
+    channel = HarnessChannel(
+        name="c", harness="claude-code", model="opus",
+        session_mode=session_mode, workspace_access=workspace_access,
+    )
+    expected = session_mode == "persistent" and purpose.startswith("qa:") and workspace_access
+    assert channel.mounts_workspace(purpose) is expected
+
+
 def test_legacy_harness_model_promoted_in_memory_without_writing_disk(tmp_path: Path):
     cfg_path = _write_config(tmp_path, """
 [models.claude_local]

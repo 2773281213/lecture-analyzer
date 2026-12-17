@@ -38,6 +38,7 @@ from ..base import (
     QuotaExhaustedError,
     RefusalError,
     TextPart,
+    TruncatedOutputError,
     Usage,
 )
 from . import HarnessCancelled, HarnessRequest, HarnessTransientError
@@ -188,6 +189,7 @@ _ERROR_TYPES = {
     "RefusalError": RefusalError,
     "ContentBlockedError": ContentBlockedError,
     "EmptyResponseError": EmptyResponseError,
+    "TruncatedOutputError": TruncatedOutputError,
     "HarnessTransientError": HarnessTransientError,
     "HarnessCancelled": HarnessCancelled,
 }
@@ -787,14 +789,12 @@ class HarnessBrokerServer:
     def workspace_for(self, profile: ModelProfile | HarnessChannel, scope: dict[str, Any]) -> Any:
         """为单题问答持久会话（purpose='qa:*'）准备只读课程工作区；extract 等非问答步骤或未启用时返回 None。
 
-        默认 Claude Code 开启、其余渠道关闭（agy 等 ACP 的文件读写不经权限回调且不受 cwd 限制）；
+        是否挂载统一由 HarnessChannel.mounts_workspace 判定（常驻会话 + qa: + workspace_access）；
+        默认 Claude Code 开启、其余渠道关闭（agy 等 ACP 的文件读写不经权限回调且不受 cwd 限制），
         用户显式 workspace_access = true 时允许，风险由设置页/配置注释说明。
         """
         purpose = str(scope.get("purpose") or "")
-        if not purpose.startswith("qa:"):
-            return None
-        default_access = profile.harness_kind == "claude-code"
-        if not bool(profile.options.get("workspace_access", default_access)):
+        if not isinstance(profile, HarnessChannel) or not profile.mounts_workspace(purpose):
             return None
         course_id = scope.get("course_id")
         if not isinstance(course_id, int):
@@ -824,17 +824,24 @@ class HarnessBrokerServer:
             parts = _parts_from_payload(payload.get("parts"))
             max_tokens = int(payload.get("max_tokens") or profile.max_output)
             scope = payload.get("scope") or default_scope(profile)
+            use_persistent = bool(scope.get("purpose")) and profile.uses_persistent_session
+            workspace_dir = self.workspace_for(profile, scope) if use_persistent else None
+            # 按最终是否真的挂载统一处理 QA 预检追加的工作区提示：挂载去掉标记保留内容，未挂载整段删除
+            mounted = workspace_dir is not None and workspace_dir.is_dir()
+            from .workspace import sanitize_workspace_hints
+
+            system_text, parts = sanitize_workspace_hints(
+                payload.get("system"), parts, mounted=mounted
+            )
             request = HarnessRequest(
                 profile=profile,
                 parts=parts,
-                system=payload.get("system"),
+                system=system_text,
                 schema=schema,
                 effort=payload.get("effort"),
                 max_tokens=max_tokens,
             )
-            use_persistent = bool(scope.get("purpose")) and profile.uses_persistent_session
             if use_persistent:
-                workspace_dir = self.workspace_for(profile, scope)
                 job_id = payload.get("job_id")
                 response, ack = self._pool.complete(
                     provider, request, scope, workspace_dir=workspace_dir,
@@ -849,7 +856,7 @@ class HarnessBrokerServer:
             # 无状态路径服务端不重试：瞬态错误由客户端 _complete_via_broker 统一重试，避免双层乘积
             text, usage = provider._complete_once(
                 parts,
-                system=payload.get("system"),
+                system=system_text,
                 schema=schema,
                 effort=payload.get("effort"),
                 max_tokens=max_tokens,

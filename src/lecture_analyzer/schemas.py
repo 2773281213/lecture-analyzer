@@ -101,17 +101,15 @@ class QARetrievalBatch(BaseModel):
 
 
 class QAAnswer(BaseModel):
-    found: bool = Field(description="输入的课程内容里是否有回答这个问题所需的依据")
-    answer_md: str = Field(description="依据课程内容的回答（Markdown），每处依据后用方括号写证据编号，如 [N2]、[T1]；"
-                                       "课程内容里没有答案时直接说明没有")
+    found: bool = Field(description="是否有回答这个问题所需的依据（课程内容或附件）")
+    answer_md: str = Field(description="回答正文（Markdown）；证据编号的写法见系统提示词")
     supplement_md: str = Field(description="课程内容之外的补充（通用知识或推断），没有就留空；这部分不写证据编号")
 
 
 class QAItemAnswer(BaseModel):
     index: int = Field(description="题号，与输入中的第 N 题一致")
     answer_md: str = Field(description="这道题依据课程内容的回答（Markdown）；没有依据时写「课程中没有找到依据」")
-    choice: str = Field(description="客观题的答案：单选填一个字母如 A，多选填全部正确字母如 ACD，判断填「对」或「错」；"
-                                    "不是客观题或 basis 不是 course 时留空")
+    choice: str = Field(description="客观题填答案（单选 A、多选 ACD、判断对/错）；何时留空见系统提示词")
     basis: Literal["course", "inference", "none"] = Field(
         description="course：回答里的结论都能引用本题课程证据；inference：通用知识或推断；none：课程中没有依据"
     )

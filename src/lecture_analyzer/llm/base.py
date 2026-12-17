@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
@@ -290,6 +290,10 @@ class HarnessChannel(BaseModel):
     计费与 FallbackProvider 可以统一处理两类目标；本机行为（发现 CLI、登录提示、工作区）只在这里实现。
     """
 
+    # 别名（stream_idle_s）和字段名（stream_idle_override）都能校验：Broker 用 model_dump 按字段名传回，
+    # 服务端只认别名的旧配置会把它静默丢掉（900 往返后变成 300）。
+    model_config = ConfigDict(populate_by_name=True)
+
     name: str = ""
     harness: str = ""  # claude-code / antigravity / deepseek-harness / codex / custom-acp / acp
     model: str = ""
@@ -344,6 +348,18 @@ class HarnessChannel(BaseModel):
         from .harness.acp import get_acp_spec
 
         return self.harness_kind == "claude-code" or get_acp_spec(self.harness_kind) is not None
+
+    def mounts_workspace(self, purpose: str) -> bool:
+        """该渠道在这个用途下是否真的会挂载课程工作区（与 Broker.workspace_for 同一口径）。
+
+        只有常驻会话、purpose 以 qa: 开头、且显式开启 workspace_access 才挂载；
+        extract 等非问答步骤和无状态调用即使勾了工作区也不会挂。
+        """
+        return (
+            self.uses_persistent_session
+            and (purpose or "").startswith("qa:")
+            and bool(self.workspace_access)
+        )
 
     @property
     def harness_command(self) -> str:
@@ -545,6 +561,13 @@ class LLMError(RuntimeError):
 
 class StructuredOutputError(LLMError):
     """结构化输出连续两次没有通过校验。"""
+
+
+class TruncatedOutputError(LLMError):
+    """模型输出达到上限被截断（API 适配器的 max_tokens / stop_reason，或 Harness CLI 的截断信号）。
+
+    错误翻译和探针按这个类型判断，不再用正则匹配文案；usage 记录截断前已消耗的用量。
+    """
 
 
 class EmptyResponseError(LLMError):

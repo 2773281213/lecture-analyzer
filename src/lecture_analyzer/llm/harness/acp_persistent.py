@@ -25,6 +25,7 @@ from . import (
     HarnessSessionLost,
     classify_cli_error,
     is_session_uuid,
+    truncated_error,
 )
 from .acp import (
     AcpSpec,
@@ -105,8 +106,12 @@ class AcpPersistentSession:
             return list(getattr(self._profile, "args", None) or [])
         return list(self._spec.startup_args)
 
+    def _has_workspace(self) -> bool:
+        """本轮是否真的以课程工作区为 cwd；提示词里的工作区规则必须与它同口径。"""
+        return self.workspace_dir is not None and self.workspace_dir.is_dir()
+
     def _cwd(self) -> str:
-        if self.workspace_dir is not None and self.workspace_dir.is_dir():
+        if self._has_workspace():
             return str(self.workspace_dir)
         return self._tmp_dir.name if self._tmp_dir is not None else "."
 
@@ -262,8 +267,9 @@ class AcpPersistentSession:
             kill_tree(proc)
 
     def cancel(self) -> None:
-        """无锁打断在途 turn：写 session/cancel 请求；进程保持存活，本轮以 stopReason=cancelled 收尾。
+        """无锁打断在途 turn：写 session/cancel 通知；进程保持存活，本轮以 stopReason=cancelled 收尾。
 
+        按 ACP 规范 session/cancel 是通知，不带 id（带 id 会被严格实现当成未知请求）。
         若 5 秒内没有收尾（无响应/无 result），由 _AcpClient.call 抛 HarnessCancelled，turn() 强杀进程兜底。
         """
         self._cancel_event.set()
@@ -272,7 +278,6 @@ class AcpPersistentSession:
             try:
                 client.send({
                     "jsonrpc": "2.0",
-                    "id": 0,
                     "method": self._spec.cancel_method,
                     "params": {"sessionId": self.session_id},
                 })
@@ -303,7 +308,9 @@ class AcpPersistentSession:
                     if (self.workspace_dir is None and self._tmp_dir is not None)
                     else None
                 )
-                with _prepare_prompt_blocks(request, parent_dir=audio_parent) as prompt_blocks:
+                with _prepare_prompt_blocks(
+                    request, parent_dir=audio_parent, has_workspace=self._has_workspace()
+                ) as prompt_blocks:
                     prompt_resp, text = self._client.call(
                         "session/prompt",
                         {"sessionId": self.session_id, "prompt": prompt_blocks},
@@ -352,11 +359,7 @@ class AcpPersistentSession:
             if stop_reason in ("max_tokens", "length"):
                 if not self.ready:
                     self._close_proc()
-                raise LLMError(
-                    f"输出达到上限（{request.max_tokens} token）被截断，"
-                    f"请调大模型档案「{self._profile.name}」的 max_output",
-                    usage,
-                )
+                raise truncated_error(self._profile, request.max_tokens, usage)
             if stop_reason == "cancelled":
                 if not self.ready:
                     self._close_proc()

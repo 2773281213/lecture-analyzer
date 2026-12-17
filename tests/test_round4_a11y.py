@@ -465,7 +465,7 @@ def test_gemini_access_switch_preserves_comments_and_is_idempotent(example_confi
     original = example_config.read_text(encoding="utf-8")
     assert 'adapter = "openai_compat"' in original and "[models.gemini.options]" in original
 
-    official = config_edit.set_gemini_access(cfg, "gemini", "official")
+    official, _cleared = config_edit.set_gemini_access(cfg, "gemini", "official")
     official_text = example_config.read_text(encoding="utf-8")
     assert 'adapter = "gemini"' in official_text and 'structured = "native"' in official_text
     assert "[models.gemini.options]" in official_text  # 只删 stream，保留表（可能还有用户注释）
@@ -474,19 +474,54 @@ def test_gemini_access_switch_preserves_comments_and_is_idempotent(example_confi
     assert official.profile("gemini").adapter == "gemini"
     assert official.profile("gpt").adapter == "openai_compat"  # 其他档案不受影响
 
-    relay = config_edit.set_gemini_access(official, "gemini", "relay")
+    relay, _cleared = config_edit.set_gemini_access(official, "gemini", "relay")
     relay_text = example_config.read_text(encoding="utf-8")
     assert 'adapter = "openai_compat"' in relay_text and 'structured = "json_object"' in relay_text
     assert "[models.gemini.options]" in relay_text and "stream = true" in relay_text
     assert "# 流式请求：中转站前面有 Cloudflare 时" in relay_text  # 注释也恢复
     assert relay.profile("gemini").options.get("stream") is True
 
-    official_again = config_edit.set_gemini_access(relay, "gemini", "official")
+    official_again, _cleared = config_edit.set_gemini_access(relay, "gemini", "official")
     assert example_config.read_text(encoding="utf-8") == official_text
     config_edit.set_gemini_access(official_again, "gemini", "relay")
     assert example_config.read_text(encoding="utf-8") == relay_text
     with pytest.raises(ValueError):
         config_edit.set_gemini_access(official, "deepseek", "official")
+
+
+def test_gemini_official_clears_address_binding_but_keeps_dotenv(example_config, monkeypatch):
+    """C-13：切回官方时删档案的 base_url / base_url_env，解除地址绑定；.env 的值不动。"""
+    import tomllib
+
+    env_file = example_config.parent / ".env"
+    env_file.write_text("GEMINI_BASE_URL=https://relay.example/v1\n", encoding="utf-8")
+    monkeypatch.setenv("GEMINI_BASE_URL", "https://relay.example/v1")
+    monkeypatch.delenv("GOOGLE_GEMINI_BASE_URL", raising=False)
+    cfg = load_config(example_config)
+    updated, cleared = config_edit.set_gemini_access(cfg, "gemini", "official")
+    assert cleared == "https://relay.example/v1"
+    gemini = tomllib.loads(example_config.read_text(encoding="utf-8"))["models"]["gemini"]
+    assert gemini["adapter"] == "gemini" and gemini["structured"] == "native"
+    assert "base_url" not in gemini and "base_url_env" not in gemini
+    assert env_file.read_text(encoding="utf-8") == "GEMINI_BASE_URL=https://relay.example/v1\n"
+    assert updated.profile("gemini").resolved_base_url() is None
+    assert load_config(example_config).profile("gemini").resolved_base_url() is None
+
+
+def test_gemini_official_route_warns_when_sdk_env_still_points_to_relay(example_config, monkeypatch):
+    """C-13/D18：档案地址清了但 GOOGLE_GEMINI_BASE_URL 仍指向中转时，flash 明确提示且 request_url 仍是该地址。"""
+    monkeypatch.setenv("GEMINI_BASE_URL", "https://relay.example/v1")
+    monkeypatch.setenv("GOOGLE_GEMINI_BASE_URL", "https://sdk-relay.example/")
+    client = TestClient(create_app(load_config(example_config)), base_url=BASE, follow_redirects=False)
+    res = _post(client, "/settings/models/gemini/access", mode="official")
+    assert res.status_code == 303
+    page = client.get(res.headers["location"]).text
+    assert "已清除中转地址 https://relay.example/v1" in page
+    assert "GOOGLE_GEMINI_BASE_URL 仍指向 https://sdk-relay.example/" in page
+    assert "官方直连不会生效" in page
+    reloaded = load_config(example_config).profile("gemini")
+    assert reloaded.resolved_base_url() is None
+    assert reloaded.request_url() == "https://sdk-relay.example/"
 
 
 def test_settings_page_offers_gemini_access_mode(m1_env):
@@ -755,7 +790,7 @@ def test_gemini_relay_switch_does_not_overwrite_user_stream(example_config):
     assert load_config(example_config).profile("gemini").options.get("stream") is False
 
     # 用户显式关掉 stream 后切 official 再切回 relay，也不能被改回 true
-    official = config_edit.set_gemini_access(load_config(example_config), "gemini", "official")
+    official, _cleared = config_edit.set_gemini_access(load_config(example_config), "gemini", "official")
     assert official.profile("gemini").options.get("stream") is False
     config_edit.set_gemini_access(official, "gemini", "relay")
     assert load_config(example_config).profile("gemini").options.get("stream") is False

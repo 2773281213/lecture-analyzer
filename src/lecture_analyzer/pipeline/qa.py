@@ -17,6 +17,7 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ..asr.base import Segment
@@ -38,6 +39,12 @@ from ..llm import (
     fallback_metadata,
 )
 from ..llm.harness import DEFAULT_MAX_CONCURRENCY, HarnessCancelled
+from ..llm.harness.workspace import (
+    SCOPED_WORKSPACE_HINT,
+    WORKSPACE_CANDIDATES_NOTE,
+    WORKSPACE_HINT,
+    wrap_workspace_hint,
+)
 from ..parallel import STOP_MESSAGE, ParallelStopped, run_ordered
 from ..prompts import load_prompt
 from ..qa_attachments import AttachmentContent, StoredAttachment, read_attachments
@@ -94,13 +101,6 @@ TUTOR_INSTRUCTIONS = """这是一次「引导思考」练习：不要一上来�
 3. 最后单独一行写「---完整答案---」，在其后给出完整答案，供学生自己核对（网页会把这一段折叠起来）。
 仍然遵守上面的证据编号和全中文要求；found、supplement_md 的用法不变。"""
 # 启用课程工作区时追加：模型可只读查阅工作区，但引用格式与证据编号约束不变
-WORKSPACE_HINT = """本会话可在课程工作区中按需查阅资料：工作区根目录的 INDEX.md 是导览，lectures/ 下每讲有 笔记.md 与 转写.txt（[S编号][时间]），materials/ 下有页面文字、拆出的题目与页面图片。可以用 Read / Glob / Grep 查阅这些文件。
-重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在工作区检索问题里的关键词或专有名词，把查到的原文写进 answer_md 并按下面格式注明出处；在检索之前不得回答「课程内容里没有提到」。只有确实检索不到时才说明「课程内容里没有提到」。
-从工作区自行查到的内容，在句末用「〔第 X 讲 HH:MM〕」或「〔《资料名》第 P 页〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格，也不要新造输入里没有的证据编号。
-"""
-SCOPED_WORKSPACE_HINT = """本会话限定只用第 {seq} 讲，可在课程工作区中只读查阅这一讲的文件：只限 `lectures/{seq:02d}_*/` 下的 `笔记.md` 与 `转写.txt`（[S编号][时间]），可以用 Read / Glob / Grep 查阅该文件夹；**严禁查阅其他讲次文件夹、`INDEX.md` 或 `materials/` 资料目录**。
-重要：如果输入里没有直接答案，**必须**先用 Grep/Read 在第 {seq} 讲工作区文件夹里检索关键词，把查到的原文写进 answer_md，并在句末用「〔第 {seq} 讲 HH:MM〕」注明出处（用六角括号）；这类出处只写在句末，不要写进标题和表格单元格；在查阅第 {seq} 讲之前不得回答「课程内容里没有提到」。不要新造输入里没有的证据编号。
-"""
 COURSE_ONLY_INSTRUCTIONS = """【只用课程内容】学生要求所有内容必须来自课程记忆：不要使用通用知识或推断；supplement_md 必须为空；
 课程内容里没有依据时直接说明「课程中没有找到依据」，不要编造。"""
 # 复习要点清单（学生把一份「1. …2. …」的要点表当附件，并要求总结/整理知识点）：
@@ -166,20 +166,23 @@ _TUTOR_MARKER = re.compile(r"^\s*(?:\*\*)?[-—]{2,}\s*完整答案\s*[-—]{2,}
                            re.MULTILINE)
 
 
-def workspace_enabled(profile: ModelProfile) -> bool:
-    """该档案是否会给单题问答持久会话带只读课程工作区（与 broker.workspace_for 同一口径：Claude 默认开、agy 默认关）。"""
-    return profile.is_harness and bool(
-        profile.options.get("workspace_access", profile.harness_kind == "claude-code")
-    )
+def workspace_enabled(profile: ModelProfile | HarnessChannel) -> bool:
+    """该档案在单题问答里是否启用只读课程工作区（HarnessChannel.mounts_workspace 的兼容入口）。"""
+    return isinstance(profile, HarnessChannel) and profile.mounts_workspace("qa:")
 
 
 def qa_system_with_workspace(
-    system: str, profile: ModelProfile, has_thread: bool, *, lecture_seq: int | None = None,
+    system: str, profile: ModelProfile | HarnessChannel, workspace_mounted: bool, *,
+    lecture_seq: int | None = None,
 ) -> str:
-    """仅在「问答确实走了持久会话（有 thread）且档案启用了工作区」时追加工作区查阅说明；限定某一讲时收紧目录范围。"""
-    if has_thread and workspace_enabled(profile):
+    """仅在问答的工作区确实挂载时追加工作区查阅说明；限定某一讲时收紧目录范围。
+
+    第三个参数是 _workspace_mounted() 的结论，不再由档案开关单独推断（无 thread、Broker 不可达、
+    同步失败或没走持久会话时都不会挂载）。
+    """
+    if workspace_mounted:
         hint = SCOPED_WORKSPACE_HINT.format(seq=lecture_seq) if lecture_seq is not None else WORKSPACE_HINT
-        return system + "\n\n" + hint
+        return system + wrap_workspace_hint(hint)
     return system
 
 
@@ -2375,15 +2378,34 @@ def _workspace_keywords(question: str) -> list[tuple[str, int]]:
     return ordered[:16]
 
 
-def _workspace_candidates(ctx: QAContext, *, limit: int = 3) -> list[str]:
-    """扫描课程工作区里的 lectures/*/转写.txt 与 materials/*/pages.md，返回命中关键词的前几个相对路径。"""
-    from pathlib import Path
-    from ..llm.harness.workspace import sync_course_workspace, workspace_dir
+def _workspace_mounted(ctx: QAContext, profile: ModelProfile | HarnessChannel) -> Path | None:
+    """问答的工作区是否真的挂载：只有常驻问答、Broker 可达且同步出目录时才算。
 
+    条件与 broker.workspace_for 同口径；Broker 在检查之后才退出属于窄竞态，回退直连的驱动按 none 模式生成 guard。
+    """
+    if ctx.thread is None or not isinstance(profile, HarnessChannel) or not profile.mounts_workspace("qa:"):
+        return None
+    from ..llm.harness.broker import client_from_env
+
+    if client_from_env() is None:
+        return None  # 没有 Broker 就是无状态直连，不会挂载工作区
+    from ..llm.harness.workspace import sync_course_workspace
+
+    try:
+        root = sync_course_workspace(ctx.cfg.data_dir, ctx.course.id)
+    except Exception:  # noqa: BLE001 —— 工作区只是增强，失败不能拖垮问答
+        return None
+    return root if root is not None and root.is_dir() else None
+
+
+def _workspace_candidates(ctx: QAContext, root: Path, *, limit: int = 3) -> list[str]:
+    """扫描课程工作区里的 lectures/*/转写.txt 与 materials/*/pages.md，返回命中关键词的前几个相对路径。
+
+    root 由 _workspace_mounted 传入（已同步成功）；这里不再自己同步。
+    """
     tokens = _workspace_keywords(ctx.question)
     if not tokens:
         return []
-    root = sync_course_workspace(ctx.cfg.data_dir, ctx.course.id) or workspace_dir(ctx.cfg.data_dir, ctx.course.id)
     if not root.is_dir():
         return []
     files: list[Path] = []
@@ -2420,8 +2442,10 @@ def _answer(
     """返回（回答，模型型号，输入被精简时的说明）。"""
     profile = ctx.cfg.profile_for_step("qa")
     system = _prompt(ctx, "qa_answer")
+    workspace_root = _workspace_mounted(ctx, profile)
     system = qa_system_with_workspace(
-        system, profile, ctx.thread is not None, lecture_seq=ctx.lecture.seq if ctx.lecture else None,
+        system, profile, workspace_root is not None,
+        lecture_seq=ctx.lecture.seq if ctx.lecture else None,
     )
     has_thread = ctx.thread is not None
     persistent_qa = _uses_persistent_qa_harness(profile, has_thread)
@@ -2435,13 +2459,14 @@ def _answer(
     ask = f"学生的问题：{ctx.question}"
     if persistent_qa:
         ask = ask + "\n\n" + _qa_turn_rules(tutor, course_only, ctx.answer_style)
-    if has_thread and workspace_enabled(profile):
-        candidates = _workspace_candidates(ctx)
+    if workspace_root is not None:
+        candidates = _workspace_candidates(ctx, workspace_root)
         if candidates:
             ask = (
                 ask
-                + "\n\n工作区可能包含相关内容的资料文件（建议优先用 Read / Grep 查阅）："
-                + "、".join(f"`{rel}`" for rel in candidates)
+                + wrap_workspace_hint(
+                    WORKSPACE_CANDIDATES_NOTE + "、".join(f"`{rel}`" for rel in candidates)
+                )
             )
     sections = [Section("提问范围", [Item(_scope_text(ctx))])]
     last_seen, missed = _missed_turns(ctx)

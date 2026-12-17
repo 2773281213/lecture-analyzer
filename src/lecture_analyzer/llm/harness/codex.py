@@ -31,7 +31,7 @@ from ..base import (
     Usage,
     schema_instruction,
 )
-from . import HarnessRequest, HarnessResponse, classify_cli_error
+from . import HarnessRequest, HarnessResponse, classify_cli_error, truncated_error
 from .discovery import ResolvedCommand
 from .process import run_cli_process
 
@@ -200,14 +200,24 @@ def _extract_item_text(item: dict[str, Any]) -> tuple[str, str]:
     return "".join(texts), "".join(refusals)
 
 
-def _is_incomplete_event(event: dict[str, Any]) -> bool:
-    status = str(event.get("status") or "").lower()
-    if status == "incomplete":
-        return True
+_OUTPUT_LIMIT_REASONS = {"max_output_tokens"}  # codex 的输出上限原因（A-4 实测确认）
+
+
+def _incomplete_reason(event: dict[str, Any]) -> str:
+    """读取事件里的 incomplete 原因；没有 incomplete 标记时返回空串。"""
     details = event.get("incomplete_details")
-    if isinstance(details, dict) and details.get("reason"):
-        return True
-    return False
+    if isinstance(details, dict):
+        reason = details.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+    if str(event.get("status") or "").lower() == "incomplete":
+        return "incomplete"  # 只给了 status 没给原因：不能当作输出上限
+    return ""
+
+
+def _is_incomplete_event(event: dict[str, Any]) -> bool:
+    """是否因输出达到上限而未完成；其他 incomplete 原因（如内容过滤）不是截断。"""
+    return _incomplete_reason(event).lower() in _OUTPUT_LIMIT_REASONS
 
 
 def _parse_jsonl_output(
@@ -219,6 +229,7 @@ def _parse_jsonl_output(
     errors: list[str] = []
     turn_failed = False
     truncated = False
+    incomplete_reason = ""
 
     for raw_line in stdout.splitlines():
         line = raw_line.strip()
@@ -245,6 +256,8 @@ def _parse_jsonl_output(
                     messages.append(text)
                 if _is_incomplete_event(item):
                     truncated = True
+                elif (reason := _incomplete_reason(item)) and not incomplete_reason:
+                    incomplete_reason = reason
             elif itype == "error" and item.get("message"):
                 errors.append(str(item["message"]))
         elif etype == "turn.completed":
@@ -252,6 +265,8 @@ def _parse_jsonl_output(
                 usage = _parse_usage(event["usage"])
             if _is_incomplete_event(event):
                 truncated = True
+            elif (reason := _incomplete_reason(event)) and not incomplete_reason:
+                incomplete_reason = reason
         elif etype == "turn.failed":
             turn_failed = True
             err = event.get("error")
@@ -266,9 +281,12 @@ def _parse_jsonl_output(
         raise RefusalError(f"模型档案「{request.profile.name}」拒绝了这次请求：{refusal_text}", usage, "refusal")
 
     if truncated:
-        raise LLMError(
-            f"输出达到上限被截断，请调大模型档案「{request.profile.name}」的 max_output",
-            usage,
+        raise truncated_error(request.profile, request.max_tokens, usage)
+
+    if incomplete_reason:
+        # 不是输出上限（如 content_filter）：交给统一错误分类，不报成 max_output 问题
+        raise classify_cli_error(
+            request.profile, f"incomplete: {incomplete_reason}", usage=usage, returncode=returncode
         )
 
     if turn_failed or returncode != 0:

@@ -135,7 +135,11 @@ class HarnessProvider(LLMProvider):
                     )
                 except BrokerUnavailable as exc:
                     _LOG.warning("本机 Harness Broker 不可达（%s），回退直连无状态驱动", exc)
-        return self._complete_local(parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens)
+        # 直连路径没有常驻会话与课程工作区：剥掉调用方按预检注入的工作区提示，避免提示里出现不存在的工具
+        from .harness.workspace import strip_workspace_hints
+
+        system, local_parts = strip_workspace_hints(system, parts)
+        return self._complete_local(local_parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens)
 
     def _complete_via_broker(
         self,
