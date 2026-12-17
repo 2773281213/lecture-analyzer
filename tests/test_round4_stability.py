@@ -246,7 +246,11 @@ class _CapabilityProvider(LLMProvider):
         if self.fail_audio and any(isinstance(part, AudioPart) for part in parts):
             raise LLMError("HTTP 400: input_audio is not supported")
         if schema is not None:
-            return '{"ok": true}', Usage(input_tokens=3, output_tokens=2)
+            return '{"sum_7f": 42, "sky_k2": "blue"}', Usage(input_tokens=3, output_tokens=2)
+        if any(isinstance(part, ImagePart) for part in parts):
+            return "RGB", Usage(input_tokens=3, output_tokens=2)
+        if any(isinstance(part, AudioPart) for part in parts):
+            return "四八二", Usage(input_tokens=3, output_tokens=2)
         return "OK", Usage(input_tokens=3, output_tokens=1)
 
 
@@ -263,6 +267,7 @@ def test_check_capabilities_uses_probe_profile_and_declared_paths(monkeypatch):
         return seen["provider"]
 
     monkeypatch.setattr(probe_module, "create_provider", fake_create)
+    monkeypatch.setattr(probe_module, "_random_band_sequence", lambda rng=None: "RGB")
     results = check_capabilities(profile)
     assert [result.status for result in results] == ["ok", "ok", "ok"]
     assert seen["profile"].fallback_profile is None
@@ -283,6 +288,7 @@ def test_check_capabilities_reports_undeclared_and_failures(monkeypatch):
 
     declared = make_profile(vision=True, audio=True, structured="json_object")
     monkeypatch.setattr(probe_module, "create_provider", lambda profile: _CapabilityProvider(profile, fail_audio=True))
+    monkeypatch.setattr(probe_module, "_random_band_sequence", lambda rng=None: "RGB")
     results = check_capabilities(declared)
     assert results[0].status == "ok"
     assert results[1].status == "failed" and "input_audio" in results[1].detail

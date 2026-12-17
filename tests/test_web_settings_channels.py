@@ -665,7 +665,7 @@ api_key_env = ""
     assert saved.profile("relay_nokey").api_key_env == "RELAY_NOKEY_API_KEY"
     assert memory_keyring.store[("lecture-analyzer", "RELAY_NOKEY_API_KEY")] == "sk-x"
     page = card(client.get("/settings").text, "relay_nokey")
-    assert "就绪" in page and "缺少密钥" not in page
+    assert "已填密钥·未验证" in page and "缺少密钥" not in page
     assert "RELAY_NOKEY_API_KEY" in page and "已设置（凭据管理器）" in page
 
 

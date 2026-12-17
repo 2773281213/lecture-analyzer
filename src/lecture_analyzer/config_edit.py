@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shlex
@@ -652,6 +653,23 @@ def _table_for(cfg: AppConfig, target: ModelProfile | HarnessChannel) -> str:
     return "models"
 
 
+# 旧 [models.x] adapter="harness" 里与 API 档案共用、直接写在表顶层的字段；
+# 其余 Harness 专属字段（session_mode、max_concurrency、fallback_on_quota 等）历史位置在 options。
+_LEGACY_HARNESS_TOP_LEVEL = frozenset({
+    "model", "vision", "audio", "structured", "supports_effort",
+    "max_context", "max_output", "tokens_per_char", "timeout_s",
+})
+
+
+def _harness_field_path(cfg: AppConfig, target: HarnessChannel, field: str) -> tuple[str, ...]:
+    """Harness 字段在磁盘上的真实路径：旧格式写回 [models.x] / [models.x.options]，不新建遮蔽表。"""
+    if target.name in cfg.legacy_harness_models:
+        if field in _LEGACY_HARNESS_TOP_LEVEL:
+            return ("models", target.name, field)
+        return ("models", target.name, "options", field)
+    return ("harnesses", target.name, field)
+
+
 def _ref_for(cfg: AppConfig, name: str) -> str:
     """把目标引用写成规范形式：由解析后的对象生成（Harness 写 harness:<name>，API 同名占用写 model:<name>）。"""
     target = cfg.resolve_target(name)
@@ -857,22 +875,82 @@ def add_api_profile(
     base_url: str = "",
     api_key_env: str = "",
     *,
-    vision: bool = False,
-    audio: bool = False,
+    vision: bool | None = None,
+    audio: bool | None = None,
     structured: str | None = None,
+    preset: str | None = None,
 ) -> AppConfig:
     """往 config.toml 原子添加一个 API / 中转站档案（写入 [models.<name>]，保留注释）。
 
-    structured 不传/留空时不写这个键，由 ModelProfile 按 adapter 给缺省值（D14）。
+    U-3/C-6：传 preset 时用 llm/presets.materialize() 展开预设；表单里显式的 adapter /
+    structured / base_url / api_key_env / vision / audio 优先于预设值。预设字段只在这里一次性写入，
+    TOML 不保存 preset 字段，加载时也从不读预设。
+    structured 不传/留空且未用预设时不写这个键，由 ModelProfile 按 adapter 给缺省值（D14）。
     """
     name_value = clean_value(name)
     if not _API_NAME.fullmatch(name_value):
         raise ConfigError("档案名只能用字母、数字、下划线和连字符")
     if name_value in cfg._model_names or name_value in cfg._harness_names:
         raise ConfigError(f"档案名「{name_value}」已经存在")
-    if adapter not in _API_ADAPTERS:
+    preset_obj = None
+    if preset:
+        try:
+            preset_obj = llm_presets.api_preset(preset)
+        except KeyError:
+            raise ConfigError(f"未知的预设：{preset}") from None
+    adapter_value = (adapter or "").strip() or (preset_obj.adapter if preset_obj is not None else "")
+    if adapter_value not in _API_ADAPTERS:
         raise ConfigError(f"adapter 只能是 {'、'.join(_API_ADAPTERS)} 之一")
-    if adapter == "anthropic" and audio:
+    explicit_key_env = clean_value(api_key_env)
+
+    if preset_obj is not None:
+        explicit_url = _validate_base_url(base_url)
+        data: dict[str, Any] = {}
+        try:
+            data = llm_presets.materialize(
+                preset_obj,
+                name=name_value,
+                base_url=explicit_url,
+                api_key_env=explicit_key_env or None,
+                cfg=cfg,
+            )
+        except ValueError as exc:
+            raise ConfigError(str(exc)) from None
+        # 表单显式选择的 adapter / structured 优先于预设；未选的字段由预设补全
+        data["adapter"] = adapter_value
+        explicit_structured = (structured or "").strip()
+        if explicit_structured:
+            structured_value = explicit_structured
+        else:
+            structured_value = str(data.get("structured") or preset_obj.structured)
+        if structured_value and structured_value not in _STRUCTURED_MODES:
+            raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
+        data["structured"] = structured_value
+        if vision is not None:
+            data["vision"] = bool(vision)
+        if audio is not None:
+            data["audio"] = bool(audio)
+        else:
+            data["audio"] = bool(data.get("audio", False))
+        if data.get("audio") and adapter_value == "anthropic":
+            raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听音频」")
+        model_value = clean_value(model)
+        data["model"] = model_value
+        if data.get("api_key_env"):
+            check_name(str(data["api_key_env"]))
+        changes: dict[tuple[str, ...], Any] = {}
+        for key, value in data.items():
+            if key == "options" and isinstance(value, Mapping):
+                for option_key, option_value in value.items():
+                    changes[("models", name_value, "options", str(option_key))] = option_value
+            elif key in {
+                "model", "adapter", "base_url", "api_key_env", "structured", "vision", "audio",
+                "supports_effort", "max_context", "max_output", "tokens_per_char", "timeout_s",
+            }:
+                changes[("models", name_value, key)] = value
+        return update_config(cfg, changes)
+
+    if adapter_value == "anthropic" and audio:
         # C-4：Anthropic 接口不能发送音频，建档时就拒绝（与 set_profile 的能力判定一致）
         raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听音频」")
     structured_value = (structured or "").strip()
@@ -880,11 +958,14 @@ def add_api_profile(
         raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
     model_value = clean_value(model)
     base_url_value = _validate_base_url(base_url)
-    key_env = clean_value(api_key_env)
+    key_env = explicit_key_env
+    if not key_env and not llm_presets.is_local_url(base_url_value):
+        # U-3：变量名留空时统一由 suggest_api_key_env 推导（本机回环地址不生成变量名）
+        key_env = suggest_api_key_env(cfg, name_value)
     if key_env:
         check_name(key_env)
-    changes: dict[tuple[str, ...], Any] = {
-        ("models", name_value, "adapter"): adapter,
+    changes = {
+        ("models", name_value, "adapter"): adapter_value,
         ("models", name_value, "model"): model_value,
         ("models", name_value, "vision"): bool(vision),
         ("models", name_value, "audio"): bool(audio),
@@ -893,6 +974,176 @@ def add_api_profile(
     }
     if structured_value:
         changes[("models", name_value, "structured")] = structured_value
+    return update_config(cfg, changes)
+
+
+_ADVANCED_API_ALWAYS = (
+    "structured", "vision", "supports_effort", "max_output", "max_context",
+    "timeout_s", "fallback", "api_key_env",
+)
+_ADVANCED_HARNESS_ALWAYS = (
+    "vision", "supports_effort", "max_output", "max_context", "timeout_s",
+    "fallback_on_quota", "max_concurrency",
+)
+
+
+def advanced_field_names(target: ModelProfile | HarnessChannel) -> tuple[str, ...]:
+    """U-5：该档案/渠道在页面上可编辑的高级字段（顺序即渲染顺序）。"""
+    if isinstance(target, HarnessChannel):
+        names: list[str] = []
+        if target.harness_kind in ("claude-code", "codex"):
+            names.append("structured")
+        names.extend(_ADVANCED_HARNESS_ALWAYS)
+        if target.supports_audio_transport:
+            names.insert(1, "audio")
+        return tuple(names)
+    names = ["structured", "vision"]
+    if target.supports_audio_transport:
+        names.append("audio")
+    if target.adapter == "openai_compat":
+        # U-5/D22①：openai_compat 始终渲染 include_usage；stream 关闭时也保留字段，避免缺字段误写 False
+        names.extend(["stream", "include_usage", "max_tokens_param"])
+    names.extend(["supports_effort", "max_output", "max_context", "timeout_s", "fallback", "api_key_env"])
+    return tuple(names)
+
+
+def _parse_bool(value: Any, field: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return bool(value)
+    text = str(value or "").strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("", "0", "false", "no", "off"):
+        return False
+    raise ConfigError(f"{field} 只能是开或关（收到：{value!r}）")
+
+
+def _parse_int(value: Any, field: str) -> int:
+    if isinstance(value, bool):
+        raise ConfigError(f"{field} 必须是整数（收到：{value!r}）")
+    if isinstance(value, int):
+        return value
+    text = str(value if value is not None else "").strip()
+    if not re.fullmatch(r"[+-]?\d+", text):
+        raise ConfigError(f"{field} 必须是整数（收到：{value!r}）")
+    return int(text)
+
+
+def _parse_float(value: Any, field: str) -> float:
+    if isinstance(value, bool):
+        raise ConfigError(f"{field} 必须是数字（收到：{value!r}）")
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value if value is not None else "").strip()
+        try:
+            number = float(text)
+        except ValueError:
+            raise ConfigError(f"{field} 必须是数字（收到：{value!r}）") from None
+    if not math.isfinite(number):
+        raise ConfigError(f"{field} 必须是有限数字（收到：{value!r}）")
+    return number
+
+
+def _advanced_changes(
+    cfg: AppConfig,
+    target: ModelProfile | HarnessChannel,
+    values: Mapping[str, Any],
+) -> dict[tuple[str, ...], Any]:
+    """U-5：表驱动解析高级字段，只返回与当前值不同的写入项；数值错误抛 ConfigError 并指出字段。"""
+    if not isinstance(values, Mapping):
+        raise ConfigError("高级字段必须是表（dict）")
+    applicable = set(advanced_field_names(target))
+    changes: dict[tuple[str, ...], Any] = {}
+    is_harness = isinstance(target, HarnessChannel)
+    name = target.name
+
+    def path_for(field: str) -> tuple[str, ...]:
+        if isinstance(target, HarnessChannel):
+            return _harness_field_path(cfg, target, field)
+        return ("models", name, field)
+
+    for field, raw in values.items():
+        if field not in applicable:
+            continue
+        if field == "structured":
+            value = str(raw or "").strip()
+            if value not in _STRUCTURED_MODES:
+                raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
+            if value != target.structured:
+                changes[path_for("structured")] = value
+        elif field in (
+            "vision", "audio", "supports_effort", "fallback_on_quota",
+            "stream", "include_usage",
+        ):
+            value = _parse_bool(raw, field)
+            if field in ("stream", "include_usage"):
+                default = False if field == "stream" else True
+                current = bool(target.options.get(field, default))
+                if value != current:
+                    changes[("models", name, "options", field)] = value
+            elif value != bool(getattr(target, field)):
+                changes[path_for(field)] = value
+        elif field in ("max_output", "max_context", "max_concurrency"):
+            value = _parse_int(raw, field)
+            if value != int(getattr(target, field)):
+                changes[path_for(field)] = value
+        elif field == "timeout_s":
+            value = _parse_float(raw, field)
+            if value != float(target.timeout_s):
+                changes[path_for(field)] = value
+        elif field == "max_tokens_param":
+            value = str(raw or "").strip()
+            if value not in ("max_tokens", "max_completion_tokens"):
+                raise ConfigError("max_tokens_param 只能是 max_tokens 或 max_completion_tokens")
+            current = str(target.options.get("max_tokens_param", "max_tokens"))
+            if value != current:
+                changes[("models", name, "options", "max_tokens_param")] = value
+        elif field == "fallback":
+            value = check_fallback_value(cfg, name, str(raw or ""), owner=target)
+            current = (
+                target.fallback if is_harness
+                else str(target.options.get("fallback") or "")
+            )
+            if value != current:
+                if is_harness:
+                    changes[path_for("fallback")] = value or None
+                else:
+                    changes[("models", name, "options", "fallback")] = value or None
+        elif field == "api_key_env":
+            if is_harness or target.api_key_env:
+                continue  # 已有变量名不在卡片上改名，避免旧密钥失联
+            value = clean_value(str(raw or ""))
+            if value:
+                check_name(value)
+                changes[("models", name, "api_key_env")] = value
+    return changes
+
+
+def set_target_fields(
+    cfg: AppConfig,
+    name: str,
+    values: Mapping[str, Any],
+    *,
+    target: ModelProfile | HarnessChannel | None = None,
+) -> AppConfig:
+    """U-5：表驱动保存一个 API 档案或 Harness 渠道的高级字段（只写有变化的项，一次原子写入）。
+
+    调用方未传 target 时按名称解析（同名 API/Harness 并存时请显式传目标对象）。
+    数值范围、枚举、自指/成环由 update_config 里的 validate_strict 再校验一遍。
+    """
+    if target is None:
+        if name in cfg.models:
+            target = cfg.models[name]
+        elif name in cfg.harnesses:
+            target = cfg.harnesses[name]
+        else:
+            raise ConfigError(f"config.toml 里没有名为「{name}」的模型档案或 Harness 渠道")
+    changes = _advanced_changes(cfg, target, values)
+    if not changes:
+        return cfg
     return update_config(cfg, changes)
 
 
@@ -934,27 +1185,39 @@ def set_harness_channel(
     fallback: str | None = None,
     command: str | None = None,
     args: list[str] | None = None,
+    advanced_values: Mapping[str, Any] | None = None,
 ) -> AppConfig:
     """保存 [harnesses.<name>] 的型号与会话/工作区/隔离设置；全部校验通过后才落盘。"""
     channel = cfg.channel(name)
     model_value = clean_value(model)
-    changes: dict[tuple[str, ...], Any] = {("harnesses", name, "model"): model_value}
-    if isolate_user_config is not None:
-        changes[("harnesses", name, "isolate_user_config")] = bool(isolate_user_config)
+
+    def hpath(field: str) -> tuple[str, ...]:
+        return _harness_field_path(cfg, channel, field)
+
+    changes: dict[tuple[str, ...], Any] = {}
+    if model_value != channel.model:
+        changes[hpath("model")] = model_value
+    if isolate_user_config is not None and bool(isolate_user_config) != bool(channel.isolate_user_config):
+        changes[hpath("isolate_user_config")] = bool(isolate_user_config)
     if audio is not None and channel.supports_audio_transport:
-        changes[("harnesses", name, "audio")] = bool(audio)
+        if bool(audio) != bool(channel.audio):
+            changes[hpath("audio")] = bool(audio)
     elif channel.harness_kind == "antigravity":
-        changes[("harnesses", name, "audio")] = bool(model_value) and "claude" not in model_value.lower()
+        computed_audio = bool(model_value) and "claude" not in model_value.lower()
+        if computed_audio != bool(channel.audio):
+            changes[hpath("audio")] = computed_audio
     if session_mode is not None:
         mode = clean_value(session_mode)
         if mode not in ("persistent", "stateless"):
             raise ConfigError("session_mode 只能是 persistent 或 stateless")
-        changes[("harnesses", name, "session_mode")] = mode
-    if workspace_access is not None:
-        changes[("harnesses", name, "workspace_access")] = bool(workspace_access)
+        if mode != channel.session_mode:
+            changes[hpath("session_mode")] = mode
+    if workspace_access is not None and bool(workspace_access) != bool(channel.workspace_access):
+        changes[hpath("workspace_access")] = bool(workspace_access)
     if fallback is not None:
         value = check_fallback_value(cfg, name, fallback, owner=channel)
-        changes[("harnesses", name, "fallback")] = value or None
+        if value != (channel.fallback or ""):
+            changes[hpath("fallback")] = value or None
     if command is not None or args is not None:
         if channel.harness_kind != "custom-acp":
             raise ConfigError("只有自定义 ACP 渠道可以修改 command / args")
@@ -964,17 +1227,25 @@ def set_harness_channel(
             raise ConfigError("自定义 ACP 需要填写 command（可执行文件或命令）")
         if command_value.lower().endswith(".ps1"):
             raise ConfigError("command 不支持 .ps1，请改填 .exe 或 .cmd")
-        changes[("harnesses", name, "command")] = command_value
+        if command_value != channel.command:
+            changes[hpath("command")] = command_value
     if args is not None:
         if not isinstance(args, list):
             raise ConfigError("args 必须是列表")
-        changes[("harnesses", name, "args")] = [clean_value(item) for item in args]
+        cleaned_args = [clean_value(item) for item in args]
+        if cleaned_args != list(channel.args):
+            changes[hpath("args")] = cleaned_args
+    if advanced_values is not None:
+        changes.update(_advanced_changes(cfg, channel, advanced_values))
+    if not changes:
+        return cfg
     return update_config(cfg, changes)
 
 
 def set_profile(
     cfg: AppConfig, name: str, model: str, url: str, *, audio: bool | None = None,
     api_key_env: str | None = None,
+    advanced_values: Mapping[str, Any] | None = None,
 ) -> AppConfig:
     """同时保存 API / 中转站档案的型号、接口地址、密钥变量名与音频能力：全部校验通过后才落盘，避免半写入。
 
@@ -993,23 +1264,26 @@ def set_profile(
         check_name(profile.base_url_env)
     toml_changes: dict[tuple[str, ...], Any] = {}
     env_writes: list[tuple[str, str]] = []
-    if key_env_value:
+    if key_env_value and key_env_value != profile.api_key_env:
         toml_changes[("models", name, "api_key_env")] = key_env_value
     if profile.model_env:
         env_writes.append((profile.model_env, model_value))
         if not model_value:
             # C-11/D17：用户明确清空绑定环境变量的字段时，同时删掉 TOML 里的旧值，避免未设置时弹回
             toml_changes[("models", name, "model")] = None
-    else:
+    elif model_value != profile.model:
         toml_changes[("models", name, "model")] = model_value
     if profile.base_url_env:
         env_writes.append((profile.base_url_env, url_value))
         if not url_value:
             toml_changes[("models", name, "base_url")] = None
-    else:
+    elif url_value != (profile.base_url or ""):
         toml_changes[("models", name, "base_url")] = url_value or None
     if audio is not None and profile.supports_audio_transport:
-        toml_changes[("models", name, "audio")] = bool(audio)
+        if bool(audio) != bool(profile.audio):
+            toml_changes[("models", name, "audio")] = bool(audio)
+    if advanced_values is not None:
+        toml_changes.update(_advanced_changes(cfg, profile, advanced_values))
     if toml_changes:
         # 评审：先完整构造候选 TOML 并严格预检，再写 .env，避免 TOML 保存失败但环境变量已变
         _preflight_changes(cfg, toml_changes)

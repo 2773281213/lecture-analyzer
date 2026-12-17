@@ -1,24 +1,82 @@
-"""测试模型档案能否连通与能力是否真的可用（命令行 `lec models --ping` 和设置页共用）。"""
+"""测试模型档案能否连通与能力是否真的可用（命令行 `lec models --ping` 和设置页共用）。
+
+C-8 语义探针：
+- 看图：96×32 PNG 三条竖色带，从红/绿/蓝/黄里随机取 3 种排列（共 24 种），提示词不给示例序列，
+  解析时优先整串精确匹配，否则取回复末尾最后一段连续的 [RGBY]{3}；
+- 听音：内置 `llm/assets/probe_482.wav`（16kHz 单声道 TTS 朗读「四八二」）；文件缺失时退回静音样本，
+  并把结果标为 transport_only；
+- 结构化：字段名只写在 JSON Schema 里（sum_7f / sky_k2），提示词只要求计算 17+25 和判断天空颜色；
+- supports_effort 为 true 时所有探针统一传 effort=low；截断按 TruncatedOutputError 判为 inconclusive；
+- 不做 effort 差分重试探针。随机色序的随机猜测基线为 1/24，实际误报率用多轮种子回放估计。
+"""
 
 from __future__ import annotations
 
 import io
+import random
+import re
 import struct
 import time
 import wave
 import zlib
-from dataclasses import asdict, dataclass
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
-from .base import AudioPart, HarnessChannel, ImagePart, ModelProfile, TextPart, effective_structured
+from .base import (
+    AudioPart,
+    HarnessChannel,
+    ImagePart,
+    ModelProfile,
+    TextPart,
+    TruncatedOutputError,
+    effective_structured,
+)
+from .error_hints import Issue
 from .registry import create_provider
 
 PROBE_TIMEOUT_SECONDS = 60.0  # 探活与拉取远端型号列表的短超时（部分中转站或推理型号首包较慢，取 60 秒避免误报）
+VISION_GUESS_BASELINE = "随机猜测基线为 1/24"
+PROBE_AUDIO_PATH = Path(__file__).resolve().parent / "assets" / "probe_482.wav"
+_PROBE_COLORS: dict[str, tuple[int, int, int]] = {
+    "R": (255, 0, 0),
+    "G": (0, 255, 0),
+    "B": (0, 0, 255),
+    "Y": (255, 255, 0),
+}
+_CN_DIGITS = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
 
 
-def short_error(exc: Exception, limit: int = 200) -> str:
-    text = " ".join(f"{type(exc).__name__}: {exc}".split())
+def _probe_secrets(profile: ModelProfile | HarnessChannel) -> tuple[str, ...]:
+    """本次快照实际使用的密钥（快照副本的 api_key 返回冻结值）；用于截断前精确脱敏。"""
+    if not isinstance(profile, ModelProfile):
+        return ()
+    try:
+        secret = profile.api_key()
+    except Exception:  # noqa: BLE001 —— 凭据读取失败时不阻断探测
+        secret = None
+    return (str(secret),) if secret else ()
+
+
+def _redact_known(text: Any, secrets: Sequence[str]) -> str:
+    value = str(text or "")
+    for secret in sorted({str(item) for item in secrets if item}, key=len, reverse=True):
+        value = value.replace(secret, "***")
+    return value
+
+
+def short_error(exc: Exception, limit: int = 200, *, secrets: Sequence[str] = ()) -> str:
+    raw = f"{type(exc).__name__}: {exc}"
+    redacted = _redact_known(raw, secrets)
+    text = " ".join(redacted.split())
+    text = _redact_known(text, secrets)
     return text if len(text) <= limit else text[:limit] + "……"
 
 
@@ -54,9 +112,25 @@ def list_remote_models(profile: ModelProfile | HarnessChannel) -> list[str]:
     return sorted({name.strip() for name in create_provider(probe).list_remote_models() if name and name.strip()})
 
 
+def _probe_reply_text(result: Any) -> str:
+    """取 generate_text 的文本结果；兼容 .text 与旧的 .output 两种形状。"""
+    text = getattr(result, "text", None)
+    if text is None:
+        text = getattr(result, "output", "")
+    return str(text or "")
+
+
+_OK_RE = re.compile(r"(?<![A-Za-z0-9_])OK(?![A-Za-z0-9_])", re.IGNORECASE)
+
+
 def ping(profile: ModelProfile | HarnessChannel) -> tuple[bool, str]:
-    """返回（是否可用，说明）；说明里只有耗时、用量或错误信息，不含密钥。"""
+    """返回（是否可用，说明）；说明里只有耗时、用量或错误信息，不含密钥。
+
+    测试连接用于验证连通性与鉴权：请求成功并返回非空内容即判为连接通过；
+    回复缺少独立的 OK 只在说明里附提示，不再判失败（Claude 拍板的 D5 调整）。
+    """
     started = time.perf_counter()
+    secrets = _probe_secrets(profile)
     direct = _probe_profile(profile)
     try:
         result = create_provider(direct).generate_text(
@@ -65,39 +139,112 @@ def ping(profile: ModelProfile | HarnessChannel) -> tuple[bool, str]:
             max_tokens=min(direct.max_output, 2048),
         )
     except Exception as exc:  # noqa: BLE001 —— 各家 SDK 的异常类型不同，统一转成说明
-        return False, short_error(exc)
+        return False, short_error(exc, secrets=secrets)
+    reply = _probe_reply_text(result)
+    safe_reply = _redact_known(reply, secrets)
+    excerpt = " ".join(safe_reply.split())[:100]
+    if not reply.strip():
+        return False, "回复为空"
     usage = result.usage
-    return True, f"{time.perf_counter() - started:.1f}s，输入 {usage.input_tokens} / 输出 {usage.output_tokens} token"
+    detail = f"{time.perf_counter() - started:.1f}s，输入 {usage.input_tokens} / 输出 {usage.output_tokens} token"
+    if not _OK_RE.search(reply):
+        detail += f"；已连通，但模型没有按要求只回复 OK（回复：{excerpt or '（空）'}）"
+    return True, _redact_known(detail, secrets)
 
 
 @dataclass(frozen=True)
 class CapabilityResult:
     key: str  # vision / audio / structured
     label: str
-    status: str  # ok 支持 / failed 不支持 / skipped 未声明
+    status: str  # ok 支持 / failed 不支持 / skipped 未声明 / inconclusive 结论不明 / transport_only 只验证传输
     detail: str
+    effective_mode: str = ""
+    fix: Issue | None = field(default=None)
 
-    def as_dict(self) -> dict[str, str]:
-        return asdict(self)
+    def as_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        if self.fix is not None:
+            data["fix"] = asdict(self.fix)
+        return data
 
 
 class _ProbeStructured(BaseModel):
-    ok: bool
+    """结构化探针：字段名只存在于 schema 里，提示词不出现。"""
+
+    sum_7f: int
+    sky_k2: Literal["red", "green", "blue"]
+
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+
+def _encode_png(width: int, height: int, rows: list[bytes]) -> bytes:
+    raw = b"".join(b"\x00" + row for row in rows)
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)  # 8 位 RGB
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(raw))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 def _tiny_png(size: int = 8) -> bytes:
-    """生成一张纯红色小 PNG，探活用，不依赖图片库或外部文件。"""
-    raw = b"".join(b"\x00" + b"\xff\x00\x00" * size for _ in range(size))
+    """生成一张纯红色小 PNG（保留给旧测试与提示词示例用）。"""
+    rows = [b"\xff\x00\x00" * size for _ in range(size)]
+    return _encode_png(size, size, rows)
 
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
-    header = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)  # 8 位 RGB
-    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b"")
+def _band_png(sequence: str, width: int = 96, height: int = 32) -> bytes:
+    """按 R/G/B/Y 三色顺序生成三条竖色带的 PNG；宽度按比例切分，保证 96×32。"""
+    if len(sequence) != 3 or any(char not in _PROBE_COLORS for char in sequence):
+        raise ValueError(f"色带序列必须是 R/G/B/Y 中的 3 个字符：{sequence!r}")
+    row = bytearray()
+    for x in range(width):
+        row.extend(_PROBE_COLORS[sequence[min(x * 3 // width, 2)]])
+    return _encode_png(width, height, [bytes(row) for _ in range(height)])
+
+
+def _random_band_sequence(rng: Any = None) -> str:
+    """从 R/G/B/Y 中随机取 3 种排列（没有重复，共 24 种）。"""
+    source = rng if rng is not None else random.SystemRandom()
+    return "".join(source.sample("RGBY", 3))
+
+
+_VISION_WRAPPERS = "\"'“”‘’()（）[]【】{}<>《》「」『』"
+_VISION_PUNCT = " \t\r\n。．.!！?？,，;；:：、"
+_VISION_TRAIL_CHARS = _VISION_PUNCT + _VISION_WRAPPERS
+_VISION_OPEN_WRAPPERS = "\"'“‘（([【《「『<{"
+_VISION_TAIL_RE = re.compile(r"(?<![A-Za-z0-9_])([RGBY]{3})$")
+_VISION_NEGATED_RE = re.compile(
+    r"(?:不是|并非|不对|错误|否定|not|isn'?t|is not|wrong)\s*[，,:：]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _vision_reply_matches(reply: str, sequence: str) -> bool:
+    """只接受整串答案或位于回复末尾的色序（可带末尾空白/标点）；否定答案与中途猜测不算通过。
+
+    先剥掉答案外围的中英文引号、括号与句末标点，再要求色序前是 ASCII 单词边界，
+    最后检查色序前是否带否定词；「不是 RGB，是 GYB」这类纠正后的肯定答案仍通过。
+    """
+    text = (reply or "").strip().upper()
+    if text.strip(_VISION_TRAIL_CHARS).strip() == sequence:
+        return True
+    work = text.rstrip(_VISION_TRAIL_CHARS)
+    match = _VISION_TAIL_RE.search(work)
+    if match is None or match.group(1) != sequence:
+        return False
+    prefix = work[:match.start()].rstrip()
+    prefix = prefix.rstrip(_VISION_OPEN_WRAPPERS).rstrip()
+    if _VISION_NEGATED_RE.search(prefix):
+        return False
+    return True
 
 
 def _silent_wav(milliseconds: int = 100) -> bytes:
-    """生成一段极短的 16kHz 单声道静音 WAV，探活用。"""
+    """生成一段 16kHz 单声道静音 WAV（音频样本缺失时的兜底）。"""
     buffer = io.BytesIO()
     with wave.open(buffer, "wb") as audio:
         audio.setnchannels(1)
@@ -107,20 +254,117 @@ def _silent_wav(milliseconds: int = 100) -> bytes:
     return buffer.getvalue()
 
 
-def check_capabilities(profile: ModelProfile | HarnessChannel) -> list[CapabilityResult]:
-    """按档案声明的 vision/audio/structured 分别发一个极小请求，返回逐项结果。
+def _audio_sample() -> tuple[bytes, bool]:
+    """返回（音频字节，是否使用了静音兜底）。"""
+    path = PROBE_AUDIO_PATH
+    try:
+        if path.is_file():
+            data = path.read_bytes()
+            if data.startswith(b"RIFF") and len(data) > 44:
+                return data, False
+    except OSError:
+        pass
+    return _silent_wav(2000), True
+
+
+def _cn_to_number(token: str) -> str:
+    """把中文数字片段换算成阿拉伯数字串；「四八二」按逐位读法，含十/百/千按位值换算。"""
+    if not token:
+        return ""
+    if not any(char in _CN_UNITS for char in token):
+        return "".join(str(_CN_DIGITS[char]) for char in token if char in _CN_DIGITS)
+    total = 0
+    current = 0
+    for char in token:
+        if char in _CN_DIGITS:
+            current = _CN_DIGITS[char]
+        elif char in _CN_UNITS:
+            unit = _CN_UNITS[char]
+            if current == 0:
+                current = 1
+            total += current * unit
+            current = 0
+    total += current
+    return str(total)
+
+
+def _spoken_numbers(text: str) -> list[str]:
+    text = (text or "").strip()
+    # 把「四、八、二」这样的分隔写法先拼成连续的「四八二」，再按片段解析
+    text = re.sub(
+        r"(?<=[零〇一二三四五六七八九两])[\s、,，.．·\-]+(?=[零〇一二三四五六七八九两])",
+        "",
+        text,
+    )
+    tokens = re.findall(r"\d+|[零〇一二三四五六七八九两十百千]+", text)
+    values: list[str] = []
+    for token in tokens:
+        if token.isdigit():
+            values.append(token)
+        else:
+            value = _cn_to_number(token)
+            if value:
+                values.append(value)
+    return values
+
+
+def _audio_reply_matches(reply: str, expected: str = "482") -> bool:
+    return expected in _spoken_numbers(reply)
+
+
+def _structured_fix(target: ModelProfile | HarnessChannel) -> Issue | None:
+    """结构化失败时按当前生效模式往下一档给建议（已经是 prompt 时不给）。"""
+    mode = effective_structured(target)
+    kind = target.harness_kind if isinstance(target, HarnessChannel) else target.adapter
+    kind = kind if kind in ("openai_compat", "anthropic", "gemini", "claude-code", "codex") else "acp"
+    order = {
+        "openai_compat": ("json_schema", "json_object", "prompt"),
+        "gemini": ("native", "json_object", "prompt"),
+        "anthropic": ("native", "prompt"),
+        "claude-code": ("native", "prompt"),
+        "codex": ("native", "prompt"),
+        "acp": ("prompt",),
+    }[kind]
+    if mode not in order:
+        return None
+    index = order.index(mode)
+    if index + 1 >= len(order):
+        return None
+    suggested = order[index + 1]
+    return Issue(
+        level="hint",
+        code="cap.structured_failure",
+        target=target.name,
+        field="structured",
+        message=f"结构化输出失败，建议将 structured 改为 {suggested}（当前生效方式：{mode}）",
+        suggested=suggested,
+    )
+
+
+def check_capabilities(
+    profile: ModelProfile | HarnessChannel, *, rng: Any = None
+) -> list[CapabilityResult]:
+    """按档案声明的 vision/audio/structured 分别发一个语义探针，返回逐项结果。
 
     复用各适配器的标准请求路径；沿用探活的 60 秒短超时、不重试、不触发备用档案。
     未声明（vision/audio 为 false，structured 为 prompt）的能力不发请求，直接标为「未声明」。
+    所有探针在 supports_effort 时统一传 effort=low；输出被截断判为 inconclusive。
     """
     audio_declared = bool(profile.can_transcribe_audio)
+    secrets = _probe_secrets(profile)
     checks = [
         ("vision", "看图", bool(profile.vision)),
         ("audio", "听音频", audio_declared),
         ("structured", "结构化输出", effective_structured(profile) != "prompt"),
     ]
-    results = [CapabilityResult(key, label, "skipped" if not declared else "failed", "未声明" if not declared else "")
-               for key, label, declared in checks]
+    effective_mode = effective_structured(profile)
+    results = [
+        CapabilityResult(
+            key, label, "skipped" if not declared else "failed", "未声明" if not declared else "",
+            effective_mode=effective_mode,
+        )
+        for key, label, declared in checks
+    ]
     if not any(declared for _, _, declared in checks):
         return results
 
@@ -130,30 +374,116 @@ def check_capabilities(profile: ModelProfile | HarnessChannel) -> list[Capabilit
     try:
         provider = create_provider(direct)
     except Exception as exc:  # noqa: BLE001 —— 配置或 SDK 初始化错误，统一显示摘要
-        return [result if result.status == "skipped" else
-                CapabilityResult(result.key, result.label, "failed", short_error(exc)) for result in results]
+        return [
+            result if result.status == "skipped"
+            else CapabilityResult(
+                result.key, result.label, "failed", short_error(exc, secrets=secrets),
+                effective_mode=effective_mode,
+            )
+            for result in results
+        ]
 
-    requests = {
-        "vision": lambda: provider.generate_text(
-            [TextPart("请只回复 OK。"), ImagePart(_tiny_png(), "image/png")],
-            max_tokens=min(direct.max_output, 2048),
-        ),
-        "audio": lambda: provider.generate_text(
-            [TextPart("请只回复 OK。"), AudioPart(_silent_wav(), "audio/wav")],
-            max_tokens=min(direct.max_output, 2048),
-        ),
-        "structured": lambda: provider.generate_structured(
-            [TextPart('请只输出一个 JSON 对象：{"ok": true}')], _ProbeStructured,
-            max_tokens=min(direct.max_output, 2048), retry_invalid=False,
-        ),
+    effort = "low" if direct.supports_effort else None
+    max_tokens = min(direct.max_output, 2048)
+    band_sequence = ""
+    if bool(profile.vision):
+        band_sequence = _random_band_sequence(rng)
+    audio_bytes, audio_fallback = _audio_sample() if audio_declared else (b"", False)
+
+    def probe_vision() -> CapabilityResult:
+        png = _band_png(band_sequence)
+        prompt = (
+            "图片中有三条竖向色带。请从左到右，用 R（红）、G（绿）、B（蓝）、Y（黄）中的字母"
+            "表示每条色带的颜色，只回复 3 个字母，不要解释。"
+        )
+        result = provider.generate_text(
+            [TextPart(prompt), ImagePart(png, "image/png")],
+            effort=effort, max_tokens=max_tokens,
+        )
+        reply = _probe_reply_text(result)
+        if _vision_reply_matches(reply, band_sequence):
+            return CapabilityResult(
+                "vision", "看图", "ok", "支持", effective_mode=effective_mode,
+            )
+        safe_reply = _redact_known(reply, secrets)
+        excerpt = " ".join(safe_reply.split())[:80] or "（空回复）"
+        return CapabilityResult(
+            "vision", "看图", "failed",
+            f"色序不正确（回复：{excerpt}；{VISION_GUESS_BASELINE}）",
+            effective_mode=effective_mode,
+        )
+
+    def probe_audio() -> CapabilityResult:
+        prompt = (
+            "请听这段音频，把听到的三个数字写出来；只回复数字，不要解释。"
+        )
+        result = provider.generate_text(
+            [TextPart(prompt), AudioPart(audio_bytes, "audio/wav")],
+            effort=effort, max_tokens=max_tokens,
+        )
+        reply = _probe_reply_text(result)
+        safe_reply = _redact_known(reply, secrets)
+        if audio_fallback:
+            excerpt = " ".join(safe_reply.split())[:80] or "（空回复）"
+            return CapabilityResult(
+                "audio", "听音频", "transport_only",
+                f"音频样本缺失，仅验证了传输（回复：{excerpt}）",
+                effective_mode=effective_mode,
+            )
+        if _audio_reply_matches(reply, "482"):
+            return CapabilityResult("audio", "听音频", "ok", "支持", effective_mode=effective_mode)
+        excerpt = " ".join(safe_reply.split())[:80] or "（空回复）"
+        return CapabilityResult(
+            "audio", "听音频", "failed", f"听到的数字不是 482（回复：{excerpt}）",
+            effective_mode=effective_mode,
+        )
+
+    def probe_structured() -> CapabilityResult:
+        prompt = (
+            "请计算 17 + 25，并说出天空通常是什么颜色（red、green、blue 三选一）。"
+            "按要求的 JSON 结构只输出结果，不要解释。"
+        )
+        result = provider.generate_structured(
+            [TextPart(prompt)], _ProbeStructured,
+            effort=effort, max_tokens=max_tokens, retry_invalid=False,
+        )
+        output = result.output
+        if output.sum_7f == 42 and output.sky_k2 == "blue":
+            return CapabilityResult(
+                "structured", "结构化输出", "ok", "支持", effective_mode=effective_mode,
+            )
+        fix = _structured_fix(profile)
+        detail = f"返回内容不符合预期（sum_7f={output.sum_7f}，sky_k2={output.sky_k2}）"
+        if fix is not None:
+            detail += f"；{fix.message}"
+        return CapabilityResult(
+            "structured", "结构化输出", "failed", detail,
+            effective_mode=effective_mode, fix=fix,
+        )
+
+    runners = {
+        "vision": probe_vision,
+        "audio": probe_audio,
+        "structured": probe_structured,
     }
     for index, (key, label, declared) in enumerate(checks):
         if not declared:
             continue
         try:
-            requests[key]()
+            results[index] = runners[key]()
+        except TruncatedOutputError as exc:
+            results[index] = CapabilityResult(
+                key, label, "inconclusive",
+                f"输出被截断，结论不明：{short_error(exc, secrets=secrets)}",
+                effective_mode=effective_mode,
+            )
         except Exception as exc:  # noqa: BLE001 —— 各家 SDK 异常不同，统一转成界面说明
-            results[index] = CapabilityResult(key, label, "failed", short_error(exc))
-        else:
-            results[index] = CapabilityResult(key, label, "ok", "支持")
+            fix = _structured_fix(profile) if key == "structured" else None
+            detail = short_error(exc, secrets=secrets)
+            if fix is not None:
+                detail += f"；{fix.message}"
+            results[index] = CapabilityResult(
+                key, label, "failed", _redact_known(detail, secrets),
+                effective_mode=effective_mode, fix=fix,
+            )
     return results

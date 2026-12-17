@@ -746,7 +746,8 @@ class _RecordingClient:
     prompt_text = "OK"
 
     def __init__(self, proc: Any, *, timeout_s: float, idle_s: float, label: str,
-                 warning_prefix: str = "") -> None:
+                 warning_prefix: str = "", tool_call_policy: str = "observe",
+                 cancel_method: str = "session/cancel") -> None:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.stderr_text = ""
         self.instances.append(self)
@@ -764,6 +765,7 @@ class _RecordingClient:
         timeout_s: float | None = None,
         cancel_event: Any = None,
         cancel_grace_s: float = 5.0,
+        tool_guard: Any = None,
     ) -> tuple[dict[str, Any], str]:
         self.calls.append((method, params))
         if method == "initialize":

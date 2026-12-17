@@ -3,6 +3,14 @@
 {% block title %}设置 · 课程书架{% endblock %}
 {% set nav = "settings" %}
 
+{% macro status_chip(s) -%}
+<span class="chip {{ s.cls }}" data-status-chip{% if s.title %} title="{{ s.title }}"{% endif %}>{{ s.label }}</span>
+{%- endmacro %}
+
+{% macro src_tag(label) -%}
+{% if label %}<span class="src-tag muted small">来源 {{ label }}</span>{% endif %}
+{%- endmacro %}
+
 {% macro render_option(opt) -%}
 <option value="{{ opt.value }}"{% if opt.data is defined and opt.data is mapping %}{% for key, value in opt.data.items() %} data-{{ key }}="{{ value }}"{% endfor %}{% endif %}{% for key, value in opt.items() %}{% if key.startswith("data_") %} {{ key | replace("_", "-") }}="{{ value }}"{% endif %}{% endfor %}{{ " selected" if opt.selected }}>{{ opt.label }}</option>
 {%- endmacro %}
@@ -190,36 +198,64 @@
     {% endif %}
     <details class="form-card" id="add-api-form">
       <summary>添加 API / 中转站档案</summary>
-      <form method="post" action="/settings/models/add" class="form-card">
+      <form method="post" action="/settings/models/add" class="form-card" data-preset-form>
         {{ csrf_field() }}
+        <p class="small muted">① 选预设 → ② 填地址 → ③ 填密钥：保存后立即建档；之后可在卡片上获取可用型号、测试连接和检测能力。</p>
         <div class="field-row">
+          <label class="field"><span class="field-label">① 服务商预设</span>
+            <select name="preset" data-preset-select>
+              <option value="">自定义（手动填写接入方式）</option>
+              {% for preset in api_presets %}
+              <option value="{{ preset.id }}"
+                      data-adapter="{{ preset.adapter }}"
+                      data-structured="{{ preset.structured }}"
+                      data-base-url="{{ preset.base_url }}"
+                      data-max-output="{{ preset.max_output }}"
+                      data-max-context="{{ preset.max_context }}"
+                      data-stream="{{ '1' if preset.stream else ('0' if preset.stream is not none else '') }}"
+                      data-max-tokens-param="{{ preset.max_tokens_param or '' }}"
+                      data-vision="{{ '1' if preset.vision else '0' }}"
+                      data-audio="{{ '1' if preset.audio else '0' }}"
+                      data-supports-effort="{{ '1' if preset.supports_effort else '0' }}"
+                      data-conservative="{{ '1' if preset.conservative_max_output else '0' }}"
+                      data-note="{{ preset.note }}">{{ preset.label }}（max_output={{ preset.max_output }}{% if preset.conservative_max_output %}，{{ conservative_note }}{% endif %}）</option>
+              {% endfor %}
+            </select></label>
           <label class="field"><span class="field-label">名称 <span class="muted small">（如 openrouter、deepseek）</span></span>
             <input name="name" maxlength="200" placeholder="字母、数字、下划线和连字符" required></label>
-          <label class="field"><span class="field-label">接入方式</span>
-            <select name="adapter">
+        </div>
+        <p class="small muted" data-preset-summary>预设将写入：structured=按预设 · stream=按预设 · max_output=按预设。选中预设后，留空的字段会自动采用预设值；手工填写的值优先。</p>
+        <div class="field-row">
+          <label class="field"><span class="field-label">接入方式 <span class="muted small">（自定义时填写）</span></span>
+            <select name="adapter" data-preset-field="adapter">
+              <option value="">（按预设）</option>
               <option value="openai_compat">OpenAI 兼容（中转站 /v1）</option>
               <option value="anthropic">Anthropic 官方</option>
               <option value="gemini">Gemini 官方</option>
             </select></label>
-        </div>
-        <div class="field-row">
-          <label class="field"><span class="field-label">型号</span>
-            <input name="model" maxlength="200" placeholder="填写模型名，或保存后点「获取可用型号」" required></label>
-          <label class="field"><span class="field-label">接口地址 <span class="muted small">（OpenAI 兼容需填 /v1）</span></span>
-            <input name="base_url" maxlength="300" placeholder="如 https://api.example.com/v1"></label>
-          <label class="field"><span class="field-label">密钥变量名 <span class="muted small">（可留空）</span></span>
-            <input name="api_key_env" maxlength="100" placeholder="如 OPENROUTER_API_KEY"></label>
           <label class="field"><span class="field-label">结构化输出</span>
-            <select name="structured">
-              <option value="json_object" selected>json_object</option>
-              <option value="json_schema">json_schema</option>
+            <select name="structured" data-preset-field="structured">
+              <option value="">（按预设）</option>
               <option value="native">native（厂商原生）</option>
+              <option value="json_schema">json_schema</option>
+              <option value="json_object">json_object</option>
               <option value="prompt">prompt（提示词约束）</option>
             </select></label>
+          <label class="field"><span class="field-label">型号 <span class="muted small">（可留空）</span></span>
+            <input name="model" maxlength="200" placeholder="可留空，保存后在卡片上点「获取可用型号」"></label>
+        </div>
+        <div class="field-row">
+          <label class="field"><span class="field-label">② 接口地址 <span class="muted small">（OpenAI 兼容需填 /v1）</span></span>
+            <input name="base_url" maxlength="300" placeholder="如 https://api.example.com/v1" data-preset-field="base_url">
+            <span class="muted small" data-url-hint></span></label>
+          <label class="field"><span class="field-label">③ 密钥变量名 <span class="muted small">（留空自动生成）</span></span>
+            <input name="api_key_env" maxlength="100" placeholder="留空自动生成，如 OPENROUTER_API_KEY"></label>
+          <label class="field"><span class="field-label">密钥 <span class="muted small">（保存到 Windows 凭据管理器，本页不回显）</span></span>
+            <input name="key" type="password" autocomplete="off" maxlength="400" placeholder="粘贴密钥"></label>
         </div>
         <p class="small">
-          <label class="check-label small"><input type="checkbox" name="vision" value="1"> 支持看图</label>
-          <label class="check-label small"><input type="checkbox" name="audio" value="1"> 支持听音频</label>
+          <label class="check-label small"><input type="hidden" name="vision_present" value="1" disabled data-preset-presence="vision"><input type="checkbox" name="vision" value="1" data-preset-field="vision"> 支持看图</label>
+          <label class="check-label small"><input type="hidden" name="audio_present" value="1" disabled data-preset-presence="audio"><input type="checkbox" name="audio" value="1" data-preset-field="audio"> 支持听音频</label>
         </p>
         <p class="form-actions"><button class="button">添加档案</button></p>
       </form>
@@ -229,7 +265,7 @@
       <header class="card-head">
         <h3>{{ p.name }} <span class="muted small">{{ p.adapter }}</span></h3>
         <span class="card-meta">
-          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.missing_base_url %}<span class="chip state-failed">缺少接口地址</span>{% elif p.key_invalid %}<span class="chip state-failed">密钥变量名不合法</span>{% else %}<span class="chip state-failed">缺少密钥</span>{% endif %}
+          {{ status_chip(p.status) }}
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
@@ -258,9 +294,74 @@
         {% if p.missing_base_url %}
         <p class="small muted">此档案采用 OpenAI 兼容格式，留空不会自动连该厂商官方接口，请填写中转站或服务商的 <code>/v1</code> 地址。</p>
         {% endif %}
-        {% if p.audio_toggleable %}
-        <p class="small"><label class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1"{{ " checked" if p.audio }}> 支持听音频（勾选后可用于「大模型转写」）</label></p>
-        {% endif %}
+        {% set av = p.advanced["values"] %}
+        {% set srcs = p.advanced["sources"] %}
+        <details class="card-advanced" id="model-{{ p.name }}-adv">
+          <summary>高级设置（能力、输出上限、兼容参数、备用档案）</summary>
+          <input type="hidden" name="advanced_present" value="1">
+          <div class="field-row">
+            <label class="field"><span class="field-label">结构化输出</span>
+              <select name="structured" id="model-{{ p.name }}-f-structured">
+                {% for group in av["structured_groups"] %}
+                <optgroup label="{{ group.label }}">
+                  {% for opt in group.options %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}
+                </optgroup>
+                {% endfor %}
+              </select>
+              {{ src_tag(srcs["structured"]) }}</label>
+            {% if "vision" in p.advanced["editable_fields"] %}
+            <label class="field"><span class="field-label">能力</span>
+              <span class="check-label small"><input type="checkbox" name="vision" value="1" id="model-{{ p.name }}-f-vision"{{ " checked" if av["vision"] }}> 支持看图</span>
+              {{ src_tag(srcs["vision"]) }}</label>
+            {% endif %}
+            {% if "audio" in p.advanced["editable_fields"] %}
+            <label class="field"><span class="field-label">听音频</span>
+              <span class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1" id="model-{{ p.name }}-f-audio"{{ " checked" if av["audio"] }}> 支持听音频（勾选后可用于「大模型转写」）</span>
+              {{ src_tag(srcs["audio"]) }}</label>
+            {% endif %}
+            <label class="field"><span class="field-label">支持思考档位</span>
+              <span class="check-label small"><input type="checkbox" name="supports_effort" value="1" id="model-{{ p.name }}-f-supports_effort"{{ " checked" if av["supports_effort"] }}> supports_effort</span>
+              {{ src_tag(srcs["supports_effort"]) }}</label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span class="field-label">输出上限（max_output）</span>
+              <input name="max_output" inputmode="numeric" value="{{ av["max_output"] }}" id="model-{{ p.name }}-f-max_output">
+              {{ src_tag(srcs["max_output"]) }}</label>
+            <label class="field"><span class="field-label">上下文上限（max_context）</span>
+              <input name="max_context" inputmode="numeric" value="{{ av["max_context"] }}" id="model-{{ p.name }}-f-max_context">
+              {{ src_tag(srcs["max_context"]) }}</label>
+            <label class="field"><span class="field-label">超时秒数（timeout_s）</span>
+              <input name="timeout_s" inputmode="decimal" value="{{ av["timeout_s"] }}" id="model-{{ p.name }}-f-timeout_s">
+              {{ src_tag(srcs["timeout_s"]) }}</label>
+          </div>
+          {% if p.adapter == "openai_compat" %}
+          <div class="field-row">
+            <label class="field"><span class="field-label">流式输出</span>
+              <span class="check-label small"><input type="checkbox" name="stream" value="1" id="model-{{ p.name }}-f-stream"{{ " checked" if av["stream"] }}> stream</span>
+              {{ src_tag(srcs["stream"]) }}</label>
+            <label class="field"><span class="field-label">统计流式用量 <span class="muted small" id="model-{{ p.name }}-f-include_usage-note">（仅流式时生效）</span></span>
+              <span class="check-label small"><input type="checkbox" name="include_usage" value="1" id="model-{{ p.name }}-f-include_usage"{{ " checked" if av["include_usage"] }}> include_usage</span>
+              {{ src_tag(srcs["include_usage"]) }}</label>
+            <label class="field"><span class="field-label">输出上限参数名</span>
+              <select name="max_tokens_param" id="model-{{ p.name }}-f-max_tokens_param">
+                <option value="max_tokens"{{ " selected" if av["max_tokens_param"] == "max_tokens" }}>max_tokens</option>
+                <option value="max_completion_tokens"{{ " selected" if av["max_tokens_param"] == "max_completion_tokens" }}>max_completion_tokens</option>
+              </select>
+              {{ src_tag(srcs["max_tokens_param"]) }}</label>
+          </div>
+          {% endif %}
+          <div class="field-row">
+            <label class="field"><span class="field-label">备用档案 <span class="muted small">（拒答时改用，保存在 options.fallback）</span></span>
+              <select name="fallback" id="model-{{ p.name }}-f-fallback">
+                <option value="">不设置</option>
+                {{ profile_optgroups(p.fallback_groups) }}
+              </select>
+              {{ src_tag(srcs["fallback"]) }}</label>
+            <label class="field"><span class="field-label">密钥变量名 <span class="muted small">（已有变量名只读，需改名请手改 TOML）</span></span>
+              <input value="{{ av["api_key_env"] or p.suggested_key_env }}" id="model-{{ p.name }}-f-api_key_env" readonly>
+              {{ src_tag(srcs["api_key_env"]) }}</label>
+          </div>
+        </details>
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
       {% if p.gemini %}
@@ -375,7 +476,7 @@
         <h3>{{ p.name }} <span class="muted small">{{ p.harness_name }}</span></h3>
         <span class="card-meta">
           {% if p.is_legacy %}<span class="chip state-pending">旧格式（待迁移）</span>{% endif %}
-          {% if p.ready %}<span class="chip state-done">就绪</span>{% elif not p.model %}<span class="chip state-pending">没填型号</span>{% elif p.auth_issue %}<span class="chip state-failed">{{ p.auth_issue }}</span>{% else %}<span class="chip state-failed">未就绪</span>{% endif %}
+          {{ status_chip(p.status) }}
           {% if p.vision %}<span class="sig">看图</span>{% endif %}{% if p.audio %}<span class="sig">听音频</span>{% endif %}{% if p.structured != "prompt" %}<span class="sig">结构化</span>{% endif %}
         </span>
       </header>
@@ -412,10 +513,6 @@
             <span class="check-label small"><input type="hidden" name="workspace_access_present" value="1"{{ " disabled" if p.is_stateless }}><input type="checkbox" name="workspace_access" value="1"{{ " checked" if p.workspace_access }}{{ " disabled" if p.is_stateless }}{% if p.workspace_confirm %} data-workspace-toggle data-workspace-confirm="{{ p.workspace_confirm }}"{% endif %}> 开启</span>
             <span class="muted small" data-workspace-stateless-note{{ " hidden" if not p.is_stateless }}>当前为无状态模式，工作区不会生效</span></label>
           {% endif %}
-          {% if p.supports_audio_transport %}
-          <label class="field"><span class="field-label">听音频</span>
-            <span class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1"{{ " checked" if p.audio }}> 支持听音频（可用于大模型转写）</span></label>
-          {% endif %}
         </div>
         {% if p.is_codex %}
         <div class="field-row">
@@ -431,6 +528,60 @@
         {% if p.has_pool_stats %}
         <p class="small muted" data-pool-stats>当前 {{ p.harness_name }} 进程池（全部渠道合计）：活跃 {{ p.pool_active }} / 空闲 {{ p.pool_idle }}</p>
         {% endif %}
+        {% set av = p.advanced["values"] %}
+        {% set srcs = p.advanced["sources"] %}
+        <details class="card-advanced" id="harness-{{ p.name }}-adv">
+          <summary>高级设置（能力声明、分段参考输出、超时、并发、额度回落）</summary>
+          <input type="hidden" name="advanced_present" value="1">
+          {% if "structured" in p.advanced["editable_fields"] %}
+          <div class="field-row">
+            <label class="field"><span class="field-label">结构化输出</span>
+              <select name="structured" id="harness-{{ p.name }}-f-structured">
+                {% for group in av["structured_groups"] %}
+                <optgroup label="{{ group.label }}">
+                  {% for opt in group.options %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}
+                </optgroup>
+                {% endfor %}
+              </select>
+              {% if not p.is_legacy %}{{ src_tag(srcs["structured"]) }}{% endif %}</label>
+          </div>
+          {% else %}
+          <p class="small muted">结构化输出：{{ p.structured }}（本机 ACP 固定按提示词发送，只读）</p>
+          {% endif %}
+          <div class="field-row">
+            <label class="field"><span class="field-label">看图</span>
+              <span class="check-label small"><input type="checkbox" name="vision" value="1" id="harness-{{ p.name }}-f-vision"{{ " checked" if av["vision"] }}> 支持看图</span>
+              {% if not p.is_legacy %}{{ src_tag(srcs["vision"]) }}{% endif %}</label>
+            {% if "audio" in p.advanced["editable_fields"] %}
+            <label class="field"><span class="field-label">听音频</span>
+              <span class="check-label small"><input type="hidden" name="audio_present" value="1"><input type="checkbox" name="audio" value="1" id="harness-{{ p.name }}-f-audio"{{ " checked" if av["audio"] }}> 支持听音频（可用于大模型转写）</span>
+              {% if not p.is_legacy %}{{ src_tag(srcs["audio"]) }}{% endif %}</label>
+            {% endif %}
+            <label class="field"><span class="field-label">支持思考档位</span>
+              <span class="check-label small"><input type="checkbox" name="supports_effort" value="1" id="harness-{{ p.name }}-f-supports_effort"{{ " checked" if av["supports_effort"] }}> supports_effort</span>
+              {% if not p.is_legacy %}{{ src_tag(srcs["supports_effort"]) }}{% endif %}</label>
+            <label class="field"><span class="field-label">额度用尽时回落备用档案</span>
+              <span class="check-label small"><input type="checkbox" name="fallback_on_quota" value="1" id="harness-{{ p.name }}-f-fallback_on_quota"{{ " checked" if av["fallback_on_quota"] }}> fallback_on_quota</span>
+              {% if not p.is_legacy %}{{ src_tag(srcs["fallback_on_quota"]) }}{% endif %}</label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span class="field-label">输出上限（max_output）</span>
+              <input name="max_output" inputmode="numeric" value="{{ av["max_output"] }}" id="harness-{{ p.name }}-f-max_output">
+              {% if not p.is_legacy %}{{ src_tag(srcs["max_output"]) }}{% endif %}</label>
+            <label class="field"><span class="field-label">上下文上限（max_context）</span>
+              <input name="max_context" inputmode="numeric" value="{{ av["max_context"] }}" id="harness-{{ p.name }}-f-max_context">
+              {% if not p.is_legacy %}{{ src_tag(srcs["max_context"]) }}{% endif %}</label>
+            <label class="field"><span class="field-label">超时秒数（timeout_s）</span>
+              <input name="timeout_s" inputmode="decimal" value="{{ av["timeout_s"] }}" id="harness-{{ p.name }}-f-timeout_s">
+              {% if not p.is_legacy %}{{ src_tag(srcs["timeout_s"]) }}{% endif %}</label>
+          </div>
+          <div class="field-row">
+            <label class="field"><span class="field-label">并发上限（max_concurrency）</span>
+              <input name="max_concurrency" inputmode="numeric" value="{{ av["max_concurrency"] }}" id="harness-{{ p.name }}-f-max_concurrency">
+              {% if not p.is_legacy %}{{ src_tag(srcs["max_concurrency"]) }}{% endif %}</label>
+          </div>
+          <p class="muted small">进程池（pool_max_processes）、空闲回收（idle_timeout_s）、会话清理（cleanup_conversation）等低频参数保留在 config.toml。</p>
+        </details>
         <p class="form-actions"><button class="button">保存</button></p>
       </form>
       <div class="form-actions profile-actions">

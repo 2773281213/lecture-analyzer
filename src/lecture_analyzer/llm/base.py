@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from typing import Any, Generic, Literal, Sequence, TypeVar
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError, field_validator, model_validator
 
 AdapterType = Literal["anthropic", "gemini", "openai_compat"]
 HarnessKind = Literal["claude-code", "antigravity", "deepseek-harness", "codex", "custom-acp", "acp"]
@@ -167,6 +167,12 @@ class ModelProfile(_TargetBase):
     price_out: float = 0.0  # 美元 / 百万输出 token
     price_cache_read: float = 0.0  # 美元 / 百万缓存命中 token；0 或未填表示未知，沿用 price_in
     options: dict[str, Any] = {}  # 适配器专属选项（先用 ApiOptions 校验并只回填显式写出的键）
+    # C-9：探测快照把本次实际使用的密钥与请求地址固定在副本里，不进入配置序列化，也不回写盘。
+    _probe_api_key_overridden: bool = PrivateAttr(default=False)
+    _probe_api_key: str | None = PrivateAttr(default=None)
+    _probe_base_url_overridden: bool = PrivateAttr(default=False)
+    _probe_base_url: str | None = PrivateAttr(default=None)
+    _probe_missing_base_url: bool | None = PrivateAttr(default=None)
 
     @field_validator("options", mode="before")
     @classmethod
@@ -176,15 +182,18 @@ class ModelProfile(_TargetBase):
             raise ValueError("options 必须是表（dict）")
         return ApiOptions.model_validate(value).model_dump(exclude_unset=True)
 
-    @model_validator(mode="before")
-    @classmethod
-    def _structured_default_by_adapter(cls, values: Any) -> Any:
-        """D14：输入里确实没有 structured 时才按 adapter 给缺省值；显式写的值（含空串/false）原样交给校验。"""
-        if isinstance(values, dict) and "structured" not in values:
-            default = _STRUCTURED_DEFAULTS.get(str(values.get("adapter") or ""))
+    @model_validator(mode="after")
+    def _structured_default_by_adapter(self) -> "ModelProfile":
+        """D14：输入里确实没有 structured 时才按 adapter 给缺省值；model_fields_set 保留「没写」信息。
+
+        放在 after 阶段用 object.__setattr__ 填入，不把缺省值算作显式写入，来源标签才能区分
+        「默认」与 config.toml；显式写的值（含空串/false）仍由字段校验处理。
+        """
+        if "structured" not in self.model_fields_set:
+            default = _STRUCTURED_DEFAULTS.get(str(self.adapter or ""))
             if default:
-                return {**values, "structured": default}
-        return values
+                object.__setattr__(self, "structured", default)
+        return self
 
     @property
     def is_configured(self) -> bool:
@@ -192,11 +201,30 @@ class ModelProfile(_TargetBase):
 
     def api_key(self) -> str | None:
         """密钥：Windows 凭据管理器里保存的优先，没有时用环境变量（含 .env）。"""
+        if self._probe_api_key_overridden:
+            return self._probe_api_key
         if not self.api_key_env:
             return None
         from ..credentials import get_secret  # 延迟导入：只在真正需要密钥时加载 keyring
 
         return get_secret(self.api_key_env)
+
+    def with_probe_api_key(self, value: str | None) -> "ModelProfile":
+        """返回绑定本次探测快照密钥的副本（C-9：请求内容与指纹、脱敏共用同一份凭据）。"""
+        copy = self.model_copy()
+        copy._probe_api_key_overridden = True
+        copy._probe_api_key = value or None
+        return copy
+
+    def with_probe_snapshot(
+        self, value: str | None, base_url: str | None, *, missing_base_url: bool | None = None
+    ) -> "ModelProfile":
+        """返回同时绑定快照密钥、实际请求地址与缺地址判定的副本。"""
+        copy = self.with_probe_api_key(value)
+        copy._probe_base_url_overridden = True
+        copy._probe_base_url = base_url or None
+        copy._probe_missing_base_url = missing_base_url
+        return copy
 
     @property
     def stream_idle_s(self) -> float:
@@ -222,6 +250,8 @@ class ModelProfile(_TargetBase):
 
         C-11 三态：.env 里显式留空的变量按「空」处理，不回落 config.toml；变量完全未设置时才回落。
         """
+        if self._probe_base_url_overridden:
+            return self._probe_base_url
         if self.base_url_env:
             value = os.environ.get(self.base_url_env, "").strip()
             if value:
@@ -234,6 +264,8 @@ class ModelProfile(_TargetBase):
 
     def request_url(self) -> str:
         """档案实际请求的接口地址（含各 SDK 在档案没填地址时会自己读取的环境变量）。"""
+        if self._probe_missing_base_url is True:
+            return ""
         url = (self.resolved_base_url() or "").strip()
         if url:
             return url
@@ -264,12 +296,23 @@ class ModelProfile(_TargetBase):
         OPENAI_BASE_URL 本身就指向 api.openai.com。后者虽然“解析出了地址”，但不是用户为这个档案显式填的，
         仍可能把别家的密钥发给 OpenAI。显式写在档案 base_url 里的官方地址不受此限（用户明确知道自己填了什么）。
         """
+        if self._probe_missing_base_url is not None:
+            # C-9：快照补齐 SDK 默认地址前先冻结原档案的缺地址判定，避免绕过 D-1 防误发保护。
+            return self._probe_missing_base_url
         if not self.requires_explicit_base_url:
             return False
-        if not self.resolved_base_url() and not os.environ.get("OPENAI_BASE_URL", "").strip():
+        if self.resolved_base_url():
+            # 档案里生效的显式地址（base_url / base_url_env 非空）按用户明确指定放行；
+            # .env 显式清空后的历史 TOML base_url 不参与放行（resolved_base_url 返回 None）。
+            return False
+        sdk_url = os.environ.get("OPENAI_BASE_URL", "").strip()
+        if not sdk_url:
             return True
-        explicit_base = (self.base_url or "").strip()
-        return not explicit_base and self._endpoint_host().rstrip(".") == "api.openai.com"
+        try:
+            host = (urlsplit(sdk_url).hostname or "").casefold().rstrip(".")
+        except ValueError:
+            host = ""
+        return host == "api.openai.com"
 
     def _endpoint_host(self) -> str:
         """实际请求地址的主机名（小写）；地址写坏时返回空串。"""

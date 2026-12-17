@@ -41,6 +41,10 @@ class HarnessSessionLost(LLMError):
     """原生会话在服务端已不存在（被清理/过期），应作废映射并新建会话；QA 由漏轮补齐兜底历史。"""
 
 
+class HarnessToolCallError(LLMError):
+    """纯分析模式下收到白名单外的 tool_call：通知取消本轮并作废会话，不重试也不回落。"""
+
+
 # 能由本程序设置输出上限的 Harness 渠道（Claude Code 经 CLAUDE_CODE_MAX_OUTPUT_TOKENS）；
 # 其余渠道的 CLI 不接受本程序设置的上限，max_output 只参与分段规划。
 _NATIVE_OUTPUT_LIMIT = {"claude-code"}

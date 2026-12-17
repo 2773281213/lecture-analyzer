@@ -1264,6 +1264,104 @@
     return data;
   }
 
+  // U-4：测试连接 / 检测能力成功后，用服务端返回的 status 立即更新卡片头部的状态 chip
+  function applyStatus(card, status) {
+    if (!card || !status) return;
+    const chip = card.querySelector("[data-status-chip]");
+    if (!chip) return;
+    chip.className = "chip " + (status.cls || "");
+    chip.textContent = status.label || "";
+    if (status.title) chip.title = status.title;
+    else chip.removeAttribute("title");
+  }
+
+  // U-3/U-5：通用的「用户改过就不覆盖」默认值填充（预设联动与 Harness 型号联动共用）
+  function applyDefaultValue(field, value) {
+    if (!field) return;
+    const text = value == null ? "" : String(value);
+    const last = field.dataset.lastDefault == null ? field.value : field.dataset.lastDefault;
+    if (!field.dataset.userEdited || field.value === last) {
+      field.value = text;
+      field.dataset.lastDefault = text;
+    }
+  }
+
+  // U-3：presence 默认 disabled，无 JS 提交不带它（沿用预设）；由预设联动或用户操作勾选框后启用。
+  function enablePresetPresence(form, name) {
+    if (!form || !name) return;
+    const field = form.querySelector('input[type="hidden"][data-preset-presence="' + name + '"]');
+    if (field) field.disabled = false;
+  }
+
+  function syncPreset(form, select, applyValues) {
+    if (!form || !select) return;
+    const opt = select.options[select.selectedIndex];
+    const preset = Boolean(opt && opt.value);
+    function fill(name, value) {
+      if (!applyValues) return;
+      const field = form.querySelector('[data-preset-field="' + name + '"]');
+      if (!field) return;
+      if (field.type === "checkbox") {
+        if (!field.dataset.userEdited) {
+          field.checked = Boolean(value);
+          field.dataset.lastDefault = field.checked ? "1" : "0";
+        }
+      } else {
+        applyDefaultValue(field, value);
+      }
+    }
+    if (opt) {
+      fill("adapter", opt.dataset.adapter || "");
+      fill("structured", opt.dataset.structured || "");
+      fill("base_url", opt.dataset.baseUrl || "");
+      fill("vision", opt.dataset.vision === "1");
+      fill("audio", opt.dataset.audio === "1");
+      if (applyValues && opt.value && opt.dataset.adapter) {
+        enablePresetPresence(form, "vision");
+        enablePresetPresence(form, "audio");
+      }
+    }
+    const summary = form.querySelector("[data-preset-summary]");
+    if (summary) {
+      if (!preset) {
+        summary.textContent = "预设将写入：structured=按预设 · stream=按预设 · max_output=按预设。自定义档案可按需填写接入方式与结构化输出。";
+      } else {
+        const streamText = opt.dataset.stream === "1" ? "开" : (opt.dataset.stream === "0" ? "关" : "按适配器");
+        let text = "预设将写入：structured=" + (opt.dataset.structured || "按预设")
+          + " · stream=" + streamText + " · max_output=" + (opt.dataset.maxOutput || "按预设");
+        if (opt.dataset.maxTokensParam) text += " · max_tokens_param=" + opt.dataset.maxTokensParam;
+        if (opt.dataset.conservative === "1") text += "（保守值，长课会多分段）";
+        if (opt.dataset.note) text += "。" + opt.dataset.note;
+        summary.textContent = text;
+      }
+    }
+    syncPresetUrlHint(form);
+  }
+
+  function syncPresetUrlHint(form) {
+    if (!form) return;
+    const hint = form.querySelector("[data-url-hint]");
+    if (!hint) return;
+    const select = form.querySelector("[data-preset-select]");
+    const opt = select && select.selectedOptions && select.selectedOptions[0];
+    const adapterField = form.querySelector('[data-preset-field="adapter"]');
+    const urlField = form.querySelector('[data-preset-field="base_url"]');
+    const adapter = (adapterField && adapterField.value) || (opt && opt.dataset.adapter) || "";
+    let text = "";
+    let kind = "";
+    if (adapter === "openai_compat" && urlField) {
+      const url = urlField.value.trim();
+      const presetUrl = (opt && opt.dataset.baseUrl) || "";
+      if (url && (!presetUrl || url !== presetUrl)) {
+        if (/\/v1\/?$/.test(url)) { text = "已含 /v1 ✓"; kind = "is-ok"; }
+        else { text = "可能缺少 /v1"; kind = "is-error"; }
+      }
+    }
+    hint.textContent = text;
+    hint.classList.toggle("is-ok", kind === "is-ok");
+    hint.classList.toggle("is-error", kind === "is-error");
+  }
+
   // 设置页：步骤勾选清单、无状态模式联动与高风险工作区二次确认
   function syncStepAvailability(select) {
     const form = select && select.closest("form");
@@ -1311,12 +1409,35 @@
     document.querySelectorAll("form [data-workspace-mode]").forEach(function (select) {
       syncWorkspaceMode(select.closest("form"));
     });
+    document.querySelectorAll("[data-preset-form]").forEach(function (form) {
+      syncPreset(form, form.querySelector("[data-preset-select]"), false);
+    });
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", setupSettingsEnhancements);
   else setupSettingsEnhancements();
 
+  document.addEventListener("input", function (event) {
+    const field = event.target.closest("[data-preset-field]");
+    if (field) {
+      field.dataset.userEdited = "1";
+      if (field.dataset.presetField === "base_url") syncPresetUrlHint(field.closest("[data-preset-form]"));
+    }
+  });
+
   document.addEventListener("change", function (event) {
+    const presetSelect = event.target.closest("[data-preset-select]");
+    if (presetSelect) syncPreset(presetSelect.closest("[data-preset-form]"), presetSelect, true);
+    const presetField = event.target.closest("[data-preset-field]");
+    if (presetField) {
+      presetField.dataset.userEdited = "1";
+      if (presetField.tagName === "INPUT" && presetField.type === "checkbox") {
+        enablePresetPresence(presetField.closest("[data-preset-form]"), presetField.name);
+      }
+      if (presetField.dataset.presetField === "adapter" || presetField.dataset.presetField === "base_url") {
+        syncPresetUrlHint(presetField.closest("[data-preset-form]"));
+      }
+    }
     const select = event.target.closest("select[data-steps-select]");
     if (select) syncStepAvailability(select);
     const mode = event.target.closest("select[data-workspace-mode]");
@@ -1460,6 +1581,7 @@
         status.classList.toggle("is-ok", Boolean(data.ok));
         status.classList.toggle("is-error", !data.ok);
       }
+      applyStatus(card, data.status);
     } catch (error) {
       if (status) {
         status.textContent = "测试失败：" + (error.message || "网络错误");
@@ -1506,8 +1628,26 @@
         body: body.toString(),
       });
       const data = await readJsonResponse(resp, "能力检测");
+      if (data.discarded) {
+        // U-4：配置已改变/结果被丢弃：采用服务端返回的当前状态，清空旧能力结果后结束。
+        applyStatus(card, data.status);
+        if (box) {
+          box.replaceChildren();
+          box.hidden = true;
+        }
+        if (status) {
+          status.textContent = data.message || "配置已改变，本次结果未保存";
+          status.classList.remove("is-ok");
+          status.classList.add("is-error");
+        }
+        return;
+      }
       if (!resp.ok || !data.ok) throw new Error(data.error || data.message || "检测失败（HTTP " + resp.status + "）");
-      if (status) status.textContent = data.message || "能力检测完成";
+      if (status) {
+        status.classList.remove("is-error");
+        status.textContent = data.message || "能力检测完成";
+      }
+      applyStatus(card, data.status);
       if (!box) return;
       const results = data.results || [];
       results.forEach(function (result) {
@@ -1841,10 +1981,7 @@
     const modelInput = sel.form.querySelector("[data-harness-model]");
     const opt = sel.options[sel.selectedIndex];
     if (!modelInput || !opt) return;
-    if (!modelInput.dataset.userEdited || modelInput.value === modelInput.dataset.lastDefault) {
-      modelInput.value = opt.dataset.defaultModel || "";
-      modelInput.dataset.lastDefault = modelInput.value;
-    }
+    applyDefaultValue(modelInput, opt.dataset.defaultModel || "");
   });
   document.addEventListener("input", function (event) {
     const inp = event.target.closest("[data-harness-model]");

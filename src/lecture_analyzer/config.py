@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, ValidationError
@@ -39,6 +40,7 @@ DEFAULT_CONFIG_NAME = "config.toml"
 _ENV_LOCK = threading.RLock()
 _ENV_STATE: dict[Path, dict[str, dict[str, Any]]] = {}
 _ACTIVE_ENV_PATH: Path | None = None
+_ENV_REVISION = 0
 
 
 def _revoke_env_record(env_path: Path) -> None:
@@ -62,12 +64,19 @@ def _revoke_env_record(env_path: Path) -> None:
 
 def _reset_env_state() -> None:
     """撤销仍由程序持有的注入，并清空 .env 注入记录与「当前 .env」（测试隔离用）。"""
-    global _ACTIVE_ENV_PATH
+    global _ACTIVE_ENV_PATH, _ENV_REVISION
     with _ENV_LOCK:
         for env_path in list(_ENV_STATE):
             _revoke_env_record(env_path)
         _ENV_STATE.clear()
         _ACTIVE_ENV_PATH = None
+        _ENV_REVISION += 1
+
+
+def env_revision() -> int:
+    """.env 注入状态修订号；探测快照采集期间变化则重采，避免混用两次热重载的密钥/地址。"""
+    with _ENV_LOCK:
+        return _ENV_REVISION
 
 # 各步骤对模型能力的要求；步骤键的单一来源（dataflow.STEP_ORDER 与 config_edit.STEP_LABELS 使用同一顺序）
 STEP_ORDER: tuple[str, ...] = (
@@ -773,19 +782,8 @@ def find_config_path(explicit: Path | None = None) -> Path:
                       "安装版请先打开「课程书架」完成首次设置")
 
 
-def load_env_file(path: Path) -> None:
-    """读取 .env：填了值的项覆盖进程里已有的同名环境变量，空项忽略；并回收上次注入、这次删除或置空的项。
-
-    注入状态按 .env 的规范路径分别记录（多书库、切换书库时互不串），全部读写在一把模块锁内完成：
-    - 切换到另一份 .env（另一个配置根）时，先撤销上一个根仍由程序持有的注入（当前值等于当初注入的值
-      才恢复原值，原值 None 则 pop），再注入新根的值：环境里同一时刻只保留当前配置根的注入；
-    - 上次由这份 .env 注入、这次已删除或置空的键：当前值仍等于当初注入的值时，恢复首次覆盖前的原值
-      （原值为 None 时直接 pop）；当前值已被别处改过时不擅自动它，只停止跟踪；
-    - 注入新值（非空）并记录首次覆盖前的原值。
-    项目配置优先：例如在 Claude Code 里运行时，它自己设置的 ANTHROPIC_BASE_URL（官方地址）
-    不应盖过 .env 里的中转地址和中转密钥；而 .env 里留空的项也不应清掉已有的有效值。
-    """
-    global _ACTIVE_ENV_PATH
+def read_env_view(path: Path) -> dict[str, str]:
+    """一次性读取 .env 键值到内存（不修改 os.environ）；缺失文件返回空表。"""
     env_path = Path(path).resolve()
     try:
         items = dict(dotenv_values(env_path))
@@ -793,6 +791,13 @@ def load_env_file(path: Path) -> None:
         raise ConfigError(f"环境变量文件 {env_path} 不是 UTF-8 编码，请用 UTF-8 另存：{exc}") from exc
     except OSError as exc:
         raise ConfigError(f"无法读取环境变量文件 {env_path}：{exc}") from exc
+    return {str(key): "" if value is None else str(value) for key, value in items.items()}
+
+
+def _apply_env_items(env_path: Path, items: Mapping[str, str]) -> None:
+    """把已读出的 .env 键值应用到进程环境（C-10 注入/回收规则）；调用方持 _ENV_LOCK。"""
+    global _ACTIVE_ENV_PATH, _ENV_REVISION
+    env_path = Path(env_path).resolve()
     with _ENV_LOCK:
         # 切换配置根：先撤销上一个根仍由程序持有的注入（当前值等于注入值才恢复原值，
         # 原值 None 则 pop），再注入新根的值；环境里同一时刻只保留当前配置根的注入。
@@ -824,6 +829,24 @@ def load_env_file(path: Path) -> None:
         if not injected:
             _ENV_STATE.pop(env_path, None)
         _ACTIVE_ENV_PATH = env_path
+        _ENV_REVISION += 1
+
+
+def load_env_file(path: Path) -> None:
+    """读取 .env：填了值的项覆盖进程里已有的同名环境变量，空项忽略；并回收上次注入、这次删除或置空的项。
+
+    注入状态按 .env 的规范路径分别记录（多书库、切换书库时互不串），全部读写在一把模块锁内完成：
+    - 切换到另一份 .env（另一个配置根）时，先撤销上一个根仍由程序持有的注入（当前值等于当初注入的值
+      才恢复原值，原值 None 则 pop），再注入新根的值：环境里同一时刻只保留当前配置根的注入；
+    - 上次由这份 .env 注入、这次已删除或置空的键：当前值仍等于当初注入的值时，恢复首次覆盖前的原值
+      （原值为 None 时直接 pop）；当前值已被别处改过时不擅自动它，只停止跟踪；
+    - 注入新值（非空）并记录首次覆盖前的原值。
+    项目配置优先：例如在 Claude Code 里运行时，它自己设置的 ANTHROPIC_BASE_URL（官方地址）
+    不应盖过 .env 里的中转地址和中转密钥；而 .env 里留空的项也不应清掉已有的有效值。
+    """
+    env_path = Path(path).resolve()
+    items = read_env_view(env_path)
+    _apply_env_items(env_path, items)
 
 
 def env_origin(name: str, env_path: Path | None = None) -> str:
@@ -863,6 +886,132 @@ _SDK_BASE_URL_VARS = {
     "gemini": "GOOGLE_GEMINI_BASE_URL",
     "openai_compat": "OPENAI_BASE_URL",
 }
+
+
+_DEFAULT_REQUEST_URLS: dict[str, str] = {
+    "openai_compat": "https://api.openai.com/v1/",
+    "anthropic": "https://api.anthropic.com",
+    "gemini": "https://generativelanguage.googleapis.com/",
+}
+_DEFAULT_REQUEST_LABELS: dict[str, str] = {
+    "openai_compat": "默认：OpenAI 官方 (api.openai.com)",
+    "anthropic": "默认：Anthropic 官方",
+    "gemini": "默认：Google 官方",
+}
+
+
+def _env_value_and_origin(
+    name: str,
+    env_view: Mapping[str, Any],
+    os_environ_view: Mapping[str, Any],
+) -> tuple[str, str]:
+    """纯函数：按 C-10 注入结果返回 (生效值, 来源 kind)。
+
+    .env 非空值覆盖系统环境变量；.env 显式为空且系统变量为空时算 dotenv_empty；
+    .env 空项不覆盖已有的系统变量。
+    """
+    if not name:
+        return "", ""
+    env_has = name in env_view
+    env_raw = env_view.get(name) if env_has else None
+    env_text = "" if env_raw is None else str(env_raw)
+    if env_has and env_text:
+        return env_text, ("dotenv" if env_text.strip() else "dotenv_empty")
+    system_text = str(os_environ_view.get(name, "") or "")
+    if system_text.strip():
+        return system_text, "system"
+    if env_has:
+        return env_text, ("dotenv" if env_text.strip() else "dotenv_empty")
+    return "", ""
+
+
+def resolve_request_endpoint(
+    target: ModelProfile | HarnessChannel,
+    env_view: Mapping[str, Any],
+    os_environ_view: Mapping[str, Any],
+) -> tuple[str, bool, Source]:
+    """纯函数：一次解析实际请求地址、缺地址判定与来源（不再读磁盘/环境变量）。"""
+    if isinstance(target, HarnessChannel):
+        return "", False, Source("unset", "", "本机 Harness 不需要接口地址")
+
+    resolved_url = ""
+    url_source: Source | None = None
+    if target.base_url_env:
+        env_val, env_origin_kind = _env_value_and_origin(
+            target.base_url_env, env_view, os_environ_view
+        )
+        if env_val.strip():
+            resolved_url = env_val.strip()
+            if env_origin_kind == "dotenv":
+                url_source = Source(
+                    "dotenv", target.base_url_env, f".env 的 {target.base_url_env}"
+                )
+            else:
+                url_source = Source(
+                    "system_env", target.base_url_env,
+                    f"系统环境变量 {target.base_url_env}",
+                )
+        elif env_origin_kind == "dotenv_empty":
+            url_source = Source(
+                "dotenv", target.base_url_env,
+                f".env 的 {target.base_url_env}（已清空）",
+            )
+        elif (target.base_url or "").strip():
+            resolved_url = (target.base_url or "").strip()
+            url_source = Source("toml", "", "config.toml")
+    elif (target.base_url or "").strip():
+        resolved_url = (target.base_url or "").strip()
+        url_source = Source("toml", "", "config.toml")
+
+    sdk_var = _SDK_BASE_URL_VARS.get(target.adapter, "")
+    sdk_url = ""
+    sdk_source: Source | None = None
+    if sdk_var:
+        sdk_val, sdk_origin_kind = _env_value_and_origin(
+            sdk_var, env_view, os_environ_view
+        )
+        if sdk_val.strip():
+            sdk_url = sdk_val.strip()
+            if sdk_origin_kind == "dotenv":
+                sdk_source = Source("dotenv", sdk_var, f".env 的 {sdk_var}（SDK 读取）")
+            else:
+                sdk_source = Source("sdk_env", sdk_var, f"系统环境变量 {sdk_var}（SDK 读取）")
+
+    requires_explicit = (
+        target.adapter == "openai_compat"
+        and target.api_key_env.strip() != "OPENAI_API_KEY"
+    )
+    missing = False
+    if requires_explicit:
+        if not resolved_url:
+            if not sdk_url:
+                missing = True
+            else:
+                try:
+                    host = (urlsplit(sdk_url).hostname or "").casefold().rstrip(".")
+                except ValueError:
+                    host = ""
+                missing = host == "api.openai.com"
+        # 档案里生效的显式地址（base_url 或 base_url_env 非空）始终按用户明确指定放行；
+        # 已被 .env 显式清空的历史 TOML base_url 不算有效显式地址。
+
+    if missing:
+        if url_source is not None and url_source.label.endswith("（已清空）"):
+            source = url_source
+        else:
+            source = Source("unset", target.base_url_env or "", "未填写接口地址")
+        return "", True, source
+
+    if resolved_url:
+        return resolved_url, False, url_source or Source("toml", "", "config.toml")
+    if sdk_url:
+        return sdk_url, False, sdk_source or Source("sdk_env", sdk_var, sdk_var)
+    if target.adapter == "openai_compat" and target.requires_explicit_base_url:
+        return "", False, Source("unset", "", "未填（需填中转 /v1 地址）")
+    default_url = _DEFAULT_REQUEST_URLS.get(target.adapter, "")
+    return default_url, False, Source(
+        "default", "", _DEFAULT_REQUEST_LABELS.get(target.adapter, "默认地址")
+    )
 
 
 def _env_field_source(name: str, env_path: Path | None) -> Source | None:
@@ -950,14 +1099,23 @@ def field_sources(
     return {"model": model_source, "base_url": url_source, "api_key": key_source}
 
 
-def _apply_model_env(profile: ModelProfile, env_path: Path | None = None) -> ModelProfile:
+def _apply_model_env(
+    profile: ModelProfile,
+    env_path: Path | None = None,
+    *,
+    env_view: Mapping[str, str] | None = None,
+) -> ModelProfile:
     """model_env 三态（C-11）：环境有非空值就用它；.env 显式为空按空处理；变量未设置才沿用 config.toml。"""
     if not profile.model_env:
         return profile
     value = os.environ.get(profile.model_env, "").strip()
     if value:
         return profile.model_copy(update={"model": value})
-    if env_origin(profile.model_env, env_path) == "dotenv_empty":
+    if env_view is not None:
+        origin = _env_value_and_origin(profile.model_env, env_view, os.environ)[1]
+    else:
+        origin = env_origin(profile.model_env, env_path)
+    if origin == "dotenv_empty":
         return profile.model_copy(update={"model": ""})
     return profile
 
@@ -1176,10 +1334,30 @@ _CONFIG_TOP_LEVEL = frozenset({*_SECTION_MODELS, "models", "harnesses", "steps",
 _DEPRECATED_REPORT_FIELDS = frozenset({"language", "disagreement_gap"})
 
 
-def load_config(path: Path | None = None) -> AppConfig:
-    config_path = find_config_path(path)
+def load_config(
+    path: Path | None = None, *, _env_view: Mapping[str, str] | None = None
+) -> AppConfig:
+    if _env_view is None:
+        config_path = find_config_path(path)
+    else:
+        # C-9 快照专用：严格绑定用户给出的配置文件，禁止 find_config_path 回退到
+        # LEC_CONFIG / 当前目录 / 桌面保存的其他书库，避免 A 的 .env 套到 B 的配置上。
+        if path is None:
+            raise ConfigError("当前配置文件不可读，已取消")
+        config_path = Path(path)
+        if not config_path.is_file():
+            raise ConfigError(f"当前配置文件不可读，已取消：{config_path}")
+        config_path = config_path.resolve()
     env_path = config_path.parent / ".env"
-    load_env_file(env_path)
+    loaded_env_view: dict[str, str] | None = None
+    if _env_view is None:
+        load_env_file(env_path)
+    else:
+        loaded_env_view = {
+            str(key): "" if value is None else str(value)
+            for key, value in _env_view.items()
+        }
+        _apply_env_items(env_path, loaded_env_view)
     try:
         with config_path.open("rb") as f:
             raw = tomllib.load(f)
@@ -1279,8 +1457,12 @@ def load_config(path: Path | None = None) -> AppConfig:
                         options, HarnessChannel, f"models.{name}.options", issues, target=target,
                     )
                 try:
-                    harnesses.setdefault(name, _promote_legacy_harness(name, work))
-                    legacy.add(name)
+                    promoted = _promote_legacy_harness(name, work)
+                    # U-5：只登记真正生效的旧表来源；新旧同名并存时新 [harnesses] 优先，
+                    # 旧表照常校验但不计入 legacy_harness_models，保存高级字段也只写生效的新表。
+                    if name not in harnesses:
+                        harnesses[name] = promoted
+                        legacy.add(name)
                 except ValidationError as exc:
                     issue = _invalid_profile_issue("models", name, exc, legacy_harness=True)
                     issues.append(issue)
@@ -1293,7 +1475,9 @@ def load_config(path: Path | None = None) -> AppConfig:
                     options, ApiOptions, f"models.{name}.options", issues, target=name,
                 )
             try:
-                models[name] = _apply_model_env(ModelProfile(name=name, **work), env_path)
+                models[name] = _apply_model_env(
+                    ModelProfile(name=name, **work), env_path, env_view=loaded_env_view
+                )
             except ValidationError as exc:
                 issue = _invalid_profile_issue("models", name, exc)
                 issues.append(issue)

@@ -377,7 +377,7 @@ def test_readiness_converges_across_settings_views_cli_and_doctor(example_config
     html = TestClient(create_app(cfg), base_url=BASE).get("/settings").text
     card = html[html.index(f'id="model-{name}"'):]
     card = card[:card.index("</article>")]
-    assert "就绪" in card and "缺少密钥" not in card
+    assert "本机免密·未验证" in card and "缺少密钥" not in card
     if scenario == "existing_profile_local_url":
         assert "本机免密（可选填）" in card and 'name="key"' in card  # 保留密钥框，鉴权网关可以按需填写
 
@@ -572,12 +572,21 @@ def _handler_for(fake: FakeOllama) -> type[BaseHTTPRequestHandler]:
         def do_POST(self) -> None:  # noqa: N802
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             self._record(body)
+            reply = fake.reply
+            # C-8：能力探针是语义探针，按请求内容返回正确结果；其他请求仍用 THINK_REPLY
+            messages_text = json.dumps(body.get("messages") or [], ensure_ascii=False)
+            if "17 + 25" in messages_text:
+                reply = '{"sum_7f": 42, "sky_k2": "blue"}'
+            elif "image_url" in messages_text:
+                reply = "RGB"
+            elif "input_audio" in messages_text:
+                reply = "四八二"
             if self.path.rstrip("/") != "/v1/chat/completions":
                 self._send_json(404, {"error": {"message": "not found"}})
             elif not body.get("stream"):
                 self._send_json(200, {
                     "id": "chatcmpl-local", "object": "chat.completion", "created": 0, "model": body["model"],
-                    "choices": [{"index": 0, "message": {"role": "assistant", "content": fake.reply},
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": reply},
                                  "finish_reason": "stop"}],
                     "usage": fake.USAGE,
                 })
@@ -585,15 +594,15 @@ def _handler_for(fake: FakeOllama) -> type[BaseHTTPRequestHandler]:
                 self._send_json(400, {"error": {"message": "unknown field: stream_options",
                                                 "type": "invalid_request_error"}})
             else:
-                self._stream(body)
+                self._stream(body, reply)
 
-        def _stream(self, body: dict[str, Any]) -> None:
+        def _stream(self, body: dict[str, Any], reply: str) -> None:
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             base = {"id": "chatcmpl-local", "object": "chat.completion.chunk", "created": 0, "model": body["model"]}
-            pieces = [fake.reply[i:i + 6] for i in range(0, len(fake.reply), 6)]
+            pieces = [reply[i:i + 6] for i in range(0, len(reply), 6)]
             for index, piece in enumerate(pieces):
                 delta = {"role": "assistant", "content": piece} if index == 0 else {"content": piece}
                 self._event({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})

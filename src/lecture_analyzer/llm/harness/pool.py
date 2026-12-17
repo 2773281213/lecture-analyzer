@@ -885,6 +885,8 @@ class HarnessPool:
                         bump_epoch_locked()
                         self._drop_locked(key)
                     if record:
+                        # D13：已 ready 的会话被作废时 _close_proc 不清理原生会话，这里显式补上避免泄漏
+                        self._cleanup_record(record)
                         self._store.delete_if(course_id, purpose, expected_identity=_record_identity(record))
                     _LOG.info("Harness 会话首轮未完成即被关闭（%s/%s），作废重建", course_id, purpose)
                 raise

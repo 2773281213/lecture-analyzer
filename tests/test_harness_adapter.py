@@ -2060,6 +2060,7 @@ cleanup_conversation = true
         def generate_text(self, parts, **_kwargs):
             if any(isinstance(p, AudioPart) for p in parts):
                 seen_audio.append(self.profile.audio)
+                return SimpleNamespace(output="四八二", usage=Usage())
             return SimpleNamespace(output="OK", usage=Usage())
 
     monkeypatch.setattr("lecture_analyzer.llm.probe.create_provider", _FakeProbeProvider)

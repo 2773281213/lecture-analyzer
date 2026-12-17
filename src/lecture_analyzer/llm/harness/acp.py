@@ -18,6 +18,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import os
 import queue
 import re
 import subprocess
@@ -28,7 +29,8 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from urllib.parse import unquote, urlsplit
 
 from ...proc import kill_tree
 from ..base import (
@@ -49,6 +51,7 @@ from . import (
     HarnessCancelled,
     HarnessRequest,
     HarnessResponse,
+    HarnessToolCallError,
     classify_cli_error,
     is_generic_cli_failure,
     is_session_uuid,
@@ -208,6 +211,10 @@ class AcpSpec:
     )
     logger_name: str = ""
     login_hint: str = ""
+    # H-12 / D13：工具调用拦截策略是渠道内置规格值，不做成 TOML 配置项。
+    # cancel 路径保留；只有在 A-9 / A-12 / A-13 实测确认 tool_call 通知可靠且误触发可接受后，
+    # 才可把对应渠道（如 agy）从 observe 切换为 cancel。实测前默认 observe，只记录并计数。
+    tool_call_policy: Literal["cancel", "observe"] = "observe"
 
 
 # agy 的规格：⚠ 告警过滤、设模型方式（set_model 优先，set_config_option 回退）、恢复/清理方式都写在这里
@@ -228,6 +235,9 @@ AGY_SPEC = AcpSpec(
     models_command=("models",),
     logger_name="antigravity",
     login_hint="agy",
+    # 待实测 A-9 / A-12 / A-13：确认 tool_call 通知时机与频率、增量字段和权限拦截行为前，
+    # agy 先 observe 止损（只记录并计数）；满足方案前置条件后再评估是否改回 cancel。
+    tool_call_policy="observe",
 )
 
 # DeepSeek Harness：走 dsh --profile acp（不用 headless），设模型用 set_config_option 的分组值
@@ -248,6 +258,7 @@ DSH_SPEC = AcpSpec(
     models_command=None,
     logger_name="deepseek-harness",
     login_hint="dsh",
+    tool_call_policy="observe",
 )
 
 # 自定义 ACP：兼容外部 ACP v1（企业/Key 版 gemini --acp、kimi acp、devin acp、kiro-cli 等），
@@ -267,6 +278,7 @@ CUSTOM_ACP_SPEC = AcpSpec(
     models_command=None,
     logger_name="custom-acp",
     login_hint="",
+    tool_call_policy="observe",
 )
 
 ACP_SPECS: dict[str, AcpSpec] = {spec.kind: spec for spec in (AGY_SPEC, DSH_SPEC, CUSTOM_ACP_SPEC)}
@@ -576,6 +588,165 @@ def _has_audio(parts: Any) -> bool:
     return any(isinstance(part, AudioPart) for part in parts)
 
 
+@dataclass(frozen=True)
+class ToolCallGuard:
+    """H-12 单轮工具白名单：按本轮运行模式与目录给出允许读取的范围。
+
+    注意：这不是文件访问的安全边界。tool_call 通知可能晚于工具执行，拦截只能在收到通知后止损；
+    真正的硬前提是 workspace_access 默认关闭、空临时目录 cwd 与 guard 文本。
+    """
+
+    mode: str  # none / audio / workspace
+    roots: tuple[Path, ...] = ()
+    cwd: Path | None = None
+
+
+def _build_tool_guard(
+    request: HarnessRequest,
+    *,
+    audio_dir: Path | None = None,
+    has_workspace: bool = False,
+    workspace_dir: Path | None = None,
+    cwd: Path | None = None,
+) -> ToolCallGuard:
+    """按本轮实际模式构造工具白名单：音频只放行音频临时目录读取，工作区只放行工作区读取/搜索。"""
+    if _has_audio(request.parts):
+        return ToolCallGuard("audio", (Path(audio_dir),) if audio_dir is not None else (), cwd)
+    if has_workspace:
+        root = Path(workspace_dir) if workspace_dir is not None else cwd
+        return ToolCallGuard("workspace", (root,) if root is not None else (), cwd or root)
+    return ToolCallGuard("none", (), cwd)
+
+
+def _raw_tool_paths(update: Mapping[str, Any]) -> list[str]:
+    """读取 locations[].path；取不到时再找 rawInput 里的路径参数。"""
+    paths: list[str] = []
+
+    def append(value: Any) -> None:
+        if isinstance(value, str):
+            text = value.strip()
+            if text:
+                paths.append(text)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                append(item)
+
+    locations = update.get("locations")
+    if isinstance(locations, (list, tuple)):
+        for location in locations:
+            if isinstance(location, Mapping):
+                path = location.get("path")
+                if isinstance(path, str) and path.strip():
+                    append(path)
+            elif isinstance(location, str):
+                append(location)
+    if paths:
+        return paths
+
+    raw_input = update.get("rawInput")
+    if isinstance(raw_input, str):
+        try:
+            parsed = json.loads(raw_input)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, Mapping):
+            raw_input = parsed
+    if isinstance(raw_input, Mapping):
+        for key in (
+            "path", "paths", "file_path", "filePath", "file", "files",
+            "target_file", "targetFile", "directory", "dir",
+        ):
+            if key in raw_input:
+                append(raw_input.get(key))
+    return paths
+
+
+def _resolve_tool_path(raw: str, guard: ToolCallGuard) -> Path | None:
+    text = (raw or "").strip()
+    if not text or "\x00" in text:
+        return None
+    try:
+        if text.lower().startswith("file://"):
+            parsed = urlsplit(text)
+            raw_path = unquote(parsed.path)
+            if os.name == "nt" and raw_path.startswith("/") and len(raw_path) > 2 and raw_path[2] == ":":
+                raw_path = raw_path[1:]
+            candidate = Path(raw_path)
+        else:
+            candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            base = guard.cwd or Path.cwd()
+            candidate = base / candidate
+        return candidate.resolve(strict=False)
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def _under_any_root(path: Path, roots: tuple[Path, ...]) -> bool:
+    for root in roots:
+        try:
+            resolved_root = root.resolve(strict=False)
+        except (OSError, ValueError, RuntimeError):
+            continue
+        try:
+            if path == resolved_root or path.is_relative_to(resolved_root):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _merge_tool_call_update(
+    states: dict[str, dict[str, Any]], update: Mapping[str, Any]
+) -> tuple[dict[str, Any], str]:
+    """按 toolCallId 合并 tool_call / tool_call_update 增量，返回（合并后的调用信息, 调用 id）。
+
+    后续通知常只带 status="completed" 等增量字段；缺少的 kind / title / locations / rawInput
+    必须沿用同一 toolCallId 的初始通知，不能让合法的 think/read 调用被误判。
+    """
+    call_id = str(update.get("toolCallId") or "").strip()
+    if not call_id:
+        return dict(update), ""
+    merged = dict(states.get(call_id, {}))
+    for key, value in update.items():
+        if value is None:
+            continue
+        if key in ("locations", "rawInput") and value in ("", [], {}):
+            continue  # 空增量不覆盖已有路径信息
+        merged[key] = value
+    states[call_id] = merged
+    return merged, call_id
+
+
+def _tool_call_allowed(
+    update: Mapping[str, Any], guard: ToolCallGuard
+) -> tuple[bool, str]:
+    """判定一条 tool_call / tool_call_update 是否在 H-12 白名单内；返回（是否放行，工具标题）。"""
+    title = str(update.get("title") or update.get("kind") or "未知工具")
+    kind = str(update.get("kind") or "").strip().lower()
+    if kind == "think":
+        return True, title
+    if guard.mode == "none":
+        return False, title
+    paths = _raw_tool_paths(update)
+    if not paths:
+        # 路径无法确定的调用（含 search 类）一律拒绝，不按 cwd 推断
+        return False, title
+    if guard.mode == "audio":
+        allowed_kinds = {"read"}
+    elif guard.mode == "workspace":
+        allowed_kinds = {"read", "search"}
+    else:
+        return False, title
+    if kind not in allowed_kinds:
+        return False, title
+    for raw in paths:
+        resolved = _resolve_tool_path(raw, guard)
+        if resolved is None or not _under_any_root(resolved, guard.roots):
+            return False, title
+    return True, title
+
+
 def _build_prompt_blocks(
     request: HarnessRequest, *, audio_dir: Path | None = None, has_workspace: bool = False,
     full_prefix: bool = True,
@@ -627,17 +798,28 @@ def _build_prompt_blocks(
 @contextmanager
 def _prepare_prompt_blocks(
     request: HarnessRequest, *, parent_dir: str | Path | None = None, has_workspace: bool = False,
-    full_prefix: bool = True,
+    full_prefix: bool = True, guard_ref: list[ToolCallGuard] | None = None,
+    workspace_dir: Path | None = None, cwd: Path | None = None,
 ) -> Iterator[list[dict[str, Any]]]:
     """构建 ACP prompt 块；含音频时把音频落盘到本轮临时目录供工具 read_file 读取，结束后清理。
 
     full_prefix=False 只在已就绪的持久会话里用（H-5）：首块只放一行提醒。
+    guard_ref 若传入，会在临时目录建立后写入本轮 H-12 工具白名单（音频目录随上下文销毁）。
     """
     if not _has_audio(request.parts):
+        if guard_ref is not None:
+            guard_ref[:] = [_build_tool_guard(
+                request, has_workspace=has_workspace, workspace_dir=workspace_dir, cwd=cwd,
+            )]
         yield _build_prompt_blocks(request, has_workspace=has_workspace, full_prefix=full_prefix)
         return
     base = str(parent_dir) if parent_dir is not None else None
     with tempfile.TemporaryDirectory(prefix="lec-acp-audio-", dir=base) as audio_tmp:
+        if guard_ref is not None:
+            guard_ref[:] = [_build_tool_guard(
+                request, audio_dir=Path(audio_tmp), has_workspace=has_workspace,
+                workspace_dir=workspace_dir, cwd=cwd,
+            )]
         yield _build_prompt_blocks(
             request, audio_dir=Path(audio_tmp), has_workspace=has_workspace, full_prefix=full_prefix
         )
@@ -659,13 +841,17 @@ class _AcpClient:
 
     def __init__(
         self, proc: subprocess.Popen[bytes], *, timeout_s: float, idle_s: float, label: str,
-        warning_prefix: str = "",
+        warning_prefix: str = "", tool_call_policy: str = "observe",
+        cancel_method: str = "session/cancel",
     ) -> None:
         self.proc = proc
         self.timeout_s = timeout_s
         self.idle_s = idle_s
         self.label = label
         self.warning_prefix = warning_prefix
+        self.tool_call_policy = tool_call_policy
+        self.cancel_method = cancel_method
+        self.tool_call_violations = 0
         self._next_id = 0
         self._lines: queue.Queue[str | None] = queue.Queue()
         self._stderr_chunks: list[str] = []
@@ -719,6 +905,7 @@ class _AcpClient:
         timeout_s: float | None = None,
         cancel_event: threading.Event | None = None,
         cancel_grace_s: float = 5.0,
+        tool_guard: ToolCallGuard | None = None,
     ) -> tuple[dict[str, Any], list[AcpChunk]]:
         self._next_id += 1
         req_id = self._next_id
@@ -729,6 +916,8 @@ class _AcpClient:
         cancel_at: float | None = None
         last_data = time.monotonic()
         chunks: list[AcpChunk] = []
+        tool_call_states: dict[str, dict[str, Any]] = {}
+        tool_call_reported: set[str] = set()
         while True:
             now = time.monotonic()
             remaining = deadline - now
@@ -775,9 +964,42 @@ class _AcpClient:
                 return msg, chunks
 
             msg_method = msg.get("method")
-            if msg_method == "session/update" and collect_text:
-                update = (msg.get("params") or {}).get("update") or {}
-                if update.get("sessionUpdate") == "agent_message_chunk":
+            if msg_method == "session/update":
+                msg_params = msg.get("params") or {}
+                update = msg_params.get("update") or {}
+                if (
+                    tool_guard is not None
+                    and isinstance(update, Mapping)
+                    and update.get("sessionUpdate") in ("tool_call", "tool_call_update")
+                ):
+                    merged_update, call_id = _merge_tool_call_update(tool_call_states, update)
+                    allowed, title = _tool_call_allowed(merged_update, tool_guard)
+                    if not allowed:
+                        if self.tool_call_policy == "cancel":
+                            session_id = str(msg_params.get("sessionId") or params.get("sessionId") or "")
+                            if session_id:
+                                try:
+                                    # H-11：session/cancel 是通知，不带 id
+                                    self.send({
+                                        "jsonrpc": "2.0",
+                                        "method": self.cancel_method,
+                                        "params": {"sessionId": session_id},
+                                    })
+                                except Exception:  # noqa: BLE001 —— 管道已断时仍抛出工具错误
+                                    _LOG_ACP.debug("发送 session/cancel 失败", exc_info=True)
+                            raise HarnessToolCallError(
+                                f"{self.label} 在纯分析模式下尝试调用工具「{title}」，已中止本轮。"
+                                "可以重试一次；反复出现请改用其他渠道。"
+                            )
+                        if not call_id or call_id not in tool_call_reported:
+                            if call_id:
+                                tool_call_reported.add(call_id)
+                            self.tool_call_violations += 1
+                            _LOG_ACP.warning(
+                                "%s ACP 非预期工具调用（策略 observe，仅记录并计数）：%s",
+                                self.label, title,
+                            )
+                if collect_text and update.get("sessionUpdate") == "agent_message_chunk":
                     content = update.get("content") or {}
                     chunk_text = content.get("text")
                     if content.get("type") == "text" and isinstance(chunk_text, str):
@@ -817,7 +1039,8 @@ def _run_acp_turn(
     )
     client = _AcpClient(
         proc, timeout_s=profile.timeout_s, idle_s=profile.stream_idle_s, label=spec.display_name,
-        warning_prefix=spec.warning_prefix,
+        warning_prefix=spec.warning_prefix, tool_call_policy=spec.tool_call_policy,
+        cancel_method=spec.cancel_method,
     )
     session_id: str | None = None
     try:
@@ -872,11 +1095,15 @@ def _run_acp_turn(
                 _check_rpc_error(thought_resp, profile, client.stderr_text)
 
         # 无状态 ACP 的 cwd 永远是空临时目录：即使档案勾了 workspace_access 也不注入工作区规则
-        with _prepare_prompt_blocks(request, parent_dir=cwd, has_workspace=False) as prompt_blocks:
+        guard_ref: list[ToolCallGuard] = []
+        with _prepare_prompt_blocks(
+            request, parent_dir=cwd, has_workspace=False, guard_ref=guard_ref, cwd=Path(cwd),
+        ) as prompt_blocks:
             prompt_resp, raw_chunks = client.call(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},
                 collect_text=True,
+                tool_guard=guard_ref[0] if guard_ref else None,
             )
         _check_rpc_error(prompt_resp, profile, client.stderr_text)
 

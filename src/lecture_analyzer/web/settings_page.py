@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shlex
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
@@ -25,7 +27,8 @@ from ..asr.models import QWEN3_REPOS, cache_root, model_status
 from ..config import AppConfig, ConfigError, _missing_capabilities, field_sources
 from ..credentials import check_name, delete_secret
 from ..doctor import BundleError, bundle_bytes, run_doctor
-from ..llm import HarnessChannel, LLMError, ModelProfile
+from ..llm import HarnessChannel, LLMError, ModelProfile, presets as llm_presets, probe_cache
+from ..llm.base import structured_choices
 from ..llm.probe import CapabilityResult, check_capabilities, list_remote_models, ping, short_error
 from .forms import attachment_headers, enqueue, flash, int_field, library_of, read_form, redirect
 from .manage_courses import LOCAL_ASR
@@ -174,6 +177,182 @@ def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
     return f"harness-{target.name}" if isinstance(target, HarnessChannel) else f"model-{target.name}"
 
 
+_CAP_LABELS = {"vision": "看图", "audio": "听音频", "structured": "结构化输出"}
+
+
+def _format_checked_at(value: Any) -> str:
+    """把记录的 ISO 时间转成界面用的「MM-DD HH:MM」；解析失败时原样返回。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    try:
+        return datetime.fromisoformat(text).strftime("%m-%d %H:%M")
+    except ValueError:
+        return text
+
+
+def _record_title(record: dict[str, Any] | None) -> str:
+    if not isinstance(record, dict):
+        return ""
+    parts: list[str] = []
+    checked = str(record.get("checked_at") or "")
+    if checked:
+        parts.append(f"探测时间：{checked}")
+    ping = record.get("ping")
+    if isinstance(ping, dict):
+        detail = str(ping.get("detail") or "")
+        match = re.search(r"\d+(?:\.\d+)?s", detail)
+        if match:
+            parts.append(f"耗时：{match.group(0)}")
+    fingerprint = str(record.get("fingerprint") or "")
+    if fingerprint:
+        parts.append(f"指纹：{fingerprint[:8]}")
+    cli_version = str(record.get("cli_version") or "")
+    if cli_version:
+        parts.append(f"CLI 版本：{cli_version}")
+    return " · ".join(parts)
+
+
+def status_for(
+    row: dict[str, Any], record: dict[str, Any] | None, is_stale: bool
+) -> dict[str, str]:
+    """U-4 / D20：由静态就绪信息与探测缓存记录算出一个 chip（label / cls / title）。
+
+    - 未配置：缺少密钥 / 没填型号 / 缺少接口地址 / 未找到 CLI；
+    - API 前置：已填密钥·未验证（本机免密·未验证）；Harness 前置：已找到 CLI·登录状态未知；
+    - 探测记录：已过期 → 能力异常 → 能力已验证 → 连接通过 / 连接失败；
+    - 全部的能力都是 skipped 时不算「能力已验证」，连接状态保持不变。
+    """
+    title = _record_title(record)
+    if not row.get("ready"):
+        if not str(row.get("model") or "").strip():
+            reason = "没填型号"
+        elif row.get("missing_base_url"):
+            reason = "缺少接口地址"
+        elif row.get("key_invalid"):
+            reason = "密钥变量名不合法"
+        elif row.get("is_harness"):
+            reason = str(row.get("auth_issue") or "未找到 CLI")
+        else:
+            reason = "缺少密钥"
+        return {"label": f"未配置：{reason}", "cls": "state-failed", "title": title}
+
+    if isinstance(record, dict):
+        if is_stale:
+            return {"label": "已过期：配置已改，请重新测试", "cls": "state-stale", "title": title}
+        failed = probe_cache.capability_failed(record)
+        if failed:
+            labels = "、".join(_CAP_LABELS.get(key, key) for key in failed)
+            detail_bits = []
+            caps = record.get("caps") or {}
+            for key in failed:
+                item = caps.get(key) if isinstance(caps, dict) else None
+                if isinstance(item, dict) and item.get("detail"):
+                    detail_bits.append(str(item["detail"]))
+            full_title = "；".join(bit for bit in (" · ".join(x for x in (title, "；".join(detail_bits)) if x),) if bit)
+            return {"label": f"能力异常：{labels}", "cls": "state-failed", "title": full_title}
+        if probe_cache.capability_verified(record):
+            return {"label": "能力已验证", "cls": "state-done", "title": title}
+        ping = record.get("ping")
+        ping_status = str(ping.get("status") or "") if isinstance(ping, dict) else ""
+        if ping_status == "ok":
+            return {"label": "连接通过", "cls": "state-done", "title": title}
+        if ping_status in ("failed", "inconclusive"):
+            label = "连接失败" if ping_status == "failed" else "连接结果不明"
+            cls = "state-failed" if ping_status == "failed" else "state-stale"
+            return {"label": label, "cls": cls, "title": title}
+
+    if row.get("is_harness"):
+        return {"label": "已找到 CLI·登录状态未知", "cls": "state-pending", "title": title}
+    key_source = str(row.get("key_source") or "")
+    if "本机免密" in key_source or key_source == "不需要密钥" or (
+        row.get("key_optional") and not row.get("key_set")
+    ):
+        return {"label": "本机免密·未验证", "cls": "state-pending", "title": title}
+    return {"label": "已填密钥·未验证", "cls": "state-pending", "title": title}
+
+
+def _structured_groups_for(adapter: str, current: str) -> list[dict[str, Any]]:
+    """把 structured_choices(adapter) 的选项标上当前选中项，供模板直接渲染 optgroup。"""
+    groups: list[dict[str, Any]] = []
+    for group in structured_choices(adapter):
+        groups.append({
+            "label": group["label"],
+            "options": [
+                {**option, "selected": option["value"] == current}
+                for option in group["options"]
+            ],
+        })
+    return groups
+
+
+def _advanced_source(target: ModelProfile | HarnessChannel, field: str, *, option: bool = False) -> str:
+    """U-5 来源标签：options 键看是否真的存在；顶层字段看 model_fields_set；否则默认。"""
+    if option:
+        keys = target.options or {}
+        return "[options]" if keys.get(field, None) is not None or field in keys else "默认"
+    return "config.toml" if field in target.model_fields_set else "默认"
+
+
+def _advanced_values(target: ModelProfile | HarnessChannel) -> dict[str, Any]:
+    """U-5 渲染所需的高级字段当前值与来源。"""
+    is_harness = isinstance(target, HarnessChannel)
+    if is_harness:
+        values: dict[str, Any] = {
+            "vision": bool(target.vision),
+            "supports_effort": bool(target.supports_effort),
+            "max_output": target.max_output,
+            "max_context": target.max_context,
+            "timeout_s": target.timeout_s,
+            "fallback_on_quota": bool(target.fallback_on_quota),
+            "max_concurrency": target.max_concurrency,
+        }
+        sources = {field: _advanced_source(target, field) for field in values}
+        if target.supports_audio_transport:
+            values["audio"] = bool(target.audio)
+            sources["audio"] = _advanced_source(target, "audio")
+        if target.harness_kind in ("claude-code", "codex"):
+            values["structured"] = target.structured
+            values["structured_groups"] = _structured_groups_for(target.harness_kind, target.structured)
+            sources["structured"] = _advanced_source(target, "structured")
+        return {"values": values, "sources": sources, "editable_fields": config_edit.advanced_field_names(target)}
+    options = target.options or {}
+    values = {
+        "structured": target.structured,
+        "structured_groups": _structured_groups_for(target.adapter, target.structured),
+        "vision": bool(target.vision),
+        "supports_effort": bool(target.supports_effort),
+        "max_output": target.max_output,
+        "max_context": target.max_context,
+        "timeout_s": target.timeout_s,
+        "fallback": str(options.get("fallback") or ""),
+    }
+    sources = {
+        "structured": _advanced_source(target, "structured"),
+        "vision": _advanced_source(target, "vision"),
+        "supports_effort": _advanced_source(target, "supports_effort"),
+        "max_output": _advanced_source(target, "max_output"),
+        "max_context": _advanced_source(target, "max_context"),
+        "timeout_s": _advanced_source(target, "timeout_s"),
+        "fallback": "[options]" if "fallback" in options else "默认",
+    }
+    if target.supports_audio_transport:
+        values["audio"] = bool(target.audio)
+        sources["audio"] = _advanced_source(target, "audio")
+    if target.adapter == "openai_compat":
+        values["stream"] = bool(options.get("stream", False))
+        values["include_usage"] = bool(options.get("include_usage", True))
+        values["max_tokens_param"] = str(options.get("max_tokens_param", "max_tokens"))
+        sources["stream"] = _advanced_source(target, "stream", option=True)
+        sources["include_usage"] = _advanced_source(target, "include_usage", option=True)
+        sources["max_tokens_param"] = _advanced_source(target, "max_tokens_param", option=True)
+    values["api_key_env"] = target.api_key_env
+    sources["api_key_env"] = (
+        "config.toml" if "api_key_env" in target.model_fields_set and target.api_key_env else "默认"
+    )
+    return {"values": values, "sources": sources, "editable_fields": config_edit.advanced_field_names(target)}
+
+
 def _access_summary(cfg: AppConfig, rows: list[dict[str, Any]]) -> dict[str, Any]:
     """U-1 接入概览：状态计数（U-4 前只分已就绪 / 未就绪）、步骤覆盖、cfg.issues() 发现的问题。
 
@@ -219,8 +398,16 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     harness_rows = [_harness_row(name, channel, pool_stats, cfg) for name, channel in cfg.harnesses.items()]
     for row in api_rows:
         row["ref"] = cfg.ref_for_target(cfg.models[row["name"]])
+        record, stale = probe_cache.read(cfg, cfg.models[row["name"]])
+        row["probe_record"], row["probe_stale"] = record, stale
+        row["status"] = status_for(row, record, stale)
+        row["advanced"] = _advanced_values(cfg.models[row["name"]])
     for row in harness_rows:
         row["ref"] = cfg.ref_for_target(cfg.harnesses[row["name"]])
+        record, stale = probe_cache.read(cfg, cfg.harnesses[row["name"]])
+        row["probe_record"], row["probe_stale"] = record, stale
+        row["status"] = status_for(row, record, stale)
+        row["advanced"] = _advanced_values(cfg.harnesses[row["name"]])
     rows = [*api_rows, *harness_rows]
     compatible_counts = {row["ref"]: sum(1 for _, _, _, usable in steps if row["ref"] in usable) for row in rows}
     for row in rows:
@@ -290,6 +477,12 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         row["fallback_groups"] = profile_option_groups(
             cfg, row["fallback"], allowed=fallback_refs, exclude=row["ref"]
         )
+    for row in api_rows:
+        profile = cfg.models[row["name"]]
+        row["fallback"] = str((profile.options or {}).get("fallback") or "")
+        row["fallback_groups"] = profile_option_groups(
+            cfg, row["fallback"], allowed=fallback_refs, exclude=row["ref"]
+        )
     return {
         "profiles": api_rows,
         "harness_profiles": harness_rows,
@@ -305,6 +498,8 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "fallback_groups": fallback_groups,
         "detected_harnesses": detected,
         "harness_status": harness_status,
+        "api_presets": list(llm_presets.API_PRESETS.values()),
+        "conservative_note": llm_presets.CONSERVATIVE_MAX_OUTPUT_NOTE,
         "api_profiles": list(cfg.models),
         "harness_names": list(cfg.harnesses),
         "legacy_harness_models": sorted(cfg.legacy_harness_models),
@@ -506,6 +701,27 @@ def _apply(request: Request, change: Callable[[AppConfig], tuple[AppConfig | Non
     flash(request, message)
 
 
+def _advanced_form_values(
+    target: ModelProfile | HarnessChannel, form: Any
+) -> dict[str, Any] | None:
+    """U-5：仅在表单带 advanced_present=1 时收集高级字段。
+
+    模板会为每个适用字段渲染控件：复选框不提交即表示未勾选（False），文本/数值输入没提交时跳过，
+    避免旧表单或局部请求把未渲染的复选框静默写成 False（D22①）。
+    """
+    if form.get("advanced_present") != "1":
+        return None
+    values: dict[str, Any] = {}
+    for field in config_edit.advanced_field_names(target):
+        if field in (
+            "vision", "audio", "supports_effort", "fallback_on_quota", "stream", "include_usage",
+        ):
+            values[field] = form.get(field) == "1"
+        elif field in form:
+            values[field] = form.get(field, "")
+    return values
+
+
 def _profile_name(request: Request, name: str) -> str:
     if name not in request.app.state.cfg.models:
         raise HTTPException(404, "没有这个模型档案")
@@ -520,12 +736,30 @@ def _harness_name(request: Request, name: str) -> str:
 
 @router.post("/settings/models/add")
 async def add_api_profile(request: Request) -> RedirectResponse:
-    """设置页添加 API / 中转站档案（原子写入 [models.<name>]，保留注释）。"""
+    """U-3：设置页添加 API / 中转站档案（预设一次性展开写入，密钥存凭据管理器）。"""
     from .app import set_app_cfg, sync_cfg_from_disk
 
     sync_cfg_from_disk(request.app)
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     name = form.get("name", "").strip()
+    raw_key = form.get("key", "")
+    if len(raw_key) > MAX_KEY_CHARS:
+        raise HTTPException(400, "密钥过长")
+    preset = form.get("preset", "").strip() or None
+    # U-3：显式勾选值优先（兼容没有 presence 的旧客户端）；只有 presence 字段有效且未勾选时才传 False。
+    # 模板里的 presence 默认 disabled，由 JS 在预设联动或用户操作勾选框后启用，无 JS 时沿用预设值。
+    vision_raw = form.get("vision")
+    audio_raw = form.get("audio")
+    vision_arg = (
+        True if vision_raw == "1"
+        else False if (form.get("vision_present") == "1" or vision_raw == "0")
+        else None
+    )
+    audio_arg = (
+        True if audio_raw == "1"
+        else False if (form.get("audio_present") == "1" or audio_raw == "0")
+        else None
+    )
     try:
         updated = config_edit.add_api_profile(
             request.app.state.cfg,
@@ -534,15 +768,25 @@ async def add_api_profile(request: Request) -> RedirectResponse:
             form.get("model", ""),
             form.get("base_url", ""),
             form.get("api_key_env", ""),
-            vision=form.get("vision") == "1",
-            audio=form.get("audio") == "1",
+            vision=vision_arg,
+            audio=audio_arg,
             structured=form.get("structured", "").strip() or None,
+            preset=preset,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
         return redirect("/settings#models")
     set_app_cfg(request.app, updated)
-    flash(request, f"已添加 API / 中转站档案「{name}」")
+    key_env = updated.profile(name).api_key_env
+    if raw_key.strip() and key_env:
+        try:
+            config_edit.save_key(updated, key_env, raw_key)
+        except ValueError as exc:
+            flash(request, f"已添加「{name}」，但密钥保存失败：{exc}", "error")
+            return redirect(f"/settings#model-{name}")
+        flash(request, f"已添加 API / 中转站档案「{name}」，并将 {key_env} 存入凭据管理器")
+    else:
+        flash(request, f"已添加 API / 中转站档案「{name}」")
     return redirect(f"/settings#model-{name}")
 
 
@@ -657,7 +901,7 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     from .app import set_app_cfg, sync_cfg_from_disk
 
     sync_cfg_from_disk(request.app)
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     name = _profile_name(request, name)
     raw_key = form.get("key", "")
     if len(raw_key) > MAX_KEY_CHARS:
@@ -665,6 +909,7 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
     audio_override = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     cfg = request.app.state.cfg
     profile = cfg.profile(name)
+    advanced_values = _advanced_form_values(profile, form)
     # 档案还没有密钥变量名时，允许在卡片上补填（已有变量名时不覆盖，避免无意改掉正在用的名字）。
     # 表单缺这个字段或留空但填了密钥时，采用页面显示的建议变量名，避免静默丢弃用户粘贴的密钥。
     new_key_env = form.get("api_key_env", "").strip() if not profile.api_key_env else ""
@@ -678,7 +923,7 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
             check_name(new_key_env)
         updated = config_edit.set_profile(
             cfg, name, form.get("model", ""), form.get("base_url", ""), audio=audio_override,
-            api_key_env=new_key_env or None,
+            api_key_env=new_key_env or None, advanced_values=advanced_values,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
@@ -746,8 +991,10 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
     from .app import set_app_cfg, sync_cfg_from_disk
 
     sync_cfg_from_disk(request.app)
-    form = await read_form(request, SETTINGS_FORM_BYTES)
+    form = await read_form(request, SETTINGS_FORM_BYTES, max_fields=40)
     name = _harness_name(request, name)
+    channel = request.app.state.cfg.channel(name)
+    advanced_values = _advanced_form_values(channel, form)
     audio = (form.get("audio") == "1") if form.get("audio_present") == "1" else None
     workspace_access = (form.get("workspace_access") == "1") if form.get("workspace_access_present") == "1" else None
     isolate_user_config = (
@@ -771,6 +1018,7 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
             fallback=fallback,
             command=command,
             args=args,
+            advanced_values=advanced_values,
         )
     except ValueError as exc:
         flash(request, str(exc), "error")
@@ -893,19 +1141,171 @@ async def delete_key(request: Request, name: str) -> RedirectResponse:
     return redirect(f"/settings#model-{name}")
 
 
-async def _probe_test(request: Request, target: ModelProfile | HarnessChannel) -> Response:
-    """测试连接：API 档案与 Harness 渠道共用同一套 JSON/重定向响应逻辑。"""
-    anchor = _target_anchor(target)
+def _status_for_target(
+    cfg: AppConfig, target: ModelProfile | HarnessChannel, record: dict[str, Any] | None, stale: bool
+) -> dict[str, str]:
+    """为探测路由的 JSON 响应计算与页面一致的 status。"""
+    row = (
+        _harness_row(target.name, target, None, cfg)
+        if isinstance(target, HarnessChannel)
+        else _profile_row(target.name, target, None, cfg)
+    )
+    return status_for(row, record, stale)
+
+
+_PROBE_CONFIG_CHANGED = "配置已改变，本次结果未保存"
+
+
+def _probe_target_anchor(target: ModelProfile | HarnessChannel) -> str:
+    return _target_anchor(target)
+
+
+def _current_probe_target(
+    cfg: AppConfig, original: ModelProfile | HarnessChannel
+) -> ModelProfile | HarnessChannel | None:
+    """按探测开始时的命名空间与名称，在当前配置里解析目标；已删除时返回 None。"""
+    if isinstance(original, HarnessChannel):
+        return cfg.harnesses.get(original.name)
+    return cfg.models.get(original.name)
+
+
+def _snapshot_matches(
+    cfg: AppConfig,
+    target: ModelProfile | HarnessChannel,
+    snapshot: probe_cache.ProbeSnapshot,
+) -> bool:
+    try:
+        snap_root = snapshot.cache_root or probe_cache.normalized_cache_root(snapshot.data_dir)
+        if snap_root != probe_cache.normalized_cache_root(cfg.data_dir):
+            return False  # 书库切换：旧书库的探测结果不能写入当前书库的缓存
+        current_key = cfg.ref_for_target(target)
+        current_fp = probe_cache.fingerprint(cfg, target, data_dir=cfg.data_dir)
+    except (ConfigError, TypeError, ValueError):
+        return False
+    return current_key == snapshot.key and current_fp == snapshot.fingerprint
+
+
+def _probe_record_status(
+    cfg: AppConfig, target: ModelProfile | HarnessChannel
+) -> dict[str, str]:
+    record, stale = probe_cache.read(cfg, target, data_dir=cfg.data_dir)
+    return _status_for_target(cfg, target, record, stale)
+
+
+def _snapshot_cancelled_status(request: Request, target_ref: str) -> dict[str, str]:
+    from .app import sync_cfg_from_disk
+
+    cfg_now = sync_cfg_from_disk(request.app)
+    try:
+        current = cfg_now.resolve_target(target_ref)
+    except ConfigError:
+        current = None
+    if current is not None:
+        return _probe_record_status(cfg_now, current)
+    return {
+        "label": "已过期：配置已改，请重新测试",
+        "cls": "state-stale",
+        "title": _PROBE_CONFIG_CHANGED,
+    }
+
+
+def _anchor_for_ref(target_ref: str) -> str:
+    ref = target_ref.strip()
+    if ref.startswith("harness:"):
+        return f"harness-{ref[len('harness:'):]}"
+    if ref.startswith("model:"):
+        return f"model-{ref[len('model:'):]}"
+    return f"model-{ref}"
+
+
+def _discarded_probe_status(
+    cfg: AppConfig, snapshot: probe_cache.ProbeSnapshot
+) -> dict[str, str]:
+    current = _current_probe_target(cfg, snapshot.target)
+    if current is None:
+        return {
+            "label": "已过期：配置已改，请重新测试",
+            "cls": "state-stale",
+            "title": _PROBE_CONFIG_CHANGED,
+        }
+    return _probe_record_status(cfg, current)
+
+
+def _redacted_results(
+    snapshot: probe_cache.ProbeSnapshot, results: list[CapabilityResult]
+) -> list[CapabilityResult]:
+    """能力详情与修复提示在进入响应正文或缓存前统一按快照密钥脱敏。"""
+    safe: list[CapabilityResult] = []
+    for result in results:
+        fix = result.fix
+        if fix is not None:
+            fix = replace(fix, message=snapshot.redact(fix.message))
+        safe.append(replace(result, detail=snapshot.redact(result.detail), fix=fix))
+    return safe
+
+
+async def _probe_test(request: Request, target_ref: str) -> Response:
+    """测试连接：只记录规范引用；快照在 _ENV_LOCK 内经单次读取重新解析目标并固定请求。"""
+    from .app import sync_cfg_from_disk
+
+    anchor = _anchor_for_ref(target_ref)
+    try:
+        snapshot = probe_cache.snapshot(request.app.state.cfg, target_ref)
+    except probe_cache.ProbeSnapshotError as exc:
+        msg = f"「{_anchor_for_ref(target_ref).split('-', 1)[-1]}」{exc}"
+        status = _snapshot_cancelled_status(request, target_ref)
+        if _wants_json(request):
+            return JSONResponse({
+                "ok": False, "message": msg, "detail": msg, "status": status, "discarded": True,
+            })
+        flash(request, msg, "error")
+        return redirect(f"/settings#{anchor}")
+    target = snapshot.target
     if not target.is_configured:
         msg = f"「{target.name}」还没有填写型号"
         if _wants_json(request):
             return JSONResponse({"ok": False, "message": msg, "detail": msg})
         flash(request, msg, "error")
+        return redirect(f"/settings#{_target_anchor(target)}")
+    ok, text = await run_in_threadpool(ping, snapshot.request_target)
+    safe_text = snapshot.redact(text)
+    cfg_now = sync_cfg_from_disk(request.app)
+    current = _current_probe_target(cfg_now, snapshot.target)
+    discarded = current is None or not _snapshot_matches(cfg_now, current, snapshot)
+    status: dict[str, str]
+    if discarded:
+        status = _discarded_probe_status(cfg_now, snapshot)
+        msg = f"「{snapshot.target.name}」{_PROBE_CONFIG_CHANGED}"
+    else:
+        assert current is not None
+        record = probe_cache.write_ping(
+            cfg_now, current, ok, safe_text,
+            data_dir=snapshot.data_dir,
+            redact_secrets=snapshot.secrets,
+            expected_fingerprint=snapshot.fingerprint,
+            expected_key=snapshot.key,
+        )
+        if record is None:
+            discarded = True
+            status = _discarded_probe_status(cfg_now, snapshot)
+            msg = f"「{snapshot.target.name}」{_PROBE_CONFIG_CHANGED}"
+        else:
+            status = _status_for_target(cfg_now, current, record, False)
+            msg = snapshot.redact(
+                f"「{snapshot.target.name}」（{current.model}）"
+                f"{'连接成功' if ok else '连接失败'}：{safe_text}"
+            )
+    if discarded:
+        if _wants_json(request):
+            return JSONResponse({
+                "ok": False, "message": msg, "detail": msg, "status": status, "discarded": True,
+            })
+        flash(request, msg, "error")
         return redirect(f"/settings#{anchor}")
-    ok, text = await run_in_threadpool(ping, target)
-    msg = f"「{target.name}」（{target.model}）{'连接成功' if ok else '连接失败'}：{text}"
     if _wants_json(request):
-        return JSONResponse({"ok": ok, "message": msg, "detail": text})
+        return JSONResponse({
+            "ok": ok, "message": msg, "detail": safe_text, "status": status, "discarded": False,
+        })
     flash(request, msg, "ok" if ok else "error")
     return redirect(f"/settings#{anchor}")
 
@@ -918,21 +1318,82 @@ def _capability_text(result: CapabilityResult) -> str:
     return "未声明"
 
 
-async def _probe_capabilities(request: Request, target: ModelProfile | HarnessChannel) -> Response:
-    """检测能力：API 档案与 Harness 渠道共用同一套 JSON/重定向响应逻辑。"""
-    anchor = _target_anchor(target)
+async def _probe_capabilities(request: Request, target_ref: str) -> Response:
+    """检测能力：只记录规范引用；快照在 _ENV_LOCK 内经单次读取重新解析目标并固定请求。"""
+    from .app import sync_cfg_from_disk
+
+    anchor = _anchor_for_ref(target_ref)
+    try:
+        snapshot = probe_cache.snapshot(request.app.state.cfg, target_ref)
+    except probe_cache.ProbeSnapshotError as exc:
+        msg = f"「{_anchor_for_ref(target_ref).split('-', 1)[-1]}」{exc}"
+        status = _snapshot_cancelled_status(request, target_ref)
+        if _wants_json(request):
+            return JSONResponse({
+                "ok": False, "message": msg, "detail": msg, "results": [], "status": status,
+                "discarded": True,
+            })
+        flash(request, msg, "error")
+        return redirect(f"/settings#{anchor}")
+    target = snapshot.target
     if not target.is_configured:
         msg = f"「{target.name}」还没有填写型号"
         if _wants_json(request):
             return JSONResponse({"ok": False, "message": msg, "detail": msg})
         flash(request, msg, "error")
+        return redirect(f"/settings#{_target_anchor(target)}")
+    results = await run_in_threadpool(check_capabilities, snapshot.request_target)
+    safe_results = _redacted_results(snapshot, results)
+    result_dicts = [result.as_dict() for result in safe_results]
+    top_fix = next((item["fix"] for item in result_dicts if item.get("fix")), None)
+    all_skipped = not results or all(result.status == "skipped" for result in results)
+    cfg_now = sync_cfg_from_disk(request.app)
+    current = _current_probe_target(cfg_now, snapshot.target)
+    discarded = current is None or not _snapshot_matches(cfg_now, current, snapshot)
+    status: dict[str, str]
+    if discarded:
+        status = _discarded_probe_status(cfg_now, snapshot)
+        msg = f"「{snapshot.target.name}」{_PROBE_CONFIG_CHANGED}"
+    elif all_skipped:
+        status = _probe_record_status(cfg_now, current)
+        text = "；".join(f"{result.label}：{_capability_text(result)}" for result in safe_results)
+        msg = snapshot.redact(f"「{snapshot.target.name}」能力检测：{text}")
+    else:
+        assert current is not None
+        record = probe_cache.write_capabilities(
+            cfg_now, current, safe_results, fix=top_fix,
+            data_dir=snapshot.data_dir,
+            redact_secrets=snapshot.secrets,
+            expected_fingerprint=snapshot.fingerprint,
+            expected_key=snapshot.key,
+        )
+        if record is None:
+            discarded = True
+            status = _discarded_probe_status(cfg_now, snapshot)
+            msg = f"「{snapshot.target.name}」{_PROBE_CONFIG_CHANGED}"
+        else:
+            status = _status_for_target(cfg_now, current, record, False)
+            text = "；".join(f"{result.label}：{_capability_text(result)}" for result in safe_results)
+            msg = snapshot.redact(f"「{snapshot.target.name}」能力检测：{text}")
+    if discarded:
+        if _wants_json(request):
+            return JSONResponse({
+                "ok": False, "message": msg, "detail": msg, "results": [], "status": status,
+                "discarded": True,
+            })
+        flash(request, msg, "error")
         return redirect(f"/settings#{anchor}")
-    results = await run_in_threadpool(check_capabilities, target)
-    text = "；".join(f"{result.label}：{_capability_text(result)}" for result in results)
-    msg = f"「{target.name}」能力检测：{text}"
     if _wants_json(request):
-        return JSONResponse({"ok": True, "message": msg, "results": [result.as_dict() for result in results]})
-    flash(request, msg, "error" if any(result.status == "failed" for result in results) else "ok")
+        payload: dict[str, Any] = {
+            "ok": True, "message": msg, "results": result_dicts, "status": status,
+        }
+        if top_fix is not None:
+            payload["fix"] = top_fix
+        return JSONResponse(payload)
+    flash(
+        request, msg,
+        "error" if any(result.status == "failed" for result in safe_results) else "ok",
+    )
     return redirect(f"/settings#{anchor}")
 
 
@@ -968,14 +1429,14 @@ async def _probe_remote(
 @router.post("/settings/models/{name}/test", response_model=None)
 async def test_profile(request: Request, name: str) -> Response:
     await read_form(request)
-    return await _probe_test(request, request.app.state.cfg.profile(_profile_name(request, name)))
+    return await _probe_test(request, f"model:{name}")
 
 
 @router.post("/settings/models/{name}/capabilities", response_model=None)
 async def check_profile_capabilities(request: Request, name: str) -> Response:
     """按档案声明的能力逐项探测；支持 AJAX JSON 与无 JS 表单降级。"""
     await read_form(request)
-    return await _probe_capabilities(request, request.app.state.cfg.profile(_profile_name(request, name)))
+    return await _probe_capabilities(request, f"model:{name}")
 
 
 @router.post("/settings/models/{name}/remote", response_model=None)
@@ -989,13 +1450,13 @@ async def fetch_remote_models(request: Request, name: str) -> Response:
 @router.post("/settings/harnesses/{name}/test", response_model=None)
 async def test_harness(request: Request, name: str) -> Response:
     await read_form(request)
-    return await _probe_test(request, request.app.state.cfg.channel(_harness_name(request, name)))
+    return await _probe_test(request, f"harness:{name}")
 
 
 @router.post("/settings/harnesses/{name}/capabilities", response_model=None)
 async def check_harness_capabilities(request: Request, name: str) -> Response:
     await read_form(request)
-    return await _probe_capabilities(request, request.app.state.cfg.channel(_harness_name(request, name)))
+    return await _probe_capabilities(request, f"harness:{name}")
 
 
 @router.post("/settings/harnesses/{name}/remote", response_model=None)

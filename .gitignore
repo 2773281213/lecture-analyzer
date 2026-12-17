@@ -22,6 +22,7 @@ materials/
 *.avi
 *.mp3
 *.wav
+!src/lecture_analyzer/llm/assets/probe_482.wav
 *.m4a
 *.flac
 *.aac

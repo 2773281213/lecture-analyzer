@@ -14,6 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from pathlib import Path
 from typing import Any
 
 from ...proc import kill_tree
@@ -23,6 +24,7 @@ from . import (
     HarnessRequest,
     HarnessResponse,
     HarnessSessionLost,
+    HarnessToolCallError,
     classify_cli_error,
     is_session_uuid,
     truncated_error,
@@ -132,6 +134,7 @@ class AcpPersistentSession:
         client = _AcpClient(
             proc, timeout_s=self._profile.timeout_s, idle_s=self._profile.stream_idle_s,
             label=self._spec.display_name, warning_prefix=self._spec.warning_prefix,
+            tool_call_policy=self._spec.tool_call_policy, cancel_method=self._spec.cancel_method,
         )
         self._client = client
         try:
@@ -308,9 +311,11 @@ class AcpPersistentSession:
                     if (self.workspace_dir is None and self._tmp_dir is not None)
                     else None
                 )
+                guard_ref = []
                 with _prepare_prompt_blocks(
                     request, parent_dir=audio_parent, has_workspace=self._has_workspace(),
-                    full_prefix=not self.ready,
+                    full_prefix=not self.ready, guard_ref=guard_ref, cwd=Path(self._cwd()),
+                    workspace_dir=self.workspace_dir if self._has_workspace() else None,
                 ) as prompt_blocks:
                     prompt_resp, raw_chunks = self._client.call(
                         "session/prompt",
@@ -318,9 +323,15 @@ class AcpPersistentSession:
                         collect_text=True,
                         cancel_event=self._cancel_event,
                         cancel_grace_s=_CANCEL_GRACE_S,
+                        tool_guard=guard_ref[0] if guard_ref else None,
                     )
                 _check_rpc_error(prompt_resp, self._profile, self._client.stderr_text)
             except HarnessCancelled:
+                self._close_proc()
+                raise
+            except HarnessToolCallError:
+                # D13：先标记作废并关闭进程；池侧随后显式清理登记过的原生会话，避免泄漏
+                self._needs_rebuild = True
                 self._close_proc()
                 raise
             except TimeoutError as exc:

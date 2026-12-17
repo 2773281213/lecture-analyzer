@@ -227,6 +227,11 @@ def _is_local_url(url: str) -> bool:
     return host in LOCAL_HOSTS
 
 
+def is_local_url(url: str) -> bool:
+    """对外暴露同一判定，供 config_edit 在未走预设建档时也遵守「本机地址不生成密钥变量名」。"""
+    return _is_local_url(url)
+
+
 def materialize(
     preset: ApiPreset,
     *,

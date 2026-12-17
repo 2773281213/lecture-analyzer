@@ -43,7 +43,7 @@ from ..base import (
     TruncatedOutputError,
     Usage,
 )
-from . import HarnessCancelled, HarnessRequest, HarnessTransientError
+from . import HarnessCancelled, HarnessRequest, HarnessToolCallError, HarnessTransientError
 from .pool import HarnessPool, ResetResult
 from .sessions import SessionStore
 
@@ -230,6 +230,7 @@ _ERROR_TYPES = {
     "TruncatedOutputError": TruncatedOutputError,
     "HarnessTransientError": HarnessTransientError,
     "HarnessCancelled": HarnessCancelled,
+    "HarnessToolCallError": HarnessToolCallError,
 }
 
 
