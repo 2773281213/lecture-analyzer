@@ -197,6 +197,24 @@ def test_course_order_and_lecture_move(m1_env):
     assert _post(client, f"/lectures/{m1_env.lecture_id}/move", course_id="abc").status_code == 400
 
 
+def test_html_csp_and_pdf_attachment_without_csp(m1_env):
+    from lecture_analyzer.qa_attachments import save_attachment
+    from lecture_analyzer.web.app import CONTENT_SECURITY_POLICY
+
+    client = TestClient(create_app(m1_env.cfg), base_url=BASE)
+    page = client.get("/")
+    assert page.status_code == 200 and page.headers["content-type"].startswith("text/html")
+    assert page.headers["content-security-policy"] == CONTENT_SECURITY_POLICY
+    attachment = save_attachment(
+        m1_env.cfg.data_dir, m1_env.course_id, "资料.pdf", b"%PDF-1.4\n%%EOF\n"
+    )
+    pdf = client.get(f"/courses/{m1_env.course_id}/qa/attachments/{attachment.id}")
+    assert pdf.status_code == 200 and pdf.headers["content-type"].startswith("application/pdf")
+    assert "content-security-policy" not in pdf.headers
+    static = client.get("/static/app.js")
+    assert static.status_code == 200
+
+
 def test_markdown_protects_math_and_blocks_raw_html():
     html = str(render_markdown("公式 $a*b*c$ 和 **重点**\n\n<script>alert(1)</script>"))
     assert "$a*b*c$" in html and "<strong>重点</strong>" in html
@@ -229,7 +247,7 @@ def test_markdown_leaves_code_and_attributes_alone():
     html = str(render_markdown("```python\ndef f(**kw): return g(**kw)\n```"))
     assert "def f(**kw): return g(**kw)" in html and "<strong>" not in html
     assert 'href="https://example.com/**a**"' in str(render_markdown("[link](https://example.com/**a**)"))
-    assert 'title="t **b** c"' in str(render_markdown('![alt](a.png "t **b** c")'))
+    assert 'title="t **b** c"' in str(render_markdown('![alt](/a.png "t **b** c")'))
     html = str(render_markdown("| 指标 | 公式 |\n|---|---|\n| 灵敏度 | $P(+|D)$ |"))
     assert "<td>$P(+|D)$</td>" in html
     assert "<strong>장($x$)</strong>인" in str(render_markdown("**장($x$)**인"))
@@ -242,6 +260,37 @@ def test_markdown_leaves_code_and_attributes_alone():
     longer_close = "```python\nx = 1\n````\n\n公式 $a*b + c*d$，说明（english note）\n\n```py\ny = 2\n```\n"
     html = str(render_markdown(longer_close))
     assert "<em>" not in html and "$a*b + c*d$" in html
+
+
+def test_markdown_image_src_whitelist_inline_and_reference():
+    allowed = [
+        ("/static/page.png", '<img src="/static/page.png"'),
+        ("data:image/png;base64,AAAA", '<img src="data:image/png;base64,AAAA"'),
+        ("data:image/webp;base64,BBBB", '<img src="data:image/webp;base64,BBBB"'),
+    ]
+    blocked = [
+        "http://evil.example/x.png", "https://evil.example/x.png", "//evil.example/x.png",
+        "data:image/svg+xml;base64,AAAA", "a.png",
+    ]
+    for src, expected in allowed:
+        html = str(render_markdown(f"![示意图]({src})"))
+        assert expected in html
+    for src in blocked:
+        html = str(render_markdown(f"![外链图]({src})"))
+        assert "<img" not in html and "外链图" in html
+
+    # 「/\」开头在浏览器里等同协议相对地址：白名单本身就要拒绝，不依赖 markdown-it 先编码反斜杠。
+    from lecture_analyzer.web.rendering import _image_src_allowed
+
+    assert not _image_src_allowed("/\\evil.example/x.png")
+    assert not _image_src_allowed("//evil.example/x.png")
+    assert _image_src_allowed("/static/page.png")
+
+    # 引用式图片与行内图片共用 image 渲染规则，同样走白名单。
+    safe_ref = str(render_markdown("![站点图][pic]\n\n[pic]: /static/ref.png"))
+    assert '<img src="/static/ref.png"' in safe_ref
+    unsafe_ref = str(render_markdown("![远程图][pic]\n\n[pic]: https://evil.example/ref.png"))
+    assert "<img" not in unsafe_ref and "远程图" in unsafe_ref
 
 
 def test_markdown_placeholder_cannot_collide():

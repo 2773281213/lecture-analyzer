@@ -65,6 +65,15 @@ __all__ = ["create_app", "render_markdown"]
 WEB_DIR = Path(__file__).parent
 ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stale": "待更新"}
+# 只加在 text/html 响应上；PDF 等附件保持无 CSP，避免 WebView 自带 PDF 查看器被 object-src 拦截。
+# 'unsafe-eval'：pywebview 的 webview/js/api.js 第 75 行用 new Function 生成 window.pywebview.api，
+# app.js 和 setup.html 都依赖它；'unsafe-inline'：模板里有内联脚本和事件属性。
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
+    "connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; "
+    "form-action 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'"
+)
 
 # Windows 上 Python 标准库 mimetypes 默认未注册 .woff2，提前注册确保静态字体以 font/woff2 输出
 mimetypes.add_type("font/woff2", ".woff2")
@@ -144,6 +153,14 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
                 broker.clear_broker_env()
 
     app = FastAPI(title="课程书架", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def add_html_csp(request: Request, call_next: Any) -> Response:
+        response = await call_next(request)
+        if response.headers.get("content-type", "").lower().startswith("text/html"):
+            response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
+        return response
+
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
     set_app_cfg(app, cfg)
     app.state.csrf_token = secrets.token_urlsafe(32)

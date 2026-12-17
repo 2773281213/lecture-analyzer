@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 import secrets
 from typing import Any
@@ -14,6 +15,31 @@ from ..pipeline.report_render import evidence_text
 from ..textnorm import MATH, TEXT_SOURCE, split_code
 
 _MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table")
+_IMAGE_DATA = re.compile(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,", re.IGNORECASE)
+_ORIGINAL_RENDER_IMAGE = _MARKDOWN.renderer.image
+
+
+def _image_src_allowed(src: str) -> bool:
+    """只放行站内绝对路径与指定图片 MIME 的 data URI；外链和协议相对地址都不生成 img。
+
+    「/\\」开头在浏览器里等同协议相对地址；markdown-it 目前会先把反斜杠编码成 %5C，
+    这里仍显式拒绝，不依赖上游的编码细节。
+    """
+    if src.startswith(("//", "/\\")):
+        return False
+    return src.startswith("/") or bool(_IMAGE_DATA.match(src))
+
+
+def _render_image(tokens: Any, idx: int, options: Any, env: Any) -> str:
+    """覆写 markdown-it 的 image 规则（行内图与引用式图都经过这里）；不安全地址降级为转义后的 alt 文本。"""
+    token = tokens[idx]
+    src = token.attrGet("src") or ""
+    if _image_src_allowed(src):
+        return _ORIGINAL_RENDER_IMAGE(tokens, idx, options, env)
+    return html.escape(token.content or "")
+
+
+_MARKDOWN.renderer.rules["image"] = _render_image
 _OPEN, _CLOSE = chr(0xE000), chr(0xE001)  # 私用区字符
 # 占位符是私用区字符包住「每次调用随机的 nonce + 公式编号」。正文里自带同样的字符（包括 &#xE000; 这类
 # 实体经 markdown-it 解码出来的）没有这次调用的 nonce，不会被当成占位符替换。

@@ -230,7 +230,7 @@ def test_qa_scope_only_offers_integrated_lectures(m1_env, tmp_path):
 def test_cite_links_only_touch_text():
     evidence = {"P1": {"id": "P1", "material_id": 3, "page_no": 7, "label": "「第二章」第 7 页", "title": ""},
                 "T1": {"id": "T1", "lecture_id": 5, "seq": 2, "t": 61000, "text": "原文"}}
-    html = render_markdown('见 [P1][T1] 和 [X9]，![图](a.png "标题 [P1]")')
+    html = render_markdown('见 [P1][T1] 和 [X9]，![图](/a.png "标题 [P1]")')
     linked = str(cite_links(html, evidence))
     assert '<a class="cite page-link" href="/materials/3/pages/7.png"' in linked
     assert '<a class="cite" href="/lectures/5?t=61000"' in linked and "[X9]" in linked
