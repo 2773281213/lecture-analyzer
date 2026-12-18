@@ -21,12 +21,14 @@ from lecture_analyzer.pipeline.review import (
 from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, TYPE_FORMAT_GUIDES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType,
     TypeGroupInput, TypeGroupView, TypeReviewBook, build_assignment_plan, build_type_system_prompt, cached_assignments,
-    ensure_type_assignments, estimate_classify, estimate_type_review, generate_type_review, map_note_types,
-    plan_type_review, plan_type_review_with_allocation, render_type_review_markdown, resolve_target_types,
-    resolve_type_group, type_review_book, type_review_book_with_plan, type_review_stale_notice,
+    course_allocation_rules, ensure_type_assignments, estimate_classify, estimate_type_review, generate_type_review,
+    map_note_types, plan_type_review, plan_type_review_with_allocation, render_type_review_markdown,
+    resolve_target_types, resolve_type_group, type_review_book, type_review_book_with_plan, type_review_stale_notice,
 )
-from lecture_analyzer.books import build_course_book
-from lecture_analyzer.web import views as web_views
+from lecture_analyzer.books import build_course_book, export_course
+from lecture_analyzer.config import AppConfig, PathsConfig
+from lecture_analyzer.web import create_app, views as web_views
+from fastapi.testclient import TestClient
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
 
@@ -1073,9 +1075,13 @@ def test_type_review_stale_notice_only_for_stale_or_unclassified():
     book = TypeReviewBook(groups=[ready, missing], generic=False, classified=0, unclassified_pending=0,
                           single_type_hint=False)
     assert type_review_stale_notice(book) == ""
-    book = TypeReviewBook(groups=[replace(ready, state="stale"), missing], generic=False, classified=0,
-                          unclassified_pending=0, single_type_hint=False)
+    book = TypeReviewBook(groups=[replace(ready, state="stale", entries=[object()]), missing], generic=False,
+                          classified=0, unclassified_pending=0, single_type_hint=False)
     assert "1 种题型待更新" in type_review_stale_notice(book)
+    # 主项、附录都为空的旧组不算待更新（M7/M11）
+    empty_stale = TypeReviewBook(groups=[replace(ready, state="stale")], generic=False, classified=0,
+                                 unclassified_pending=0, single_type_hint=False)
+    assert type_review_stale_notice(empty_stale) == ""
     book = TypeReviewBook(groups=[ready], generic=False, classified=0, unclassified_pending=3,
                           single_type_hint=False)
     assert "3 个知识点待归类" in type_review_stale_notice(book)
@@ -1203,16 +1209,13 @@ def test_exclusive_rule_chapter_review_tags_follow_allocator_owner(tmp_path):
     course = _confirm(library, course, _rule_plan(exclusive=True))
     from lecture_analyzer.pipeline.review_types import course_allocation
     allocation = course_allocation(library, course)
-    # 预算 N=2（两组各 1）：第一章选 rank 最高的 K1，第二章选 K3；K2 不获归属
+    # 预算 N=2（两组各 1）：第一章选 rank 最高的 K1，第二章选 K3；K2 在附录，但互斥唯一归属也包含附录首选
     # K1 首选简答题，但简答题配额只有 1（K3 只能用简答题），超配额代价高于偏好 → K1 归选择题
-    assert allocation is not None and allocation.owner == {1: "选择题", 3: "简答题"}
+    assert allocation is not None and allocation.owner == {1: "选择题", 2: "选择题", 3: "简答题"}
     chapters = review_book(library, course)
     by_key = {entry.key: entry.question_types for chapter in chapters for entry in chapter.entries}
     for key in (1, 2, 3):
-        if key in allocation.owner:
-            assert by_key[key] == [allocation.owner[key]]  # 只显示分配结果里的唯一题型
-        else:
-            assert by_key[key] == []  # 未获得归属的 KP 不显示题型标签
+        assert by_key[key] == [allocation.owner[key]]  # 主项和附录都显示同一个唯一题型
 
 
 def test_exclusive_appendix_only_group_visible_on_page_tabs_and_exports(tmp_path):
@@ -1326,6 +1329,253 @@ def test_review_page_unconfirmed_edit_pauses_rules_with_same_sentence(tmp_path):
     context = web_views.review_view(library, course, focus=False, mode="types")
     assert context["allocation_notice"] == "方案有未确认的修改，规则暂停生效，请点保存并确认"
     assert context["allocation"] is None
+
+
+# ---------- 修复轮 1：规则失效原因、暂停指纹、缓存合并与页面管理 ----------
+
+
+def test_stale_old_entries_with_missing_key_do_not_crash_page_or_export(tmp_path):
+    """02：旧 K 消失、同号换名、别名匹配、旧条目无名四种情形；页面与整课导出都不崩。"""
+    import json as _json
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "新名", "第一章", ["简答题"]), (2, "乙", "第一章", ["简答题"]), (3, "丙", "第一章", ["简答题"]),
+    ])
+    memory.conn.execute("UPDATE knowledge_point SET aliases = ? WHERE course_id = ? AND key = 2",
+                        (_json.dumps(["别名甲"], ensure_ascii=False), course.id))
+    memory.conn.commit()
+    entries = [
+        StoredEntry(key=47, kp_name="旧K", summary_md="消失旧K正文", sources=[], signals=[], examples=[],
+                    generated=True),
+        StoredEntry(key=1, kp_name="旧名", summary_md="换名旧正文", sources=[], signals=[], examples=[],
+                    generated=True),
+        StoredEntry(key=2, kp_name="别名甲", summary_md="别名旧正文", sources=[], signals=[], examples=[],
+                    generated=True),
+        StoredEntry(key=3, kp_name="", summary_md="无名旧正文", sources=[], signals=[], examples=[],
+                    generated=True),
+    ]
+    memory.save_review(course.id, "第一章", "old-fp",
+                       StoredChapter(overview_md="", entries=entries, format_version=3).model_dump_json(),
+                       make_profile())
+    memory.save_type_review(course.id, "简答题", "short", "old-type-fp",
+                            StoredTypeGroup(strategy_md="", entries=[], format_version=3).model_dump_json(),
+                            make_profile())
+    book, _, _, _planned = type_review_book_with_plan(library, course)
+    group = next(g for g in book.groups if g.question_type == "简答题")
+    by_key = {entry.key: entry for entry in group.entries}
+    assert 47 not in by_key
+    assert "换名旧正文" not in by_key[1].answer_md and "新名的要点" in by_key[1].answer_md
+    assert "别名旧正文" in by_key[2].answer_md  # 别名匹配可复用
+    assert "无名旧正文" not in by_key[3].answer_md and "丙的要点" in by_key[3].answer_md
+    page = TestClient(create_app(AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))),
+                      base_url="http://127.0.0.1").get(f"/courses/{course.id}/review?mode=types").text
+    assert "新名" in page and "乙" in page and "丙" in page
+    export_course(library, tmp_path / "data", course)
+    markdown = (tmp_path / "data" / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "新名" in markdown and "乙" in markdown and "丙" in markdown
+    data = build_course_book(library, memory, course)
+    assert data["review_by_type"]
+
+
+def test_distribution_missing_bound_chapter_disables_rule_and_reason_reaches_page_export(tmp_path):
+    from lecture_analyzer.exam_plans import PlanChapterWeight, plan_with_effective_rules
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["选择题"]),
+    ])
+    weights = [
+        PlanChapterWeight(label="组", chapter_range="", chapters=["第一章", "已删章"], percent=50),
+        PlanChapterWeight(label="其余", chapter_range="rest", percent=50),
+    ]
+    course = _confirm(library, course, _rule_plan(chapters=weights))
+    rules = course_allocation_rules(library, course)
+    assert not rules.active and rules.groups == ()
+    assert any("已删章" in reason and "核对章节归组" in reason for reason in rules.reasons)
+    context = web_views.review_view(library, course, focus=False, mode="types")
+    assert any("已删章" in reason for reason in context["rule_reasons"])
+    book = type_review_book(library, course)
+    assert book.allocation is None and any("已删章" in reason for reason in book.rule_reasons)
+    markdown = render_type_review_markdown(course, book)
+    assert "分配规则未生效" in markdown and "已删章" in markdown
+    page = TestClient(create_app(AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))),
+                      base_url="http://127.0.0.1").get(f"/courses/{course.id}/review?mode=types").text
+    assert "分配规则未生效" in page and "已删章" in page
+    data = build_course_book(library, memory, course)
+    assert any("已删章" in reason for reason in data["review_rule_reasons"])
+    # 互斥等独立规则仍保留；分布失效原因独立传给诊断
+    course = _confirm(library, course, _rule_plan(exclusive=True, chapters=weights))
+    rules = course_allocation_rules(library, course)
+    assert rules.active and rules.exclusive and rules.groups == ()
+    book, _, _, _ = type_review_book_with_plan(library, course)
+    assert book.allocation is not None and any("已删章" in reason for reason in book.rule_reasons)
+    assert any("已删章" in reason for reason in book.allocation.rule_reasons)
+    assert "分配规则未生效" in render_type_review_markdown(course, book)
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    page_context = plan_context(library, course)
+    assert "未生效" in page_context["exam_plan_distribution_state"]
+    assert "已删章" in page_context["exam_plan_distribution_state"]
+
+
+def test_paused_rules_excluded_from_report_prompt_and_review_fingerprints(tmp_path):
+    from lecture_analyzer.exam_plans import PlanChapterWeight, PlanScope, plan_block, plan_with_effective_rules
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["选择题"]),
+    ])
+    base = _rule_plan(exclusive=True)
+    base = base.model_copy(update={"scope": [PlanScope(kind="focus", text="原重点文本保留")]})
+    course = _confirm(library, course, base)
+    store = ExamPlanStore(library)
+    draft1 = base.model_copy(update={"chapter_weights": [
+        PlanChapterWeight(label="甲", chapter_range="", chapters=["第一章"], percent=60),
+        PlanChapterWeight(label="乙", chapter_range="rest", percent=40),
+    ]})
+    store.save_edit(course, draft1)
+    rules = course_allocation_rules(library, course)
+    assert not rules.active and "未确认" in rules.reasons[0]
+    effective = plan_with_effective_rules(draft1, rules)
+    text = plan_block(effective, "report")
+    assert "章节分值分布" not in text and "出题约束" not in text
+    assert "原重点文本保留" in text
+    planned1, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    fingerprints1 = [(p.input.target.name, p.fingerprint) for p in planned1]
+    draft2 = base.model_copy(update={"chapter_weights": [
+        PlanChapterWeight(label="甲", chapter_range="", chapters=["第一章"], percent=70),
+        PlanChapterWeight(label="乙", chapter_range="rest", percent=30),
+    ]})
+    store.save_edit(course, draft2)
+    planned2, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    assert [(p.input.target.name, p.fingerprint) for p in planned2] == fingerprints1
+
+
+def test_partial_cache_reclassifies_missing_key_and_extra_key_does_not_override_notes(tmp_path):
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", []), (3, "丙", "第一章", []),
+    ])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    memory.save_type_map(
+        course.id, assign_plan.classify_fp,
+        StoredTypeAssignments(assignments={2: [], 1: ["选择题"]}).model_dump_json(), make_profile(),
+    )
+    book, _, _, planned = type_review_book_with_plan(library, course)
+    assert book.unclassified_pending == 1 and book.no_suitable == 1 and book.classified == 0
+    assert all(1 not in p.input.primary and 1 not in p.input.extra for p in planned
+               if p.input.target.name == "选择题")
+    provider = RoutingProvider({"KPTypeClassification": [json.dumps({"assignments": [
+        {"kp": "K3", "question_types": ["选择题"]}]}, ensure_ascii=False)]}, make_profile())
+    notes = generate_type_review(ReviewContext(library, provider), course, classify_only=True)
+    assert list(notes) == [] and notes.changed is True
+    text = provider.calls[0]["parts"][0].text
+    assert "[K3]" in text and "[K2]" not in text and "[K1]" not in text
+    stored = memory.type_map(course.id)
+    assert stored is not None and json.loads(stored.result_json)["assignments"] == {
+        "2": [], "3": ["选择题"]}
+    book2, _, _, planned2 = type_review_book_with_plan(library, course)
+    assert book2.unclassified_pending == 0 and book2.no_suitable == 1
+    by_target = {p.input.target.name: p.input for p in planned2}
+    assert [kp.key for kp in by_target["简答题"].primary] == [1]  # 笔记题型不被多余缓存覆盖
+    assert 1 not in [kp.key for kp in by_target["选择题"].primary]
+
+
+def test_cache_change_without_note_rewrite_marks_changed_and_refreshes_export(tmp_path):
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", []), (3, "丙", "第一章", []),
+    ])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    memory.save_type_map(
+        course.id, assign_plan.classify_fp,
+        StoredTypeAssignments(assignments={2: []}).model_dump_json(), make_profile(),
+    )
+    out = tmp_path / "data"
+    export_course(library, out, course)
+    markdown = (out / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "待归类 1 个知识点" in markdown
+    provider = RoutingProvider({"KPTypeClassification": [json.dumps({"assignments": [
+        {"kp": "K3", "question_types": ["选择题"]}]}, ensure_ascii=False)]}, make_profile())
+    notes = generate_type_review(ReviewContext(library, provider), course, classify_only=True)
+    assert list(notes) == [] and notes.changed is True
+    export_course(library, out, course)
+    markdown = (out / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
+    assert "待归类 1 个知识点" not in markdown and "无合适题型 1 个知识点" in markdown
+
+
+def test_classify_only_job_with_cache_change_refreshes_auto_export(tmp_path, monkeypatch, m1_env):
+    from lecture_analyzer.job_handlers import run_job
+    from lecture_analyzer.jobs import JobStore
+    from lecture_analyzer.pipeline import review as review_module
+
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", []), (3, "丙", "第一章", []),
+    ])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    material = CourseMaterial(library, course)
+    assign_plan = build_assignment_plan(library, course, material)
+    memory.save_type_map(
+        course.id, assign_plan.classify_fp,
+        StoredTypeAssignments(assignments={2: []}).model_dump_json(), make_profile(),
+    )
+    cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
+    export_course(library, tmp_path, course)
+    markdown_path = tmp_path / "books" / "药理学" / "总复习-按题型.md"
+    assert "待归类 1 个知识点" in markdown_path.read_text(encoding="utf-8")
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider({
+        "KPTypeClassification": [json.dumps({"assignments": [
+            {"kp": "K3", "question_types": ["选择题"]}]}, ensure_ascii=False)],
+    }, profile.model_copy(update={"model": "fake"})))
+    job = JobStore(library).add(course, "review", {"all": False, "mode": "types", "classify_only": True})
+    run_job(cfg, tmp_path / "lecture.db", job.id)
+    markdown = markdown_path.read_text(encoding="utf-8")
+    assert "待归类 1 个知识点" not in markdown and "无合适题型 1 个知识点" in markdown
+    library.close()
+
+
+def test_extra_only_type_page_management_distinguishes_appendix_and_primary(tmp_path):
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    spec = [(key, f"选择知识点{key}", "第一章", ["选择题"]) for key in range(1, 12)]
+    spec.append((12, "填空知识点12", "第一章", ["填空题"]))
+    library, course, memory, _ = _chapter_course(tmp_path, spec)
+    plan = ExamPlan(
+        exam_form="闭卷",
+        question_types=[PlanQuestionType(name="选择题", key="choice", count=0, points_each=0),
+                        PlanQuestionType(name="填空题", key="fill", count=0, points_each=0)],
+        single_type_per_kp=True,
+    )
+    course = _confirm(library, course, plan)
+    # 主项选择题先生成一份记录（管理区才会展开），填空题仍只有附录
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    choice = next(p for p in planned if p.input.target.name == "选择题")
+    memory.save_type_review(course.id, "选择题", "choice", choice.fingerprint,
+                            StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile())
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    client = TestClient(create_app(cfg), base_url="http://127.0.0.1")
+    page = client.get(f"/courses/{course.id}/review?mode=types&type=填空题").text
+    assert "仅附录" in page and "1 个候选" in page
+    assert 'form="del-type-1"' in page and 'form="del-type-2"' not in page
+    assert page.count("重新生成本题型") == 1  # 只有主项选择题有重写按钮
+    # 给仅附录题型留一份旧存档：可删除，但仍没有生成/重写主项的操作
+    memory.save_type_review(course.id, "填空题", "fill", "old-fp",
+                            StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile())
+    page = client.get(f"/courses/{course.id}/review?mode=types&type=填空题").text
+    assert "仅附录" in page and 'form="del-type-2"' in page and page.count("重新生成本题型") == 1
+    book = type_review_book(library, course)
+    assert "1 种题型待更新" not in render_type_review_markdown(course, book)
+
+
+def test_review_star_legend_follows_exclusive_rule_active_and_paused(tmp_path):
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["选择题"]),
+    ])
+    plan = _rule_plan(exclusive=True)
+    course = _confirm(library, course, plan)
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    client = TestClient(create_app(cfg), base_url="http://127.0.0.1")
+    page = client.get(f"/courses/{course.id}/review?mode=types").text
+    assert "只保留一种题型" in page and "可能出现在多个题型里" not in page
+    store = ExamPlanStore(library)
+    store.save_edit(course, plan.model_copy(update={"min_per_chapter": 1}))  # 未确认修改 → 规则暂停
+    page = client.get(f"/courses/{course.id}/review?mode=types").text
+    assert "方案有未确认的修改" in page and "可能出现在多个题型里" in page
 
 
 

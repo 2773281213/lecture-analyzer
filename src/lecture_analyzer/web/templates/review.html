@@ -116,13 +116,16 @@
       </p>
       <details class="meta-tip no-print">
         <summary>星级说明</summary>
-        <p class="meta">{% if mode == "types" %}同一个知识点可能出现在多个题型里，正文是本题型的答题内容。{% else %}重要程度由老师的考点信号计算：★★★ 提示考试或明确划重点，★★ 强调、易错或多次讲到，★ 一般；每章默认展开 ★★ 及以上知识点，其余折叠在章末。{% endif %}</p>
+        <p class="meta">{% if mode == "types" %}{% if allocation and allocation.rules_active.exclusive %}同一个知识点只保留一种题型，正文是本题型的答题内容。{% else %}同一个知识点可能出现在多个题型里，正文是本题型的答题内容。{% endif %}{% else %}重要程度由老师的考点信号计算：★★★ 提示考试或明确划重点，★★ 强调、易错或多次讲到，★ 一般；每章默认展开 ★★ 及以上知识点，其余折叠在章末。{% endif %}</p>
       </details>
       </div>
       </div>
       {{ jobs_panel(active_jobs) }}
       {% if mode == "types" and allocation_notice %}
       <p class="notice small">{{ allocation_notice }}</p>
+      {% endif %}
+      {% if mode == "types" and rule_reasons %}
+      <p class="notice small">分配规则未生效：{{ rule_reasons | join("；") }}</p>
       {% endif %}
       {% if mode == "types" and type_book.unclassified_pending %}
       <p class="notice small">{{ type_book.unclassified_pending }} 个知识点待归类，点更新会先自动归类。</p>
@@ -219,12 +222,18 @@
           {% set tab_idx = type_tab_index.get(tab.name, loop.index) %}
           <li>
             <span>{{ tab.name }}</span>
+            {% if tab.has_primary %}
             <span class="chip {{ 'state-stale' if tab.state == 'stale' else ('state-pending' if tab.state == 'missing' else ('state-hint' if tab.state == 'upgradable' else 'state-done')) }}">{{ {"missing": "未生成", "stale": "待更新", "upgradable": "可用新格式重写", "ready": "已生成"}[tab.state] }}</span>
-            <span class="grow"></span>
-            {% if tab.state == "missing" %}
-            <button class="button button-quiet small" type="submit" form="gen-type-{{ tab_idx }}">生成本题型</button>
             {% else %}
+            <span class="chip state-hint">仅附录</span><span class="muted small">（{{ tab.extra_count }} 个候选）</span>
+            {% endif %}
+            <span class="grow"></span>
+            {% if tab.has_primary and tab.state == "missing" %}
+            <button class="button button-quiet small" type="submit" form="gen-type-{{ tab_idx }}">生成本题型</button>
+            {% elif tab.has_primary %}
             <button class="button button-quiet small" type="submit" form="gen-type-{{ tab_idx }}" name="all" value="1" data-confirm="重新生成「{{ tab.name }}」的复习讲义？会重新调用模型。">重新生成本题型</button>
+            {% endif %}
+            {% if tab.has_record %}
             <button class="button button-quiet small" type="submit" form="del-type-{{ tab_idx }}" data-confirm="删除「{{ tab.name }}」的复习讲义？各讲笔记和「已复习」进度不会受影响。">删除本题型</button>
             {% endif %}
           </li>
@@ -248,7 +257,7 @@
         <input type="hidden" name="mode" value="types">
         <input type="hidden" name="question_type" value="{{ tab.name }}">
       </form>
-      {% if tab.state != "missing" %}
+      {% if tab.has_record %}
       <form id="del-type-{{ tab_idx }}" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
         <input type="hidden" name="csrf" value="{{ csrf_token }}">
         <input type="hidden" name="mode" value="types">
@@ -364,7 +373,7 @@
     {% set exclusive_rules = namespace(items=[]) %}
     {% for rule in group.rules %}{% if rule not in global_rules %}{% set _ = exclusive_rules.items.append(rule) %}{% endif %}{% endfor %}
     <section id="t-{{ type_idx }}" class="block">
-      <h2>{{ group.question_type }} <span class="count">{{ group.entries | length }} 个知识点</span>{% if group.plan_row %} <span class="count">{{ type_brief(group.plan_row) }}</span>{% endif %}{% if group.entries and group.state == "missing" %} <span class="chip state-pending no-print">未生成</span>{% elif group.entries and group.state == "stale" %} <span class="chip state-stale no-print">待更新</span>{% elif group.entries and group.state == "upgradable" %} <span class="chip state-hint no-print">可用新格式重写</span>{% endif %}<span class="grow"></span>{% if selected_type_estimate %}<span class="count no-print">{{ selected_type_estimate }}</span>{% endif %}{% if group.entries and group.state in ("missing", "stale") %}<button class="button button-quiet small no-print" type="submit" form="gen-type-{{ tab_idx }}">{{ "生成本题型" if group.state == "missing" else "更新本题型" }}</button>{% endif %}</h2>
+      <h2>{{ group.question_type }} <span class="count">{% if group.entries %}{{ group.entries | length }} 个知识点{% else %}仅附录 {{ group.extra_entries | length }} 个候选{% endif %}</span>{% if group.plan_row %} <span class="count">{{ type_brief(group.plan_row) }}</span>{% endif %}{% if not group.entries and group.extra_entries %} <span class="chip state-hint no-print">仅附录</span>{% elif group.entries and group.state == "missing" %} <span class="chip state-pending no-print">未生成</span>{% elif group.entries and group.state == "stale" %} <span class="chip state-stale no-print">待更新</span>{% elif group.entries and group.state == "upgradable" %} <span class="chip state-hint no-print">可用新格式重写</span>{% endif %}<span class="grow"></span>{% if selected_type_estimate %}<span class="count no-print">{{ selected_type_estimate }}</span>{% endif %}{% if group.entries and group.state in ("missing", "stale") %}<button class="button button-quiet small no-print" type="submit" form="gen-type-{{ tab_idx }}">{{ "生成本题型" if group.state == "missing" else "更新本题型" }}</button>{% endif %}</h2>
       {# 答题要求只来自考试方案；模型自由发挥的 strategy_md 不再渲染（它写出来全是放之四海皆准的套话） #}
       {% if exclusive_rules.items %}
       <div class="type-strategy">

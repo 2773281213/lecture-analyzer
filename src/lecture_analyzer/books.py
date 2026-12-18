@@ -23,7 +23,9 @@ from .locks import UI_WAIT, hold, memory_lock
 from .materials import MaterialStore
 from .pipeline.report_render import render_report_markdown
 from .pipeline.review import ChapterView, render_review_markdown, review_book
-from .pipeline.review_types import TypeReviewBook, render_type_review_markdown, type_review_book
+from .pipeline.review_types import (
+    TypeReviewBook, course_allocation_rules, render_type_review_markdown, type_review_book,
+)
 from .pipeline.validate import pass_rate
 from .render import render_notes, render_overview, signal_stats
 from .reports import ReportStore, StoredReport
@@ -146,6 +148,11 @@ def build_course_book(
     lectures = lectures if lectures is not None else library.lectures(course)
     tags = library.course_tags(course)
     review = review if review is not None else review_book(library, course)
+    if type_review is None:
+        # 网页下载与磁盘导出共用同一构书入口：有按题型记录或规则生效/有未生效原因时都计算同一份诊断
+        rules = course_allocation_rules(library, course)
+        if memory.type_reviews(course.id) or rules.active or rules.reasons:
+            type_review = type_review_book(library, course)
     plan_record = stored_plan if plan_loaded else ExamPlanStore(library).get(course)
     book = {
         "schema_version": BOOK_SCHEMA_VERSION,
@@ -180,6 +187,8 @@ def build_course_book(
     # 规则生效时带同一份分配诊断（无规则时不输出该键，旧书 JSON 不变）
     if type_review is not None and type_review.allocation is not None:
         book["review_allocation"] = type_review.allocation.to_dict()
+    if type_review is not None and type_review.rule_reasons:
+        book["review_rule_reasons"] = list(type_review.rule_reasons)
     if type_review is not None and any(group.state != "missing" and (group.entries or not group.extra_entries)
                                        for group in type_review.groups):
         book["review_by_type"] = [
@@ -201,8 +210,10 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
     lectures = library.lectures(course)
     folders = {lecture.id: export_lecture(library, memory, data_dir, course, lecture) for lecture in lectures}
     review = review_book(library, course)
-    # 没生成过按题型复习时不计算（旧书库导出的速度和结果都不变）
-    type_book = type_review_book(library, course) if memory.type_reviews(course.id) else None
+    # 有按题型记录，或规则生效/有未生效原因时都计算（首次生成前也要带诊断；无规则且无记录时保持旧结构）
+    rules = course_allocation_rules(library, course)
+    type_book = (type_review_book(library, course)
+                 if (memory.type_reviews(course.id) or rules.active or rules.reasons) else None)
     tree = memory.tree(course)
     stats = signal_stats(memory.history_signals(course))
     stored = ExamPlanStore(library).get(course)
@@ -217,7 +228,8 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
     else:
         (folder / "总复习.md").unlink(missing_ok=True)
-    if type_book is not None and any(group.state != "missing" for group in type_book.groups):
+    if type_book is not None and (any(group.state != "missing" for group in type_book.groups)
+                                  or type_book.allocation is not None or type_book.rule_reasons):
         (folder / "总复习-按题型.md").write_text(
             render_type_review_markdown(course, type_book), encoding="utf-8"
         )

@@ -223,7 +223,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
             only_type=only_type,
             classify_only=classify_only,
         )
-        if not classify_only and (notes or remapped):
+        if notes or getattr(notes, "changed", False) or remapped:
             with hold(memory_lock(cfg.data_dir, course.id),
                       on_wait=lambda: report("等这门课的其他操作结束后导出…")):
                 export_course(library, cfg.data_dir, course)

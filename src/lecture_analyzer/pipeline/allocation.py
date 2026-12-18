@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field
 from collections import deque
+from dataclasses import asdict, dataclass, field
+from fractions import Fraction
 from typing import Any, Sequence
 
-from ..exam_plans import ExamPlan, normalize_plan_types
+from ..exam_plans import ExamPlan, canonical_percent, normalize_plan_types, percent_units
 
 
 @dataclass(frozen=True)
@@ -77,6 +78,7 @@ class Diagnostics:
     over_quota: int  # 超出题型软配额的主项条数
     warnings: tuple[str, ...]  # 中文提示
     ratio_note: str = "按复习主项数近似卷面分布"
+    rule_reasons: tuple[str, ...] = ()  # 规则不生效原因（独立于分配结果，页面/导出共用）
 
     def to_dict(self) -> dict[str, Any]:
         """可 JSON 序列化的字典（book.json 用；元组统一转成列表）。"""
@@ -98,16 +100,22 @@ class Allocation:
     diagnostics: Diagnostics
 
 
-def hamilton(total: int, weights: Sequence[float]) -> list[int]:
-    """最大余数法把 total 按权重分成整数：先 floor，再按余数降序、并列按输入顺序补齐。"""
+def hamilton(total: int, weights: Sequence[float | int]) -> list[int]:
+    """最大余数法把 total 按权重分成整数：用精确有理数求商和余数，余数并列按输入顺序。
+
+    权重保留原始分值/题数或定点百分比，不先转成会丢余数的浮点份额；局部报告只在显示时舍入。
+    """
     if not weights:
         return []
     if total <= 0:
         return [0] * len(weights)
-    weight_sum = sum(weights) or 1.0
-    scaled = [w / weight_sum for w in weights]
-    floors = [int(scaled[i] * total) for i in range(len(weights))]
-    remainders = [scaled[i] * total - floors[i] for i in range(len(weights))]
+    exact = [Fraction(str(w)) for w in weights]
+    weight_sum = sum(exact, Fraction(0))
+    if weight_sum <= 0:
+        return [0] * len(weights)
+    quotas = [Fraction(total) * weight / weight_sum for weight in exact]
+    floors = [quota.numerator // quota.denominator for quota in quotas]
+    remainders = [quota - floor for quota, floor in zip(quotas, floors)]
     order = sorted(range(len(weights)), key=lambda i: (-remainders[i], i))
     for i in order[: max(0, total - sum(floors))]:
         floors[i] += 1
@@ -176,12 +184,19 @@ def _resolve_distribution(
 
     bound: dict[str, list[str]] = {}
     seen: set[str] = set()
+    missing: list[str] = []
     for w, label in zip(weights, labels):
         if w.chapter_range == "rest":
             continue
-        chapters = [c for c in dict.fromkeys(w.chapters) if c in memory_set]
-        if len(chapters) < len(dict.fromkeys(w.chapters)):
+        declared = list(dict.fromkeys(w.chapters))
+        chapters = [c for c in declared if c in memory_set]
+        missing.extend(c for c in declared if c not in memory_set)
+        if len(chapters) < len(declared):
             warnings.append(f"「{label}」有章节在课程记忆中已不存在，请复核")
+        if missing:
+            names = "、".join(dict.fromkeys(missing))
+            reasons.append(f"绑定的章节在课程记忆中已不存在：{names}（请核对章节归组后重新保存）")
+            return False, (), reasons, warnings
         if not chapters:
             reasons.append(f"「{label}」尚未选择对应章节")
             return False, (), reasons, warnings
@@ -191,10 +206,15 @@ def _resolve_distribution(
         seen |= set(chapters)
         bound[label] = chapters
 
-    if any(w.percent <= 0 for w in weights):
+    try:
+        percents = [canonical_percent(w.percent) for w in weights]
+    except ValueError:
+        reasons.append("每个分组的占比必须是 0 到 100 的有限数字")
+        return False, (), reasons, warnings
+    if any(percent <= 0 for percent in percents):
         reasons.append("每个分组的占比都要大于 0")
         return False, (), reasons, warnings
-    if abs(sum(w.percent for w in weights) - 100) > 0.01:
+    if sum(percent_units(percent) for percent in percents) != 10000:
         reasons.append("各组占比合计必须等于 100%")
         return False, (), reasons, warnings
 
@@ -209,8 +229,8 @@ def _resolve_distribution(
         return False, (), reasons, warnings
 
     groups = tuple(
-        AllocGroup(label=label, chapters=tuple(bound.get(label, ())), percent=w.percent)
-        for label, w in zip(labels, weights)
+        AllocGroup(label=label, chapters=tuple(bound.get(label, ())), percent=percent)
+        for label, percent, w in zip(labels, percents, weights)
     )
     return True, groups, reasons, warnings
 
@@ -222,11 +242,9 @@ def _type_weights(plan: ExamPlan) -> dict[str, float] | None:
     if not valid:
         return None
     if all(t.total_points > 0 for t in valid):
-        total = sum(t.total_points for t in valid)
-        return {t.name: t.total_points / total for t in valid}
+        return {t.name: t.total_points for t in valid}
     if all(t.count > 0 for t in valid):
-        total = sum(t.count for t in valid)
-        return {t.name: t.count / total for t in valid}
+        return {t.name: t.count for t in valid}
     return None
 
 
@@ -321,7 +339,7 @@ def allocate(
     费用字典序：①在最大流量下覆盖章数最多 → ②超出题型配额最少 → ③重复使用同一 KP 最少 →
     ④rank 和最小 → ⑤偏好序号和最小。
     """
-    type_list = sorted(dict.fromkeys(type_names))
+    type_list = list(dict.fromkeys(type_names))
     type_set = set(type_list)
     chapters = list(dict.fromkeys(chapters_in_order))
 
@@ -365,10 +383,10 @@ def allocate(
     if rules.groups:
         for (_, _, percent), slots in zip(group_defs, C_g):
             if percent > 0 and slots > 0:
-                budget = min(budget, int(slots * 100.0 / percent))
+                budget = min(budget, slots * 10000 // percent_units(percent))
     N = max(0, budget)
     if rules.groups:
-        targets_g = hamilton(N, [percent / 100.0 for _, _, percent in group_defs])
+        targets_g = hamilton(N, [percent_units(percent) for _, _, percent in group_defs])
     else:
         targets_g = [N]
     N_eff = sum(min(target, slots) for target, slots in zip(targets_g, C_g))
@@ -474,6 +492,8 @@ def allocate(
         for p in ranked:
             if p.key in owner or not cands_of[p.key]:
                 continue
+            # 附录确定的首选题型也写入 owner，章节标签/速记/报告与附录保持同一归属
+            owner[p.key] = cands_of[p.key][0]
             extra[cands_of[p.key][0]].append(p.key)
     else:
         for p in ranked:
@@ -494,6 +514,16 @@ def allocate(
     else:
         group_actual = [flow]
     type_counts = {t: len(primary[t]) for t in type_list}
+    group_of_chapter: dict[str, int] = {}
+    for index, (_, def_chapters, _) in enumerate(group_defs):
+        for chapter in def_chapters:
+            group_of_chapter.setdefault(chapter, index)
+    group_caps = [min(targets_g[i], C_g[i]) for i in range(len(group_defs))]
+
+    def type_capacity_full(chapter_candidates: list[AllocPoint]) -> bool:
+        """该章所有候选题型是否都已达到题型上限（只是已知限制，不等同于唯一根因）。"""
+        return not any(type_counts.get(t, 0) < type_cap
+                       for p in chapter_candidates for t in cands_of[p.key])
 
     uncovered: list[dict[str, str]] = []
     if rules.cover_chapters:
@@ -503,10 +533,24 @@ def allocate(
             chapter_candidates = points_by_chapter.get(chapter, [])
             if not chapter_candidates:
                 reason = "无候选"
+            elif not rules.groups:
+                reason = "题型容量" if type_capacity_full(chapter_candidates) else "预算不足"
             else:
-                any_capacity = any(type_counts.get(t, 0) < type_cap
-                                   for p in chapter_candidates for t in cands_of[p.key])
-                reason = "预算不足" if any_capacity else "题型容量"
+                gi = group_of_chapter.get(chapter)
+                if gi is None:
+                    reason = "受多重限制"
+                else:
+                    target, actual, supply = targets_g[gi], group_actual[gi], C_g[gi]
+                    if target == 0:
+                        reason = "组目标不足"
+                    elif supply <= target and actual >= supply:
+                        reason = "组容量耗尽"
+                    elif actual >= target and target < supply:
+                        reason = "组目标不足"
+                    elif actual < min(target, supply):
+                        reason = "题型容量" if type_capacity_full(chapter_candidates) else "受多重限制"
+                    else:
+                        reason = "受多重限制"
             uncovered.append({"chapter": chapter, "reason": reason})
 
     no_cands = [p for p in ranked if not cands_of[p.key]]
@@ -515,14 +559,28 @@ def allocate(
     no_suitable = tuple(p.key for p in no_cands if not p.pending)
 
     warnings: list[str] = []
-    for index, (label, _, _) in enumerate(group_defs):
+    for index, (label, def_chapters, _) in enumerate(group_defs):
         if not rules.groups:
             break
         target, actual = targets_g[index], group_actual[index]
         if C_g[index] == 0:
-            warnings.append(f"「{label}」组内没有有候选的知识点（目标 {target} 个、实际 0 个）")
+            warnings.append(f"「{label}」组内没有有候选的知识点（目标 {target} 个、实际 0 个；无候选）")
         elif actual < target:
-            warnings.append(f"「{label}」组的复习主项目标 {target} 个、实际 {actual} 个（缺口 {target - actual} 个）")
+            if actual >= group_caps[index] and C_g[index] <= target:
+                why = "组容量耗尽（组内可用候选已用尽）"
+            elif actual < group_caps[index]:
+                unselected_has_room = any(
+                    type_counts.get(t, 0) < type_cap
+                    for chapter in def_chapters
+                    for p in points_by_chapter.get(chapter, [])
+                    for t in cands_of[p.key]
+                    if (p.key, t) not in selected_pairs
+                )
+                why = "受多重限制" if unselected_has_room else "题型容量"
+            else:
+                why = "组目标不足"
+            warnings.append(f"「{label}」组的复习主项目标 {target} 个、实际 {actual} 个"
+                            f"（缺口 {target - actual} 个：{why}）")
     if over_quota > 0:
         warnings.append(f"有 {over_quota} 个复习主项超出题型软配额")
     if rules.cover_chapters and uncovered:
@@ -554,6 +612,7 @@ def allocate(
         type_counts=type_counts,
         over_quota=over_quota,
         warnings=tuple(warnings),
+        rule_reasons=tuple(rules.reasons),
     )
     return Allocation(primary=primary, extra=extra, owner=owner, diagnostics=diagnostics)
 

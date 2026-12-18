@@ -564,6 +564,7 @@ class PlannedChapter:
     input: ChapterInput
     fingerprint: str  # 材料指纹（不含内置提示词模板正文）
     needed: bool  # 需要（重新）生成
+    state: str = ""  # ready / upgradable / stale / missing
 
 
 def plan_review(library: Library, course: Course, regenerate_all: bool = False) -> list[PlannedChapter]:
@@ -584,7 +585,7 @@ def plan_review(library: Library, course: Course, regenerate_all: bool = False) 
         record = stored.get(chapter.chapter)
         state = chapter_state(record, fingerprint, legacy_fingerprints(
             chapter, course, legacy_system, legacy_plan))
-        planned.append(PlannedChapter(chapter, fingerprint, regenerate_all or state in ("missing", "stale")))
+        planned.append(PlannedChapter(chapter, fingerprint, regenerate_all or state in ("missing", "stale"), state))
     return planned
 
 
@@ -805,13 +806,13 @@ def _blank_entry(key: int, kp_name: str = "") -> StoredEntry:
     return StoredEntry(key=key, kp_name=kp_name, summary_md="", sources=[], signals=[], examples=[], generated=False)
 
 
-def stored_entry_matches(entry: Any, kp: KnowledgePoint) -> bool:
+def stored_entry_matches(entry: Any, kp: KnowledgePoint | None) -> bool:
     """stale / missing 记录里的条目：只有 kp_name 非空且等于当前知识点的规范名或任一别名时才复用旧正文。
 
     课程记忆重建后 K 编号会复用/后移（旧 K47 是「头霉素」、新 K47 是「概念与核心结构」），
-    旧条目没有记录知识点名称（kp_name 为空）时无法判断归属，一律不复用。
+    旧条目没有记录知识点名称（kp_name 为空）时无法判断归属，一律不复用；旧 K 已不存在时同样不匹配。
     """
-    if entry is None or not getattr(entry, "kp_name", ""):
+    if entry is None or not getattr(entry, "kp_name", "") or kp is None:
         return False
     return normalize_zh(entry.kp_name) in kp.norm_names
 
@@ -935,7 +936,7 @@ def review_book_with_plan(
         record = stored.get(chapter.chapter)
         state = chapter_state(record, fingerprint, legacy_fingerprints(
             chapter, course, legacy_system, legacy_plan))
-        planned.append(PlannedChapter(chapter, fingerprint, state in ("missing", "stale")))
+        planned.append(PlannedChapter(chapter, fingerprint, state in ("missing", "stale"), state))
         # 旧格式（upgradable）的讲义材料没变，照常使用；只有材料真的变了的 stale 才回退笔记原文
         data = (StoredChapter.model_validate_json(record.result_json)
                 if record and (not only_current or state in ("ready", "upgradable")) else None)

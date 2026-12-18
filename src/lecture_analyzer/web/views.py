@@ -27,6 +27,7 @@ from ..pipeline.review import (
     REVIEW_STALE_DAYS, CourseMaterial, PlannedChapter, ReviewEstimate, estimate_points_review, hit_view,
     kp_priority, ordered_quotes, quote_view, review_book_with_plan, review_state, signal_priority,
 )
+from ..pipeline.review_status import review_status_summary
 from ..pipeline.review_types import (
     PlannedTypeGroup, TypeAssignmentPlan, estimate_classify, estimate_type_review, type_review_book_with_plan,
 )
@@ -191,16 +192,12 @@ def review_status(library: Library, course: Course, chapters: list[tuple[str, li
 
 
 def review_pending(library: Library, course: Course) -> str:
-    """课程页「总复习」入口旁的待更新标记。
+    """课程页「总复习」入口旁的状态标记（与复习页共用的章节/主项题型/待归类汇总）。
 
-    课程页要保持轻量（不重建复习讲义），这里只用一个廉价信号：方案有未确认修改、或已有笔记按旧版
-    方案整理时都意味着确认后总复习会变旧，需要用户处理。更细的 stale 检测在总复习页横幅与导出里做。
+    只反映讲义本身：章节 stale、主项题型 stale、待归类 -> 待更新；有缺章/缺主项题型 -> 待生成；
+    仅旧格式 -> 可升级。方案未确认、笔记按旧方案整理在课程页各自独立提示，不混进这个标记。
     """
-    from ..exam_plans import plan_has_unconfirmed_edits, stale_note_lectures
-
-    if plan_has_unconfirmed_edits(library, course) or stale_note_lectures(library, course):
-        return "待更新"
-    return ""
+    return review_status_summary(library, course).label
 
 
 @dataclass
@@ -299,8 +296,11 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             for group in active_groups
         ]
         type_tabs = [
-            {"name": group.question_type, "type_key": group.type_key, "count": len(shown.entries),
-             "total": len(group.entries), "state": (group.state if group.entries else "ready")}
+            {"name": group.question_type, "type_key": group.type_key,
+             "count": len(shown.entries) if group.entries else len(group.extra_entries),
+             "total": len(group.entries), "state": (group.state if group.entries else "ready"),
+             "has_primary": bool(group.entries), "has_extra": bool(group.extra_entries),
+             "extra_count": len(group.extra_entries), "has_record": group.state != "missing"}
             for group, shown in zip(active_groups, filtered_groups)
         ]
         # 题型名 → 页签序号（1 起）：页面上每个题型一套隐藏表单（gen-type-N / del-type-N），
@@ -346,6 +346,11 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             "allocation": book.allocation,
             "allocation_notice": ("方案有未确认的修改，规则暂停生效，请点保存并确认"
                                   if library is not None and plan_has_unconfirmed_edits(library, course) else ""),
+            "rule_reasons": tuple(
+                reason for reason in book.rule_reasons
+                if reason != ("方案有未确认的修改，规则暂停生效，请点保存并确认"
+                              if library is not None and plan_has_unconfirmed_edits(library, course) else "")
+            ),
             "missing_types": missing_types, "stale_types": stale_types,
             "ready_type_count": ready_type_count, "pending_type_count": pending_type_count,
             "review_estimate": review_estimate, "classify_estimate": classify_estimate,
@@ -386,7 +391,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "type_book": None, "type_groups": [], "type_tabs": [], "type_tab_index": {},
         "selected_type": "",
         "active_type_count": 0, "recall_label": "",
-        "allocation": None, "allocation_notice": "",
+        "allocation": None, "allocation_notice": "", "rule_reasons": (),
         "missing_types": [], "stale_types": [],
         "ready_type_count": 0, "pending_type_count": 0,
         "review_estimate": review_estimate, "classify_estimate": None,

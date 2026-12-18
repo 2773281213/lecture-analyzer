@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, replace, field
 from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
@@ -20,7 +20,7 @@ from pydantic import BaseModel
 from ..config import AppConfig, ScoringConfig
 from ..exam_plans import (
     SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, legacy_review_plan_block, normalize_plan_types,
-    normalize_type, plan_fingerprint_text, plan_has_unconfirmed_edits,
+    normalize_type, plan_fingerprint_text, plan_has_unconfirmed_edits, plan_with_effective_rules,
 )
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
@@ -168,6 +168,7 @@ class PlannedTypeGroup:
     fingerprint: str
     needed: bool  # 需要（重新）生成
     legacy_fingerprint: str = ""  # v0.7.0 用旧方案用法句算出的指纹（材料没变时算 upgradable）
+    state: str = ""  # ready / upgradable / stale / missing
 
 
 class StoredTypeEntry(BaseModel):
@@ -235,6 +236,7 @@ class TypeReviewBook:
     single_type_hint: bool  # 非通用且方案只有 1 种有效题型时为 True
     allocation: Diagnostics | None = None  # 规则生效时的分配诊断（无规则为 None）
     no_suitable: int = 0  # 明确没有合适题型的知识点数（与待归类区分）
+    rule_reasons: tuple[str, ...] = ()  # 分配规则未生效原因（独立于分配结果，页面/导出共用）
 
 
 def _plan_row(item: PlanQuestionType) -> dict[str, Any]:
@@ -420,6 +422,48 @@ def cached_assignments(
     return result
 
 
+@dataclass
+class MergedAssignments:
+    """按当前待归类键集校验、裁剪、合并后的归类结果（页面、估算、更新共用）。"""
+
+    assignments: dict[int, list[str]]  # 笔记映射 + 有效缓存（只覆盖当前未归类知识点）
+    pending: set[int]  # 仍需补归类的知识点（缓存缺键）
+    classified: int  # 采用缓存且非空的知识点数
+    no_suitable: int  # 缓存里明确为空列表、不重跑的知识点数
+
+
+def merge_assignments(
+    note_map: dict[int, list[str]], unclassified: Sequence[KnowledgePoint],
+    stored: StoredTypeMap | None, fingerprint: str, targets: Sequence[TargetType], *,
+    allow_stale: bool = False,
+) -> MergedAssignments:
+    """页面、估算、更新共用的缓存校验与合并。
+
+    - 只认当前待归类键集：缓存里多余的键丢弃，不会覆盖笔记映射；
+    - 缺键算待归类（需要补归类）；显式空列表算「无合适题型」，不重跑；
+    - allow_stale=True 只用于只读展示：指纹不一致时仍展示旧归类，但所有待归类键都记为待归类。
+    """
+    assignments = {key: list(types) for key, types in note_map.items()}
+    unclassified_keys = {kp.key for kp in unclassified}
+    if not unclassified_keys:
+        return MergedAssignments(assignments, set(), 0, 0)
+    cached = cached_assignments(stored, fingerprint, targets, allow_stale=allow_stale) if stored is not None else None
+    if cached is None:
+        return MergedAssignments(assignments, set(unclassified_keys), 0, 0)
+    valid = {
+        key: list(types)[:MAX_TYPE_ASSIGNMENTS]
+        for key, types in cached.items() if key in unclassified_keys
+    }
+    fingerprint_matches = stored is not None and stored.fingerprint == fingerprint
+    pending = set(unclassified_keys) if (allow_stale and not fingerprint_matches) else (
+        unclassified_keys - set(valid))
+    for key, types in valid.items():
+        assignments[key] = types  # 未归类键不在 note_map 中；多余键已被裁剪
+    classified = sum(bool(types) for types in valid.values())
+    no_suitable = sum(1 for key, types in valid.items() if not types and key not in pending)
+    return MergedAssignments(assignments, pending, classified, no_suitable)
+
+
 _REFERENCE = re.compile(r"^\s*[A-Za-z]\s*\d+\s*$")
 
 
@@ -471,13 +515,14 @@ def ensure_type_assignments(
         return (dict(plan.note_map), 0)
 
     stored = memory.type_map(course.id)
-    if not regenerate_all and stored is not None:
-        cached = cached_assignments(stored, plan.classify_fp, plan.targets)
-        if cached is not None:
-            return ({**plan.note_map, **cached}, sum(bool(types) for types in cached.values()))
+    merged = merge_assignments(plan.note_map, plan.unclassified, stored, plan.classify_fp, plan.targets)
+    if not regenerate_all and not merged.pending:
+        return (merged.assignments, merged.classified)
 
+    pending_keys = ({kp.key for kp in plan.unclassified} if regenerate_all else set(merged.pending))
+    pending_kps = [kp for kp in plan.unclassified if kp.key in pending_keys]
     system = build_classify_system_prompt(course, plan.targets)
-    items = [_classify_item(material, kp) for kp in plan.unclassified]
+    items = [_classify_item(material, kp) for kp in pending_kps]
     ask = "请为下面每个课程知识点选择最适合出成的 1–2 种题型。"
     profile = ctx.provider.profile
     assembled = assemble(
@@ -495,11 +540,17 @@ def ensure_type_assignments(
         ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
         raise
     used = billed_profile(result, ctx.provider.profile)
-    classified = _resolve_classification(result.output, plan)
+    sub_plan = replace(plan, unclassified=pending_kps)
+    classified = _resolve_classification(result.output, sub_plan)
+    # 保留已有有效缓存（含显式空列表），只补本次缺键；最后只写当前待归类键集
+    final: dict[int, list[str]] = {}
+    for kp in plan.unclassified:
+        final[kp.key] = list(classified.get(kp.key, [])) if kp.key in pending_keys \
+            else list(merged.assignments.get(kp.key, []))
     memory.save_type_map(course.id, plan.classify_fp,
-                         StoredTypeAssignments(assignments=classified).model_dump_json(), used)
+                         StoredTypeAssignments(assignments=final).model_dump_json(), used)
     ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
-    return ({**plan.note_map, **classified}, sum(bool(types) for types in classified.values()))
+    return ({**plan.note_map, **final}, sum(bool(types) for types in final.values()))
 
 
 def _first_seq(kp: KnowledgePoint) -> int:
@@ -556,26 +607,11 @@ def course_allocation_rules(library: Library, course: Course, plan: ExamPlan | N
 def strict_assignments(
     memory: CourseMemory, course: Course, assign_plan: TypeAssignmentPlan,
 ) -> tuple[dict[int, list[str]], set[int]]:
-    """严格有效的题型归属：笔记映射 ∪ 指纹匹配的有效归类缓存。
-
-    返回 (映射, 待归类知识点编号集合)。缓存缺失或过期时，未标注知识点记为待归类（没有候选、需要跑归类）；
-    缓存里明确给了空列表的知识点算「无合适题型」，不算待归类。
-    """
-    assignments = {key: list(types) for key, types in assign_plan.note_map.items()}
-    unclassified_keys = {kp.key for kp in assign_plan.unclassified}
-    if not unclassified_keys:
-        return assignments, set()
+    """严格有效的题型归属：笔记映射 ∪ 指纹匹配的有效归类缓存（缺键算待归类）。"""
     stored = memory.type_map(course.id)
-    cached = cached_assignments(stored, assign_plan.classify_fp, assign_plan.targets) if stored is not None else None
-    if cached is None:
-        return assignments, set(unclassified_keys)
-    pending: set[int] = set()
-    for key in unclassified_keys:
-        if key not in cached:
-            pending.add(key)
-            continue
-        assignments[key] = list(dict.fromkeys([*assignments.get(key, []), *cached[key]]))
-    return assignments, pending
+    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified, stored,
+                               assign_plan.classify_fp, assign_plan.targets)
+    return merged.assignments, merged.pending
 
 
 def _allocation_points(
@@ -613,9 +649,10 @@ def plan_type_review_with_allocation(
     material = material or CourseMaterial(library, course)
     memory = CourseMemory(library)
     active_plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_fingerprint_text(active_plan, include_allocation=True)
-    # M12：规则生效时禁用旧兼容指纹匹配，旧记录不能以 upgradable 绕过新规则
     rules = course_allocation_rules(library, course, active_plan)
+    effective_plan = plan_with_effective_rules(active_plan, rules)
+    exam_plan = plan_fingerprint_text(effective_plan, include_allocation=True)
+    # M12：规则生效时禁用旧兼容指纹匹配，旧记录不能以 upgradable 绕过新规则
     legacy_plan = "" if rules.active else legacy_review_plan_block(active_plan)
     pending_keys: set[int] = set()
     if assignments is None:
@@ -672,7 +709,7 @@ def plan_type_review_with_allocation(
         # v0.7.0 的按题型记录用旧的方案用法句算指纹：材料没变时同样只算「可用新版格式重写」，不变红
         state = chapter_state(record, fingerprint, legacy_fp)
         needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
-        planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp))
+        planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp, state))
     return planned, allocation
 
 
@@ -737,15 +774,20 @@ def estimate_type_review(
     """按已规划的题型分组与归类状态估算调用次数、输入字数与费用（不重读库、不造批）。"""
     profile = cfg.profile_for_step("review")
     stored_map = CourseMemory(material.library).type_map(course.id)
-    cache_valid = (stored_map is not None
-                   and cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) is not None)
-    need_classify = bool(assign_plan.unclassified) and ((include_ready and only_type is None) or not cache_valid)
+    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified, stored_map,
+                               assign_plan.classify_fp, assign_plan.targets)
+    force_all_classify = include_ready and only_type is None
+    need_classify = bool(assign_plan.unclassified) and (force_all_classify or bool(merged.pending))
 
     classify_calls = 0
     classify_chars = 0
     classify_in = classify_out = 0
     if need_classify:
-        cls_est = estimate_classify(cfg, course, assign_plan, material)
+        pending_keys = ({kp.key for kp in assign_plan.unclassified} if force_all_classify else merged.pending)
+        classify_plan = replace(assign_plan, unclassified=[
+            kp for kp in assign_plan.unclassified if kp.key in pending_keys
+        ])
+        cls_est = estimate_classify(cfg, course, classify_plan, material)
         classify_calls = cls_est.calls
         classify_chars = cls_est.input_chars
         classify_in = math.ceil(classify_chars * profile.tokens_per_char)
@@ -766,8 +808,8 @@ def estimate_type_review(
         group_calls += batches
         group_chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
 
-    # 尚无有效归类缓存（首次未归类，或旧缓存过期后按旧归类暂未检出待重做题型）时，归类后批次数未定
-    if only_type is None and need_classify and not cache_valid and group_calls == 0:
+    # 尚有缺键/过期归类缓存，且当前按旧归类检不出待重做题时，归类后批次数未定
+    if only_type is None and need_classify and merged.pending and group_calls == 0:
         cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
         return ReviewEstimate(
             calls=classify_calls,
@@ -824,6 +866,14 @@ def _blank_type_entry(key: int, kp_name: str = "") -> StoredTypeEntry:
     return StoredTypeEntry(key=key, kp_name=kp_name, answer_md="", signals=[], examples=[], generated=False)
 
 
+class GeneratedReview(list):
+    """generate_type_review 的返回：兼容 list[str]，另带 changed（归类/讲义/分配是否变化）供自动导出判断。"""
+
+    def __init__(self, items=(), *, changed: bool = False) -> None:
+        super().__init__(items)
+        self.changed = changed
+
+
 def generate_type_review(
     ctx: ReviewContext, course: Course, *, regenerate_all: bool = False,
     only_type: str | None = None, classify_only: bool = False,
@@ -834,31 +884,45 @@ def generate_type_review(
     先归并笔记与归类缓存，再按题型并发生成。完成一个题型就存一个，中途失败不丢已生成的。
     - classify_only=True：只执行自动归类并写入 review_type_map，不写也不清理 review_by_type；
     - only_type 非空：只生成该题型，且跳过 prune_type_reviews 避免误删其他已存题型。
+    返回列表带 changed 属性：归类缓存、题型记录或分配相关记录有变化时也置真，供自动导出刷新。
     """
     memory = CourseMemory(ctx.library)
     material = CourseMaterial(ctx.library, course)
+    before_map = memory.type_map(course.id)
+    before_map_sig = (before_map.fingerprint, before_map.result_json) if before_map else None
+    before_reviews = {name: (record.fingerprint, record.result_json)
+                      for name, record in memory.type_reviews(course.id).items()}
+    before_allocation = course_allocation(ctx.library, course)
+    before_allocation_sig = before_allocation.diagnostics.to_dict() if before_allocation is not None else None
     assign_plan = build_assignment_plan(ctx.library, course, material)
-    stored_map = memory.type_map(course.id)
-    cache_valid = (stored_map is not None
-                   and cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) is not None)
+    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified,
+                               memory.type_map(course.id), assign_plan.classify_fp, assign_plan.targets)
+    cache_complete = not merged.pending
     if classify_only:
         if not material.tree:
             ctx.report("没有可以按题型归类的知识点")
-            return []
-        if assign_plan.unclassified and (regenerate_all or not cache_valid):
-            ctx.report(f"本次仅自动归类：正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
+            return GeneratedReview()
+        if assign_plan.unclassified and (regenerate_all or not cache_complete):
+            count_to_classify = len(assign_plan.unclassified) if regenerate_all else len(merged.pending)
+            ctx.report(f"本次仅自动归类：正在归类 {count_to_classify} 个未标注知识点的题型…")
         _, count = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
         ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）" if assign_plan.unclassified
                    else "所有知识点已有题型标注，无需自动归类")
-        return []
+        after_map = memory.type_map(course.id)
+        after_map_sig = (after_map.fingerprint, after_map.result_json) if after_map else None
+        after_allocation = course_allocation(ctx.library, course)
+        after_allocation_sig = after_allocation.diagnostics.to_dict() if after_allocation is not None else None
+        return GeneratedReview(changed=(before_map_sig != after_map_sig
+                                         or before_allocation_sig != after_allocation_sig))
 
     target_type = only_type.strip() if only_type else None
     if target_type and target_type not in {target.name for target in assign_plan.targets}:
         raise LibraryError(f"这门课没有题型「{target_type}」")
 
-    need_classify = bool(assign_plan.unclassified) and ((regenerate_all and not target_type) or not cache_valid)
+    need_classify = bool(assign_plan.unclassified) and ((regenerate_all and not target_type) or not cache_complete)
     if need_classify:
-        ctx.report(f"正在归类 {len(assign_plan.unclassified)} 个未标注知识点的题型…")
+        count_to_classify = len(assign_plan.unclassified) if (regenerate_all and not target_type) else len(merged.pending)
+        ctx.report(f"正在归类 {count_to_classify} 个未标注知识点的题型…")
     # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）；单题型重写不强制重跑全课归类
     assignments, _ = ensure_type_assignments(
         ctx, course, assign_plan, material, regenerate_all=regenerate_all and not target_type,
@@ -912,7 +976,15 @@ def generate_type_review(
     finally:
         if not target_type:
             memory.prune_type_reviews(course.id, [p.input.target.name for p in planned if p.input.primary])
-    return [notes[index] for index in sorted(notes)]
+    after_map = memory.type_map(course.id)
+    after_map_sig = (after_map.fingerprint, after_map.result_json) if after_map else None
+    after_reviews = {name: (record.fingerprint, record.result_json)
+                     for name, record in memory.type_reviews(course.id).items()}
+    after_allocation = course_allocation(ctx.library, course)
+    after_allocation_sig = after_allocation.diagnostics.to_dict() if after_allocation is not None else None
+    changed = (bool(notes) or before_map_sig != after_map_sig or before_reviews != after_reviews
+               or before_allocation_sig != after_allocation_sig)
+    return GeneratedReview([notes[index] for index in sorted(notes)], changed=changed)
 
 
 def _type_entry_view(
@@ -972,7 +1044,10 @@ def _stored_mode1_summaries(memory: CourseMemory, course: Course, material: Cour
         for entry in data.entries:
             if not entry.generated or not entry.summary_md:
                 continue
-            if reuse_all or stored_entry_matches(entry, kp_by_key.get(entry.key)):
+            kp = kp_by_key.get(entry.key)
+            if kp is None:
+                continue  # 课程记忆重建后旧 K 已合并/删除：不参与匹配，避免空对象报错
+            if reuse_all or stored_entry_matches(entry, kp):
                 summaries[entry.key] = entry.summary_md
     return summaries
 
@@ -984,24 +1059,15 @@ class DisplayAssignments:
     assignments: dict[int, list[str]]
     classified: int  # 采用模型归类结果（非空）的知识点数
     unclassified_pending: int  # 归类缓存缺失或过期时，待重新归类的知识点数
+    no_suitable: int = 0  # 缓存里明确给空列表的知识点数
 
 
 def display_assignments(memory: CourseMemory, course: Course, assign_plan: TypeAssignmentPlan) -> DisplayAssignments:
-    """页面、导出与费用预估共用：只读展示允许沿用旧归类缓存，避免新增讲次令指纹变化后整页蒸发或导出空壳。"""
-    assignments = dict(assign_plan.note_map)
-    if not assign_plan.unclassified:
-        return DisplayAssignments(assignments, 0, 0)
+    """页面、导出与费用预估共用：只读展示允许沿用旧归类缓存，但缺键仍算待归类。"""
     stored_map = memory.type_map(course.id)
-    pending = len(assign_plan.unclassified) \
-        if (stored_map is None or stored_map.fingerprint != assign_plan.classify_fp) else 0
-    cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets, allow_stale=True) \
-        if stored_map is not None else None
-    if cached is None:
-        return DisplayAssignments(assignments, 0, pending)
-    unclassified_keys = {kp.key for kp in assign_plan.unclassified}
-    cached = {key: types for key, types in cached.items() if key in unclassified_keys}
-    assignments.update(cached)
-    return DisplayAssignments(assignments, sum(bool(types) for types in cached.values()), pending)
+    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified, stored_map,
+                               assign_plan.classify_fp, assign_plan.targets, allow_stale=True)
+    return DisplayAssignments(merged.assignments, merged.classified, len(merged.pending), merged.no_suitable)
 
 
 def type_review_book_with_plan(
@@ -1024,6 +1090,7 @@ def type_review_book_with_plan(
     else:
         shown = display_assignments(memory, course, assign_plan)
         assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
+        no_suitable = shown.no_suitable
 
     planned, allocation = plan_type_review_with_allocation(
         library, course, assignments=assignments, material=material, include_batches=False)
@@ -1071,6 +1138,7 @@ def type_review_book_with_plan(
         single_type_hint=(not assign_plan.generic) and len(assign_plan.targets) == 1,
         allocation=allocation.diagnostics if allocation is not None else None,
         no_suitable=no_suitable,
+        rule_reasons=tuple(rules.reasons),
     )
     return book, material, assign_plan, planned
 
@@ -1081,13 +1149,45 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     return book
 
 
+@dataclass
+class TypeReviewStatus:
+    """课程页与复习页共用的按题型状态汇总（不构造讲义正文，主项题型才计入生成/更新）。"""
+
+    planned: list[PlannedTypeGroup]
+    pending_classify: int
+    no_suitable: int
+    rule_reasons: tuple[str, ...] = ()
+    allocation: Allocation | None = None
+
+
+def type_review_status(library: Library, course: Course) -> TypeReviewStatus:
+    """按当前课程记忆与归类缓存算主项题型的 ready/stale/missing/upgradable 状态。"""
+    memory = CourseMemory(library)
+    material = CourseMaterial(library, course)
+    active_plan = ExamPlanStore(library).active(course)
+    rules = course_allocation_rules(library, course, active_plan)
+    assign_plan = build_assignment_plan(library, course, material)
+    if rules.active:
+        assignments, pending_keys = strict_assignments(memory, course, assign_plan)
+        pending = len(pending_keys)
+        no_suitable = sum(1 for kp in assign_plan.unclassified
+                          if kp.key not in pending_keys and not assignments.get(kp.key))
+    else:
+        shown = display_assignments(memory, course, assign_plan)
+        assignments = shown.assignments
+        pending = shown.unclassified_pending
+        no_suitable = shown.no_suitable
+    planned, allocation = plan_type_review_with_allocation(
+        library, course, assignments=assignments, material=material, include_batches=False)
+    return TypeReviewStatus(planned, pending, no_suitable, tuple(rules.reasons), allocation)
+
+
 def type_review_stale_notice(book: TypeReviewBook) -> str:
     """总复习（按题型）.md 开头的过期说明：存在 stale 题型组或待归类时写（upgradable / missing 不触发）。
 
     页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套。
     """
-    stale = [group.question_type for group in book.groups
-             if group.state == "stale" and (group.entries or not group.extra_entries)]
+    stale = [group.question_type for group in book.groups if group.entries and group.state == "stale"]
     parts = []
     if stale:
         parts.append(f"{len(stale)} 种题型待更新")
@@ -1149,6 +1249,8 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     notice = type_review_stale_notice(book)
     if notice:
         lines += [notice, ""]
+    if book.rule_reasons:
+        lines += ["> 分配规则未生效：" + "；".join(book.rule_reasons), ""]
     if book.allocation is not None:
         lines += [*allocation_markdown_lines(book.allocation), ""]
     global_rules = book.groups[0].global_rules if book.groups else ()

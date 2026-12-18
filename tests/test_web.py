@@ -405,3 +405,100 @@ def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
     assert "按题型复习：未生成" not in ready_page
 
 
+def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(m1_env):
+    """11：入口标记按章节/主项题型/待归类汇总，区分待生成/待更新/可升级；方案与旧笔记提示独立。"""
+    import json
+    import re
+    from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial, CURRENT_REVIEW_FORMAT_VERSION, plan_review
+    from lecture_analyzer.pipeline.review_types import (
+        StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review_with_allocation,
+    )
+    from lecture_analyzer.web.views import review_status_summary
+
+    client = _processed_client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+
+    def badge(text: str) -> str:
+        match = re.search(r"</svg>总复习(?: <span class=\"chip state-stale\">([^<]+)</span>)?</a>", text)
+        return match.group(1) if match and match.group(1) else ""
+
+    assert badge(page) == "待生成"
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        store.save_draft(course, ExamPlan(exam_form="闭卷"), "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+        memory = CourseMemory(library)
+        profile = m1_env.cfg.profile_for_step("review")
+        assign_plan = build_assignment_plan(library, course, CourseMaterial(library, course))
+        memory.save_type_map(course.id, assign_plan.classify_fp,
+                             StoredTypeAssignments(assignments={1: ["简答题"]}).model_dump_json(), profile)
+        chapters = plan_review(library, course)
+        planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+        primary = next(item for item in planned if item.input.primary)
+        chapter_fp = chapters[0].fingerprint
+        chapter_json = json.dumps({"overview_md": "", "entries": [],
+                                   "format_version": CURRENT_REVIEW_FORMAT_VERSION}, ensure_ascii=False)
+        type_json = StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json()
+
+        def save_ready():
+            memory.save_review(course.id, chapters[0].input.chapter, chapter_fp, chapter_json, profile)
+            memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
+                                    primary.fingerprint, type_json, profile)
+
+        save_ready()
+        assert review_status_summary(library, course).label == ""
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert badge(page) == ""
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        profile = m1_env.cfg.profile_for_step("review")
+        # 仅主项题型 stale：入口应报待更新
+        memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
+                                "old-fp", type_json, profile)
+        assert review_status_summary(library, course).label == "待更新"
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert badge(page) == "待更新"
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        profile = m1_env.cfg.profile_for_step("review")
+        # 题型恢复 ready，仅章节 stale：入口仍报待更新
+        memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
+                                primary.fingerprint, type_json, profile)
+        memory.save_review(course.id, chapters[0].input.chapter, "old-fp", chapter_json, profile)
+        assert review_status_summary(library, course).label == "待更新"
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert badge(page) == "待更新"
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        profile = m1_env.cfg.profile_for_step("review")
+        # 章节只是旧格式：可升级，不算待更新/待生成
+        old_format = json.dumps({"overview_md": "", "entries": [], "format_version": 1}, ensure_ascii=False)
+        memory.save_review(course.id, chapters[0].input.chapter, chapter_fp, old_format, profile)
+        assert review_status_summary(library, course).label == "可升级"
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert badge(page) == "可升级"
+
+    with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        course = library.course_by_id(m1_env.course_id)
+        memory = CourseMemory(library)
+        profile = m1_env.cfg.profile_for_step("review")
+        memory.save_review(course.id, chapters[0].input.chapter, chapter_fp, chapter_json, profile)
+        # 未确认的方案规则修改与旧笔记各自独立提示，不混进入口标记
+        store = ExamPlanStore(library)
+        store.save_edit(course, ExamPlan(exam_form="闭卷", single_type_per_kp=True))
+        library.set_step_extra(m1_env.lecture_id, "extract", plan_fp="old-note-plan")
+        assert review_status_summary(library, course).label == ""
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert badge(page) == ""
+    assert "当前有未确认的修改" in page and "的笔记按旧版考试方案整理" in page
+
+

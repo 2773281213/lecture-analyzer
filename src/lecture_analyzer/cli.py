@@ -531,7 +531,7 @@ def _review_types(cfg: AppConfig, library: Library, target: Course, regenerate_a
     notes = generate_type_review(review_context(cfg, library, progress, model), target, regenerate_all=regenerate_all)
     if not notes:
         console.print("要全部重写请加 --all")
-    if export and (notes or remapped):
+    if export and (notes or getattr(notes, "changed", False) or remapped):
         _export_course(cfg, library, target)
     return "generated" if notes else "latest"
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import itertools
+import math
 import random
 import time
+from fractions import Fraction
 
 from lecture_analyzer.pipeline.allocation import (
     AllocGroup, AllocPoint, AllocRules, allocate, hamilton,
@@ -28,6 +30,33 @@ def test_hamilton_ties_go_by_input_order_and_zero():
     assert hamilton(3, [0.5, 0.25, 0.25]) == [1, 1, 1]
     assert hamilton(0, [1, 2]) == [0, 0]
     assert hamilton(2, []) == []
+    # 精确整数余数：25×(58/100)=14.5、25×(42/100)=10.5，并列补先出现的组 → 15/10
+    assert hamilton(25, [58, 42]) == [15, 10]
+    # 三型精确余数同为 1/3，按输入顺序补第一个 → 1/0/2
+    assert hamilton(3, [1, 1, 7]) == [1, 0, 2]
+
+
+def test_quota_uses_exact_integer_remainders_and_scheme_order():
+    from lecture_analyzer.pipeline.allocation import _quota
+    assert _quota(3, {"A": 1, "B": 1, "C": 7}, ["A", "B", "C"], 3) == {"A": 1, "B": 0, "C": 2}
+    # X1：题型顺序按方案行序，不按名称排序；同权重 N=1 时先出现的 B 拿配额
+    points = [_point(1, "c1", 2, 0, 1, "A"), _point(2, "c1", 1, 0, 2, "B")]
+    rules = _rules(cover=False, weights={"B": 1, "A": 1})
+    alloc = allocate(points, ["c1"], ["B", "A"], rules, type_cap=30, min_total=1)
+    assert list(alloc.primary) == ["B", "A"]
+    assert alloc.primary == {"B": [2], "A": []}
+
+
+def test_uncovered_reason_prefers_group_target_over_type_capacity():
+    """两组各一章 10/90、互斥、各型容量 1、预算 1：A 无主项是因为组目标 0，不是题型容量。"""
+    points = [_point(1, "A", 2, 0, 1, "X"), _point(2, "B", 2, 0, 2, "X", "Y")]
+    groups = (AllocGroup("甲", ("A",), 10.0), AllocGroup("乙", ("B",), 90.0))
+    rules = _rules(exclusive=True, groups=groups)
+    alloc = allocate(points, ["A", "B"], ["X", "Y"], rules, type_cap=1, min_total=1)
+    diag = alloc.diagnostics
+    assert diag.N == 1 and [g.target for g in diag.groups] == [0, 1]
+    assert diag.uncovered == ({"chapter": "A", "reason": "组目标不足"},)
+    assert diag.type_counts == {"X": 1, "Y": 0}
 
 
 def test_exclusive_only_gives_each_kp_one_type():
@@ -185,12 +214,63 @@ def test_counterexample_exclusive_reroute_beats_greedy():
     points = [_point(i + 1, "c1", 2, 0, i + 1, *cands[i]) for i in range(len(cands))]
     rules = _rules(exclusive=True, cover=False)
     alloc = allocate(points, ["c1"], types, rules, type_cap=1, min_total=12)
-    assert len(alloc.owner) == 12
+    primary_owner = {key: type_name for type_name, keys in alloc.primary.items() for key in keys}
+    assert len(primary_owner) == 12
     # rank 按 (-priority,-score,first_seq,key)：key k 的 rank = k-1；12 个里选前 12 个 rank 和最小 0+…+11=66
-    assert set(alloc.owner) == set(range(1, 13))
-    assert sum(k - 1 for k in alloc.owner) == 66
+    assert set(primary_owner) == set(range(1, 13))
+    assert sum(k - 1 for k in primary_owner) == 66
     # 每个选中点都拿到了互不重复的题型
-    assert sorted(alloc.owner.values()) == sorted(types)
+    assert sorted(primary_owner.values()) == sorted(types)
+    # 附录首选也写入唯一归属：未进主项的 K13 归它唯一候选 A11
+    assert alloc.owner[13] == "A11" and 13 in alloc.extra["A11"]
+
+
+def _ref_hamilton(total: int, weights) -> list[int]:
+    """测试基准：把权重化成分母相同的整数，用整数 divmod 取商和余数（不调用生产 hamilton）。"""
+    if not weights:
+        return []
+    if total <= 0:
+        return [0] * len(weights)
+    fracs = [Fraction(str(w)) for w in weights]
+    common = 1
+    for value in fracs:
+        common = math.lcm(common, value.denominator)
+    units = [value.numerator * (common // value.denominator) for value in fracs]
+    total_units = sum(units)
+    if total_units <= 0:
+        return [0] * len(weights)
+    floors: list[int] = []
+    remainders: list[int] = []
+    for unit in units:
+        quotient, remainder = divmod(total * unit, total_units)
+        floors.append(quotient)
+        remainders.append(remainder)
+    order = sorted(range(len(weights)), key=lambda i: (-remainders[i], i))
+    for i in order[: total - sum(floors)]:
+        floors[i] += 1
+    return floors
+
+
+def _ref_quota(n: int, weights: dict[str, float], type_names, type_cap: int) -> dict[str, int]:
+    """测试基准：按整数余数逐轮封顶重分，不调用生产 _quota。"""
+    result = {name: 0 for name in type_names}
+    remaining = n
+    active = [name for name in type_names if weights.get(name, 0) > 0]
+    while remaining > 0 and active:
+        allocation = _ref_hamilton(remaining, [weights[name] for name in active])
+        given = 0
+        still_active: list[str] = []
+        for name, amount in zip(active, allocation):
+            add = min(amount, type_cap - result[name])
+            result[name] += add
+            given += add
+            if result[name] < type_cap:
+                still_active.append(name)
+        if given == 0:
+            break
+        remaining -= given
+        active = still_active
+    return result
 
 
 def _brute_optimum(points, chapters, types, rules, *, type_cap, min_total):
@@ -211,15 +291,12 @@ def _brute_optimum(points, chapters, types, rules, *, type_cap, min_total):
     if rules.groups:
         for group, slots_g in zip(groups, C):
             if group.percent > 0 and slots_g > 0:
-                N = min(N, int(slots_g * 100.0 / group.percent))
-    G = hamilton(N, [g.percent / 100 for g in groups]) if rules.groups else [N]
+                p = Fraction(str(group.percent))
+                N = min(N, (slots_g * 100 * p.denominator) // p.numerator)
+    G = _ref_hamilton(N, [g.percent for g in groups]) if rules.groups else [N]
     caps = [min(g, c) for g, c in zip(G, C)]
     weights = rules.type_weights if rules.type_weights and sum(rules.type_weights.get(t, 0) for t in types) > 0 else None
-    if weights is not None:
-        from lecture_analyzer.pipeline.allocation import _quota
-        quota = _quota(N, weights, sorted(types), type_cap)
-    else:
-        quota = None
+    quota = _ref_quota(N, weights, list(types), type_cap) if weights is not None else None
     coverable = [c for c in chapters if chapter_slots[c] > 0] if rules.cover_chapters else []
     group_of = {}
     for gi, group in enumerate(groups):
