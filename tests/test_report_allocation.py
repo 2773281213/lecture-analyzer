@@ -6,8 +6,9 @@ import json
 
 from fastapi.testclient import TestClient
 
+from lecture_analyzer.books import export_course
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanChapterWeight, PlanQuestionType
+from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanChapterWeight, PlanQuestionType, PlanScope
 from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline import report as report_module
@@ -38,15 +39,15 @@ def _make_course(env, name, lectures_spec):
         library.save_notes(lecture.id, LectureNotes(
             title=f"第{seq}讲", outline=["o"], examples=[], homework=[], signals=[],
             knowledge_points=[
-                {"name": point_name, "summary_md": f"{point_name}的要点", "slide_pages": [],
-                 "segment_ids": [index], "minutes": 5, "question_types": list(types)}
-                for index, (_key, point_name, _chapter, types) in enumerate(points, start=1)
+                {"name": point[1], "summary_md": f"{point[1]}的要点", "slide_pages": [],
+                 "segment_ids": [index], "minutes": 5, "question_types": list(point[3])}
+                for index, point in enumerate(points, start=1)
             ],
         ), "fake", "fake-model")
         memory.apply(course, lecture.id, ResolvedIntegration(
-            kps=[ResolvedKP(note_index=index, key=key, is_new=True, name=point_name, chapter=chapter,
-                            aliases=[], role="first", minutes=5)
-                 for index, (key, point_name, chapter, _types) in enumerate(points, start=1)],
+            kps=[ResolvedKP(note_index=index, key=point[0], is_new=(point[4] if len(point) > 4 else True),
+                            name=point[1], chapter=point[2], aliases=[], role="first", minutes=5)
+                 for index, point in enumerate(points, start=1)],
             signal_keys=[], references=[],
         ))
     return library, course, memory
@@ -216,8 +217,8 @@ def test_report_exclusive_rule_truncates_point_types_after_merge(m1_env, monkeyp
                                                       question_types=question_types))
         from lecture_analyzer.pipeline.review_types import course_allocation
         allocation = course_allocation(library, course)
-        assert allocation is not None and allocation.owner == {1: "选择题", 3: "简答题"}
-        # 模型给 K1 合并出两个题型（简答在前），但 owner 是选择题；K2 未获归属 → 取合并结果第一个方案题型
+        assert allocation is not None and allocation.owner == {1: "选择题", 2: "选择题", 3: "简答题"}
+        # 模型给 K1 合并出两个题型（简答在前），但 owner 是选择题；K2 附录首选也进入唯一归属
         ranking = _ranking([3, 1, 2], types={1: ["简答题", "选择题"], 2: ["简答题", "选择题"], 3: ["简答题"]})
         result, created, _plan = _report(
             m1_env, library, course, top_n=3, monkeypatch=monkeypatch, ranking=ranking, keys=[1, 2, 3],
@@ -225,7 +226,7 @@ def test_report_exclusive_rule_truncates_point_types_after_merge(m1_env, monkeyp
         by_key = {p["key"]: p for p in result["points"]}
         assert set(by_key) == {1, 2, 3}
         assert by_key[1]["types"] == ["选择题"]
-        assert by_key[2]["types"] == ["简答题"] and len(by_key[2]["types"]) == 1
+        assert by_key[2]["types"] == ["选择题"] and len(by_key[2]["types"]) == 1
         assert by_key[3]["types"] == ["简答题"]
         markdown = render_report_markdown("报告", result)
         assert "可能题型：简答题" not in markdown or "选择题" in markdown
@@ -235,6 +236,12 @@ def test_report_exclusive_rule_truncates_point_types_after_merge(m1_env, monkeyp
         assert brief_calls, "应调用速记模型"
         text = brief_calls[0]["parts"][0].text
         assert "[K1] 第一章甲｜选择题" in text
+        assert "[K2] 第一章乙｜选择题" in text
+        # 同一 K 的章节题型标签也与报告/附录一致
+        from lecture_analyzer.pipeline.review import review_book
+        chapters = review_book(library, course)
+        chapter_types = {entry.key: entry.question_types for chapter in chapters for entry in chapter.entries}
+        assert chapter_types[1] == ["选择题"] and chapter_types[2] == ["选择题"] and chapter_types[3] == ["简答题"]
     finally:
         library.close()
 
@@ -258,3 +265,111 @@ def test_report_distribution_selection_uses_same_qualified_set(m1_env):
                                           type("E", (), {"key": 1, "types": [], "evidence": []})()])])
     assert [key for key, _ in ctx.consensus] == [1]
     assert ctx.chapter_distribution["fill_count"] == 0
+
+
+def test_report_full_scope_keeps_empty_rest_group_target_and_gap(m1_env, monkeypatch):
+    """08：全课报告保留零供给 rest 组，按原权重出目标 2/2，实际 4/0 并显示缺口。"""
+    library, course, memory = _make_course(m1_env, "空rest报告课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"]), (2, "第一章乙", "第一章", ["简答题"]),
+             (3, "第一章丙", "第一章", ["简答题"]), (4, "第一章丁", "第一章", ["简答题"])]),
+    ])
+    try:
+        plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+            PlanChapterWeight(label="第一章组", chapter_range="", chapters=["第一章"], percent=50),
+            PlanChapterWeight(label="第二章组", chapter_range="rest", percent=50),
+        ])
+        course = _confirm(library, course, plan)
+        result, _created, plan = _report(
+            m1_env, library, course, top_n=4, monkeypatch=monkeypatch,
+            ranking=_ranking([1]), keys=[1, 2, 3, 4],
+        )
+        dist = result["chapter_distribution"]
+        assert dist["is_local"] is False
+        assert [(g["label"], g["target"], g["actual"]) for g in dist["groups"]] == [
+            ("第一章组", 2, 4), ("第二章组", 2, 0)]
+        assert any("第二章组" in warning and "实际 0" in warning for warning in result["warnings"])
+        assert any("第一章组" in warning and "承接" in warning for warning in result["warnings"])
+        assert len(result["points"]) == 4 and dist["fill_count"] == 3
+        markdown = render_report_markdown("报告", result)
+        assert "| 第二章组 | — | 50% | 2 | 0 |" in markdown
+        report_id, _path = save_report(library, m1_env.cfg.data_dir, plan, result)
+        page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
+        assert "第二章组" in page and "章节分布（按考试方案）" in page
+    finally:
+        library.close()
+
+
+def test_report_local_scope_excludes_point_excluded_in_other_lecture(m1_env, monkeypatch):
+    """07：局部报告资格还要满足全课最终星级 > 0；别的讲明确不考的点不能当补位。"""
+    library, course, memory = _make_course(m1_env, "跨讲排除报告课", [
+        (1, [(1, "跨讲排除点", "第二章", []), (2, "第一章点", "第一章", [])]),
+        (2, [(1, "跨讲排除点", "第二章", [], False)]),
+    ])
+    try:
+        lecture2 = next(lecture for lecture in library.lectures(course) if lecture.seq == 2)
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_exclude', ?, 3, '明确不考', '', '[]', '[1]', 1, 'exact')",
+            (lecture2.id, "跨讲排除点"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_row = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=1",
+                                     (course.id,)).fetchone()
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_row["id"]))
+        memory.conn.commit()
+        course = _confirm(library, course, _dist_plan(["第一章"], ["第二章"]))
+        result, _created, _plan = _report(
+            m1_env, library, course, lectures=[1], top_n=2, monkeypatch=monkeypatch,
+            ranking=_ranking([1, 2]), keys=[1, 2],
+        )
+        assert [p["key"] for p in result["points"]] == [2]
+        dist = result["chapter_distribution"]
+        assert [(g["label"], g["target"], g["actual"]) for g in dist["groups"]] == [
+            ("第一章组", 1, 1), ("第二章组", 1, 0)]
+        assert any("第二章组" in warning and "实际 0" in warning for warning in result["warnings"])
+    finally:
+        library.close()
+
+
+def test_paused_rules_not_in_report_ranking_prompt(m1_env, monkeypatch):
+    """05：暂停（未确认）规则不进入排名提示词，原 focus 文本保留。"""
+    library, course, _memory = _make_course(m1_env, "暂停规则报告课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"]), (2, "第二章甲", "第二章", ["简答题"])]),
+    ])
+    try:
+        base = _dist_plan(["第一章"], ["第二章"])
+        base = base.model_copy(update={"scope": [PlanScope(kind="focus", text="保留的重点文本")]})
+        course = _confirm(library, course, base)
+        store = ExamPlanStore(library)
+        store.save_edit(course, base.model_copy(update={"chapter_weights": [
+            PlanChapterWeight(label="第一章组", chapter_range="", chapters=["第一章"], percent=60),
+            PlanChapterWeight(label="第二章组", chapter_range="", chapters=["第二章"], percent=40),
+        ]}))
+        _result, created, _plan = _report(
+            m1_env, library, course, top_n=2, monkeypatch=monkeypatch,
+            ranking=_ranking([1, 2]), keys=[1, 2],
+        )
+        systems = [call["system"] for provider in created for call in provider.calls
+                   if call["schema"].__name__ == "KPRanking"]
+        assert systems and "保留的重点文本" in systems[0]
+        assert "章节分值分布" not in systems[0] and "出题约束" not in systems[0] and "60%" not in systems[0]
+    finally:
+        library.close()
+
+
+def test_web_download_and_disk_export_share_review_allocation_even_before_records(m1_env):
+    """10：网页下载与磁盘导出同一构书入口；首次生成前规则课也有诊断，无规则课程旧结构不变。"""
+    library, course, _memory = _make_course(m1_env, "网页导出诊断课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"]), (2, "第二章甲", "第二章", ["简答题"])]),
+    ])
+    try:
+        course = _confirm(library, course, _dist_plan(["第一章"], ["第二章"]))
+        client = TestClient(create_app(m1_env.cfg), base_url=BASE)
+        web = client.get(f"/api/courses/{course.id}?download=1").json()
+        export_course(library, m1_env.cfg.data_dir, course)
+        disk = json.loads((m1_env.cfg.data_dir / "books" / course.name / "book.json").read_text(encoding="utf-8"))
+        assert "review_allocation" in web and web["review_allocation"] == disk["review_allocation"]
+        assert "review_by_type" not in web and "review_by_type" not in disk
+        assert web["review_allocation"]["groups"][0]["target"] == 1
+        assert web["review_allocation"]["pending_classify"] == []
+    finally:
+        library.close()

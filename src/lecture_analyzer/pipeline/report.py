@@ -29,7 +29,9 @@ from typing import Any
 
 from ..books import export_course, export_report
 from ..config import AppConfig
-from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types, plan_block
+from ..exam_plans import (
+    ExamPlan, ExamPlanStore, normalize_plan_types, percent_units, plan_block, plan_with_effective_rules,
+)
 from ..knowledge import CourseMemory
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
@@ -49,7 +51,7 @@ from .materials import ensure_mapped, stale_materials
 from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
 from .report_input import Evidence, build_evidence, rank_sections, scope_statements, type_stats
 from .report_render import demote_body_headings
-from .review import EntryView, update_review_for
+from .review import CourseMaterial, EntryView, kp_priority_of, update_review_for
 from .review_types import course_allocation, course_allocation_rules, course_chapters
 from .scoring import KPScore, Scope, Scoring, plan_types, score_course
 
@@ -120,6 +122,15 @@ class ReportContext:
     chapter_distribution: dict[str, Any] | None = None
     point_meta: dict[int, dict[str, Any]] = field(default_factory=dict)
     distribution_warnings: list[str] = field(default_factory=list)
+    full_priorities: dict[int, int] = field(default_factory=dict)  # 全课最终星级（跨讲排除也要排除）
+
+    def qualified_items(self) -> list[KPScore]:
+        """M9：所选讲次有出现记录 ∧ 范围内未排除（scoring.ranked）∧ 全课最终星级 > 0。"""
+        return [item for item in self.scoring.ranked
+                if item.kp.appearances and self.full_priorities.get(item.kp.key, 1) > 0]
+
+    def qualified_keys(self) -> set[int]:
+        return {item.kp.key for item in self.qualified_items()}
 
     def use_runs(self, runs: Sequence[ModelRun]) -> None:
         """记下成功的模型，算共识；没有一个模型成功时报错。
@@ -147,17 +158,20 @@ class ReportContext:
 
     def _select_with_distribution(self, full: list[tuple[int, int]]) -> None:
         """章节分布生效时的报告选点：共识优先 + 合格点补位 + 组目标覆盖/补满/顺延。"""
-        qualified_items = [item for item in self.scoring.ranked if item.kp.appearances]
+        qualified_items = self.qualified_items()
         qualified = {item.kp.key: item for item in qualified_items}
         chapter_of = {key: (item.kp.chapter or "未分章节") for key, item in qualified.items()}
         is_local = self.scope_local
         scope_set = set(self.scope_chapters or ())
         active_groups: list[tuple[str, tuple[str, ...], float]] = []
         for group in self.rules.groups:
-            chapters = tuple(c for c in group.chapters
-                             if not is_local or self.scope_chapters is None or c in scope_set)
-            if not chapters:
-                continue
+            if is_local:
+                chapters = tuple(c for c in group.chapters
+                                 if self.scope_chapters is None or c in scope_set)
+                if not chapters:
+                    continue  # 只有局部报告才删除与范围无交集的组；全课保留零供给组
+            else:
+                chapters = tuple(group.chapters)
             active_groups.append((group.label, chapters, float(group.percent)))
         if not active_groups:
             self.distribution_warnings.append("章节分布未生效原因导致无法按组选点，使用共识前 N 个")
@@ -166,10 +180,10 @@ class ReportContext:
 
         total_percent = sum(percent for _, _, percent in active_groups) or 1.0
         normalized = [
-            (label, chapters, round(percent / total_percent * 100.0, 2))
+            (label, chapters, round(percent / total_percent * 100.0, 2) if is_local else percent)
             for label, chapters, percent in active_groups
         ]
-        targets = hamilton(self.top_n, [percent for _, _, percent in normalized])
+        targets = hamilton(self.top_n, [percent_units(percent) for _, _, percent in active_groups])
         group_of_chapter: dict[str, int] = {}
         for index, (_label, chapters, _percent) in enumerate(normalized):
             for chapter in chapters:
@@ -347,9 +361,12 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
     if not scoring.ranked:
         raise LibraryError("所选范围里还没有可以分析的知识点：先处理至少一讲，或导入资料并对应到知识点")
     evidence = build_evidence(library, plan.course, scoring, plan.scope)
-    exam_plan = clean_exam_plan(ExamPlanStore(library).active(plan.course))
-    rules = course_allocation_rules(library, plan.course, exam_plan) if exam_plan is not None else None
+    raw_plan = clean_exam_plan(ExamPlanStore(library).active(plan.course))
+    rules = course_allocation_rules(library, plan.course, raw_plan) if raw_plan is not None else None
+    exam_plan = plan_with_effective_rules(raw_plan, rules)
     allocation = course_allocation(library, plan.course) if (rules is not None and rules.active) else None
+    full_material = CourseMaterial(library, plan.course)
+    full_priorities = {kp.key: kp_priority_of(full_material, kp) for kp in full_material.tree}
     scope_chapters: tuple[str, ...] | None = None
     scope_local = False
     if exam_plan is not None and plan.scope.lecture_ids is not None:
@@ -364,7 +381,8 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
     return ReportContext(cfg, plan.course, scoring, evidence, scope_statements(scoring, evidence),
                          type_stats(library, plan.course, plan.scope.material_ids), plan=exam_plan,
                          top_n=effective_top_n(cfg.report.top_n, exam_plan), rules=rules, allocation=allocation,
-                         scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local)
+                         scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local,
+                         full_priorities=full_priorities)
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:
@@ -445,9 +463,9 @@ def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _Ra
     used = billed_profile(task.result, task.profile)
     library.log_call(None, "report", used, task.result.usage, course_id=ctx.course.id)
     valid = {item.kp.key for item in ctx.scoring.ranked}
-    # M9：章节分布生效时，共识候选与补位候选共用资格集合（所选讲次里有出现记录，不能只靠资料命中）
-    if ctx.rules is not None and ctx.rules.active and ctx.rules.groups:
-        valid = {item.kp.key for item in ctx.scoring.ranked if item.kp.appearances}
+    # M9：章节分布生效时，共识候选与补位候选共用同一资格集合
+    if ctx._distribution_active():
+        valid = ctx.qualified_keys()
     stats: dict[str, int] = {}
     ranking = resolve_ranking(
         task.result.output, valid, ctx.top_n, evidence=ctx.evidence, plan=ctx.plan, stats=stats
