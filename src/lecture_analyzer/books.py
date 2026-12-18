@@ -177,6 +177,9 @@ def build_course_book(
             for chapter in review
         ],
     }
+    # 规则生效时带同一份分配诊断（无规则时不输出该键，旧书 JSON 不变）
+    if type_review is not None and type_review.allocation is not None:
+        book["review_allocation"] = type_review.allocation.to_dict()
     if type_review is not None and any(group.state != "missing" for group in type_review.groups):
         book["review_by_type"] = [
             {"question_type": group.question_type, "type_key": group.type_key, "state": group.state,

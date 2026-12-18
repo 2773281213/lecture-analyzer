@@ -29,7 +29,7 @@ from ..prompts import load_prompt
 from ..render import display_aliases, group_by_chapter
 from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import demote_headings, normalize_zh
-from .allocation import AllocRules, allocation_rules
+from .allocation import Allocation, AllocPoint, AllocRules, Diagnostics, allocate, allocation_rules
 from .extract import instructions_block, instructions_fingerprint_block
 from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
@@ -231,8 +231,10 @@ class TypeReviewBook:
     groups: list[TypeGroupView]
     generic: bool  # True 表示使用通用 6 题型
     classified: int  # 当前有多少知识点采用模型轻量归类结果
-    unclassified_pending: int  # 还有多少非排除知识点尚未归类（或归类缓存过期）
+    unclassified_pending: int  # 还有多少非排除知识点尚未归类（需要跑自动归类）
     single_type_hint: bool  # 非通用且方案只有 1 种有效题型时为 True
+    allocation: Diagnostics | None = None  # 规则生效时的分配诊断（无规则为 None）
+    no_suitable: int = 0  # 明确没有合适题型的知识点数（与待归类区分）
 
 
 def _plan_row(item: PlanQuestionType) -> dict[str, Any]:
@@ -301,8 +303,12 @@ def resolve_target_types(plan: ExamPlan | None) -> tuple[list[TargetType], bool]
     return (targets, False)
 
 
-def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType]) -> list[str]:
-    """笔记里的题型 → 方案题型名：先按名称精确匹配，再按归一化题型代码匹配；按 targets 顺序去重。"""
+def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType], *, keep_order: bool = False) -> list[str]:
+    """笔记里的题型 → 方案题型名：先按名称精确匹配，再按归一化题型代码匹配。
+
+    keep_order=False（默认，旧行为）：按 targets 顺序去重；keep_order=True（分配路径）：保留笔记里的原始先后
+    （首选在前），去重。
+    """
     by_name = {target.name: target for target in targets}
     resolved: list[TargetType] = []
     for raw in raw_types:
@@ -314,6 +320,8 @@ def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType]) -> l
             target = next((t for t in targets if t.key != "other" and normalize_type(text) == t.key), None)
         if target is not None and target not in resolved:
             resolved.append(target)
+    if keep_order:
+        return [target.name for target in resolved]
     return [target.name for target in targets if target in resolved]
 
 
@@ -381,7 +389,7 @@ def build_assignment_plan(library: Library, course: Course, material: CourseMate
     for kp in material.tree:
         if kp_priority_of(material, kp) <= 0:
             continue
-        mapped = map_note_types(material.kp_question_types(kp), targets)
+        mapped = map_note_types(material.kp_question_types(kp), targets, keep_order=True)
         if mapped:
             note_map[kp.key] = mapped
         else:
@@ -545,48 +553,114 @@ def course_allocation_rules(library: Library, course: Course, plan: ExamPlan | N
                             has_unconfirmed_edits=plan_has_unconfirmed_edits(library, course))
 
 
-def plan_type_review(
+def strict_assignments(
+    memory: CourseMemory, course: Course, assign_plan: TypeAssignmentPlan,
+) -> tuple[dict[int, list[str]], set[int]]:
+    """严格有效的题型归属：笔记映射 ∪ 指纹匹配的有效归类缓存。
+
+    返回 (映射, 待归类知识点编号集合)。缓存缺失或过期时，未标注知识点记为待归类（没有候选、需要跑归类）；
+    缓存里明确给了空列表的知识点算「无合适题型」，不算待归类。
+    """
+    assignments = {key: list(types) for key, types in assign_plan.note_map.items()}
+    unclassified_keys = {kp.key for kp in assign_plan.unclassified}
+    if not unclassified_keys:
+        return assignments, set()
+    stored = memory.type_map(course.id)
+    cached = cached_assignments(stored, assign_plan.classify_fp, assign_plan.targets) if stored is not None else None
+    if cached is None:
+        return assignments, set(unclassified_keys)
+    pending: set[int] = set()
+    for key in unclassified_keys:
+        if key not in cached:
+            pending.add(key)
+            continue
+        assignments[key] = list(dict.fromkeys([*assignments.get(key, []), *cached[key]]))
+    return assignments, pending
+
+
+def _allocation_points(
+    library: Library, course: Course, material: CourseMaterial, assignments: dict[int, list[str]],
+    pending_keys: set[int], targets: Sequence[TargetType],
+) -> list[AllocPoint]:
+    """把课程知识点整理成分配器输入：priority==0 也传入（用于统计排除数），由 allocate 过滤。"""
+    priority = {kp.key: kp_priority_of(material, kp) for kp in material.tree}
+    scoring = score_course(library, course, ScoringConfig())
+    scores = {item.kp.key: item.score for item in scoring.ranked}
+    valid_types = {target.name for target in targets}
+    points: list[AllocPoint] = []
+    for kp in material.tree:
+        mapped = [name for name in assignments.get(kp.key, []) if name in valid_types]
+        cands = tuple(dict.fromkeys(mapped))
+        points.append(AllocPoint(
+            key=kp.key, chapter=kp.chapter or "未分章节", priority=priority[kp.key],
+            score=scores.get(kp.key, 0.0), first_seq=_first_seq(kp), cands=cands,
+            pending=(kp.key in pending_keys and not cands),
+        ))
+    return points
+
+
+def plan_type_review_with_allocation(
     library: Library, course: Course, regenerate_all: bool = False, *,
     assignments: dict[int, list[str]] | None = None, material: CourseMaterial | None = None,
     include_batches: bool = True,
-) -> list[PlannedTypeGroup]:
-    """按题型规划复习内容：归并笔记与缓存映射、打分、选重点候选并组装输入（不调模型）。
+) -> tuple[list[PlannedTypeGroup], Allocation | None]:
+    """按题型规划复习内容，并返回全课分配结果（规则生效时；否则为 None）：
 
-    include_batches=False 用于只读页面展示：跳过 20 知识点子批的重复构造，仅算材料指纹与完整候选。
-    每种题型的主力候选最多 MAX_TYPE_PRIMARY 个（★★ 及以上按重要程度和评分取前 30），溢出的进 extra。
+    - 归并笔记与缓存映射、打分、选重点候选并组装输入（不调模型）；
+    - 规则生效时：一次性对全课调用 allocate，各题型的 primary/extra 取自分配结果（不再用旧的 30/10 选取逻辑）；
+    - 规则不生效时：完全走旧逻辑（逐行不变）。
     """
     material = material or CourseMaterial(library, course)
+    memory = CourseMemory(library)
     active_plan = ExamPlanStore(library).active(course)
     exam_plan = plan_fingerprint_text(active_plan, include_allocation=True)
     # M12：规则生效时禁用旧兼容指纹匹配，旧记录不能以 upgradable 绕过新规则
     rules = course_allocation_rules(library, course, active_plan)
     legacy_plan = "" if rules.active else legacy_review_plan_block(active_plan)
+    pending_keys: set[int] = set()
     if assignments is None:
-        plan = build_assignment_plan(library, course, material)
-        stored = CourseMemory(library).type_map(course.id)
-        cached = cached_assignments(stored, plan.classify_fp, plan.targets) if stored is not None else None
-        assignments = {**plan.note_map, **(cached or {})}
-        targets = plan.targets
+        assign_plan = build_assignment_plan(library, course, material)
+        if rules.active:
+            assignments, pending_keys = strict_assignments(memory, course, assign_plan)
+        else:
+            stored_map = memory.type_map(course.id)
+            cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) \
+                if stored_map is not None else None
+            assignments = {**assign_plan.note_map, **(cached or {})}
+        targets = assign_plan.targets
     else:
         targets, _ = resolve_target_types(active_plan)
+        if rules.active:
+            assign_plan = build_assignment_plan(library, course, material)
+            _, pending_keys = strict_assignments(memory, course, assign_plan)
 
     priority = {kp.key: kp_priority_of(material, kp) for kp in material.tree}
     scoring = score_course(library, course, ScoringConfig())
     scores = {item.kp.key: item.score for item in scoring.ranked}
-    stored = CourseMemory(library).type_reviews(course.id)
+    stored = memory.type_reviews(course.id)
+    kp_by_key = {kp.key: kp for kp in material.tree}
+    allocation: Allocation | None = None
+    if rules.active:
+        points = _allocation_points(library, course, material, assignments, pending_keys, targets)
+        allocation = allocate(points, course_chapters(library, course), [target.name for target in targets], rules,
+                              type_cap=MAX_TYPE_PRIMARY)
     planned: list[PlannedTypeGroup] = []
     for target in targets:
-        candidates = [kp for kp in material.tree
-                      if priority[kp.key] > 0 and target.name in assignments.get(kp.key, [])]
-        ordered = sorted(candidates, key=lambda kp: (-priority[kp.key], -scores.get(kp.key, 0.0),
-                                                     _first_seq(kp), kp.key))
-        high = [kp for kp in ordered if priority[kp.key] >= 2][:MAX_TYPE_PRIMARY]
-        primary = list(high)
-        stars = [kp for kp in ordered if priority[kp.key] == 1]
-        if len(primary) < MIN_TYPE_KPS:
-            primary += stars[:MIN_TYPE_KPS - len(primary)]
-        primary_keys = {kp.key for kp in primary}
-        extra = [kp for kp in ordered if kp.key not in primary_keys]
+        if allocation is not None:
+            primary = [kp_by_key[key] for key in allocation.primary.get(target.name, []) if key in kp_by_key]
+            extra = [kp_by_key[key] for key in allocation.extra.get(target.name, []) if key in kp_by_key]
+        else:
+            candidates = [kp for kp in material.tree
+                          if priority[kp.key] > 0 and target.name in assignments.get(kp.key, [])]
+            ordered = sorted(candidates, key=lambda kp: (-priority[kp.key], -scores.get(kp.key, 0.0),
+                                                         _first_seq(kp), kp.key))
+            high = [kp for kp in ordered if priority[kp.key] >= 2][:MAX_TYPE_PRIMARY]
+            primary = list(high)
+            stars = [kp for kp in ordered if priority[kp.key] == 1]
+            if len(primary) < MIN_TYPE_KPS:
+                primary += stars[:MIN_TYPE_KPS - len(primary)]
+            primary_keys = {kp.key for kp in primary}
+            extra = [kp for kp in ordered if kp.key not in primary_keys]
 
         data = _type_group_input(material, target, primary, extra)
         if include_batches and len(primary) > MAX_TYPE_BATCH:
@@ -599,7 +673,41 @@ def plan_type_review(
         state = chapter_state(record, fingerprint, legacy_fp)
         needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
         planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp))
+    return planned, allocation
+
+
+def plan_type_review(
+    library: Library, course: Course, regenerate_all: bool = False, *,
+    assignments: dict[int, list[str]] | None = None, material: CourseMaterial | None = None,
+    include_batches: bool = True,
+) -> list[PlannedTypeGroup]:
+    """按题型规划复习内容：归并笔记与缓存映射、打分、选重点候选并组装输入（不调模型）。
+
+    include_batches=False 用于只读页面展示：跳过 20 知识点子批的重复构造，仅算材料指纹与完整候选。
+    无新规则时每种题型的主力候选最多 MAX_TYPE_PRIMARY 个（★★ 及以上按重要程度和评分取前 30），溢出的进 extra；
+    规则生效时由 allocate 统一分配（见 plan_type_review_with_allocation）。
+    """
+    planned, _ = plan_type_review_with_allocation(
+        library, course, regenerate_all, assignments=assignments, material=material, include_batches=include_batches)
     return planned
+
+
+def course_allocation(library: Library, course: Course) -> Allocation | None:
+    """规则生效时的全课分配（严格输入、不调模型）：按题型页、按章节页的题型标签与考前报告共用（M8）。
+
+    没规则或规则未生效（含方案有未确认修改）时返回 None。
+    """
+    active_plan = ExamPlanStore(library).active(course)
+    rules = course_allocation_rules(library, course, active_plan)
+    if not rules.active:
+        return None
+    material = CourseMaterial(library, course)
+    targets, _ = resolve_target_types(active_plan)
+    assign_plan = build_assignment_plan(library, course, material)
+    assignments, pending_keys = strict_assignments(CourseMemory(library), course, assign_plan)
+    points = _allocation_points(library, course, material, assignments, pending_keys, targets)
+    return allocate(points, course_chapters(library, course), [t.name for t in targets], rules,
+                    type_cap=MAX_TYPE_PRIMARY)
 
 
 def estimate_classify(
@@ -903,11 +1011,22 @@ def type_review_book_with_plan(
     memory = CourseMemory(library)
     material = CourseMaterial(library, course)
     assign_plan = build_assignment_plan(library, course, material)
-    shown = display_assignments(memory, course, assign_plan)
-    assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
-
-    planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
     active_plan = ExamPlanStore(library).active(course)
+    rules = course_allocation_rules(library, course, active_plan)
+    no_suitable = 0
+    if rules.active:
+        # M6：规则生效时页面/估算/导出与分配器共用严格有效的归类输入（过期缓存不进主项或附录）
+        assignments, pending_keys = strict_assignments(memory, course, assign_plan)
+        classified = sum(bool(assignments.get(kp.key)) for kp in assign_plan.unclassified)
+        unclassified_pending = len(pending_keys)
+        no_suitable = sum(1 for kp in assign_plan.unclassified
+                          if kp.key not in pending_keys and not assignments.get(kp.key))
+    else:
+        shown = display_assignments(memory, course, assign_plan)
+        assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
+
+    planned, allocation = plan_type_review_with_allocation(
+        library, course, assignments=assignments, material=material, include_batches=False)
     global_rules = global_answer_rules(active_plan)
     points_by_key = _stored_mode1_summaries(memory, course, material, active_plan)
     stored_reviews = memory.type_reviews(course.id)
@@ -920,8 +1039,8 @@ def type_review_book_with_plan(
         if assign_plan.generic and not p.input.primary and not p.input.extra and record is None:
             continue  # 没有考试方案时跳过既无候选也无历史记录的空题型
         state = chapter_state(record, p.fingerprint, p.legacy_fingerprint)
-        if record is not None and unclassified_pending > 0:
-            state = "stale"  # 归类缓存已过期或有新未归类知识点：已生成题型需随新归类更新
+        if record is not None and unclassified_pending > 0 and not rules.active:
+            state = "stale"  # 归类缓存已过期或有新未归类知识点：已生成题型需随新归类更新（旧规则路径照旧）
         data = StoredTypeGroup.model_validate_json(record.result_json) if record else None
         by_key = {entry.key: entry for entry in data.entries} if data else {}
         # stale / missing 时只复用 kp_name 与当前知识点匹配的旧正文（课程记忆重建后 K 编号会复用）
@@ -950,6 +1069,8 @@ def type_review_book_with_plan(
         groups=groups, generic=assign_plan.generic, classified=classified,
         unclassified_pending=unclassified_pending,
         single_type_hint=(not assign_plan.generic) and len(assign_plan.targets) == 1,
+        allocation=allocation.diagnostics if allocation is not None else None,
+        no_suitable=no_suitable,
     )
     return book, material, assign_plan, planned
 
@@ -977,6 +1098,34 @@ def type_review_stale_notice(book: TypeReviewBook) -> str:
             "请在课程书架里更新按题型总复习后重新导出。")
 
 
+def allocation_markdown_lines(diagnostics: Diagnostics) -> list[str]:
+    """分布核对表（按题型总复习导出用；网页用同一份 Diagnostics 字段渲染同一张表）。"""
+    lines = [f"**分布核对表**（{diagnostics.ratio_note}）", ""]
+    if diagnostics.groups:
+        lines += ["| 分组 | 覆盖章节 | 占比 | 目标 | 实际 |", "| --- | --- | --- | --- | --- |"]
+        for group in diagnostics.groups:
+            chapters = "、".join(group.chapters) or "—"
+            lines.append(f"| {group.label} | {chapters} | {group.percent:g}% | {group.target} | {group.actual} |")
+        lines.append("")
+    if diagnostics.chapter_counts:
+        lines.append("各章主项数：" + "、".join(
+            f"{chapter} {count}" for chapter, count in diagnostics.chapter_counts.items()))
+    if diagnostics.uncovered:
+        lines.append("未覆盖章：" + "、".join(
+            f"{item['chapter']}（{item['reason']}）" for item in diagnostics.uncovered))
+    parts: list[str] = []
+    if diagnostics.pending_classify:
+        parts.append(f"待归类 {len(diagnostics.pending_classify)} 个知识点")
+    if diagnostics.no_suitable:
+        parts.append(f"无合适题型 {len(diagnostics.no_suitable)} 个知识点")
+    if parts:
+        lines.append("；".join(parts))
+    if diagnostics.over_quota:
+        lines.append(f"超出题型软配额 {diagnostics.over_quota} 个主项")
+    lines += [f"- {warning}" for warning in diagnostics.warnings]
+    return lines
+
+
 def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
                                 focus_only: bool = False, question_type: str = "") -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
@@ -999,6 +1148,8 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     notice = type_review_stale_notice(book)
     if notice:
         lines += [notice, ""]
+    if book.allocation is not None:
+        lines += [*allocation_markdown_lines(book.allocation), ""]
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]

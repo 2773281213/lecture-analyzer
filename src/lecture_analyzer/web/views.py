@@ -13,7 +13,7 @@ from ..config import AppConfig, ConfigError
 from ..config_edit import STEP_LABELS as CONFIG_STEP_LABELS
 from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
-from ..exam_plans import lecture_notes_stale
+from ..exam_plans import lecture_notes_stale, plan_has_unconfirmed_edits
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import CheckedSignal, Course, Lecture, Library, PageRef
 from ..llm.base import HarnessChannel, ModelProfile
@@ -282,13 +282,15 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
     active_jobs = JobStore(library).active_jobs(course)
     if mode == "types":
         book, material, assign_plan, planned = type_review_book_with_plan(library, course)
-        active_groups = [group for group in book.groups if group.entries]
+        # M7：主项或附录非空的题型都要在网页上可见；只有主项参与生成和待更新统计
+        active_groups = [group for group in book.groups if group.entries or group.extra_entries]
+        primary_groups = [group for group in book.groups if group.entries]
         active_type_count = len(active_groups)
-        missing_types = [group.question_type for group in active_groups if group.state == "missing"]
-        stale_types = [group.question_type for group in active_groups if group.state == "stale"]
-        upgradable_types = [group.question_type for group in active_groups if group.state == "upgradable"]
+        missing_types = [group.question_type for group in primary_groups if group.state == "missing"]
+        stale_types = [group.question_type for group in primary_groups if group.state == "stale"]
+        upgradable_types = [group.question_type for group in primary_groups if group.state == "upgradable"]
         # upgradable 是「材料没变、只是旧格式」：算已生成，不算待更新（旧题型没有旧版兼容，只会是 stale）
-        ready_type_count = sum(group.state in ("ready", "upgradable") for group in active_groups)
+        ready_type_count = sum(group.state in ("ready", "upgradable") for group in primary_groups)
         pending_type_count = len(missing_types) + len(stale_types)
 
         filtered_groups = [
@@ -310,10 +312,10 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             current = by_name[wanted]
         else:
             # 未指定或题型不存在时，优先回退到当前 focus 下第一个有条目的题型
-            current = next((group for group in filtered_groups if group.entries),
+            current = next((group for group in filtered_groups if group.entries or group.extra_entries),
                            filtered_groups[0] if filtered_groups else None)
         chosen_name = current.question_type if current is not None else ""
-        type_groups = [current] if (current is not None and current.entries) else []
+        type_groups = [current] if (current is not None and (current.entries or current.extra_entries)) else []
         recall_label = TYPE_RECALL_LABELS.get(current.type_key, "想一想再看") if current is not None else "想一想再看"
         all_ready = active_type_count > 0 and pending_type_count == 0 and book.unclassified_pending == 0
         # 分成两个字段：库里已有按题型讲义（含当前页签看不到的残留旧记录）与只有自动归类缓存，
@@ -341,6 +343,9 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             "type_tab_index": type_tab_index,
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
+            "allocation": book.allocation,
+            "allocation_notice": ("方案有未确认的修改，规则暂停生效，请点保存并确认"
+                                  if library is not None and plan_has_unconfirmed_edits(library, course) else ""),
             "missing_types": missing_types, "stale_types": stale_types,
             "ready_type_count": ready_type_count, "pending_type_count": pending_type_count,
             "review_estimate": review_estimate, "classify_estimate": classify_estimate,
@@ -381,6 +386,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         "type_book": None, "type_groups": [], "type_tabs": [], "type_tab_index": {},
         "selected_type": "",
         "active_type_count": 0, "recall_label": "",
+        "allocation": None, "allocation_notice": "",
         "missing_types": [], "stale_types": [],
         "ready_type_count": 0, "pending_type_count": 0,
         "review_estimate": review_estimate, "classify_estimate": None,

@@ -920,6 +920,14 @@ def review_book_with_plan(
     stored = CourseMemory(library).reviews(course.id)
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
+    # M8：互斥生效时按章节复习条目的题型标签只显示分配结果里的唯一题型；没有归属时不显示标签
+    owner_types: dict[int, list[str]] | None = None
+    if plan is not None:
+        from .review_types import course_allocation, course_allocation_rules  # 延迟导入避免循环依赖
+        alloc_rules = course_allocation_rules(library, course, plan)
+        if alloc_rules.active and alloc_rules.exclusive:
+            allocation = course_allocation(library, course)
+            owner_types = {key: [type_name] for key, type_name in (allocation.owner if allocation else {}).items()}
     views: list[ChapterView] = []
     planned: list[PlannedChapter] = []
     for chapter in chapter_inputs(material, plan, include_batches=False):
@@ -941,7 +949,8 @@ def review_book_with_plan(
                 return None
             return entry if reuse_all or stored_entry_matches(entry, kp) else None
 
-        entries = [_entry_view(material, kp, pick(kp), reviewed, reviewed_times, plan)
+        entries = [_entry_view(material, kp, pick(kp), reviewed, reviewed_times, plan,
+                               question_types=(owner_types.get(kp.key, []) if owner_types is not None else None))
                    for kp in chapter.points]
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
         views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries, state,
@@ -994,12 +1003,18 @@ def chapter_state(record: Any, fingerprint: str,
 def _entry_view(
     material: CourseMaterial, kp: KnowledgePoint, entry: StoredEntry | None, reviewed: set[str],
     reviewed_times: dict[str, str] | None = None, plan: ExamPlan | None = None,
+    question_types: list[str] | None = None,
 ) -> EntryView:
-    """模型写过的条目用它的要点和引用；没写过的用各讲笔记原文。原话总是列出这个知识点全部通过校验的信号。"""
+    """模型写过的条目用它的要点和引用；没写过的用各讲笔记原文。原话总是列出这个知识点全部通过校验的信号。
+
+    question_types 由调用方给出时用它（互斥规则下只显示分配结果里的唯一题型；没有归属时为空列表）。
+    """
     entry = entry if entry and entry.generated else None
     signals = material.signals.get(kp.key, [])
     hits = material.hits.get(kp.key, [])
     reviewed_state, days, review_stale = review_state(kp, reviewed, reviewed_times)
+    types = question_types if question_types is not None else usable_question_types(
+        material.kp_question_types(kp), plan)
     return EntryView(
         key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
         priority=kp_priority_of(material, kp),
@@ -1010,7 +1025,7 @@ def _entry_view(
         quotes=[quote_view(material, s) for s in ordered_quotes(signals, entry.signals if entry else [])],
         examples=example_views(material, kp, entry.examples if entry else ()),
         materials=[hit_view(hit, include_answer=True) for hit in hits],
-        question_types=usable_question_types(material.kp_question_types(kp), plan),
+        question_types=types,
         review_days=days,
         review_stale=review_stale,
     )

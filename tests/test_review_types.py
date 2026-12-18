@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from lecture_analyzer.course import CourseSettings
-from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanRule
+from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanChapterWeight, PlanQuestionType, PlanRule
 from lecture_analyzer.knowledge import (
     CourseMemory, HistorySignal, KPAppearance, KnowledgePoint, ResolvedIntegration, ResolvedKP,
 )
@@ -16,15 +16,17 @@ from lecture_analyzer.library import Library, LibraryError
 from lecture_analyzer.library_schema import MIGRATIONS, SCHEMA_VERSION
 from lecture_analyzer.pipeline import review_types
 from lecture_analyzer.pipeline.review import (
-    CourseMaterial, ReviewContext, StoredChapter, StoredEntry, plan_review, usable_question_types,
+    CourseMaterial, ReviewContext, StoredChapter, StoredEntry, plan_review, review_book, usable_question_types,
 )
 from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, TYPE_FORMAT_GUIDES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType,
     TypeGroupInput, TypeGroupView, TypeReviewBook, build_assignment_plan, build_type_system_prompt, cached_assignments,
     ensure_type_assignments, estimate_classify, estimate_type_review, generate_type_review, map_note_types,
-    plan_type_review, render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
-    type_review_book_with_plan, type_review_stale_notice,
+    plan_type_review, plan_type_review_with_allocation, render_type_review_markdown, resolve_target_types,
+    resolve_type_group, type_review_book, type_review_book_with_plan, type_review_stale_notice,
 )
+from lecture_analyzer.books import build_course_book
+from lecture_analyzer.web import views as web_views
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
 
@@ -1077,6 +1079,205 @@ def test_type_review_stale_notice_only_for_stale_or_unclassified():
     book = TypeReviewBook(groups=[ready], generic=False, classified=0, unclassified_pending=3,
                           single_type_hint=False)
     assert "3 个知识点待归类" in type_review_stale_notice(book)
+
+
+# ---------- 阶段 C：按题型总复习全课分配 ----------
+
+
+def _chapter_course(tmp_path, points_spec):
+    """建一门课、一讲多章知识点与已确认方案。points_spec: (key, name, chapter, question_types)。"""
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    memory = CourseMemory(library)
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[
+            {"name": name, "summary_md": f"{name}的要点", "slide_pages": [], "segment_ids": [index],
+             "minutes": 5, "question_types": list(types)}
+            for index, (_key, name, _chapter, types) in enumerate(points_spec, start=1)
+        ],
+    ), "fake", "fake-model")
+    memory.apply(course, lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=index, key=key, is_new=True, name=name, chapter=chapter, aliases=[],
+                        role="first", minutes=5)
+             for index, (key, name, chapter, _types) in enumerate(points_spec, start=1)],
+        signal_keys=[], references=[]))
+    plan = ExamPlan(
+        exam_form="闭卷",
+        question_types=[
+            PlanQuestionType(name="简答题", key="short", count=4, points_each=10),
+            PlanQuestionType(name="选择题", key="choice", count=20, points_each=1),
+        ],
+        scope=[],
+    )
+    return library, course, memory, plan
+
+
+def _confirm(library, course, plan):
+    store = ExamPlanStore(library)
+    store.save_draft(course, plan.computed(), "m")
+    return store.confirm(library.course_by_id(course.id))[0]
+
+
+def _rule_plan(*, exclusive=False, chapters=(), min_per_chapter=0):
+    weights = [PlanChapterWeight(label="第一章组", chapter_range="1-1", chapters=["第一章"], percent=50),
+               PlanChapterWeight(label="第二章组", chapter_range="2-2", chapters=["第二章"], percent=50)]
+    return ExamPlan(
+        exam_form="闭卷",
+        question_types=[
+            PlanQuestionType(name="简答题", key="short", count=4, points_each=10),
+            PlanQuestionType(name="选择题", key="choice", count=20, points_each=1),
+        ],
+        chapter_weights=list(chapters or weights),
+        single_type_per_kp=exclusive,
+        min_per_chapter=min_per_chapter,
+    )
+
+
+def test_rules_active_allocation_exclusive_distribution_and_strict_cache(tmp_path):
+    spec = [
+        (1, "甲", "第一章", ["简答题"]),
+        (2, "乙", "第一章", ["选择题"]),
+        (3, "丙", "第一章", ["选择题", "简答题"]),  # 笔记题型原始先后保留（首选选择题）
+        (4, "丁", "第二章", ["简答题"]),
+        (5, "戊", "第二章", ["选择题"]),
+        (6, "己", "第二章", []),  # 未标注、无缓存 → 待归类
+    ]
+    library, course, memory, _ = _chapter_course(tmp_path, spec)
+    plan = _rule_plan(exclusive=True)
+    course = _confirm(library, course, plan)
+
+    # 过期缓存里给 K6 归了题型：规则生效时不得进入主项或附录
+    assign_plan = build_assignment_plan(library, course, CourseMaterial(library, course))
+    assert [kp.key for kp in assign_plan.unclassified] == [6]
+    memory.save_type_map(course.id, "stale-fp",
+                         StoredTypeAssignments(assignments={6: ["简答题"]}).model_dump_json(), make_profile())
+    book, _, _, planned = type_review_book_with_plan(library, course)
+    alloc_diag = book.allocation
+    assert alloc_diag is not None and alloc_diag.pending_classify == (6,)
+    assert book.unclassified_pending == 1 and book.classified == 0
+    assert all(6 not in p.input.primary and 6 not in p.input.extra for p in planned)
+    # 互斥：主项+附录每个 KP 至多一次；两组主项数分别为目标或诊断有缺口
+    seen = []
+    for p in planned:
+        seen += [kp.key for kp in p.input.primary]
+    assert len(seen) == len(set(seen))
+    owners = set(seen)
+    for group in alloc_diag.groups:
+        assert group.actual <= group.target
+    assert [g.target for g in alloc_diag.groups] == [2, 2]
+    assert [g.actual for g in alloc_diag.groups] == [2, 2]
+    chapter_counts = alloc_diag.chapter_counts
+    assert chapter_counts == {"第一章": 2, "第二章": 2}
+
+    # 页面/导出同一份分配：核对表与待归类提示
+    context = web_views.review_view(library, course, focus=False, mode="types")
+    assert context["allocation"] == book.allocation
+    assert context["type_book"].allocation == book.allocation
+    markdown = render_type_review_markdown(course, book)
+    assert "分布核对表" in markdown and "第一章组" in markdown and "| 2 | 2 |" in markdown
+    assert "待归类 1 个知识点" in markdown and "第一章 2、第二章 2" in markdown
+    book_json = build_course_book(library, memory, course, type_review=book)
+    assert book_json["review_allocation"]["groups"][0]["target"] == 2
+    assert book_json["review_allocation"]["pending_classify"] == [6]
+
+    # 写入指纹匹配的有效归类缓存（K6 明确给空 = 无合适题型）：不再是待归类
+    memory.save_type_map(course.id, assign_plan.classify_fp,
+                         StoredTypeAssignments(assignments={6: []}).model_dump_json(), make_profile())
+    book2 = type_review_book(library, course)
+    assert book2.unclassified_pending == 0 and book2.no_suitable == 1
+    assert book2.allocation.pending_classify == () and book2.allocation.no_suitable == (6,)
+    # 有效缓存给 K6 题型后进入分配
+    memory.save_type_map(course.id, assign_plan.classify_fp,
+                         StoredTypeAssignments(assignments={6: ["简答题"]}).model_dump_json(), make_profile())
+    book3, _, _, _ = type_review_book_with_plan(library, course)
+    assert book3.unclassified_pending == 0 and book3.no_suitable == 0
+    assert book3.allocation.pending_classify == ()
+
+
+def test_exclusive_rule_chapter_review_tags_follow_allocator_owner(tmp_path):
+    spec = [(1, "甲", "第一章", ["简答题", "选择题"]), (2, "乙", "第一章", ["选择题"]),
+            (3, "丙", "第二章", ["简答题"])]
+    library, course, _memory, _ = _chapter_course(tmp_path, spec)
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    from lecture_analyzer.pipeline.review_types import course_allocation
+    allocation = course_allocation(library, course)
+    # 预算 N=2（两组各 1）：第一章选 rank 最高的 K1，第二章选 K3；K2 不获归属
+    # K1 首选简答题，但简答题配额只有 1（K3 只能用简答题），超配额代价高于偏好 → K1 归选择题
+    assert allocation is not None and allocation.owner == {1: "选择题", 3: "简答题"}
+    chapters = review_book(library, course)
+    by_key = {entry.key: entry.question_types for chapter in chapters for entry in chapter.entries}
+    for key in (1, 2, 3):
+        if key in allocation.owner:
+            assert by_key[key] == [allocation.owner[key]]  # 只显示分配结果里的唯一题型
+        else:
+            assert by_key[key] == []  # 未获得归属的 KP 不显示题型标签
+
+
+def test_exclusive_appendix_only_group_visible_on_page_tabs_and_exports(tmp_path):
+    # 11 个高星「选择题」+ 1 个低星「填空题」；互斥、预算 11 → 选择题有主项，填空题仅附录
+    spec = [(key, f"选择知识点{key}", "第一章", ["选择题"]) for key in range(1, 12)]
+    spec.append((12, "填空知识点12", "第一章", ["填空题"]))
+    library, course, memory, _ = _chapter_course(tmp_path, spec)
+    plan = ExamPlan(
+        exam_form="闭卷",
+        question_types=[PlanQuestionType(name="选择题", key="choice", count=10, points_each=2),
+                        PlanQuestionType(name="填空题", key="fill", count=0, points_each=0)],
+        single_type_per_kp=True,
+    )
+    # 高星让 11 个选择题全进 2 星
+    lecture = library.lectures(course)[0]
+    notes = library.notes(lecture.id)
+    notes.knowledge_points = [kp.model_copy(update={"question_types": kp.question_types})
+                              for kp in notes.knowledge_points]
+    library.save_notes(lecture.id, notes, "fake", "fake-model")
+    from lecture_analyzer.knowledge import HistorySignal as HS
+    for key in range(1, 12):
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'exam_hint', ?, 3, '期末必考', '', '[]', '[1]', 1, 'exact')",
+            (lecture.id, f"选择知识点{key}"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_row = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=?", (course.id, key)).fetchone()
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_row["id"]))
+    memory.conn.commit()
+    course = _confirm(library, course, plan)
+    book, _, _, planned = type_review_book_with_plan(library, course)
+    by_type = {g.question_type: g for g in book.groups}
+    assert len(by_type["选择题"].entries) == 11
+    assert by_type["填空题"].entries == [] and [e.key for e in by_type["填空题"].extra_entries] == [12]
+    # 仅主项参与生成和待更新统计；页面仍显示仅附录题型
+    context = web_views.review_view(library, course, focus=False, mode="types", selected_type="填空题")
+    assert [g.question_type for g in context["type_groups"]] == ["填空题"]
+    assert len(context["type_groups"][0].extra_entries) == 1
+    # 仅主项参与生成和待更新统计：选择题（有主项）未生成计 1；仅附录的填空题不计
+    assert "填空题" in [tab["name"] for tab in context["type_tabs"]]
+    assert context["missing_types"] == ["选择题"] and context["stale_types"] == []
+    assert context["pending_type_count"] == 1
+    markdown = render_type_review_markdown(course, book)
+    assert "## 填空题" in markdown and "- 填空知识点12 ★" in markdown
+
+
+def test_rules_active_exports_and_book_json_include_allocation_but_no_rules_omit(tmp_path):
+    # 无规则：不输出 review_allocation，Markdown 不带核对表（旧格式不变）
+    library, course = _single_kp_course(tmp_path / "plain")
+    book = type_review_book(library, course)
+    assert book.allocation is None
+    markdown = render_type_review_markdown(course, book)
+    assert "分布核对表" not in markdown
+    assert "review_allocation" not in build_course_book(library, CourseMemory(library), course, type_review=book)
+    # 规则生效（仅互斥也可有诊断）：book.json 同级 review_allocation、Markdown 带核对表
+    library2, course2, memory2, _ = _chapter_course(tmp_path / "rules", [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["选择题"]),
+    ])
+    course2 = _confirm(library2, course2, _rule_plan(exclusive=True))
+    book2 = type_review_book(library2, course2)
+    assert book2.allocation is not None
+    assert "分布核对表" in render_type_review_markdown(course2, book2)
+    data = build_course_book(library2, memory2, course2, type_review=book2)
+    assert "review_allocation" in data
+    assert data["review_allocation"]["type_counts"]["简答题"] == 1
 
 
 

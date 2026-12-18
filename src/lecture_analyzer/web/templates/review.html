@@ -121,6 +121,33 @@
       </div>
       </div>
       {{ jobs_panel(active_jobs) }}
+      {% if mode == "types" and allocation_notice %}
+      <p class="notice small">{{ allocation_notice }}</p>
+      {% endif %}
+      {% if mode == "types" and type_book.unclassified_pending %}
+      <p class="notice small">{{ type_book.unclassified_pending }} 个知识点待归类，点更新会先自动归类。</p>
+      {% endif %}
+      {% if mode == "types" and allocation %}
+      <details class="type-strategy allocation-summary" open>
+        <summary>分布核对表（{{ allocation.ratio_note }}）</summary>
+        {% if allocation.groups %}
+        <div class="table-wrap">
+          <table class="signals">
+            <thead><tr><th>分组</th><th>覆盖章节</th><th>占比</th><th>目标</th><th>实际</th></tr></thead>
+            <tbody>
+            {% for g in allocation.groups %}
+            <tr><td>{{ g.label }}</td><td>{{ g.chapters | join("、") }}</td><td>{{ '%g' | format(g.percent) }}%</td><td>{{ g.target }}</td><td>{{ g.actual }}</td></tr>
+            {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        {% endif %}
+        {% if allocation.chapter_counts %}<p class="meta">各章主项数：{% for chapter, count in allocation.chapter_counts.items() %}{{ chapter }} {{ count }}{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
+        {% if allocation.uncovered %}<p class="meta">未覆盖章：{% for item in allocation.uncovered %}{{ item.chapter }}（{{ item.reason }}）{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
+        <p class="meta">待归类 {{ allocation.pending_classify | length }} 个知识点{% if allocation.no_suitable %} · 无合适题型 {{ allocation.no_suitable | length }} 个知识点{% endif %}{% if allocation.over_quota %} · 超题型配额 {{ allocation.over_quota }} 个主项{% endif %}</p>
+        {% for warning in allocation.warnings %}<p class="meta">{{ warning }}</p>{% endfor %}
+      </details>
+      {% endif %}
       {% if mode == "types" and (stale_types or missing_types or type_book.unclassified_pending) %}
       {# 过期状态横幅：折叠区之外，几笔说清要更新什么 + 现有的更新按钮；全部 ready 时不出现 #}
       <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions notice-compact no-print review-stale-banner">
