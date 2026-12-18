@@ -24,7 +24,7 @@
     <h1>{{ course.name }}</h1>
   </div>
   <span class="grow"></span>
-  <a class="button button-quiet" href="/courses/{{ course.id }}/review"><svg class="i"><use href="#i-star"/></svg>总复习</a>
+  <a class="button button-quiet" href="/courses/{{ course.id }}/review"><svg class="i"><use href="#i-star"/></svg>总复习{% if review_pending %} <span class="chip state-stale">{{ review_pending }}</span>{% endif %}</a>
   <a class="button button-quiet" href="/courses/{{ course.id }}/qa"><svg class="i"><use href="#i-chat"/></svg>提问</a>
   <a class="button" href="#add-lecture" data-open-details="add-lecture"><svg class="i"><use href="#i-plus"/></svg>添加一讲</a>
 </header>

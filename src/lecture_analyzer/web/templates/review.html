@@ -121,6 +121,15 @@
       </div>
       </div>
       {{ jobs_panel(active_jobs) }}
+      {% if mode == "types" and (stale_types or missing_types or type_book.unclassified_pending) %}
+      {# 过期状态横幅：折叠区之外，几笔说清要更新什么 + 现有的更新按钮；全部 ready 时不出现 #}
+      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions notice-compact no-print review-stale-banner">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="mode" value="types">
+        <span class="notice-text">{% if stale_types %}{{ stale_types | length }} 种题型待更新{% endif %}{% if missing_types %}{% if stale_types %}、{% endif %}{{ missing_types | length }} 种题型未生成{% endif %}{% if type_book.unclassified_pending %}{% if stale_types or missing_types %}、{% endif %}{{ type_book.unclassified_pending }} 个知识点待归类{% endif %}。</span>
+        <button class="button">{{ "自动归类并生成 / 更新" if type_book.unclassified_pending else "生成剩余 / 更新题型" }}</button>
+      </form>
+      {% endif %}
       {% if mode == "types" %}
       {% if type_book.generic %}
       <div class="notice"><p>本课还没有配置有效的考试题型，将按通用题型（选择、填空、名词解释、简答、论述、计算）自动归类；也可以先去<a href="/courses/{{ course.id }}#exam-plan">考试方案</a>指定实际题型。</p></div>

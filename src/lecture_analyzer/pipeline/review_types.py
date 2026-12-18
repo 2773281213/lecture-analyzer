@@ -43,9 +43,11 @@ from .review import (
     ReviewContext,
     ReviewEstimate,
     StoredChapter,
+    StoredEntry,
     balanced_chunks,
     batch_note,
     call_batches,
+    chapter_inputs,
     chapter_state,
     clean_review_text,
     course_material_text,
@@ -58,6 +60,8 @@ from .review import (
     kp_line,
     kp_priority_of,
     lecture_items,
+    legacy_fingerprints,
+    legacy_system_prompt,
     material_items,
     merge_batches,
     ordered_quotes,
@@ -68,6 +72,7 @@ from .review import (
     run_review_batches,
     sections_char_count,
     source_view,
+    stored_entry_matches,
     strip_repeated_title,
 )
 from .scoring import score_course
@@ -134,6 +139,7 @@ class TypeGroupInput:
     materials: dict[int, int] = field(default_factory=dict)
     batches: list[TypeGroupInput] = field(default_factory=list)  # primary 超过 MAX_TYPE_BATCH 时预切好的子输入
     example_owners: dict[tuple[int, int], set[int]] = field(default_factory=dict)  # 例题 (讲编号, 例题序号) -> 归属知识点编号集合
+    quote_owners: dict[int, set[int]] = field(default_factory=dict)  # 原话 Q 编号 -> 归属知识点编号集合
 
     def fingerprint(self, system: str) -> str:
         """按未裁剪的材料计算，材料或提示词变了指纹就变；预切好的子输入不参与。"""
@@ -165,6 +171,7 @@ class PlannedTypeGroup:
 
 class StoredTypeEntry(BaseModel):
     key: int
+    kp_name: str = ""  # 生成时记录的知识点名称：课程记忆重建后 K 编号会复用，stale 时靠它判断正文是否还属于这个 K
     answer_md: str
     signals: list[int]
     examples: list[list[int]]
@@ -504,7 +511,10 @@ def _type_group_input(material: CourseMaterial, target: TargetType, primary: Seq
         line = kp_line(material, kp, priority)
         kp_items.append(Item(line, line))
         lecture_entries += lecture_items(material, kp, data, keep=priority)
+        before_quotes = len(data.quotes)
         quote_entries += quote_items(material, kp, data)
+        for number in range(before_quotes + 1, len(data.quotes) + 1):
+            data.quote_owners.setdefault(number, set()).add(kp.key)
         before_examples = len(data.examples)
         example_entries += example_items(material, kp, data)
         for number in range(before_examples + 1, len(data.examples) + 1):
@@ -666,9 +676,11 @@ def resolve_type_group(output: TypeReviewGroup, group: TypeGroupInput) -> Stored
             continue
         entries[key] = StoredTypeEntry(
             key=key,
+            kp_name=names[key],
             answer_md=strip_repeated_title(clean_review_text(entry.answer_md, labels), names[key]),
             signals=list(dict.fromkeys(
-                group.quotes[n] for n in extract_numbers(typed_references(entry.emphasis, "Q")) if n in group.quotes
+                group.quotes[n] for n in extract_numbers(typed_references(entry.emphasis, "Q"))
+                if n in group.quotes and (not group.quote_owners or key in group.quote_owners.get(n, ()))
             )),
             examples=[list(ex) for ex in dict.fromkeys(
                 group.examples[n] for n in extract_numbers(typed_references(entry.examples, "E"))
@@ -681,9 +693,9 @@ def resolve_type_group(output: TypeReviewGroup, group: TypeGroupInput) -> Stored
     return StoredTypeGroup(strategy_md=clean_review_text(output.strategy_md, labels), entries=ordered)
 
 
-def _blank_type_entry(key: int) -> StoredTypeEntry:
+def _blank_type_entry(key: int, kp_name: str = "") -> StoredTypeEntry:
     """模型漏写的知识点：由代码补位，展示时用模式一要点或各讲笔记原文。"""
-    return StoredTypeEntry(key=key, answer_md="", signals=[], examples=[], generated=False)
+    return StoredTypeEntry(key=key, kp_name=kp_name, answer_md="", signals=[], examples=[], generated=False)
 
 
 def generate_type_review(
@@ -804,16 +816,37 @@ def _type_entry_view(
     )
 
 
-def _stored_mode1_summaries(memory: CourseMemory, course_id: int) -> dict[int, str]:
-    """直接从 review_chapter 表读已生成的模式一要点，避免为预览/extra 重建整本模式一讲义。"""
+def _stored_mode1_summaries(memory: CourseMemory, course: Course, material: CourseMaterial,
+                            plan: ExamPlan | None) -> dict[int, str]:
+    """读模式一已生成的要点，供按题型的预览 / extra 复用：只取满足 A2 规则的条目。
+
+    章节状态 ready / upgradable 时照旧按 key 复用；stale / missing 时只有条目 kp_name 与当前知识点
+    匹配才复用（课程记忆重建后 K 编号会复用，旧正文可能属于别的知识点）。
+    """
     summaries: dict[int, str] = {}
-    for record in memory.reviews(course_id).values():
+    reviews = memory.reviews(course.id)
+    if not reviews:
+        return summaries
+    exam_plan = plan_fingerprint_text(plan)
+    legacy_plan = legacy_review_plan_block(plan)
+    legacy_system = legacy_system_prompt(material.library, course)
+    kp_by_key = {kp.key: kp for kp in material.tree}
+    for chapter in chapter_inputs(material, plan, include_batches=False):
+        record = reviews.get(chapter.chapter)
+        if record is None:
+            continue
+        fingerprint = chapter.material_fingerprint(course, exam_plan)
+        state = chapter_state(record, fingerprint,
+                              legacy_fingerprints(chapter, course, legacy_system, legacy_plan))
         try:
-            chapter = StoredChapter.model_validate_json(record.result_json)
+            data = StoredChapter.model_validate_json(record.result_json)
         except ValueError:
             continue
-        for entry in chapter.entries:
-            if entry.generated and entry.summary_md:
+        reuse_all = state in ("ready", "upgradable")
+        for entry in data.entries:
+            if not entry.generated or not entry.summary_md:
+                continue
+            if reuse_all or stored_entry_matches(entry, kp_by_key.get(entry.key)):
                 summaries[entry.key] = entry.summary_md
     return summaries
 
@@ -856,8 +889,9 @@ def type_review_book_with_plan(
     assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
 
     planned = plan_type_review(library, course, assignments=assignments, material=material, include_batches=False)
-    global_rules = global_answer_rules(ExamPlanStore(library).active(course))
-    points_by_key = _stored_mode1_summaries(memory, course.id)
+    active_plan = ExamPlanStore(library).active(course)
+    global_rules = global_answer_rules(active_plan)
+    points_by_key = _stored_mode1_summaries(memory, course, material, active_plan)
     stored_reviews = memory.type_reviews(course.id)
     reviewed = library.reviewed_names(course.id)
     reviewed_times = library.reviewed_times(course.id)
@@ -872,11 +906,19 @@ def type_review_book_with_plan(
             state = "stale"  # 归类缓存已过期或有新未归类知识点：已生成题型需随新归类更新
         data = StoredTypeGroup.model_validate_json(record.result_json) if record else None
         by_key = {entry.key: entry for entry in data.entries} if data else {}
+        # stale / missing 时只复用 kp_name 与当前知识点匹配的旧正文（课程记忆重建后 K 编号会复用）
+        reuse_all = state in ("ready", "upgradable")
+
+        def pick(kp: KnowledgePoint) -> StoredTypeEntry | None:
+            entry = by_key.get(kp.key)
+            if entry is None or not entry.generated:
+                return None
+            return entry if reuse_all or stored_entry_matches(entry, kp) else None
 
         def fallback(kp: KnowledgePoint) -> str:
-            return points_by_key.get(kp.key) or material.fallback_summary(kp)
+            return points_by_key.get(kp.key) or material.fallback_summary(kp) or "待补"
 
-        entries = [_type_entry_view(material, kp, by_key.get(kp.key), reviewed, reviewed_times, fallback(kp))
+        entries = [_type_entry_view(material, kp, pick(kp), reviewed, reviewed_times, fallback(kp))
                    for kp in p.input.primary]
         extra_entries = [_type_entry_view(material, kp, None, reviewed, reviewed_times, fallback(kp))
                          for kp in p.input.extra]
@@ -900,6 +942,23 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     return book
 
 
+def type_review_stale_notice(book: TypeReviewBook) -> str:
+    """总复习（按题型）.md 开头的过期说明：存在 stale 题型组或待归类时写（upgradable / missing 不触发）。
+
+    页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套。
+    """
+    stale = [group.question_type for group in book.groups if group.state == "stale"]
+    parts = []
+    if stale:
+        parts.append(f"{len(stale)} 种题型待更新")
+    if book.unclassified_pending:
+        parts.append(f"{book.unclassified_pending} 个知识点待归类")
+    if not parts:
+        return ""
+    return (f"> 注意：{'、'.join(parts)}，以下部分内容为当前笔记预览，"
+            "请在课程书架里更新按题型总复习后重新导出。")
+
+
 def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
                                 focus_only: bool = False, question_type: str = "") -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
@@ -919,6 +978,9 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     lines = [f"# {course.name} · {heading}", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
+    notice = type_review_stale_notice(book)
+    if notice:
+        lines += [notice, ""]
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]

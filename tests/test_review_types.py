@@ -2,6 +2,7 @@
 
 import json
 import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -15,14 +16,14 @@ from lecture_analyzer.library import Library, LibraryError
 from lecture_analyzer.library_schema import MIGRATIONS, SCHEMA_VERSION
 from lecture_analyzer.pipeline import review_types
 from lecture_analyzer.pipeline.review import (
-    CourseMaterial, ReviewContext, StoredChapter, StoredEntry, usable_question_types,
+    CourseMaterial, ReviewContext, StoredChapter, StoredEntry, plan_review, usable_question_types,
 )
 from lecture_analyzer.pipeline.review_types import (
     DEFAULT_QUESTION_TYPES, TYPE_FORMAT_GUIDES, StoredTypeAssignments, StoredTypeEntry, StoredTypeGroup, TargetType,
-    TypeGroupInput, build_assignment_plan, build_type_system_prompt, cached_assignments, ensure_type_assignments,
-    estimate_classify, estimate_type_review, generate_type_review, map_note_types, plan_type_review,
-    render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
-    type_review_book_with_plan,
+    TypeGroupInput, TypeGroupView, TypeReviewBook, build_assignment_plan, build_type_system_prompt, cached_assignments,
+    ensure_type_assignments, estimate_classify, estimate_type_review, generate_type_review, map_note_types,
+    plan_type_review, render_type_review_markdown, resolve_target_types, resolve_type_group, type_review_book,
+    type_review_book_with_plan, type_review_stale_notice,
 )
 from lecture_analyzer.pipeline.scoring import KPScore, ScorePart, Scoring
 from lecture_analyzer.schemas import LectureNotes, TypeReviewGroup, WorkedExample
@@ -401,13 +402,16 @@ def test_resolve_type_group_strips_citations_foreign_asides_and_repeated_title()
 
 def test_type_review_book_extra_uses_mode1_summary_and_renders_markdown(tmp_path):
     library, course = _twelve_kp_course(tmp_path)
+    [chapter] = plan_review(library, course)
     stored_chapter = StoredChapter(
         overview_md="本章导语",
-        entries=[StoredEntry(key=key, summary_md=f"模式一要点{key}", sources=[], signals=[], examples=[],
-                             generated=True)
+        entries=[StoredEntry(key=key, kp_name=f"知识点{key}", summary_md=f"模式一要点{key}", sources=[],
+                             signals=[], examples=[], generated=True)
                  for key in range(1, 13)],
     )
-    CourseMemory(library).save_review(course.id, "总论", "fp", stored_chapter.model_dump_json(), make_profile())
+    # 用真实的材料指纹保存，章节才是 ready（否则按 A2 旧正文在 stale 下不会复用）
+    CourseMemory(library).save_review(course.id, chapter.input.chapter, chapter.fingerprint,
+                                      stored_chapter.model_dump_json(), make_profile())
     book = type_review_book(library, course)
     [group] = book.groups
     assert [entry.key for entry in group.entries] == list(range(1, 11))
@@ -997,6 +1001,82 @@ def test_classify_cache_written_by_old_instructions_wrapper_still_hits(tmp_path)
     assert book_plan.classify_fp == old_fp and book.unclassified_pending == 0
     group = next(g for g in book.groups if g.question_type == "简答题")
     assert group.state in ("ready", "upgradable")
+
+
+def _make_type_map_stale(memory: CourseMemory, course) -> None:
+    """把归类缓存指纹改成过期值，让已生成题型在只读展示里标成 stale（不调用模型）。"""
+    stored_map = memory.type_map(course.id)
+    assert stored_map is not None
+    memory.save_type_map(course.id, "stale-fp", stored_map.result_json, make_profile())
+
+
+def test_stale_type_entry_falls_back_when_kp_name_mismatches_or_missing(tmp_path):
+    """阶段 A：课程记忆重建后 K 编号复用，stale 时旧条目 kp_name 不匹配或无 kp_name 一律不复用旧正文。"""
+    library, course = _single_kp_course(tmp_path)
+    provider = RoutingProvider({
+        "KPTypeClassification": [json.dumps({"assignments": [
+            {"kp": "K1", "question_types": ["简答题"]}]}, ensure_ascii=False)],
+        "TypeReviewGroup": [_type_group_response([1], "旧思路")],
+    }, make_profile())
+    generate_type_review(ReviewContext(library, provider), course)
+    memory = CourseMemory(library)
+    record = memory.type_reviews(course.id)["简答题"]
+
+    # kp_name 不匹配（模拟 K1 换成了别的知识点）：回退到笔记原文，标记为预览
+    data = StoredTypeGroup.model_validate_json(record.result_json)
+    data.entries[0].kp_name = "头霉素"
+    memory.save_type_review(course.id, "简答题", "short", record.fingerprint, data.model_dump_json(), make_profile())
+    _make_type_map_stale(memory, course)
+    book = type_review_book(library, course)
+    [group] = book.groups
+    assert group.state == "stale"
+    assert group.entries[0].answer_md == "阿司匹林的要点" and not group.entries[0].generated
+
+    # kp_name 为空（旧版本记录）：同样不复用
+    data.entries[0].kp_name = ""
+    memory.save_type_review(course.id, "简答题", "short", record.fingerprint, data.model_dump_json(), make_profile())
+    book = type_review_book(library, course)
+    assert book.groups[0].entries[0].answer_md == "阿司匹林的要点" and not book.groups[0].entries[0].generated
+
+    # 同名（当前知识点）：stale 下仍复用旧正文
+    data.entries[0].kp_name = "阿司匹林"
+    memory.save_type_review(course.id, "简答题", "short", record.fingerprint, data.model_dump_json(), make_profile())
+    book = type_review_book(library, course)
+    assert book.groups[0].entries[0].answer_md == "要点1" and book.groups[0].entries[0].generated
+
+
+def test_resolve_type_group_filters_cross_kp_quote_pollution():
+    """阶段 A：模型给某 K 填了不属于它的 Q 编号时过滤掉（与 E 例题归属校验同口径）。"""
+    appearance = (KPAppearance(lecture_id=1, seq=1, note_index=1, role="first", minutes=5),)
+    kp1 = KnowledgePoint(key=1, name="阿司匹林", chapter="总论", aliases=(), appearances=appearance)
+    kp2 = KnowledgePoint(key=2, name="布洛芬", chapter="总论", aliases=(), appearances=appearance)
+    group = TypeGroupInput(
+        target=TargetType("简答题", "short", None, ()), primary=[kp1, kp2], extra=[], sections=[],
+        quotes={1: 11, 2: 12}, quote_owners={1: {1}, 2: {2}},
+    )
+    output = TypeReviewGroup.model_validate({
+        "strategy_md": "",
+        "entries": [{"kp": "K1", "answer_md": "答案1", "emphasis": ["Q2"], "examples": []}],
+    })
+    stored = resolve_type_group(output, group)
+    assert stored.entries[0].signals == []  # Q2 属于 K2，被过滤
+
+
+def test_type_review_stale_notice_only_for_stale_or_unclassified():
+    """阶段 A/M11：导出开头说明只在存在 stale 题型组或待归类时出现，missing/upgradable 不触发。"""
+    ready = TypeGroupView(question_type="简答题", type_key="short", plan_row=None, rules=(), strategy_md="",
+                          entries=[], extra_entries=[], state="ready", generated_at="", model="m")
+    missing = TypeGroupView(question_type="名词解释", type_key="term", plan_row=None, rules=(), strategy_md="",
+                            entries=[], extra_entries=[], state="missing", generated_at="", model="m")
+    book = TypeReviewBook(groups=[ready, missing], generic=False, classified=0, unclassified_pending=0,
+                          single_type_hint=False)
+    assert type_review_stale_notice(book) == ""
+    book = TypeReviewBook(groups=[replace(ready, state="stale"), missing], generic=False, classified=0,
+                          unclassified_pending=0, single_type_hint=False)
+    assert "1 种题型待更新" in type_review_stale_notice(book)
+    book = TypeReviewBook(groups=[ready], generic=False, classified=0, unclassified_pending=3,
+                          single_type_hint=False)
+    assert "3 个知识点待归类" in type_review_stale_notice(book)
 
 
 

@@ -556,5 +556,87 @@ def test_instructions_wording_new_in_prompt_and_old_in_material_fingerprint():
     assert new.strip() in prompt and old.strip() not in prompt
 
 
+def _mode1_stale_course(tmp_path):
+    """建一门课并保存一份 stale 的旧章节（指纹不匹配），供阶段 A 的错挂修复测试复用。"""
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.pipeline.review import StoredEntry
+
+    library = Library(tmp_path / "lecture.db")
+    course = library.add_course("药理学", CourseSettings(subject="药理学"))
+    memory = CourseMemory(library)
+    lecture = library.add_lecture(course, 1, [tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[{"name": "概念与核心结构", "summary_md": "新笔记正文", "slide_pages": [],
+                           "segment_ids": [1], "minutes": 5, "question_types": []}],
+    ), "fake", "fake-model")
+    memory.apply(course, lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=1, is_new=True, name="概念与核心结构", chapter="总论", aliases=[],
+                        role="first", minutes=5)],
+        signal_keys=[], references=[],
+    ))
+    return library, course, StoredEntry
+
+
+def test_stale_mode1_entry_falls_back_when_kp_name_mismatches_or_missing(tmp_path):
+    """阶段 A：stale 章节里旧条目 kp_name 不匹配或无 kp_name 时回退笔记原文，只有同名才复用。"""
+    library, course, StoredEntry = _mode1_stale_course(tmp_path)
+    memory = CourseMemory(library)
+
+    def view_for(kp_name: str):
+        stored = StoredChapter(overview_md="", entries=[
+            StoredEntry(key=1, kp_name=kp_name, summary_md="头霉素旧正文", sources=[], signals=[], examples=[],
+                        generated=True),
+        ])
+        memory.save_review(course.id, "总论", "stale-fp", stored.model_dump_json(), make_profile())
+        [chapter] = review_book(library, course)
+        return chapter
+
+    assert view_for("头霉素").state == "stale"
+    assert view_for("头霉素").entries[0].summary_md == "新笔记正文"  # 不匹配：回退
+    assert not view_for("头霉素").entries[0].generated
+
+    assert view_for("").entries[0].summary_md == "新笔记正文"  # 无 kp_name：回退
+    assert not view_for("").entries[0].generated
+
+    matched = view_for("概念与核心结构")
+    assert matched.entries[0].summary_md == "头霉素旧正文"  # 同名：复用（章节仍 stale）
+    assert matched.entries[0].generated and matched.state == "stale"
+
+
+def test_ready_mode1_entry_reuses_old_body_without_kp_name(tmp_path):
+    """阶段 A：ready 章节照旧按 key 复用，不依赖 kp_name。"""
+    library, course, StoredEntry = _mode1_stale_course(tmp_path)
+    memory = CourseMemory(library)
+    [planned] = plan_review(library, course)
+    stored = StoredChapter(overview_md="", entries=[
+        StoredEntry(key=1, kp_name="", summary_md="旧正文", sources=[], signals=[], examples=[], generated=True),
+    ])
+    memory.save_review(course.id, planned.input.chapter, planned.fingerprint, stored.model_dump_json(), make_profile())
+    [chapter] = review_book(library, course)
+    assert chapter.state in ("ready", "upgradable")
+    assert chapter.entries[0].summary_md == "旧正文" and chapter.entries[0].generated
+
+
+def test_review_stale_notice_export(tmp_path):
+    """阶段 A/M11：总复习.md 开头只在存在 stale 章节时写说明，missing 不写。"""
+    library, course, StoredEntry = _mode1_stale_course(tmp_path)
+    memory = CourseMemory(library)
+    memory.save_review(course.id, "总论", "stale-fp", StoredChapter(
+        overview_md="", entries=[StoredEntry(key=1, kp_name="头霉素", summary_md="旧正文", sources=[], signals=[],
+                                             examples=[], generated=True)],
+    ).model_dump_json(), make_profile())
+    markdown = render_review_markdown(course, review_book(library, course))
+    assert markdown.startswith("# 药理学 · 总复习")
+    assert "1 章待更新" in markdown and "以下部分内容为当前笔记预览" in markdown
+
+    # 没有生成讲义（全 missing）：不写说明
+    library2 = Library(tmp_path / "lecture2.db")
+    course2 = library2.add_course("药理学", CourseSettings(subject="药理学"))
+    library2.add_lecture(course2, 1, [tmp_path / "1.wav"])
+    missing = render_review_markdown(course2, review_book(library2, course2))
+    assert "> 注意" not in missing
+
+
 
 

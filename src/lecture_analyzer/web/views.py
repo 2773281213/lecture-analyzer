@@ -170,6 +170,7 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         "has_cost_price": any(row["cost_usd"] is not None for row in costs),
         **progress([row for _, rows in chapters for row in rows]),
         **review_status(library, course, chapters),
+        "review_pending": review_pending(library, course),
         **plan_context(library, course, cfg),
     }
 
@@ -186,6 +187,19 @@ def review_status(library: Library, course: Course, chapters: list[tuple[str, li
         "review_types_done": len(memory.type_reviews(course.id)),
         "review_has_type_map": memory.type_map(course.id) is not None,
     }
+
+
+def review_pending(library: Library, course: Course) -> str:
+    """课程页「总复习」入口旁的待更新标记。
+
+    课程页要保持轻量（不重建复习讲义），这里只用一个廉价信号：方案有未确认修改、或已有笔记按旧版
+    方案整理时都意味着确认后总复习会变旧，需要用户处理。更细的 stale 检测在总复习页横幅与导出里做。
+    """
+    from ..exam_plans import plan_has_unconfirmed_edits, stale_note_lectures
+
+    if plan_has_unconfirmed_edits(library, course) or stale_note_lectures(library, course):
+        return "待更新"
+    return ""
 
 
 @dataclass

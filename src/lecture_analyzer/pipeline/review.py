@@ -204,6 +204,7 @@ def review_state(
 
 class StoredEntry(BaseModel):
     key: int
+    kp_name: str = ""  # 生成时记录的知识点名称：课程记忆重建后 K 编号会复用，stale 时靠它判断正文是否还属于这个 K
     summary_md: str
     sources: list[list[int]]  # [讲的编号, 笔记中第几个知识点]
     signals: list[int]  # 模型引用的原话（信号编号），按引用顺序
@@ -799,9 +800,20 @@ def failed_usage_logger(ctx: ReviewContext, course: Course) -> Callable[[int, Ba
     return failed
 
 
-def _blank_entry(key: int) -> StoredEntry:
+def _blank_entry(key: int, kp_name: str = "") -> StoredEntry:
     """模型漏写的知识点：由代码补位，展示时用各讲笔记原文。"""
-    return StoredEntry(key=key, summary_md="", sources=[], signals=[], examples=[], generated=False)
+    return StoredEntry(key=key, kp_name=kp_name, summary_md="", sources=[], signals=[], examples=[], generated=False)
+
+
+def stored_entry_matches(entry: Any, kp: KnowledgePoint) -> bool:
+    """stale / missing 记录里的条目：只有 kp_name 非空且等于当前知识点的规范名或任一别名时才复用旧正文。
+
+    课程记忆重建后 K 编号会复用/后移（旧 K47 是「头霉素」、新 K47 是「概念与核心结构」），
+    旧条目没有记录知识点名称（kp_name 为空）时无法判断归属，一律不复用。
+    """
+    if entry is None or not getattr(entry, "kp_name", ""):
+        return False
+    return normalize_zh(entry.kp_name) in kp.norm_names
 
 
 def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapter:
@@ -815,6 +827,7 @@ def resolve_review(output: ReviewChapter, chapter: ChapterInput) -> StoredChapte
             continue
         entries[key] = StoredEntry(
             key=key,
+            kp_name=names[key],
             summary_md=strip_repeated_title(clean_review_text(entry.summary_md, labels), names[key]),
             sources=[list(pos) for pos in dict.fromkeys(
                 chapter.sources[label] for label in _labels(entry.sources) if label in chapter.sources
@@ -919,7 +932,16 @@ def review_book_with_plan(
         data = (StoredChapter.model_validate_json(record.result_json)
                 if record and (not only_current or state in ("ready", "upgradable")) else None)
         by_key = {entry.key: entry for entry in data.entries} if data else {}
-        entries = [_entry_view(material, kp, by_key.get(kp.key), reviewed, reviewed_times, plan)
+        # stale / missing 时只复用 kp_name 与当前知识点匹配的旧正文（课程记忆重建后 K 编号会复用）
+        reuse_all = state in ("ready", "upgradable")
+
+        def pick(kp: KnowledgePoint) -> StoredEntry | None:
+            entry = by_key.get(kp.key)
+            if entry is None or not entry.generated:
+                return None
+            return entry if reuse_all or stored_entry_matches(entry, kp) else None
+
+        entries = [_entry_view(material, kp, pick(kp), reviewed, reviewed_times, plan)
                    for kp in chapter.points]
         entries.sort(key=lambda e: e.priority == 0)  # 老师说不考的排在最后，其余保持讲授顺序
         views.append(ChapterView(chapter.chapter, data.overview_md if data else "", entries, state,
@@ -981,7 +1003,7 @@ def _entry_view(
     return EntryView(
         key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
         priority=kp_priority_of(material, kp),
-        summary_md=(entry.summary_md if entry else "") or material.fallback_summary(kp),
+        summary_md=(entry.summary_md if entry else "") or material.fallback_summary(kp) or "待补",
         generated=entry is not None, reviewed=reviewed_state,
         sources=[view for source in entry_sources(kp, entry.sources if entry else ())
                  if (view := source_view(material, kp, *source)) is not None],
@@ -1068,6 +1090,18 @@ def format_quote_line(quote: dict[str, Any]) -> str:
     return f"- {quote['label']}（第{quote['seq']}讲{when}）：{quote_html(quote['quote'], quote.get('meaning', ''))}"
 
 
+def review_stale_notice(chapters: Sequence[ChapterView]) -> str:
+    """总复习.md 开头的过期说明：只有存在 stale 章节时才写（upgradable / missing 不触发）。
+
+    页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套。
+    """
+    stale = [chapter.chapter for chapter in chapters if chapter.state == "stale"]
+    if not stale:
+        return ""
+    return (f"> 注意：{len(stale)} 章待更新，以下部分内容为当前笔记预览，"
+            "请在课程书架里更新总复习后重新导出。")
+
+
 def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
                            focus_only: bool = False) -> str:
     """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。
@@ -1080,6 +1114,9 @@ def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
     legend = ("重要程度：★★★ 必考重点 · ★★ 次重点（已过滤 ★ 与不考）。" if focus_only
               else "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。")
     lines = [f"# {course.name} · {title}", "", legend]
+    notice = review_stale_notice(chapters)
+    if notice:
+        lines += ["", notice]
     excluded: list[str] = []
     for chapter in chapters:
         entries = [entry for entry in chapter.entries
