@@ -188,12 +188,13 @@ def _chapter_distribution_lines(result: Mapping[str, Any]) -> list[str]:
     lines += ["", f"> {note}"]
     groups = distribution.get("groups") or []
     if groups:
-        lines += ["", "| 分组 | 覆盖章节 | 占比 | 目标 | 实际 |", "| --- | --- | --- | --- | --- |"]
+        lines += ["", "| 分组 | 覆盖章节 | 占比 | 目标 | 实际 | 说明 |", "| --- | --- | --- | --- | --- | --- |"]
         for group in groups:
             chapters = "、".join(group.get("chapters") or []) or "—"
             percent = float(group.get("percent") or 0)
+            note = table_cell(str(group.get("note") or "")) or "—"
             lines.append(f"| {table_cell(str(group.get('label') or ''))} | {table_cell(chapters)} | "
-                         f"{percent:g}% | {group.get('target', 0)} | {group.get('actual', 0)} |")
+                         f"{percent:g}% | {group.get('target', 0)} | {group.get('actual', 0)} | {note} |")
     uncovered = distribution.get("uncovered") or []
     lines += ["", "未覆盖章：" + ("、".join(uncovered) if uncovered else "无")]
     fill_count = distribution.get("fill_count") or 0

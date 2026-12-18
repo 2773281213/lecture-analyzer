@@ -128,8 +128,8 @@
     <p class="meta">{{ chapter_distribution.ratio_note }}</p>
     {% if chapter_distribution.groups %}
     <div class="table-wrap"><table class="signals">
-      <thead><tr><th>分组</th><th>覆盖章节</th><th>占比</th><th>目标</th><th>实际</th></tr></thead>
-      <tbody>{% for group in chapter_distribution.groups %}<tr><td>{{ group.label }}</td><td>{{ group.chapters | join("、") }}</td><td>{{ "%g" | format(group.percent) }}%</td><td>{{ group.target }}</td><td>{{ group.actual }}</td></tr>{% endfor %}</tbody>
+      <thead><tr><th>分组</th><th>覆盖章节</th><th>占比</th><th>目标</th><th>实际</th><th>说明</th></tr></thead>
+      <tbody>{% for group in chapter_distribution.groups %}<tr><td>{{ group.label }}</td><td>{{ group.chapters | join("、") }}</td><td>{{ "%g" | format(group.percent) }}%</td><td>{{ group.target }}</td><td>{{ group.actual }}</td><td class="small">{{ group.note }}</td></tr>{% endfor %}</tbody>
     </table></div>
     {% endif %}
     <p class="meta">未覆盖章：{{ chapter_distribution.uncovered | join("、") if chapter_distribution.uncovered else "无" }}</p>

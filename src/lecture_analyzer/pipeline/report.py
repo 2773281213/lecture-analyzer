@@ -229,8 +229,22 @@ class ReportContext:
                     chosen.append(entry)
             for entry in chosen:
                 selected[entry[0]] = (group_index, entry[1], entry[2])
-        # 某组供给不足：其余组顺延补位（按全局候选顺序，仍共识优先）
+        # 某组供给不足：顺延补位分两轮——先按池顺序给尚未覆盖的章各取 1 个（避免缺额全落回已覆盖章），再按池顺序补满
         if len(selected) < self.top_n:
+            covered_now = {chapter_of.get(key, "") for key in selected}
+            for entry in pool:
+                if len(selected) >= self.top_n:
+                    break
+                if entry[0] in selected:
+                    continue
+                group_index = group_of_chapter.get(chapter_of.get(entry[0], ""))
+                if group_index is None:
+                    continue
+                chapter = chapter_of.get(entry[0], "")
+                if chapter in covered_now:
+                    continue
+                selected[entry[0]] = (group_index, entry[1], entry[2])
+                covered_now.add(chapter)
             for entry in pool:
                 if len(selected) >= self.top_n:
                     break
@@ -269,12 +283,24 @@ class ReportContext:
             elif actual > target:
                 warnings.append(f"「{label}」组目标 {target} 个、实际 {actual} 个（承接其他组顺延补位）")
         self.distribution_warnings = warnings
+        group_notes: list[str] = []
+        for index, (label, chapters, _percent) in enumerate(normalized):
+            target, actual = targets[index], group_actual[index]
+            notes: list[str] = []
+            if actual < target:
+                notes.append(f"供给不足，缺口 {target - actual} 个已顺延给其他组")
+            elif actual > target:
+                notes.append(f"承接其他组顺延补位 {actual - target} 个")
+            missing_chapters = [chapter for chapter in chapters if chapter_counts.get(chapter, 0) == 0]
+            if missing_chapters:
+                notes.append("未覆盖：" + "、".join(missing_chapters))
+            group_notes.append("；".join(notes))
         self.chapter_distribution = {
             "ratio_note": "按复习主项数近似卷面分布",
             "is_local": is_local,
             "groups": [
                 {"label": label, "chapters": list(chapters), "percent": percent,
-                 "target": targets[index], "actual": group_actual[index]}
+                 "target": targets[index], "actual": group_actual[index], "note": group_notes[index]}
                 for index, (label, chapters, percent) in enumerate(normalized)
             ],
             "uncovered": uncovered,

@@ -290,11 +290,53 @@ def test_report_full_scope_keeps_empty_rest_group_target_and_gap(m1_env, monkeyp
         assert any("第二章组" in warning and "实际 0" in warning for warning in result["warnings"])
         assert any("第一章组" in warning and "承接" in warning for warning in result["warnings"])
         assert len(result["points"]) == 4 and dist["fill_count"] == 3
+        assert dist["groups"][0]["note"] == "承接其他组顺延补位 2 个"
+        assert "供给不足" in dist["groups"][1]["note"]
         markdown = render_report_markdown("报告", result)
         assert "| 第二章组 | — | 50% | 2 | 0 |" in markdown
+        assert "承接其他组顺延补位 2 个" in markdown and "供给不足" in markdown
         report_id, _path = save_report(library, m1_env.cfg.data_dir, plan, result)
-        page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
+        client = TestClient(create_app(m1_env.cfg), base_url=BASE)
+        page = client.get(f"/reports/{report_id}").text
         assert "第二章组" in page and "章节分布（按考试方案）" in page
+        assert "承接其他组顺延补位 2 个" in page and "供给不足" in page
+        import io
+        import re
+        import zipfile
+        docx = client.get(f"/reports/{report_id}/docx").content
+        with zipfile.ZipFile(io.BytesIO(docx)) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8")
+        text = re.sub(r"<[^>]+>", "", xml)
+        assert "承接其他组顺延补位 2 个" in text and "供给不足" in text
+    finally:
+        library.close()
+
+
+def test_report_overflow_fill_first_covers_unselected_chapters(m1_env, monkeypatch):
+    """R5：顺延名额先覆盖尚未入选的章，再按候选顺序补满；uncovered 不应因顺延而退化。"""
+    library, course, _memory = _make_course(m1_env, "顺延覆盖课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"]), (2, "第一章乙", "第一章", ["简答题"]),
+             (3, "第二章甲", "第二章", ["简答题"]), (4, "第三章甲", "第三章", ["简答题"])]),
+    ])
+    try:
+        plan = ExamPlan(exam_form="闭卷", question_types=[PlanQuestionType(name="简答题", key="short",
+                                                                           count=2, points_each=10)],
+                        chapter_weights=[
+                            PlanChapterWeight(label="全部章", chapter_range="1-3",
+                                              chapters=["第一章", "第二章", "第三章"], percent=50),
+                            PlanChapterWeight(label="空余组", chapter_range="rest", percent=50),
+                        ])
+        course = _confirm(library, course, plan)
+        result, _created, _plan = _report(
+            m1_env, library, course, top_n=4, monkeypatch=monkeypatch,
+            ranking=_ranking([1]), keys=[1, 2, 3, 4],
+        )
+        assert [p["key"] for p in result["points"]][0] == 1
+        dist = result["chapter_distribution"]
+        assert [(g["target"], g["actual"]) for g in dist["groups"]] == [(2, 4), (2, 0)]
+        assert dist["uncovered"] == []
+        assert dist["groups"][0]["note"] == "承接其他组顺延补位 2 个"
+        assert "供给不足" in dist["groups"][1]["note"]
     finally:
         library.close()
 
