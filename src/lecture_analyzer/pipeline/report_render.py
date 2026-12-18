@@ -55,6 +55,7 @@ def render_report_markdown(title: str, result: dict[str, Any], *, content: str =
                                   for number, row in enumerate(result.get("priorities", []), start=1)]) + "\n"
     # 方案与答题要求先写：没有有效方案行时「答题要求」照样要有
     lines += _plan_lines(result)
+    lines += _chapter_distribution_lines(result)
     # 旧报告的方案表里没有「其他」行时，「另可能考」里也不写「其他」：它只会来自旧方案的空白占位题型
     rows = plan_rows(result)
     no_other_row = not any(str(row.get("name") or "").strip() == OTHER_TYPE_NAME for row in rows)
@@ -175,6 +176,29 @@ def visible_groups(result: Mapping[str, Any]) -> list[dict[str, Any]]:
     if ranked and all(str(group.get("type") or "").strip() == OTHER_TYPE_NAME for group in ranked):
         return []
     return groups
+
+
+def _chapter_distribution_lines(result: Mapping[str, Any]) -> list[str]:
+    """章节分布表（按考前报告的章节配额补位后生成；不依赖方案是否有题型行）。"""
+    distribution = result.get("chapter_distribution")
+    if not distribution:
+        return []
+    lines: Lines = ["", "## 章节分布（按考试方案）" + ("（局部报告）" if distribution.get("is_local") else "")]
+    note = str(distribution.get("ratio_note") or "按复习主项数近似卷面分布")
+    lines += ["", f"> {note}"]
+    groups = distribution.get("groups") or []
+    if groups:
+        lines += ["", "| 分组 | 覆盖章节 | 占比 | 目标 | 实际 |", "| --- | --- | --- | --- | --- |"]
+        for group in groups:
+            chapters = "、".join(group.get("chapters") or []) or "—"
+            percent = float(group.get("percent") or 0)
+            lines.append(f"| {table_cell(str(group.get('label') or ''))} | {table_cell(chapters)} | "
+                         f"{percent:g}% | {group.get('target', 0)} | {group.get('actual', 0)} |")
+    uncovered = distribution.get("uncovered") or []
+    lines += ["", "未覆盖章：" + ("、".join(uncovered) if uncovered else "无")]
+    fill_count = distribution.get("fill_count") or 0
+    lines += ["", f"程序补位：{fill_count} 个考点（按考试方案章节分布补位）"]
+    return lines
 
 
 def _plan_lines(result: dict[str, Any]) -> list[str]:

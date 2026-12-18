@@ -738,6 +738,7 @@ def report_view(library: Library, report_id: int) -> dict[str, Any]:
             # 页面展示用：旧报告里空白的「其他」行、空的「其他」组在这里就去掉，导出与页面口径一致
             "display_plan_table": plan_table, "plan_has_numbers": plan_has_numbers(plan_table),
             "display_groups": groups,
+            "chapter_distribution": report.result.get("chapter_distribution"),
             # 题型条与方案表的锚点按组名映射（g-1、g-2…），不能用方案表的行号：方案里的题型不一定都排进了报告
             "group_anchor_map": {str(group["type"]): f"g-{index}"
                                  for index, group in enumerate(groups, start=1)},

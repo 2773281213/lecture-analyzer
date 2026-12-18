@@ -30,6 +30,7 @@ from typing import Any
 from ..books import export_course, export_report
 from ..config import AppConfig
 from ..exam_plans import ExamPlan, ExamPlanStore, normalize_plan_types, plan_block
+from ..knowledge import CourseMemory
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import (
     HarnessChannel, LLMError, LLMResult, ModelProfile, TextPart, Usage, billed_profile, create_provider,
@@ -41,6 +42,7 @@ from ..prompts import load_prompt
 from ..reports import ReportStore
 from ..schemas import KPRanking, ReportBrief
 from ..textnorm import strip_citations
+from .allocation import Allocation, AllocRules, hamilton
 from .extract import instructions_block
 from .integrate import parse_key
 from .materials import ensure_mapped, stale_materials
@@ -48,6 +50,7 @@ from .memory import Item, Section, assemble, input_budget, snippet, trimmed_note
 from .report_input import Evidence, build_evidence, rank_sections, scope_statements, type_stats
 from .report_render import demote_body_headings
 from .review import EntryView, update_review_for
+from .review_types import course_allocation, course_allocation_rules, course_chapters
 from .scoring import KPScore, Scope, Scoring, plan_types, score_course
 
 Report = Callable[[str], None]
@@ -106,24 +109,163 @@ class ReportContext:
     statements: list[dict[str, Any]]
     stats: list[dict[str, Any]]
     runs: list[ModelRun] = field(default_factory=list)  # 成功的模型
-    consensus: list[tuple[int, int]] = field(default_factory=list)  # （K 编号，共识分）
+    consensus: list[tuple[int, int]] = field(default_factory=list)  # （K 编号，共识分/票）
     plan: ExamPlan | None = None  # 已确认的考试方案
     top_n: int = 15  # 每个模型排出前几个（有方案时按题数放大）
+    rules: AllocRules | None = None  # 分配规则（章节分布/互斥等，阶段 D 用）
+    allocation: Allocation | None = None  # 规则生效时的全课分配（互斥 owner 等）
+    scope: Scope = field(default_factory=Scope)
+    scope_chapters: tuple[str, ...] | None = None  # 所选讲次覆盖的章节（None=全部讲）
+    scope_local: bool = False  # 所选讲次只覆盖部分章节（局部报告）
+    chapter_distribution: dict[str, Any] | None = None
+    point_meta: dict[int, dict[str, Any]] = field(default_factory=dict)
+    distribution_warnings: list[str] = field(default_factory=list)
 
     def use_runs(self, runs: Sequence[ModelRun]) -> None:
         """记下成功的模型，算共识；没有一个模型成功时报错。
 
-        共识截断到 top_n：borda 返回的是各模型结果的并集（它自己的行为不变），
-        不截断的话两个模型各给 15 个就会有将近 20 个考点，篇幅随模型数膨胀。
+        - 没有章节分布规则时：共识截断到 top_n（旧行为，borda 返回并集后不截断会随模型数膨胀）；
+        - 章节分布生效时：保留未截断的共识并集，后接范围内未上榜的合格点（在所选讲次有出现记录、
+          priority>0、未被排除），按 hamilton(top_n, w) 的组目标选点（每组先覆盖不同章，再补满；
+          供给不足时其余组顺延补位并记偏差），最终展示顺序保持共识优先。
         """
         self.runs = [run for run in runs if not run.error]
         if not self.runs:
             raise LLMError("所有模型都没能给出排名：" + "；".join(f"{run.name}：{run.error}" for run in runs))
         rankings = {run.name: [entry.key for entry in run.ranking] for run in self.runs}
         tiebreak = {item.kp.key: item.score for item in self.scoring.ranked}
-        self.consensus = borda(rankings, self.top_n, tiebreak)[: self.top_n]
-        if not self.consensus:
+        full = borda(rankings, self.top_n, tiebreak)
+        if not full:
             raise LLMError("模型没有给出所选范围里的有效考点：请换一个模型重新生成，或检查所选的讲和资料范围")
+        if self._distribution_active():
+            self._select_with_distribution(full)
+        else:
+            self.consensus = full[: self.top_n]
+
+    def _distribution_active(self) -> bool:
+        return bool(self.rules is not None and self.rules.active and self.rules.groups and self.plan is not None)
+
+    def _select_with_distribution(self, full: list[tuple[int, int]]) -> None:
+        """章节分布生效时的报告选点：共识优先 + 合格点补位 + 组目标覆盖/补满/顺延。"""
+        qualified_items = [item for item in self.scoring.ranked if item.kp.appearances]
+        qualified = {item.kp.key: item for item in qualified_items}
+        chapter_of = {key: (item.kp.chapter or "未分章节") for key, item in qualified.items()}
+        is_local = self.scope_local
+        scope_set = set(self.scope_chapters or ())
+        active_groups: list[tuple[str, tuple[str, ...], float]] = []
+        for group in self.rules.groups:
+            chapters = tuple(c for c in group.chapters
+                             if not is_local or self.scope_chapters is None or c in scope_set)
+            if not chapters:
+                continue
+            active_groups.append((group.label, chapters, float(group.percent)))
+        if not active_groups:
+            self.distribution_warnings.append("章节分布未生效原因导致无法按组选点，使用共识前 N 个")
+            self.consensus = [(key, score) for key, score in full if key in qualified][: self.top_n]
+            return
+
+        total_percent = sum(percent for _, _, percent in active_groups) or 1.0
+        normalized = [
+            (label, chapters, round(percent / total_percent * 100.0, 2))
+            for label, chapters, percent in active_groups
+        ]
+        targets = hamilton(self.top_n, [percent for _, _, percent in normalized])
+        group_of_chapter: dict[str, int] = {}
+        for index, (_label, chapters, _percent) in enumerate(normalized):
+            for chapter in chapters:
+                group_of_chapter.setdefault(chapter, index)
+
+        # 候选池：未截断的共识并集（按共识顺序）→ 本次范围内未上榜的合格点（按 scoring.ranked 顺序）
+        pool: list[tuple[int, str, int]] = []
+        seen_consensus: set[int] = set()
+        for key, score in full:
+            if key in qualified and key not in seen_consensus:
+                seen_consensus.add(key)
+                pool.append((key, "consensus", score))
+        for item in qualified_items:
+            key = item.kp.key
+            if key not in seen_consensus:
+                pool.append((key, "coverage_fill", 0))
+        votes = {key: sum(1 for run in self.runs if any(entry.key == key for entry in run.ranking))
+                 for key in qualified}
+
+        by_group: dict[int, list[tuple[int, str, int]]] = {i: [] for i in range(len(normalized))}
+        for entry in pool:
+            group_index = group_of_chapter.get(chapter_of.get(entry[0], ""))
+            if group_index is not None:
+                by_group[group_index].append(entry)
+
+        selected: dict[int, tuple[int, str, int]] = {}  # key -> (group_index, source, score)
+        for group_index, candidates in by_group.items():
+            limit = targets[group_index]
+            chosen: list[tuple[int, str, int]] = []
+            covered: set[str] = set()
+            for entry in candidates:  # 先按候选顺序给不同章各取 1 个（覆盖）
+                if len(chosen) >= limit:
+                    break
+                chapter = chapter_of.get(entry[0], "")
+                if chapter in covered:
+                    continue
+                covered.add(chapter)
+                chosen.append(entry)
+            for entry in candidates:  # 再按顺序补满
+                if len(chosen) >= limit:
+                    break
+                if entry not in chosen:
+                    chosen.append(entry)
+            for entry in chosen:
+                selected[entry[0]] = (group_index, entry[1], entry[2])
+        # 某组供给不足：其余组顺延补位（按全局候选顺序，仍共识优先）
+        if len(selected) < self.top_n:
+            for entry in pool:
+                if len(selected) >= self.top_n:
+                    break
+                if entry[0] in selected:
+                    continue
+                group_index = group_of_chapter.get(chapter_of.get(entry[0], ""))
+                if group_index is None:
+                    continue
+                selected[entry[0]] = (group_index, entry[1], entry[2])
+
+        ordered = [entry for entry in pool if entry[0] in selected]
+        self.consensus = [(key, score if source == "consensus" else 0) for key, source, score in ordered]
+        self.point_meta = {
+            key: {
+                "selection_source": source,
+                "votes": votes.get(key, 0) if source == "consensus" else 0,
+            }
+            for key, source, score in ordered
+        }
+        group_actual = [0] * len(normalized)
+        chapter_counts: dict[str, int] = {}
+        for key, (group_index, _source, _score) in selected.items():
+            group_actual[group_index] += 1
+            chapter = chapter_of.get(key, "")
+            chapter_counts[chapter] = chapter_counts.get(chapter, 0) + 1
+        uncovered = [chapter for _label, chapters, _percent in normalized
+                     for chapter in chapters if chapter_counts.get(chapter, 0) == 0]
+        fill_count = sum(1 for key, (_, source, _) in selected.items() if source == "coverage_fill")
+        warnings: list[str] = []
+        if is_local:
+            warnings.append("局部报告：所选讲次只覆盖部分章节，章节分布按与范围相交的组重新归一")
+        for index, (label, _chapters, _percent) in enumerate(normalized):
+            target, actual = targets[index], group_actual[index]
+            if actual < target:
+                warnings.append(f"「{label}」组目标 {target} 个、实际 {actual} 个（供给不足，其余组顺延补位）")
+            elif actual > target:
+                warnings.append(f"「{label}」组目标 {target} 个、实际 {actual} 个（承接其他组顺延补位）")
+        self.distribution_warnings = warnings
+        self.chapter_distribution = {
+            "ratio_note": "按复习主项数近似卷面分布",
+            "is_local": is_local,
+            "groups": [
+                {"label": label, "chapters": list(chapters), "percent": percent,
+                 "target": targets[index], "actual": group_actual[index]}
+                for index, (label, chapters, percent) in enumerate(normalized)
+            ],
+            "uncovered": uncovered,
+            "fill_count": fill_count,
+        }
 
     def entries(self, key: int) -> list[RankedEntry]:
         return [e for run in self.runs for e in run.ranking if e.key == key]
@@ -173,7 +315,7 @@ def generate_report(
     run_ordered(prepared, work, workers=workers or min(count, 3), on_submit=on_submit, on_done=done, stop=stop)
     runs = [runs_by_index[index] for index in range(count)]
     ctx.use_runs(runs)
-    warnings = _ranking_warnings(runs)
+    warnings = _ranking_warnings(runs) + list(ctx.distribution_warnings)
     try:
         entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report, stop=stop)
     except ParallelStopped:  # 暂停或取消：不再整理要点，也不出半份报告
@@ -206,9 +348,23 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
         raise LibraryError("所选范围里还没有可以分析的知识点：先处理至少一讲，或导入资料并对应到知识点")
     evidence = build_evidence(library, plan.course, scoring, plan.scope)
     exam_plan = clean_exam_plan(ExamPlanStore(library).active(plan.course))
+    rules = course_allocation_rules(library, plan.course, exam_plan) if exam_plan is not None else None
+    allocation = course_allocation(library, plan.course) if (rules is not None and rules.active) else None
+    scope_chapters: tuple[str, ...] | None = None
+    scope_local = False
+    if exam_plan is not None and plan.scope.lecture_ids is not None:
+        all_chapters = course_chapters(library, plan.course)
+        tree = CourseMemory(library).tree(plan.course)
+        covered = {
+            (kp.chapter or "未分章节") for kp in tree
+            if any(plan.scope.has_lecture(appearance.lecture_id) for appearance in kp.appearances)
+        }
+        scope_chapters = tuple(chapter for chapter in all_chapters if chapter in covered)
+        scope_local = set(scope_chapters) != set(all_chapters)
     return ReportContext(cfg, plan.course, scoring, evidence, scope_statements(scoring, evidence),
                          type_stats(library, plan.course, plan.scope.material_ids), plan=exam_plan,
-                         top_n=effective_top_n(cfg.report.top_n, exam_plan))
+                         top_n=effective_top_n(cfg.report.top_n, exam_plan), rules=rules, allocation=allocation,
+                         scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local)
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:
@@ -289,6 +445,9 @@ def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _Ra
     used = billed_profile(task.result, task.profile)
     library.log_call(None, "report", used, task.result.usage, course_id=ctx.course.id)
     valid = {item.kp.key for item in ctx.scoring.ranked}
+    # M9：章节分布生效时，共识候选与补位候选共用资格集合（所选讲次里有出现记录，不能只靠资料命中）
+    if ctx.rules is not None and ctx.rules.active and ctx.rules.groups:
+        valid = {item.kp.key for item in ctx.scoring.ranked if item.kp.appearances}
     stats: dict[str, int] = {}
     ranking = resolve_ranking(
         task.result.output, valid, ctx.top_n, evidence=ctx.evidence, plan=ctx.plan, stats=stats
@@ -447,6 +606,8 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
     }
     if ctx.plan is not None and ctx.plan.question_types:
         result.update(plan_sections(ctx.plan, result["points"], ctx.scoring))
+    if ctx.chapter_distribution is not None:
+        result["chapter_distribution"] = ctx.chapter_distribution
     return result
 
 
@@ -509,10 +670,18 @@ def merge_point_types(lists: Sequence[Sequence[str]]) -> list[str]:
 
 
 def point_types(ctx: ReportContext, item: KPScore) -> list[str]:
-    """一个考点的可能题型：各模型给的题型按名次加权合并；模型都没给时用笔记里按方案标注的题型。"""
+    """一个考点的可能题型：各模型给的题型按名次加权合并；模型都没给时用笔记里按方案标注的题型。
+
+    M8：互斥生效时在合并与笔记回退之后定最终题型——有分配 owner 用 owner，否则取合并结果的首个方案题型，截为 1 个。
+    """
     types = merge_point_types([entry.types for entry in ctx.entries(item.kp.key)])
     if not types and ctx.plan is not None:
         types = list(item.types)
+    if ctx.rules is not None and ctx.rules.active and ctx.rules.exclusive:
+        owner = ctx.allocation.owner.get(item.kp.key) if ctx.allocation is not None else None
+        if owner:
+            return [owner]
+        return types[:1]
     return types
 
 
@@ -521,10 +690,19 @@ def _point(ctx: ReportContext, item: KPScore, position: int, entry: EntryView,
     """报告里的一个考点：只有结论（名称、星级、可能题型、要点），不带理由和证据。
 
     有考试方案时，模型没给出题型的考点用笔记里按方案标注的题型；brief_md 是考前速记，没有时为空。
+    章节分布生效时附带选点来源与票数；程序补位的考点 selection_source=coverage_fill、票数 0、理由固定。
     """
-    return {"rank": position, "key": item.kp.key, "name": item.kp.name, "chapter": item.kp.chapter,
-            "priority": entry.priority, "types": point_types(ctx, item), "summary_md": entry.summary_md,
-            "lectures": item.lectures, "brief_md": (briefs or {}).get(item.kp.key, "")}
+    point = {"rank": position, "key": item.kp.key, "name": item.kp.name, "chapter": item.kp.chapter,
+             "priority": entry.priority, "types": point_types(ctx, item), "summary_md": entry.summary_md,
+             "lectures": item.lectures, "brief_md": (briefs or {}).get(item.kp.key, "")}
+    if ctx.chapter_distribution is not None:
+        meta = ctx.point_meta.get(item.kp.key, {})
+        source = meta.get("selection_source", "consensus")
+        point["selection_source"] = source
+        point["votes"] = meta.get("votes", 0)
+        if source == "coverage_fill":
+            point["reason"] = "按考试方案章节分布补位"
+    return point
 
 
 # ---------- 保存 ----------
