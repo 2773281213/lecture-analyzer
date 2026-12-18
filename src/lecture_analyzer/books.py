@@ -149,9 +149,9 @@ def build_course_book(
     tags = library.course_tags(course)
     review = review if review is not None else review_book(library, course)
     if type_review is None:
-        # 网页下载与磁盘导出共用同一构书入口：有按题型记录或规则生效/有未生效原因时都计算同一份诊断
+        # 只有规则生效或带规则但未生效（需展示原因）时才自动补建诊断；无规则课程网页下载保持 v0.9.0 结构
         rules = course_allocation_rules(library, course)
-        if memory.type_reviews(course.id) or rules.active or rules.reasons:
+        if rules.active or rules.reasons:
             type_review = type_review_book(library, course)
     plan_record = stored_plan if plan_loaded else ExamPlanStore(library).get(course)
     book = {
@@ -228,8 +228,8 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
     else:
         (folder / "总复习.md").unlink(missing_ok=True)
-    if type_book is not None and (any(group.state != "missing" for group in type_book.groups)
-                                  or type_book.allocation is not None or type_book.rule_reasons):
+    # 从未生成过按题型复习（所有题型都缺记录）时不写全是预览的文件；book.json 仍带 allocation 诊断
+    if type_book is not None and any(group.state != "missing" for group in type_book.groups):
         (folder / "总复习-按题型.md").write_text(
             render_type_review_markdown(course, type_book), encoding="utf-8"
         )

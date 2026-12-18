@@ -34,19 +34,14 @@ class ReviewStatusSummary:
                 or (self.pending_classify > 0 and self.has_type_content))
 
     @property
-    def needs_generate(self) -> bool:
-        return self.chapter["missing"] > 0 or self.types["missing"] > 0
-
-    @property
     def upgradable(self) -> bool:
         return self.chapter["upgradable"] > 0 or self.types["upgradable"] > 0
 
     @property
     def label(self) -> str:
+        # missing（某一模式从未生成）不显示红标：两种模式各自生成，用户不必为了消标去生成不用的模式
         if self.needs_update:
             return "待更新"
-        if self.needs_generate:
-            return "待生成"
         if self.upgradable:
             return "可升级"
         return ""

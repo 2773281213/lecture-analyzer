@@ -406,7 +406,7 @@ def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
 
 
 def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(m1_env):
-    """11：入口标记按章节/主项题型/待归类汇总，区分待生成/待更新/可升级；方案与旧笔记提示独立。"""
+    """11/R12：入口标记按章节/主项题型/待归类汇总，区分待更新/可升级；从未生成的 missing 不显示红标。"""
     import json
     import re
     from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore
@@ -424,7 +424,7 @@ def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(
         match = re.search(r"</svg>总复习(?: <span class=\"chip state-stale\">([^<]+)</span>)?</a>", text)
         return match.group(1) if match and match.group(1) else ""
 
-    assert badge(page) == "待生成"
+    assert badge(page) == ""  # 从未生成（missing）不算待更新/待生成，不挂红标
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
         store = ExamPlanStore(library)
@@ -443,11 +443,19 @@ def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(
                                    "format_version": CURRENT_REVIEW_FORMAT_VERSION}, ensure_ascii=False)
         type_json = StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json()
 
-        def save_ready():
+        def save_chapter_ready():
             memory.save_review(course.id, chapters[0].input.chapter, chapter_fp, chapter_json, profile)
+
+        def save_ready():
+            save_chapter_ready()
             memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
                                     primary.fingerprint, type_json, profile)
 
+        # R12：只用按章节模式并已全部生成，另一模式从未生成（missing）时不显示红标
+        save_chapter_ready()
+        summary = review_status_summary(library, course)
+        assert summary.chapter["ready"] == 1 and summary.types["missing"] > 0
+        assert summary.label == ""
         save_ready()
         assert review_status_summary(library, course).label == ""
     page = client.get(f"/courses/{m1_env.course_id}").text

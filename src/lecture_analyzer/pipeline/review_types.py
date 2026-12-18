@@ -1249,6 +1249,11 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     notice = type_review_stale_notice(book)
     if notice:
         lines += [notice, ""]
+    missing_types = [group.question_type for group in book.groups
+                     if group.state == "missing" and group.entries]
+    generated_any = any(group.state != "missing" and group.entries for group in book.groups)
+    if missing_types and generated_any:
+        lines += [f"> 注意：{len(missing_types)} 种题型尚未生成，以下为笔记预览。", ""]
     if book.rule_reasons:
         lines += ["> 分配规则未生效：" + "；".join(book.rule_reasons), ""]
     if book.allocation is not None:

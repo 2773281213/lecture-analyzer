@@ -13,7 +13,7 @@ from ..config import AppConfig, ConfigError
 from ..config_edit import STEP_LABELS as CONFIG_STEP_LABELS
 from ..job_runner import log_path
 from ..jobs import Job, JobStore, lecture_blockers, material_blockers
-from ..exam_plans import lecture_notes_stale, plan_has_unconfirmed_edits
+from ..exam_plans import ExamPlanStore, has_allocation_rules, lecture_notes_stale, plan_has_unconfirmed_edits
 from ..knowledge import CourseMemory, HistorySignal, KnowledgePoint, LectureCache
 from ..library import CheckedSignal, Course, Lecture, Library, PageRef
 from ..llm.base import HarnessChannel, ModelProfile
@@ -329,6 +329,11 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             cfg, course, material, assign_plan, planned, chosen_name, active_type_count,
             book.unclassified_pending, all_ready,
         )
+        stored_record = ExamPlanStore(library).get(course) if library is not None else None
+        stored_plan = stored_record.plan if stored_record is not None else None
+        pause_notice = ("方案有未确认的修改，规则暂停生效，请点保存并确认"
+                        if (has_allocation_rules(stored_plan)
+                            and library is not None and plan_has_unconfirmed_edits(library, course)) else "")
         return {
             "course": course, "spine": spine_color(course), "mode": mode, "focus": focus,
             "active_jobs": active_jobs, "demote_headings": demote_headings,
@@ -344,12 +349,10 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
             "selected_type": chosen_name, "active_type_count": active_type_count,
             "recall_label": recall_label,
             "allocation": book.allocation,
-            "allocation_notice": ("方案有未确认的修改，规则暂停生效，请点保存并确认"
-                                  if library is not None and plan_has_unconfirmed_edits(library, course) else ""),
+            "allocation_notice": pause_notice,
             "rule_reasons": tuple(
                 reason for reason in book.rule_reasons
-                if reason != ("方案有未确认的修改，规则暂停生效，请点保存并确认"
-                              if library is not None and plan_has_unconfirmed_edits(library, course) else "")
+                if reason != pause_notice
             ),
             "missing_types": missing_types, "stale_types": stale_types,
             "ready_type_count": ready_type_count, "pending_type_count": pending_type_count,

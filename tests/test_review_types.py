@@ -1372,7 +1372,7 @@ def test_stale_old_entries_with_missing_key_do_not_crash_page_or_export(tmp_path
     export_course(library, tmp_path / "data", course)
     markdown = (tmp_path / "data" / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
     assert "新名" in markdown and "乙" in markdown and "丙" in markdown
-    data = build_course_book(library, memory, course)
+    data = json.loads((tmp_path / "data" / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
     assert data["review_by_type"]
 
 
@@ -1487,6 +1487,14 @@ def test_cache_change_without_note_rewrite_marks_changed_and_refreshes_export(tm
         course.id, assign_plan.classify_fp,
         StoredTypeAssignments(assignments={2: []}).model_dump_json(), make_profile(),
     )
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    short = next(p for p in planned if p.input.primary)
+    memory.save_type_review(
+        course.id, "简答题", "short", short.fingerprint,
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
     out = tmp_path / "data"
     export_course(library, out, course)
     markdown = (out / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
@@ -1515,6 +1523,14 @@ def test_classify_only_job_with_cache_change_refreshes_auto_export(tmp_path, mon
         course.id, assign_plan.classify_fp,
         StoredTypeAssignments(assignments={2: []}).model_dump_json(), make_profile(),
     )
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    short = next(p for p in planned if p.input.primary)
+    memory.save_type_review(
+        course.id, "简答题", "short", short.fingerprint,
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
     cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
     export_course(library, tmp_path, course)
     markdown_path = tmp_path / "books" / "药理学" / "总复习-按题型.md"
@@ -1528,6 +1544,86 @@ def test_classify_only_job_with_cache_change_refreshes_auto_export(tmp_path, mon
     markdown = markdown_path.read_text(encoding="utf-8")
     assert "待归类 1 个知识点" not in markdown and "无合适题型 1 个知识点" in markdown
     library.close()
+
+
+def test_rules_active_without_generated_type_reviews_skips_preview_markdown_and_partial_adds_notice(tmp_path):
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", ["选择题"]), (3, "丙", "第一章", ["简答题"]),
+    ])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    out = tmp_path / "data"
+    export_course(library, out, course)
+    path = out / "books" / "药理学" / "总复习-按题型.md"
+    assert not path.exists()  # 从未生成按题型复习：不写全是预览的文件
+    disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    assert "review_allocation" in disk and "review_by_type" not in disk
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    first = next(p for p in planned if p.input.primary)
+    memory.save_type_review(
+        course.id, first.input.target.name, first.input.target.key, first.fingerprint,
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
+    export_course(library, out, course)
+    assert path.exists()
+    text = path.read_text(encoding="utf-8")
+    assert "种题型尚未生成，以下为笔记预览" in text
+
+
+def test_no_rule_unconfirmed_base_save_keeps_book_and_export_structure(tmp_path):
+    from lecture_analyzer.exam_plans import plan_has_unconfirmed_edits
+    library, course, memory, plan = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", ["选择题"]),
+    ])
+    course = _confirm(library, course, plan)
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    out = tmp_path / "data"
+    base_book = build_course_book(library, memory, course)
+    assert "review_rule_reasons" not in base_book and "review_by_type" not in base_book
+    export_course(library, out, course)
+    base_files = {p.relative_to(out) for p in out.rglob("*") if p.is_file()}
+    base_disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    store = ExamPlanStore(library)
+    stored = store.get(course)
+    store.save_edit(course, stored.plan.model_copy(update={"exam_form": "开卷"}))
+    assert plan_has_unconfirmed_edits(library, library.course_by_id(course.id))
+    after_book = build_course_book(library, memory, library.course_by_id(course.id))
+    assert set(after_book) == set(base_book)
+    assert "review_rule_reasons" not in after_book and "review_by_type" not in after_book
+    export_course(library, out, library.course_by_id(course.id))
+    after_files = {p.relative_to(out) for p in out.rglob("*") if p.is_file()}
+    assert after_files == base_files
+    assert not (out / "books" / "药理学" / "总复习-按题型.md").exists()
+    after_disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    assert set(after_disk) == set(base_disk)
+    assert "review_rule_reasons" not in after_disk
+    page = TestClient(create_app(cfg), base_url="http://127.0.0.1").get(
+        f"/courses/{course.id}/review?mode=types").text
+    assert "分配规则未生效" not in page and "规则暂停生效" not in page
+
+
+def test_no_rule_web_download_keeps_old_structure_with_type_records(tmp_path):
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+    library, course, memory, plan = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第一章", ["选择题"]),
+    ])
+    course = _confirm(library, course, plan)
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    first = next(p for p in planned if p.input.primary)
+    memory.save_type_review(
+        course.id, first.input.target.name, first.input.target.key, first.fingerprint,
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    web = TestClient(create_app(cfg), base_url="http://127.0.0.1").get(
+        f"/api/courses/{course.id}?download=1").json()
+    assert "review_by_type" not in web and "review_rule_reasons" not in web and "review_allocation" not in web
+    out = tmp_path / "data"
+    export_course(library, out, course)
+    disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    assert "review_by_type" in disk and "review_rule_reasons" not in disk
 
 
 def test_extra_only_type_page_management_distinguishes_appendix_and_primary(tmp_path):

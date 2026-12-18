@@ -59,6 +59,29 @@ def test_uncovered_reason_prefers_group_target_over_type_capacity():
     assert diag.type_counts == {"X": 1, "Y": 0}
 
 
+def test_uncovered_reason_type_capacity_when_cap_truncates_n():
+    """R9：组目标已用满但 N 被题型容量截断，或该章候选题型已满 → 报题型容量，不误导改章节比例。"""
+    points = [_point(1, "A", 2, 0, 1, "X"), _point(2, "B", 2, 0, 2, "X"), _point(3, "C", 2, 0, 3, "Y")]
+    groups = (AllocGroup("全部", ("A", "B", "C"), 100.0),)
+    rules = _rules(exclusive=True, groups=groups, required=True)
+    alloc = allocate(points, ["A", "B", "C"], ["X", "Y"], rules, type_cap=1, min_total=1)
+    assert alloc.diagnostics.N == 2
+    assert alloc.diagnostics.uncovered == ({"chapter": "B", "reason": "题型容量"},)
+    # 去掉分组、只开每章保底时同一实例也报题型容量，两条分支口径一致
+    plain = allocate(points, ["A", "B", "C"], ["X", "Y"], _rules(required=True), type_cap=1, min_total=1)
+    assert plain.diagnostics.uncovered and all(
+        item["reason"] == "题型容量" for item in plain.diagnostics.uncovered)
+    # 两组 50/50，各组的第二张章都因候选题型已满而覆盖不到
+    points2 = [_point(1, "A", 2, 0, 1, "X"), _point(2, "B", 2, 0, 2, "X"),
+               _point(3, "C", 2, 0, 3, "Y"), _point(4, "D", 2, 0, 4, "Y")]
+    groups2 = (AllocGroup("甲", ("A", "B"), 50.0), AllocGroup("乙", ("C", "D"), 50.0))
+    alloc2 = allocate(points2, ["A", "B", "C", "D"], ["X", "Y"],
+                      _rules(exclusive=True, groups=groups2, required=True), type_cap=1, min_total=1)
+    assert alloc2.diagnostics.N == 2
+    assert {item["chapter"]: item["reason"] for item in alloc2.diagnostics.uncovered} == {
+        "B": "题型容量", "D": "题型容量"}
+
+
 def test_exclusive_only_gives_each_kp_one_type():
     points = [_point(1, "c1", 3, 10, 1, "B", "A"),
               _point(2, "c1", 2, 5, 1, "A", "B"),

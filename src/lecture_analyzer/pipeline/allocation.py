@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field
 from fractions import Fraction
 from typing import Any, Sequence
 
-from ..exam_plans import ExamPlan, canonical_percent, normalize_plan_types, percent_units
+from ..exam_plans import ExamPlan, canonical_percent, has_allocation_rules, normalize_plan_types, percent_units
 
 
 @dataclass(frozen=True)
@@ -139,9 +139,13 @@ def allocation_rules(
     if plan is None:
         return AllocRules(False, (), False, False, None, False)
     reasons: list[str] = []
-    if has_unconfirmed_edits:
+    has_rules = has_allocation_rules(plan)
+    if has_unconfirmed_edits and has_rules:
         reasons.append("方案有未确认的修改，规则暂停生效，请点保存并确认")
         return AllocRules(False, (), False, False, None, False, tuple(reasons))
+    if not has_rules:
+        # 完全没设规则的课程：只保存基础字段不产生「规则暂停」诊断，保持 v0.9.0 的结构
+        return AllocRules(False, (), False, False, None, False)
 
     exclusive = bool(plan.single_type_per_kp)
     cover_required = plan.min_per_chapter >= 1
@@ -182,6 +186,18 @@ def _resolve_distribution(
         reasons.append("分组名称不能重复")
         return False, (), reasons, warnings
 
+    try:
+        percents = [canonical_percent(w.percent) for w in weights]
+    except ValueError:
+        reasons.append("每个分组的占比必须是 0 到 100 的有限数字")
+        return False, (), reasons, warnings
+    if any(percent <= 0 for percent in percents):
+        reasons.append("分组占比无效：每个分组的占比都要大于 0")
+        return False, (), reasons, warnings
+    if sum(percent_units(percent) for percent in percents) != 10000:
+        reasons.append("各组占比合计必须等于 100%")
+        return False, (), reasons, warnings
+
     bound: dict[str, list[str]] = {}
     seen: set[str] = set()
     missing: list[str] = []
@@ -205,18 +221,6 @@ def _resolve_distribution(
             return False, (), reasons, warnings
         seen |= set(chapters)
         bound[label] = chapters
-
-    try:
-        percents = [canonical_percent(w.percent) for w in weights]
-    except ValueError:
-        reasons.append("每个分组的占比必须是 0 到 100 的有限数字")
-        return False, (), reasons, warnings
-    if any(percent <= 0 for percent in percents):
-        reasons.append("每个分组的占比都要大于 0")
-        return False, (), reasons, warnings
-    if sum(percent_units(percent) for percent in percents) != 10000:
-        reasons.append("各组占比合计必须等于 100%")
-        return False, (), reasons, warnings
 
     rest_weight = next((w for w in weights if w.chapter_range == "rest"), None)
     rest_label = labels[weights.index(rest_weight)] if rest_weight is not None else ""
@@ -525,6 +529,11 @@ def allocate(
         return not any(type_counts.get(t, 0) < type_cap
                        for p in chapter_candidates for t in cands_of[p.key])
 
+    def capacity_truncated(chapter_candidates: list[AllocPoint]) -> bool:
+        """题型上限或总名额被 type_cap×题型数截断，属于容量原因（无法唯一归因时仍写题型容量）。"""
+        return type_capacity_full(chapter_candidates) or bool(
+            type_list and type_cap > 0 and N >= type_cap * len(type_list))
+
     uncovered: list[dict[str, str]] = []
     if rules.cover_chapters:
         for chapter in chapters:
@@ -534,7 +543,7 @@ def allocate(
             if not chapter_candidates:
                 reason = "无候选"
             elif not rules.groups:
-                reason = "题型容量" if type_capacity_full(chapter_candidates) else "预算不足"
+                reason = "题型容量" if capacity_truncated(chapter_candidates) else "预算不足"
             else:
                 gi = group_of_chapter.get(chapter)
                 if gi is None:
@@ -546,9 +555,9 @@ def allocate(
                     elif supply <= target and actual >= supply:
                         reason = "组容量耗尽"
                     elif actual >= target and target < supply:
-                        reason = "组目标不足"
+                        reason = "题型容量" if capacity_truncated(chapter_candidates) else "组目标不足"
                     elif actual < min(target, supply):
-                        reason = "题型容量" if type_capacity_full(chapter_candidates) else "受多重限制"
+                        reason = "题型容量" if capacity_truncated(chapter_candidates) else "受多重限制"
                     else:
                         reason = "受多重限制"
             uncovered.append({"chapter": chapter, "reason": reason})
