@@ -1626,6 +1626,104 @@ def test_no_rule_web_download_keeps_old_structure_with_type_records(tmp_path):
     assert "review_by_type" in disk and "review_rule_reasons" not in disk
 
 
+def test_clearing_type_map_after_classify_job_refreshes_disk_export(tmp_path, monkeypatch, m1_env):
+    """D：清缓存改变分配结果后，删除入口直接刷新磁盘 book.json（中间不手动 export）。"""
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.job_handlers import run_job
+    from lecture_analyzer.jobs import JobStore
+    from lecture_analyzer.pipeline import review as review_module
+
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", []), (2, "乙", "第二章", []),
+    ])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
+    payload = {"assignments": [{"kp": "K1", "question_types": ["简答题"]},
+                               {"kp": "K2", "question_types": ["简答题"]}]}
+    provider = RoutingProvider({"KPTypeClassification": [json.dumps(payload, ensure_ascii=False)]}, make_profile())
+    monkeypatch.setattr(review_module, "create_provider", lambda profile: provider)
+    job = JobStore(library).add(course, "review", {"mode": "types", "classify_only": True})
+    run_job(cfg, tmp_path / "lecture.db", job.id)
+    book_path = tmp_path / "books" / "药理学" / "book.json"
+    before = json.loads(book_path.read_text(encoding="utf-8"))
+    assert before["review_allocation"]["pending_classify"] == []
+    client = TestClient(create_app(cfg), base_url="http://127.0.0.1", follow_redirects=False)
+    response = client.post(f"/courses/{course.id}/review/delete",
+                           data={"csrf": client.app.state.csrf_token, "mode": "types"})
+    assert response.status_code == 303
+    after = json.loads(book_path.read_text(encoding="utf-8"))
+    alloc = after["review_allocation"]
+    assert list(alloc["pending_classify"]) == [1, 2]
+    assert alloc["N"] == 0 and all(group["actual"] == 0 for group in alloc["groups"])
+    library.close()
+
+
+def test_extra_only_stale_record_not_exported_and_single_type_preview_prompts(tmp_path):
+    """E：仅附录旧记录不算当前主项存档；单型下载的未生成提示按所选范围计算。"""
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+    spec = [(index, f"选{index}", "第一章", ["选择题"]) for index in range(1, 12)]
+    spec.append((12, "简答", "第一章", ["简答题"]))
+    (tmp_path / "extra_only").mkdir()
+    library, course, memory, base_plan = _chapter_course(tmp_path / "extra_only", spec)
+    lecture = library.lectures(course)[0]
+    for key in range(1, 12):
+        name = f"选{key}"
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_include', ?, 3, '必考', '', '[]', '[1]', 1, 'exact')",
+            (lecture.id, name))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_id = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=?",
+                                    (course.id, key)).fetchone()[0]
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_id))
+    memory.conn.commit()
+    plain = ExamPlan(exam_form="闭卷", question_types=[
+        PlanQuestionType(name="简答题", key="short"), PlanQuestionType(name="选择题", key="choice"),
+    ])
+    course = _confirm(library, course, plain)
+    memory.save_type_review(
+        course.id, "简答题", "short", "old-fp",
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
+    store = ExamPlanStore(library)
+    store.save_edit(course, plain.model_copy(update={"single_type_per_kp": True}))
+    course, _ = store.confirm(library.course_by_id(course.id))
+    out = tmp_path / "data"
+    export_course(library, out, course)
+    markdown_path = out / "books" / "药理学" / "总复习-按题型.md"
+    assert not markdown_path.exists()
+    disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    assert "review_by_type" not in disk and "review_allocation" in disk
+
+    part = tmp_path / "partial"
+    part.mkdir()
+    library2, course2, memory2, base2 = _chapter_course(part, [
+        (1, "简答点", "第一章", ["简答题"]), (2, "选择点", "第一章", ["选择题"]),
+    ])
+    plain2 = ExamPlan(exam_form="闭卷", question_types=base2.question_types)
+    course2 = _confirm(library2, course2, plain2)
+    planned, _ = plan_type_review_with_allocation(library2, course2, include_batches=False)
+    choice = next(p for p in planned if p.input.target.name == "选择题")
+    memory2.save_type_review(
+        course2.id, "选择题", "choice", choice.fingerprint,
+        StoredTypeGroup(strategy_md="", entries=[], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+        make_profile(),
+    )
+    book = type_review_book(library2, course2)
+    full = render_type_review_markdown(course2, book)
+    assert "1 种题型尚未生成，以下为笔记预览" in full
+    chosen = render_type_review_markdown(course2, book, question_type="选择题")
+    assert "尚未生成" not in chosen
+    missing = render_type_review_markdown(course2, book, question_type="简答题")
+    assert "1 种题型尚未生成，以下为笔记预览" in missing
+    export_course(library2, part / "data", course2)
+    assert "1 种题型尚未生成，以下为笔记预览" in (
+        part / "data" / "books" / "药理学" / "总复习-按题型.md").read_text(encoding="utf-8")
+    library.close()
+    library2.close()
+
+
 def test_extra_only_type_page_management_distinguishes_appendix_and_primary(tmp_path):
     from lecture_analyzer.config import AppConfig, PathsConfig
     spec = [(key, f"选择知识点{key}", "第一章", ["选择题"]) for key in range(1, 12)]
@@ -1642,13 +1740,16 @@ def test_extra_only_type_page_management_distinguishes_appendix_and_primary(tmp_
     planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
     choice = next(p for p in planned if p.input.target.name == "选择题")
     memory.save_type_review(course.id, "选择题", "choice", choice.fingerprint,
-                            StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile())
+                            StoredTypeGroup(strategy_md="", entries=[], format_version=3).model_dump_json(),
+                            make_profile())
     cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
     client = TestClient(create_app(cfg), base_url="http://127.0.0.1")
     page = client.get(f"/courses/{course.id}/review?mode=types&type=填空题").text
     assert "仅附录" in page and "1 个候选" in page
     assert 'form="del-type-1"' in page and 'form="del-type-2"' not in page
     assert page.count("重新生成本题型") == 1  # 只有主项选择题有重写按钮
+    # H2：管理摘要按当前有主项的题型计数，不把仅附录题型算进“全部 N 种…已是最新”
+    assert "全部 1 种题型的复习讲义已是最新" in page and "全部 2 种" not in page
     # 给仅附录题型留一份旧存档：可删除，但仍没有生成/重写主项的操作
     memory.save_type_review(course.id, "填空题", "fill", "old-fp",
                             StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile())

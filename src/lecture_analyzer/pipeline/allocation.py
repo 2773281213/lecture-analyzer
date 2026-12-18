@@ -186,6 +186,11 @@ def _resolve_distribution(
         reasons.append("分组名称不能重复")
         return False, (), reasons, warnings
 
+    invalid_percents = [(w.label or "未命名分组", w.percent_error) for w in weights if w.percent_error]
+    if invalid_percents:
+        for label, raw in invalid_percents:
+            reasons.append(f"「{label}」模型给出的占比无效：{raw}，请填写")
+        return False, (), reasons, warnings
     try:
         percents = [canonical_percent(w.percent) for w in weights]
     except ValueError:

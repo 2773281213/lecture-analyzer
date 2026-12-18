@@ -1182,12 +1182,13 @@ def type_review_status(library: Library, course: Course) -> TypeReviewStatus:
     return TypeReviewStatus(planned, pending, no_suitable, tuple(rules.reasons), allocation)
 
 
-def type_review_stale_notice(book: TypeReviewBook) -> str:
+def type_review_stale_notice(book: TypeReviewBook, groups: Sequence[TypeGroupView] | None = None) -> str:
     """总复习（按题型）.md 开头的过期说明：存在 stale 题型组或待归类时写（upgradable / missing 不触发）。
 
-    页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套。
+    页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套；单题型下载可传入实际导出的组。
     """
-    stale = [group.question_type for group in book.groups if group.entries and group.state == "stale"]
+    selected = list(groups) if groups is not None else list(book.groups)
+    stale = [group.question_type for group in selected if group.entries and group.state == "stale"]
     parts = []
     if stale:
         parts.append(f"{len(stale)} 种题型待更新")
@@ -1246,13 +1247,11 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     lines = [f"# {course.name} · {heading}", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
-    notice = type_review_stale_notice(book)
+    notice = type_review_stale_notice(book, groups)
     if notice:
         lines += [notice, ""]
-    missing_types = [group.question_type for group in book.groups
-                     if group.state == "missing" and group.entries]
-    generated_any = any(group.state != "missing" and group.entries for group in book.groups)
-    if missing_types and generated_any:
+    missing_types = [group.question_type for group in groups if group.entries and group.state == "missing"]
+    if missing_types:
         lines += [f"> 注意：{len(missing_types)} 种题型尚未生成，以下为笔记预览。", ""]
     if book.rule_reasons:
         lines += ["> 分配规则未生效：" + "；".join(book.rule_reasons), ""]

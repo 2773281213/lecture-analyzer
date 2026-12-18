@@ -15,7 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from .archive import ARCHIVE_SUFFIXES
-from .exam_plans import ExamPlan, ExamPlanStore, StoredPlan, plan_text
+from .exam_plans import (
+    ExamPlan, ExamPlanStore, StoredPlan, has_allocation_rules, plan_has_unconfirmed_edits, plan_text,
+)
 from .jobs import ensure_unblocked, review_blockers
 from .knowledge import CourseMemory, KnowledgePoint
 from .library import EXAM_PLAN_LABELS, Course, Lecture, Library, LibraryError, safe_name
@@ -189,7 +191,7 @@ def build_course_book(
         book["review_allocation"] = type_review.allocation.to_dict()
     if type_review is not None and type_review.rule_reasons:
         book["review_rule_reasons"] = list(type_review.rule_reasons)
-    if type_review is not None and any(group.state != "missing" and (group.entries or not group.extra_entries)
+    if type_review is not None and any(group.entries and group.state != "missing"
                                        for group in type_review.groups):
         book["review_by_type"] = [
             {"question_type": group.question_type, "type_key": group.type_key, "state": group.state,
@@ -197,7 +199,7 @@ def build_course_book(
              "entries": [{"kp_key": entry.key, "priority": entry.priority, "answer_md": entry.answer_md,
                           "generated": entry.generated, "reviewed": entry.reviewed}
                          for entry in group.entries]}
-            for group in type_review.groups
+            for group in type_review.groups if group.entries and group.state != "missing"
         ]
     return book
 
@@ -228,15 +230,19 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
         (folder / "总复习.md").write_text(render_review_markdown(course, review), encoding="utf-8")
     else:
         (folder / "总复习.md").unlink(missing_ok=True)
-    # 从未生成过按题型复习（所有题型都缺记录）时不写全是预览的文件；book.json 仍带 allocation 诊断
-    if type_book is not None and any(group.state != "missing" for group in type_book.groups):
+    # 当前有主项的题型一份存档都没有时不写全是预览的文件；仅附录旧记录也不算存档
+    if type_book is not None and any(group.entries and group.state != "missing" for group in type_book.groups):
         (folder / "总复习-按题型.md").write_text(
             render_type_review_markdown(course, type_book), encoding="utf-8"
         )
     else:
         (folder / "总复习-按题型.md").unlink(missing_ok=True)
     if stored is not None and stored.plan is not None:
-        (folder / "考试方案.md").write_text(render_exam_plan_markdown(course, stored.plan), encoding="utf-8")
+        (folder / "考试方案.md").write_text(
+            render_exam_plan_markdown(course, stored.plan,
+                                      unconfirmed=plan_has_unconfirmed_edits(library, course)),
+            encoding="utf-8",
+        )
     # 已有报告的 Markdown 按当前的渲染规则重写：导出格式（纯净版、压方案表、组内编号）升级后，
     # 磁盘上的旧文件不会自动更新，只有点下载才会用上新版；文件名规则不变，book.json 结构也不变
     for report in ReportStore(library).list(course):
@@ -255,6 +261,9 @@ def _plan_book_payload(plan: ExamPlan | None) -> dict[str, Any] | None:
     if plan is None:
         return None
     data = plan.model_dump()
+    for weight in data.get("chapter_weights") or []:
+        if not weight.get("percent_error"):
+            weight.pop("percent_error", None)
     if not data.get("chapter_weights"):
         data.pop("chapter_weights", None)
     if not data.get("single_type_per_kp"):
@@ -264,9 +273,11 @@ def _plan_book_payload(plan: ExamPlan | None) -> dict[str, Any] | None:
     return data
 
 
-def render_exam_plan_markdown(course: Course, plan: ExamPlan) -> str:
-    state = EXAM_PLAN_LABELS.get(course.exam_plan, course.exam_plan)
-    return f"# {course.name} · 考试方案（{state}）\n\n{plan_text(plan) or '（没有内容）'}\n"
+def render_exam_plan_markdown(course: Course, plan: ExamPlan, *, unconfirmed: bool = False) -> str:
+    paused = bool(unconfirmed and has_allocation_rules(plan))
+    state = "有未确认修改（尚未确认）" if paused else EXAM_PLAN_LABELS.get(course.exam_plan, course.exam_plan)
+    body = plan_text(plan, allocation_note="（尚未确认，暂停执行）" if paused else "")
+    return f"# {course.name} · 考试方案（{state}）\n\n{body or '（没有内容）'}\n"
 
 
 def report_filename(report: StoredReport) -> str:
@@ -321,8 +332,11 @@ def remove_review(
             (mode in ("points", "both") and (folder / "总复习.md").exists())
             or (mode in ("types", "both") and (folder / "总复习-按题型.md").exists())
         )
-        # 导出文件里没有自动归类缓存：只清了缓存、又没删到任何章节/题型讲义、也没有残留的导出文件时不用整课重导
-        if result.chapters or result.types or stale_md:
+        # 自动归类缓存会改变规则生效时的分配结果（N/待归类/组实际数），此时必须刷新导出；
+        # 规则未生效（无规则/已跳过等）时清缓存不影响导出文件，保留旧的免重导行为
+        cache_affects_allocation = bool(
+            result.cleared_type_map and course_allocation_rules(library, course).active)
+        if result.chapters or result.types or cache_affects_allocation or stale_md:
             export_course(library, data_dir, course)
     return result
 

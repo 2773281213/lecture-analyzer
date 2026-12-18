@@ -283,6 +283,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         active_groups = [group for group in book.groups if group.entries or group.extra_entries]
         primary_groups = [group for group in book.groups if group.entries]
         active_type_count = len(active_groups)
+        primary_type_count = len(primary_groups)
         missing_types = [group.question_type for group in primary_groups if group.state == "missing"]
         stale_types = [group.question_type for group in primary_groups if group.state == "stale"]
         upgradable_types = [group.question_type for group in primary_groups if group.state == "upgradable"]
@@ -355,6 +356,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
                 if reason != pause_notice
             ),
             "missing_types": missing_types, "stale_types": stale_types,
+            "primary_type_count": primary_type_count,
             "ready_type_count": ready_type_count, "pending_type_count": pending_type_count,
             "review_estimate": review_estimate, "classify_estimate": classify_estimate,
             "selected_type_estimate": selected_type_estimate, "chapter_estimates": {},
