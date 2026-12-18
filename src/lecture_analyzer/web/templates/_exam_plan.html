@@ -298,6 +298,12 @@
             });
             if (select.value === id) select.value = "";
           });
+          var sibling = row.nextElementSibling;
+          while (sibling && sibling.tagName === "TR" && !sibling.querySelector('input[name="cw_id"]')) {
+            var next = sibling.nextElementSibling;
+            sibling.remove();
+            sibling = next;
+          }
           row.remove();
         });
       });

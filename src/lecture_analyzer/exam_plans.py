@@ -134,6 +134,7 @@ class PlanChapterWeight(BaseModel):
     chapter_range: str = ""  # "1-6" | "3" | "7-" | "rest" | ""（预选提示，不是绑定）
     chapters: list[str] = Field(default_factory=list)  # 已绑定的课程记忆章名；空 = 未绑定
     percent: float = 0.0  # 0–100，统一两位小数
+    percent_error: str = ""  # 模型给出的原始无效占比（非空时阻止自动补余数并提示填写）
     evidence: PlanEvidence = Field(default_factory=PlanEvidence)
 
     @field_validator("percent")
@@ -264,9 +265,12 @@ def normalize_plan_types(plan: ExamPlan) -> ExamPlan:
 
 
 def _computed_weights(weights: list[PlanChapterWeight]) -> list[PlanChapterWeight]:
-    """补上 rest 组的余数百分比：rest 组 percent == 0 且其余组合计 < 100 时自动补成余数。"""
+    """补上 rest 组的余数百分比：rest 组 percent == 0 且其余组合计 < 100 时自动补成余数。
+
+    任何一组带模型无效占比原因时都不补余数，保留原始错误状态等待用户填写；真正省略的 rest 才补。
+    """
     rest_index = next((i for i, w in enumerate(weights) if w.chapter_range == "rest"), None)
-    if rest_index is None:
+    if rest_index is None or any(w.percent_error for w in weights):
         return weights
     total_units = sum(percent_units(w.percent) for i, w in enumerate(weights) if i != rest_index)
     if weights[rest_index].percent == 0 and total_units < 10000:
@@ -302,11 +306,14 @@ def _allocation_fingerprint_payload(content: dict) -> dict:
     if not content.get("chapter_weights"):
         content.pop("chapter_weights", None)
     else:
-        content["chapter_weights"] = [
-            {**w, "chapters": sorted(set(w.get("chapters") or [])),
-             "percent": canonical_percent(float(w.get("percent", 0)))}
-            for w in content["chapter_weights"]
-        ]
+        normalized = []
+        for weight in content["chapter_weights"]:
+            item = {key: value for key, value in weight.items()
+                    if not (key == "percent_error" and not value)}
+            item["chapters"] = sorted(set(item.get("chapters") or []))
+            item["percent"] = canonical_percent(float(item.get("percent", 0)))
+            normalized.append(item)
+        content["chapter_weights"] = normalized
     if not content.get("single_type_per_kp"):
         content.pop("single_type_per_kp", None)
     if not content.get("min_per_chapter"):
@@ -630,7 +637,7 @@ def type_line(item: PlanQuestionType) -> str:
     return "，".join(parts)
 
 
-def plan_text(plan: ExamPlan, include_allocation: bool = True) -> str:
+def plan_text(plan: ExamPlan, include_allocation: bool = True, *, allocation_note: str = "") -> str:
     """方案的文字说明（提示词、导出共用）。include_allocation 为真时才追加章节分布与出题约束。"""
     lines: list[str] = []
     head = [plan.exam_form or "",
@@ -652,13 +659,13 @@ def plan_text(plan: ExamPlan, include_allocation: bool = True) -> str:
         lines.append("- 考试范围：")
         lines += [f"  - {SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope]
     if include_allocation:
-        lines += _allocation_lines(plan)
+        lines += _allocation_lines(plan, allocation_note)
     if plan.not_mentioned:
         lines.append("- 老师没有提到：" + "、".join(plan.not_mentioned))
     return "\n".join(lines)
 
 
-def _allocation_lines(plan: ExamPlan) -> list[str]:
+def _allocation_lines(plan: ExamPlan, allocation_note: str = "") -> list[str]:
     """章节分布与出题约束的文字：只有存在新规则时才追加。"""
     lines: list[str] = []
     if plan.chapter_weights:
@@ -669,15 +676,18 @@ def _allocation_lines(plan: ExamPlan) -> list[str]:
                 body = label
             else:
                 body = f"{label}（{'、'.join(weight.chapters) if weight.chapters else '待绑定章节'}）"
-            parts.append(f"{body} {_points(weight.percent)}%")
-        lines.append("- 章节分值分布：" + "；".join(parts))
+            body += f" {_points(weight.percent)}%"
+            if weight.percent_error:
+                body += f"（模型给出的占比无效：{weight.percent_error}，请填写）"
+            parts.append(body)
+        lines.append("- 章节分值分布：" + "；".join(parts) + allocation_note)
     constraints = []
     if plan.single_type_per_kp:
         constraints.append("同一知识点只出一种题型")
     if plan.min_per_chapter >= 1:
         constraints.append("每章至少 1 个考点")
     if constraints:
-        lines.append("- 出题约束：" + "、".join(constraints))
+        lines.append("- 出题约束：" + "、".join(constraints) + allocation_note)
     return lines
 
 

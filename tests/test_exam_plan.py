@@ -1470,6 +1470,7 @@ def test_removed_group_or_unfilled_new_row_returns_readable_error_without_intern
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     page = client.get(f"/courses/{course.id}").text
     assert "button.cw-remove" in page and "option.remove()" in page and 'select.value = ""' in page
+    assert "nextElementSibling" in page  # H1：删分组行时同时清掉后面的汇总行与出处行
     fields = _fields_from_context(context)
     # 删除 r0 整行字段，但章节下拉仍指向 r0
     deleted = {key: list(value) for key, value in fields.items()}
@@ -1496,3 +1497,208 @@ def test_exam_plan_int_fields_reject_unicode_digits_and_huge_numbers(m1_env):
             response = _post(client, path, lecture=value)
             assert response.status_code == 400, (path, value[:5], response.status_code)
             assert f"{label}必须是正整数" in response.text
+
+
+# ---------- 修复轮 3：A、B、G ----------
+
+
+def test_renamed_chapter_requires_explicit_group_even_when_group_name_or_percent_changes(tmp_path, m1_env):
+    """A：复核依据来自保存前方案+当前章节；改名/改比例/改范围/删行不能替代显式归组；整套删除可保存。"""
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]), (3, "丙", "第三章", ["简答题"]),
+    ])
+    plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+        PlanChapterWeight(label="前两章", chapter_range="1-2", chapters=["第一章", "第二章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ], single_type_per_kp=True)
+    course = _confirm(library, course, plan)
+    memory.conn.execute("UPDATE knowledge_point SET chapter = ? WHERE course_id = ? AND key = 2",
+                        ("第二章（新版）", course.id))
+    memory.conn.commit()
+    course = library.course_by_id(course.id)
+    context = plan_context(library, course)
+    fields = _fields_from_context(context)
+    cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
+    client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+    store = ExamPlanStore(library)
+    before = store.get(course).plan.model_dump_json()
+
+    def rejected(changed):
+        response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **changed)
+        assert response.status_code == 400, response.text
+        assert "第二章（新版）" in response.text and "还没有选择所属分组" in response.text
+        assert store.get(course).plan.model_dump_json() == before
+
+    renamed = {key: list(value) for key, value in fields.items()}
+    renamed["cw_name"][0] = "总论"
+    rejected(renamed)
+    repriced = {key: list(value) for key, value in fields.items()}
+    repriced["cw_percent"] = ["60", "40"]
+    rejected(repriced)
+    reranged = {key: list(value) for key, value in fields.items()}
+    reranged["cw_range"][0] = "1-3"
+    rejected(reranged)
+
+    fixed = {key: list(value) for key, value in fields.items()}
+    fixed["cw_name"][0] = "总论"
+    fixed["ch_group"] = ["r0" if name in ("第一章", "第二章（新版）") else "r1" for name in fixed["ch_name"]]
+    response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fixed)
+    assert response.status_code == 303, response.text
+    saved = store.get(library.course_by_id(course.id)).plan
+    rules = allocation_rules(saved, ["第一章", "第二章（新版）", "第三章"])
+    assert rules.active and rules.exclusive
+    assert rules.groups[0].chapters == ("第一章", "第二章（新版）")
+    assert rules.groups[1].chapters == ("第三章",)
+
+    # 整套分布删除时允许保存（两个分组行都删掉，即使旧下拉值仍残留在本次提交里）
+    removed = {key: list(value) for key, value in fields.items()}
+    for key in ("cw_id", "cw_ref", "cw_name", "cw_range", "cw_percent"):
+        removed.pop(key, None)
+    removed.pop("single_type_per_kp", None)
+    response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **removed)
+    assert response.status_code == 303, response.text
+    final = store.get(library.course_by_id(course.id)).plan
+    assert final.chapter_weights == [] and not final.single_type_per_kp
+
+
+def test_model_invalid_percent_recorded_and_not_autofilled(m1_env):
+    """B：模型无效占比记录原因、不补余数、落库/确认后仍保留；表单填合法值后清空；空字段不进入 JSON/提示。"""
+    from lecture_analyzer.books import _plan_book_payload
+    from lecture_analyzer.pipeline.exam_plan import analyze_exam_plan, to_plan
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from lecture_analyzer.exam_plans import plan_text
+
+    def model_output(ordinary, rest):
+        return PLAN_OUTPUT | {"chapter_weights": [
+            {"label": "前六章", "chapter_range": "1-6", "percent": ordinary, "source": "user", "quote": "前六章",
+             "segment_ids": []},
+            {"label": "其余章节", "chapter_range": "rest", "percent": rest, "source": "user", "quote": "后面",
+             "segment_ids": []},
+        ]}
+
+    for value in (120, 100.004, float("nan"), float("inf"), -10):
+        for invalid_rest in (False, True):
+            ordinary, rest = (60, value) if invalid_rest else (value, 60)
+            out = ExamPlanOutput.model_validate(model_output(ordinary, rest))
+            plan = to_plan(out, None, [])
+            target = plan.chapter_weights[1 if invalid_rest else 0]
+            assert target.percent == 0.0 and target.percent_error
+            computed = plan.computed()
+            target2 = computed.chapter_weights[1 if invalid_rest else 0]
+            assert target2.percent == 0.0 and target2.percent_error == target.percent_error
+            if invalid_rest:
+                assert computed.chapter_weights[0].percent == 60.0
+                assert computed.chapter_weights[1].percent != 40.0
+    # 真正省略的 rest（percent=0 且无错误）继续补余数
+    omitted = to_plan(ExamPlanOutput.model_validate(model_output(60, 0)), None, []).computed()
+    assert omitted.chapter_weights[1].percent == 40.0 and omitted.chapter_weights[1].percent_error == ""
+
+    payload = model_output(60, 120)
+    m1_env.routes["ExamPlanOutput"] = [json.dumps(payload, ensure_ascii=False)]
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        analyze_exam_plan(m1_env.cfg, library, course, user_text="前六章和后面各50%")
+        store = ExamPlanStore(library)
+        stored = store.get(library.course_by_id(course.id))
+        assert stored.plan.chapter_weights[1].percent == 0.0
+        assert "120" in stored.plan.chapter_weights[1].percent_error
+        course, _ = store.confirm(library.course_by_id(course.id))
+        reread = store.get(course).plan
+        assert reread.chapter_weights[1].percent == 0.0 and "120" in reread.chapter_weights[1].percent_error
+        rules = allocation_rules(reread, ["药理学总论"])
+        assert not rules.active and any("模型给出的占比无效：120" in r for r in rules.reasons)
+        assert "percent_error" not in plan_text(reread)
+        assert "percent_error" not in plan_block(reread, "report")
+        context = plan_context(library, course)
+    client = _client(m1_env)
+    fields = _fields_from_context(context)
+    fields["cw_percent"] = ["60", "40"]
+    response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **fields)
+    assert response.status_code == 303, response.text
+    with Library(_db(m1_env)) as library:
+        fixed = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+        assert [w.percent for w in fixed.chapter_weights] == [60.0, 40.0]
+        assert all(w.percent_error == "" for w in fixed.chapter_weights)
+        data = _plan_book_payload(fixed)
+        assert all("percent_error" not in weight for weight in data["chapter_weights"])
+
+
+def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_delete(tmp_path, m1_env):
+    """G：只保存/跳过/待确认的状态声明与导出一致；无规则只保存内容与 v0.9.0 相同；无规则 JSON 结构不变。"""
+    from lecture_analyzer.books import export_course
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.exam_plans import plan_text
+    from .test_review_types import _chapter_course, _confirm, _rule_plan
+
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]),
+    ])
+    plan = _rule_plan(exclusive=True)
+    course = _confirm(library, course, plan)
+    store = ExamPlanStore(library)
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+    out = tmp_path / "data"
+    md_path = out / "books" / "药理学" / "考试方案.md"
+
+    def exported():
+        export_course(library, out, course)
+        return md_path.read_text(encoding="utf-8")
+
+    text = exported()
+    assert "考试方案（已确认）" in text.splitlines()[0] and "尚未确认，暂停执行" not in text
+    page = client.get(f"/courses/{course.id}").text
+    assert "章节分布：生效" in page
+
+    # 只保存 60/40：文件标题不再写已确认，规则处标暂停执行；页面不宣称生效
+    edited = plan.model_copy(update={"chapter_weights": [
+        PlanChapterWeight(label="第一章组", chapter_range="1-1", chapters=["第一章"], percent=60),
+        PlanChapterWeight(label="第二章组", chapter_range="2-2", chapters=["第二章"], percent=40),
+    ]})
+    store.save_edit(course, edited)
+    text = exported()
+    first_line = text.splitlines()[0]
+    assert "已确认" not in first_line and "尚未确认，暂停执行" in text
+    assert "章节分值分布：第一章组（第一章） 60%；第二章组（第二章） 40%（尚未确认，暂停执行）" in text
+    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+
+    # 再确认：恢复已确认、无暂停说明
+    course, _ = store.confirm(course)
+    text = exported()
+    assert "考试方案（已确认）" in text.splitlines()[0] and "尚未确认，暂停执行" not in text
+    assert "章节分布：生效" in client.get(f"/courses/{course.id}").text
+
+    # 待确认草稿状态不显示生效
+    library.update_course(course.id, exam_plan="draft")
+    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+    library.update_course(course.id, exam_plan="confirmed")
+
+    # 跳过：编辑区也不显示生效
+    response = _post(client, f"/courses/{course.id}/exam-plan/skip")
+    assert response.status_code == 303
+    course = library.course_by_id(course.id)
+    page = client.get(f"/courses/{course.id}").text
+    assert "章节分布：生效" not in page
+    assert "已确认" not in exported().splitlines()[0]
+
+    # 删除全部分组并取消勾选：无规则状态，导出无规则行，JSON 不新增诊断键
+    plain = ExamPlan(exam_form="闭卷", question_types=plan.question_types)
+    store.save_edit(library.course_by_id(course.id), plain)
+    course, _ = store.confirm(library.course_by_id(course.id))
+    export_course(library, out, course)
+    text = md_path.read_text(encoding="utf-8")
+    assert "章节分值分布" not in text and "出题约束" not in text
+    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+    book = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    assert "review_allocation" not in book and "review_rule_reasons" not in book
+
+    # 无规则只保存基础字段：考试方案.md 与 v0.9.0 的渲染完全相同
+    store.save_edit(library.course_by_id(course.id), plain.model_copy(update={"exam_form": "开卷"}))
+    export_course(library, out, library.course_by_id(course.id))
+    stored_plan = store.get(library.course_by_id(course.id)).plan
+    expected = f"# 药理学 · 考试方案（已确认）\n\n{plan_text(stored_plan) or '（没有内容）'}\n"
+    assert md_path.read_text(encoding="utf-8") == expected

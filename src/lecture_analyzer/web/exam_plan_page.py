@@ -227,7 +227,15 @@ def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] 
     rules = _rows(form, "rule", ("text", "type"), previous.answer_rules, MAX_ITEMS, lambda row, old: _rule(row, old))
     scope = _rows(form, "scope", ("kind", "text"), previous.scope, MAX_ITEMS, lambda row, old: _scope(row, old))
     weights, weight_ids = _chapter_weights(form, previous.chapter_weights)
-    weights = _assign_chapters(form, weights, weight_ids, chapters_in_order)
+    review_required = bool(
+        chapters_in_order is not None and any(
+            weight.chapter_range != "rest"
+            and any(chapter not in chapters_in_order for chapter in weight.chapters)
+            for weight in previous.chapter_weights
+        )
+    )
+    weights = _assign_chapters(form, weights, weight_ids, chapters_in_order,
+                               review_required=review_required)
     plan = ExamPlan(
         exam_form=_text(form.get("exam_form", ""), 60),
         duration_minutes=int(_number(form.get("duration_minutes", ""), "考试时长")),
@@ -291,6 +299,12 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
         if chapter_range or percent_text:
             raise HTTPException(400, "分组名称不能为空")
         return None
+    if not percent_text and chapter_range == "rest" and old is not None and old.percent_error:
+        same = (old.label, old.chapter_range) == (label, chapter_range)
+        return PlanChapterWeight(
+            label=label, chapter_range=chapter_range, percent=0.0, percent_error=old.percent_error,
+            chapters=list(old.chapters) if same else [], evidence=_evidence(old, same),
+        )
     raw_percent = _number(percent_text, "章节占比")
     if raw_percent > 100:
         raise HTTPException(400, f"章节占比要在 0 到 100 之间：{percent_text}")
@@ -306,13 +320,17 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
 
 def _assign_chapters(
     form: Form, weights: list[PlanChapterWeight], row_ids: Sequence[str],
-    chapters_in_order: Sequence[str] | None,
+    chapters_in_order: Sequence[str] | None, *, review_required: bool = False,
 ) -> list[PlanChapterWeight]:
     """章节归组表 → 每组绑定的章名；rest 组的 chapters 始终清空（动态取剩余章节）。
 
     表单没有提交任何章节行（ch_name 全缺，例如旧表单或接口只改了分组）时，保留原有绑定（按同一行沿用）。
     提交了 ch_group 时，值可以是本次表单的稳定行标识，也可以是旧表单直接提交的分组名（向后兼容）。
+    保存前方案已绑定的章在当前课程记忆中消失时（review_required），只要本次仍保留分布，
+    每个当前章都必须在表单里显式选择所属分组；整套删除分布（weights 为空）允许保存。
     """
+    if not weights:
+        return []
     names = [name.strip() for name in form.getlist("ch_name")]
     groups = [group.strip() for group in form.getlist("ch_group")]
     labels = [w.label for w in weights]
@@ -327,6 +345,7 @@ def _assign_chapters(
             w.chapter_range != "rest" and any(c not in order for c in w.chapters) for w in weights
         )
         seen_rows: set[str] = set()
+        submitted_groups: dict[str, str] = {}
         for name, group in zip(names, groups):
             if not name:
                 continue
@@ -335,7 +354,8 @@ def _assign_chapters(
             seen_rows.add(name)
             if chapters_in_order is not None and name not in order:
                 raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
-            if missing_bound and not group:
+            submitted_groups[name] = group
+            if (review_required or missing_bound) and not group:
                 index = order.index(name) + 1 if name in order else 0
                 prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
                 raise HTTPException(400, f"{prefix}还没有选择所属分组，请选择后再保存")
@@ -351,10 +371,11 @@ def _assign_chapters(
                         raise HTTPException(
                             400, f"{prefix}选择的分组已删除或未填写名称，请重新选择所属分组")
                 by_label.setdefault(label, []).append(name)
-        # 组间不重叠：每章只允许提交一行，天然不重叠；再把绑定按课程记忆顺序排好
-        position = {name: index for index, name in enumerate(order)}
-        for group, chosen in by_label.items():
-            chosen.sort(key=lambda item: position.get(item, len(position)))
+        if review_required:
+            for chapter in order:
+                if not submitted_groups.get(chapter):
+                    index = order.index(chapter) + 1
+                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
     updated: list[PlanChapterWeight] = []
     for w in weights:
         if w.chapter_range == "rest":
@@ -380,11 +401,12 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
         raise HTTPException(400, "分组名称不能重复")
     if sum(1 for w in weights if w.chapter_range == "rest") > 1:
         raise HTTPException(400, "最多只能有一个「其余章节」分组（rest）")
-    for w in weights:
-        if w.percent <= 0 or w.percent > 100:
-            raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间（不含 0）")
-    if sum(percent_units(w.percent) for w in weights) != 10000:
-        raise HTTPException(400, "各组占比合计必须等于 100%")
+    if not any(w.percent_error for w in weights):
+        for w in weights:
+            if w.percent <= 0 or w.percent > 100:
+                raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间（不含 0）")
+        if sum(percent_units(w.percent) for w in weights) != 10000:
+            raise HTTPException(400, "各组占比合计必须等于 100%")
     order = list(chapters_in_order) if chapters_in_order is not None else None
     used: set[str] = set()
     for w in weights:
@@ -717,6 +739,12 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
             distribution_state = "生效" if (rules.groups and not rules.reasons) else f"未生效：{reasons or '条件不满足'}"
         if plan.single_type_per_kp or plan.min_per_chapter >= 1:
             constraints_state = "生效" if rules.active else f"未生效：{reasons or '条件不满足'}"
+        if course.exam_plan != "confirmed":
+            paused = "考试方案已跳过，规则不执行" if course.exam_plan == "skipped" else "方案尚未确认，规则暂停执行"
+            if plan.chapter_weights:
+                distribution_state = f"未生效：{paused}"
+            if plan.single_type_per_kp or plan.min_per_chapter >= 1:
+                constraints_state = f"未生效：{paused}"
     if rules is not None and rules.groups:
         rest_labels = {w.label for w in (plan.chapter_weights if plan else ()) if w.chapter_range == "rest"}
         display_groups = [{"label": g.label, "chapters": list(g.chapters), "percent": g.percent,

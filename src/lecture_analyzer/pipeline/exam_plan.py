@@ -212,15 +212,18 @@ def analyze_exam_plan(
     return PlanAnalysis(course, plan, result.usage, used.model, "；".join(notes))
 
 
-def _safe_model_percent(value: object) -> float:
-    """模型给的章节占比越界/非有限时降级为 0（保留组行与原话，规则阶段如实提示未生效），不抛异常。"""
+def _model_percent(value: object) -> tuple[float, str]:
+    """模型给的占比：合法返回 (数值, "")；越界/非有限返回 (0, 原始值说明)，阻止自动补余数并提示用户填写。"""
     try:
         number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
-        return 0.0
-    if not math.isfinite(number) or number < 0 or number > 100:
-        return 0.0
-    return number
+        return 0.0, str(value)
+    if not math.isfinite(number):
+        raw = "NaN" if math.isnan(number) else ("Inf" if number > 0 else "-Inf")
+        return 0.0, raw
+    if number < 0 or number > 100:
+        return 0.0, f"{number:g}"
+    return number, ""
 
 
 def to_plan(output: ExamPlanOutput, source: Lecture | None, segments: Sequence[Segment]) -> ExamPlan:
@@ -265,7 +268,7 @@ def to_plan(output: ExamPlanOutput, source: Lecture | None, segments: Sequence[S
                for s in output.scope if s.text.strip()][:MAX_ITEMS],
         chapter_weights=[PlanChapterWeight(
             label=w.label.strip()[:40], chapter_range=w.chapter_range.strip()[:10],
-            percent=_safe_model_percent(w.percent),
+            percent=_model_percent(w.percent)[0], percent_error=_model_percent(w.percent)[1],
             evidence=evidence(w.source, w.quote, w.segment_ids),
         ) for w in output.chapter_weights if w.label.strip()][:MAX_ITEMS],
         single_type_per_kp=bool(output.single_type_per_kp),
