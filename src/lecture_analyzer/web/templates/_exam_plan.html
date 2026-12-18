@@ -172,7 +172,7 @@
           <tbody>
           {% for w in (plan.chapter_weights if plan else []) %}
           <tr>
-            <td><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
+            <td><input type="hidden" name="cw_id" value="r{{ loop.index0 }}"><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
             <td><input name="cw_range" maxlength="10" value="{{ w.chapter_range }}" placeholder="如 1-6 / rest" aria-label="范围提示"></td>
             <td><input name="cw_percent" inputmode="decimal" value="{{ '%g' | format(w.percent) if w.percent else '' }}" aria-label="占比"></td>
             <td><button type="button" class="button button-quiet small" onclick="this.closest('tr').remove()">删除</button></td>
@@ -185,7 +185,7 @@
           {% endfor %}
           {% for _ in range(2) %}
           <tr class="plan-blank">
-            <td><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
+            <td><input type="hidden" name="cw_id" value="n{{ loop.index0 }}"><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
             <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
             <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
             <td></td>
@@ -217,7 +217,10 @@
               <select name="ch_group" aria-label="所属组">
                 <option value="">未分组</option>
                 {% for w in (plan.chapter_weights if plan else []) %}
-                <option value="{{ w.label }}"{{ " selected" if row.group == w.label }}>{{ w.label }}</option>
+                <option value="r{{ loop.index0 }}"{{ " selected" if row.group == w.label }}>{{ w.label }}</option>
+                {% endfor %}
+                {% for _ in range(2) %}
+                <option value="n{{ loop.index0 }}">（未命名新分组）</option>
                 {% endfor %}
               </select>
             </td>
@@ -267,6 +270,24 @@
         <button class="button button-quiet" name="action" value="save">只保存</button>
       </p>
     </form>
+    <script>
+    (function () {
+      var form = document.currentScript ? document.currentScript.previousElementSibling : null;
+      if (!form || !form.classList.contains("plan-form")) return;
+      function syncOption(input) {
+        var row = input.closest("tr");
+        var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
+        if (!idInput) return;
+        form.querySelectorAll('select[name="ch_group"] option').forEach(function (option) {
+          if (option.value === idInput.value) option.textContent = input.value || "（未命名新分组）";
+        });
+      }
+      form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
+        input.addEventListener("input", function () { syncOption(input); });
+        syncOption(input);
+      });
+    })();
+    </script>
     {% if exam_plan_phantom_other_count %}
     {# 独立的小表单（按钮用 form 属性关联）：只提交 CSRF，不带上表格里还没保存的修改 #}
     <form id="clean-other-form" method="post" action="/courses/{{ course.id }}/exam-plan/clean-other" data-confirm="清理后表格里尚未保存的修改会丢失，继续吗？" hidden>{{ csrf_field() }}</form>

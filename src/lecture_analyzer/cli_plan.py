@@ -101,7 +101,10 @@ def confirm(
         if changed and noted:
             # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
             stamp_notes_plan(library, target, previous)
-            maybe_rebase_notes_on_allocation_change(library, target, old_plan, previous, stored.plan if stored else None)
+            confirmed = ExamPlanStore(library).get(target)
+            maybe_rebase_notes_on_allocation_change(
+                library, target, old_plan, previous, confirmed.plan if confirmed else None,
+                confirmed.confirmed_fingerprint if confirmed else previous)
         if renotes and noted:
             # 明确要求重新整理就一定要执行：方案指纹没变（例如之后才补点 --renotes）也要做，
             # 只重做过时的讲；没有过时的讲时重做全部已有笔记的讲。

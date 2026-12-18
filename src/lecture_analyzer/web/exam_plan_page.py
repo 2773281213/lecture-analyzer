@@ -23,9 +23,9 @@ from fastapi.responses import RedirectResponse
 from ..config import AppConfig
 from ..exam_plans import (
     MAX_ITEMS, MAX_TEXT, MAX_TYPES, QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanChapterWeight,
-    PlanComponent, PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, detect_allocation_suggestions,
-    is_phantom_other_type, maybe_rebase_notes_on_allocation_change, plan_has_unconfirmed_edits, rebase_notes_plan,
-    stale_note_lectures, stamp_notes_plan, strip_phantom_other_types,
+    PlanComponent, PlanEvidence, PlanQuestionType, PlanRule, PlanScope, canonical_percent, clean_user_text,
+    detect_allocation_suggestions, is_phantom_other_type, maybe_rebase_notes_on_allocation_change, percent_units,
+    plan_has_unconfirmed_edits, rebase_notes_plan, stale_note_lectures, stamp_notes_plan, strip_phantom_other_types,
 )
 from ..knowledge import CourseMemory
 from ..library import Course, Library
@@ -93,8 +93,13 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         if changed and noted:
             # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
             stamp_notes_plan(library, course, previous_fingerprint)
-            # 只改了分配规则（内容指纹不变）时，让旧笔记跟着新指纹走，不被判成按旧方案整理
-            maybe_rebase_notes_on_allocation_change(library, course, previous, previous_fingerprint, plan)
+            # 只改了分配规则（内容指纹不变）时，让旧笔记跟着新指纹走，不被判成按旧方案整理。
+            # 必须用确认后从库里读回的对象做内容比较：落库重读会统一数值类型（如 share 的 0/0.0）。
+            confirmed = store.get(course)
+            confirmed_plan = confirmed.plan if confirmed and confirmed.plan else plan
+            confirmed_fingerprint = confirmed.confirmed_fingerprint if confirmed else previous_fingerprint
+            maybe_rebase_notes_on_allocation_change(
+                library, course, previous, previous_fingerprint, confirmed_plan, confirmed_fingerprint)
         if requested and course.slides == "unset":
             flash(request, "已确认考试方案。这门课还没有选择是否提供课件，所以没有重新整理笔记；"
                            "请先在课程页选择，再点「按新方案重新整理」")
@@ -120,8 +125,10 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
 async def clean_other(request: Request, course_id: int) -> RedirectResponse:
     """清理旧版本留下的空白「其他」题型行。
 
-    已确认且没有未确认修改的方案：直接把已确认版本同步成清理后的指纹，并让按旧指纹整理的笔记跟着改记，
-    所以不会出现「笔记过时」，也不会诱导用户花钱重整笔记（不调用 stamp_notes_plan）。
+    兼容例外（仅限验证过的空白占位行删除）：已确认且没有未确认修改的方案，删掉的行全部经
+    is_phantom_other_type 验证为空白占位行（没有题数、分值和说明），才直接把已确认版本同步成清理后的
+    指纹，并让按旧指纹整理的笔记跟着改记，所以不会出现「笔记过时」，也不会诱导用户花钱重整笔记
+    （不调用 stamp_notes_plan）。其他任何内容变化都不走这条捷径。
     """
     await read_form(request)
     with library_of(request) as library:
@@ -219,9 +226,8 @@ def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] 
                   lambda row, old: _question_type(row, old))
     rules = _rows(form, "rule", ("text", "type"), previous.answer_rules, MAX_ITEMS, lambda row, old: _rule(row, old))
     scope = _rows(form, "scope", ("kind", "text"), previous.scope, MAX_ITEMS, lambda row, old: _scope(row, old))
-    weights = _rows(form, "cw", ("name", "range", "percent"), previous.chapter_weights, MAX_ITEMS,
-                    lambda row, old: _chapter_weight(row, old))
-    weights = _assign_chapters(form, weights, chapters_in_order)
+    weights, weight_ids = _chapter_weights(form, previous.chapter_weights)
+    weights = _assign_chapters(form, weights, weight_ids, chapters_in_order)
     plan = ExamPlan(
         exam_form=_text(form.get("exam_form", ""), 60),
         duration_minutes=int(_number(form.get("duration_minutes", ""), "考试时长")),
@@ -237,6 +243,45 @@ def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] 
     return plan.model_copy(update={"not_mentioned": [x for x in previous.not_mentioned if x not in filled]})
 
 
+def _chapter_weights(
+    form: Form, previous: list[PlanChapterWeight],
+) -> tuple[list[PlanChapterWeight], list[str]]:
+    """章节分布行：返回（有效分组，与之一一对应的稳定行标识）。
+
+    行标识优先用模板提交的 cw_id；旧表单没有 cw_id 时用 ref 派生的 rN，新增行用 nN。
+    同一表单里改名、新增、删除分组时，章节归组下拉用这个行标识引用分组，不依赖可编辑的名称。
+    """
+    names = form.getlist("cw_name")
+    ranges = form.getlist("cw_range")
+    percents = form.getlist("cw_percent")
+    ids = form.getlist("cw_id")
+    refs = form.getlist("cw_ref")
+    count = max(len(names), len(ranges), len(percents), len(ids), len(refs))
+    weights: list[PlanChapterWeight] = []
+    row_ids: list[str] = []
+    for i in range(count):
+        row = {
+            "id": (ids[i] if i < len(ids) else "").strip(),
+            "name": (names[i] if i < len(names) else "").strip(),
+            "range": (ranges[i] if i < len(ranges) else "").strip(),
+            "percent": (percents[i] if i < len(percents) else "").strip(),
+        }
+        ref = refs[i] if i < len(refs) else ""
+        old_index = _ref_index(ref, len(previous))
+        old = previous[old_index] if old_index is not None else None
+        item = _chapter_weight(row, old)
+        if item is None:
+            continue
+        row_id = row["id"] or (f"r{old_index}" if old_index is not None else f"n{i}")
+        if row_id in row_ids:
+            raise HTTPException(400, "分组行标识重复，请刷新页面后重试")
+        weights.append(item)
+        row_ids.append(row_id)
+    if len(weights) > MAX_ITEMS:
+        raise HTTPException(400, f"最多 {MAX_ITEMS} 行")
+    return weights, row_ids
+
+
 def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanChapterWeight | None:
     """章节分布表格的一行：名称非空才算一组；空行返回 None。"""
     label = _text(row["name"], 40)
@@ -246,25 +291,32 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
         if chapter_range or percent_text:
             raise HTTPException(400, "分组名称不能为空")
         return None
-    percent = _number(percent_text, "章节占比")
-    if percent > 100:
+    raw_percent = _number(percent_text, "章节占比")
+    if raw_percent > 100:
         raise HTTPException(400, f"章节占比要在 0 到 100 之间：{percent_text}")
-    same = old is not None and (old.label, old.chapter_range, old.percent) == (label, chapter_range, percent)
+    percent = canonical_percent(raw_percent)
+    if percent <= 0 and chapter_range != "rest":
+        raise HTTPException(400, f"章节占比要大于 0：{percent_text}")
+    same = old is not None and (old.label, old.chapter_range, canonical_percent(old.percent)) == (
+        label, chapter_range, percent)
     chapters = list(old.chapters) if old is not None and same else []
     return PlanChapterWeight(label=label, chapter_range=chapter_range, percent=percent, chapters=chapters,
                              evidence=_evidence(old, same))
 
 
 def _assign_chapters(
-    form: Form, weights: list[PlanChapterWeight], chapters_in_order: Sequence[str] | None,
+    form: Form, weights: list[PlanChapterWeight], row_ids: Sequence[str],
+    chapters_in_order: Sequence[str] | None,
 ) -> list[PlanChapterWeight]:
     """章节归组表 → 每组绑定的章名；rest 组的 chapters 始终清空（动态取剩余章节）。
 
-    表单没有提交任何章节行（ch_name 全缺，例如旧表单或接口只改了分组）时，保留原有绑定（按同组名沿用）。
+    表单没有提交任何章节行（ch_name 全缺，例如旧表单或接口只改了分组）时，保留原有绑定（按同一行沿用）。
+    提交了 ch_group 时，值可以是本次表单的稳定行标识，也可以是旧表单直接提交的分组名（向后兼容）。
     """
     names = [name.strip() for name in form.getlist("ch_name")]
     groups = [group.strip() for group in form.getlist("ch_group")]
     labels = [w.label for w in weights]
+    id_to_label = dict(zip(row_ids, labels))
     by_label: dict[str, list[str]] = {}
     submitted_rows = any(names)
     if submitted_rows:
@@ -281,9 +333,14 @@ def _assign_chapters(
             if chapters_in_order is not None and name not in order:
                 raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
             if group:
-                if group not in labels:
-                    raise HTTPException(400, f"所属分组「{group}」不存在")
-                by_label.setdefault(group, []).append(name)
+                label = id_to_label.get(group)
+                if label is None:
+                    # 兼容旧表单：ch_group 直接提交分组名
+                    if group in labels:
+                        label = group
+                    else:
+                        raise HTTPException(400, f"所属分组「{group}」不存在")
+                by_label.setdefault(label, []).append(name)
         # 组间不重叠：每章只允许提交一行，天然不重叠；再把绑定按课程记忆顺序排好
         position = {name: index for index, name in enumerate(order)}
         for group, chosen in by_label.items():
@@ -314,9 +371,9 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
     if sum(1 for w in weights if w.chapter_range == "rest") > 1:
         raise HTTPException(400, "最多只能有一个「其余章节」分组（rest）")
     for w in weights:
-        if not (0 <= w.percent <= 100):
-            raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间")
-    if abs(sum(w.percent for w in weights) - 100) > 0.01:
+        if w.percent <= 0 or w.percent > 100:
+            raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间（不含 0）")
+    if sum(percent_units(w.percent) for w in weights) != 10000:
         raise HTTPException(400, "各组占比合计必须等于 100%")
     order = list(chapters_in_order) if chapters_in_order is not None else None
     used: set[str] = set()
@@ -331,6 +388,17 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
             used.add(chapter)
 
 
+def _ref_index(ref: str, count: int) -> int | None:
+    """表格行的旧序号引用：空或超出范围返回 None；非十进制或超长引用直接 400。"""
+    text = ref.strip()
+    if not text:
+        return None
+    if len(text) > 9 or not text.isascii() or not text.isdigit():
+        raise HTTPException(400, "行引用格式不正确")
+    value = int(text)
+    return value if value < count else None
+
+
 def _rows(form: Form, prefix: str, columns: tuple[str, ...], previous: list[T], limit: int,
           build: Callable[[dict[str, str], T | None], T | None]) -> list[T]:
     values = {column: form.getlist(f"{prefix}_{column}") for column in columns}
@@ -340,7 +408,8 @@ def _rows(form: Form, prefix: str, columns: tuple[str, ...], previous: list[T], 
     for i in range(count):
         row = {column: (values[column][i] if i < len(values[column]) else "").strip() for column in columns}
         ref = refs[i] if i < len(refs) else ""
-        old = previous[int(ref)] if ref.isdigit() and int(ref) < len(previous) else None
+        old_index = _ref_index(ref, len(previous))
+        old = previous[old_index] if old_index is not None else None
         item = build(row, old)
         if item is not None:
             result.append(item)
@@ -448,7 +517,7 @@ def _range_indices(range_text: str, total: int) -> list[int]:
     text = range_text.strip()
     if not text or text == "rest":
         return []
-    match = re.fullmatch(r"(\d+)(?:-(\d*))?", text)
+    match = re.fullmatch(r"([1-9][0-9]*)(?:-([1-9][0-9]*)?)?", text)
     if match is None:
         return []
     start = int(match.group(1))
@@ -460,7 +529,12 @@ def _range_indices(range_text: str, total: int) -> list[int]:
 
 
 def _preset_chapter_groups(weights: Sequence[PlanChapterWeight], chapters: Sequence[str]) -> dict[str, str]:
-    """章节归组下拉的默认值：已绑定的章用绑定；否则按 chapter_range 在课程记忆顺序上预选，rest 取剩余。"""
+    """章节归组下拉的默认值。
+
+    - 已有非 rest 分组按真实绑定成员展开；已有 rest 组用动态剩余章节；
+    - 只有尚未绑定的新分组才按 chapter_range 提示预选，而且不能抢走已有绑定/rest 的章；
+    - 没有绑定也没有范围提示的章，有 rest 时归 rest，否则未分组。
+    """
     preset: dict[str, str] = {}
     for weight in weights:
         if weight.chapter_range == "rest":
@@ -468,13 +542,12 @@ def _preset_chapter_groups(weights: Sequence[PlanChapterWeight], chapters: Seque
         for chapter in weight.chapters:
             if chapter in chapters and chapter not in preset:
                 preset[chapter] = weight.label
+    unbound = [weight for weight in weights if weight.chapter_range != "rest" and not weight.chapters]
     total = len(chapters)
     for index, chapter in enumerate(chapters, start=1):
         if chapter in preset:
             continue
-        for weight in weights:
-            if weight.chapter_range == "rest":
-                continue
+        for weight in unbound:
             if index in _range_indices(weight.chapter_range, total):
                 preset[chapter] = weight.label
                 break

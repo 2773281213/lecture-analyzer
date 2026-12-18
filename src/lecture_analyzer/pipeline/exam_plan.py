@@ -312,7 +312,10 @@ def ensure_exam_plan(cfg: AppConfig, library: Library, course: Course, report: R
         course, changed = store.confirm(course)
         if changed and noted:  # 自动采用时按默认选项处理：已有笔记保持不变，页面会提示按旧方案整理
             stamp_notes_plan(library, course, previous)
-            maybe_rebase_notes_on_allocation_change(library, course, old_plan, previous, stored.plan if stored else None)
+            confirmed = store.get(course)
+            maybe_rebase_notes_on_allocation_change(
+                library, course, old_plan, previous, confirmed.plan if confirmed else None,
+                confirmed.confirmed_fingerprint if confirmed else previous)
         report("已按配置自动采用考试方案（auto_confirm）")
         return course
     raise AwaitingExamPlan(f"已分析出「{course.name}」的考试方案，请到课程页核对、修改并确认，确认后接着整理笔记"

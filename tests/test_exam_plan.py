@@ -518,8 +518,8 @@ def test_phantom_other_type_detection_and_strip():
         ("名词解释", "term", 20, 0.4), ("综合题", "other", 30, 0.6), ("其他", "other", 0, 0)]
 
 
-def test_clean_phantom_other_keeps_confirmed_and_notes_fresh(m1_env):
-    """清理空白「其他」后：已确认方案保持确认、不产生过时笔记、清理按钮带 CSRF 且清理后提示消失。"""
+def test_phantom_other_cleanup_rebase_exception_only_for_verified_blank_rows(m1_env):
+    """兼容例外：仅当清理的是经 is_phantom_other_type 验证的空白占位行时，才直接同步指纹并 rebase。"""
     dirty_plan = ExamPlan(
         exam_form="闭卷笔试",
         question_types=[
@@ -758,6 +758,12 @@ def test_rest_group_and_effective_conditions():
                                                           percent=100)])
     rules = allocation_rules(gone, chapters)
     assert not rules.active and any("已不存在" in w and "复核" in w for w in rules.warnings)
+    assert any("已删章" in reason and "核对章节归组" in reason for reason in rules.reasons)
+    # 组里唯一绑定的章名也消失了：仍要列出缺失名，而不是笼统说未选择
+    gone_only = _rules_plan(chapter_weights=[PlanChapterWeight(label="前六章", chapter_range="1-6",
+                                                               chapters=["已删章"], percent=100)])
+    rules = allocation_rules(gone_only, chapters)
+    assert not rules.active and any("已删章" in reason for reason in rules.reasons)
     # 组间重叠
     overlap = _rules_plan(chapter_weights=[
         PlanChapterWeight(label="A", chapter_range="", chapters=["总论", "第一章"], percent=50),
@@ -1005,3 +1011,325 @@ def test_book_plan_payload_omits_default_new_keys():
                              chapter_weights=[PlanChapterWeight(label="全部", chapter_range="rest", percent=100)])
     payload = _plan_book_payload(with_rules)
     assert payload["single_type_per_kp"] is True and payload["min_per_chapter"] == 1 and payload["chapter_weights"]
+
+
+# ---------- 修复轮 1：网页往返、章节绑定、精度、分组标识与旧文本范围 ----------
+
+
+class _PlanFormParser:
+    """从真实渲染的 HTML 里读取考试方案表单（含 input/select/textarea 与选中值）。"""
+
+    def __init__(self) -> None:
+        from html.parser import HTMLParser
+        outer = self
+        self.fields: dict[str, list[str]] = {}
+        self._in_form = False
+        self._select: str | None = None
+        self._options: list[tuple[str, bool]] = []
+        self._textarea: str | None = None
+        self._buffer: list[str] = []
+
+        class Parser(HTMLParser):
+            def handle_starttag(self, tag, attrs):
+                data = dict(attrs)
+                if tag == "form":
+                    outer._in_form = "plan-form" in (data.get("class") or "")
+                    return
+                if not outer._in_form:
+                    return
+                if tag == "input":
+                    name = data.get("name")
+                    if not name or name == "csrf":
+                        return
+                    kind = data.get("type", "text")
+                    if kind in ("checkbox", "radio") and "checked" not in data:
+                        return
+                    outer.fields.setdefault(name, []).append(data.get("value", "1" if kind == "checkbox" else ""))
+                elif tag == "select":
+                    outer._select = data.get("name")
+                    outer._options = []
+                elif tag == "option" and outer._select:
+                    outer._options.append((data.get("value", ""), "selected" in data))
+                elif tag == "textarea":
+                    outer._textarea = data.get("name")
+                    outer._buffer = []
+
+            def handle_data(self, text):
+                if outer._in_form and outer._textarea:
+                    outer._buffer.append(text)
+
+            def handle_endtag(self, tag):
+                if not outer._in_form:
+                    return
+                if tag == "form":
+                    outer._in_form = False
+                elif tag == "select" and outer._select:
+                    selected = next((value for value, chosen in outer._options if chosen), None)
+                    if selected is None and outer._options:
+                        selected = outer._options[0][0]
+                    outer.fields.setdefault(outer._select, []).append(selected or "")
+                    outer._select = None
+                    outer._options = []
+                elif tag == "textarea" and outer._textarea:
+                    outer.fields.setdefault(outer._textarea, []).append("".join(outer._buffer))
+                    outer._textarea = None
+
+        self._parser = Parser()
+
+    def parse(self, html: str) -> dict[str, list[str]]:
+        self._parser.feed(html)
+        return self.fields
+
+
+def _fields_from_context(context) -> dict[str, list[str]]:
+    """按 plan_context 的预填表单生成与浏览器同名的字段（章节下拉用稳定行标识）。"""
+    plan = context["exam_plan_form"]
+    fields: dict[str, list[str]] = {
+        "exam_form": [plan.exam_form],
+        "duration_minutes": [str(plan.duration_minutes)],
+        "total_points": [str(plan.total_points) if plan.total_points else ""],
+        "qt_ref": [str(i) for i in range(len(plan.question_types))] + [""],
+        "qt_name": [t.name for t in plan.question_types] + [""],
+        "qt_key": [t.key for t in plan.question_types] + ["other"],
+        "qt_count": [str(t.count) if t.count else "" for t in plan.question_types] + [""],
+        "qt_points": [str(t.points_each) if t.points_each else "" for t in plan.question_types] + [""],
+        "qt_total": [str(t.total_points) if t.total_points else "" for t in plan.question_types] + [""],
+        "qt_note": [t.note for t in plan.question_types] + [""],
+        "rule_ref": [str(i) for i in range(len(plan.answer_rules))] + [""],
+        "rule_type": [r.question_type for r in plan.answer_rules] + [""],
+        "rule_text": [r.text for r in plan.answer_rules] + [""],
+        "scope_ref": [str(i) for i in range(len(plan.scope))] + [""],
+        "scope_kind": [s.kind for s in plan.scope] + ["include"],
+        "scope_text": [s.text for s in plan.scope] + [""],
+        "comp_ref": [str(i) for i in range(len(plan.components))] + [""],
+        "comp_name": [c.name for c in plan.components] + [""],
+        "comp_percent": [str(c.percent) if c.percent else "" for c in plan.components] + [""],
+        "cw_id": [f"r{i}" for i in range(len(plan.chapter_weights))],
+        "cw_ref": [str(i) for i in range(len(plan.chapter_weights))],
+        "cw_name": [w.label for w in plan.chapter_weights],
+        "cw_range": [w.chapter_range for w in plan.chapter_weights],
+        "cw_percent": [str(w.percent) if w.percent else "" for w in plan.chapter_weights],
+    }
+    if plan.single_type_per_kp:
+        fields["single_type_per_kp"] = ["1"]
+    if plan.min_per_chapter >= 1:
+        fields["min_per_chapter"] = ["1"]
+    label_to_id = {w.label: f"r{i}" for i, w in enumerate(plan.chapter_weights)}
+    fields["ch_name"] = [row["name"] for row in context["exam_plan_chapters"]]
+    fields["ch_group"] = [label_to_id.get(row["group"], "") for row in context["exam_plan_chapters"]]
+    return fields
+
+
+def test_web_plan_prefill_roundtrip_rebases_with_zero_share_plan(m1_env):
+    """01：渲染预填表单 → 原样提交 → 确认 → 重读，只改规则不会让笔记变成按旧方案整理。"""
+    from lecture_analyzer.web.exam_plan_page import plan_context
+
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        plan = ExamPlan(
+            exam_form="闭卷",
+            question_types=[
+                PlanQuestionType(name="名词解释", key="term", count=0, points_each=0),
+                PlanQuestionType(name="简答题", key="short", count=0, points_each=0),
+            ],
+            scope=[PlanScope(kind="focus", text="分值分布前六章出50%后面50%"),
+                   PlanScope(kind="focus", text="同个知识点只可能出一种题目")],
+        )
+        store.save_draft(course, plan, "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+        old_fp = store.get(course).confirmed_fingerprint
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == old_fp
+        before = [lecture.seq for lecture in stale_note_lectures(library, course)]
+        assert before == []
+        context = plan_context(library, course, fill_rules=True)
+        assert context["exam_plan_form"].chapter_weights  # 预填了建议规则
+        assert context["exam_plan_form"].single_type_per_kp
+    client = _client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}?fill_rules=1").text
+    assert 'name="cw_name" maxlength="40" value="前6章"' in page
+    fields = _PlanFormParser().parse(page)
+    assert fields.get("cw_name") and fields.get("single_type_per_kp") == ["1"]
+    response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", **fields)
+    assert response.status_code == 303
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        stored = store.get(course)
+        assert stored.plan.single_type_per_kp and stored.plan.chapter_weights
+        assert [lecture.seq for lecture in stale_note_lectures(library, course)] == before
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == stored.confirmed_fingerprint
+        assert stored.confirmed_fingerprint == stored.plan.fingerprint()
+    # 再保存一次同一份预填表单（含未变规则）仍保持绑定
+    with Library(_db(m1_env)) as library:
+        context = plan_context(library, library.course_by_id(m1_env.course_id))
+        again = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm",
+                      **_fields_from_context(context))
+    assert again.status_code == 303
+
+
+def test_chapter_binding_preset_preserves_manual_choice_across_roundtrips(m1_env):
+    """03：已有绑定不被范围提示抢走；连续原样确认、切换互斥、新增章后都保留人工选择。"""
+    from lecture_analyzer.course import CourseSettings
+    from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from lecture_analyzer.web.forms import Form
+    from lecture_analyzer.web.exam_plan_page import parse_plan
+
+    library = Library(_db(m1_env))
+    course = library.add_course("多章课", CourseSettings(subject="药理学"))
+    memory = CourseMemory(library)
+    chapters = [f"第{i}章" for i in range(1, 9)]
+    lecture = library.add_lecture(course, 1, [m1_env.tmp_path / "1.wav"])
+    library.save_notes(lecture.id, LectureNotes(
+        title="t", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[{"name": f"知识点{i}", "summary_md": "要点", "slide_pages": [], "segment_ids": [i],
+                           "minutes": 5} for i in range(1, 9)],
+    ), "fake", "fake-model")
+    memory.apply(course, lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=i, key=i, is_new=True, name=f"知识点{i}", chapter=chapters[i - 1],
+                        aliases=[], role="first", minutes=5) for i in range(1, 9)],
+        signal_keys=[], references=[]))
+    store = ExamPlanStore(library)
+    plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=chapters[:5], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    store.save_draft(course, plan, "m")
+    course, _ = store.confirm(library.course_by_id(course.id))
+
+    def current_plan():
+        return ExamPlanStore(library).get(library.course_by_id(course.id)).plan
+
+    context = plan_context(library, course)
+    rows = {row["name"]: row["group"] for row in context["exam_plan_chapters"]}
+    assert rows["第5章"] == "前六章" and rows["第6章"] == "其余章节"  # 范围提示 1-6 不抢走人工归入 rest 的第 6 章
+    plan1 = parse_plan(Form(_fields_from_context(context)), current_plan(), chapters)
+    assert plan1.chapter_weights[0].chapters == chapters[:5]
+    store.save_edit(library.course_by_id(course.id), plan1)
+    context2 = plan_context(library, course)
+    plan2 = parse_plan(Form(_fields_from_context(context2)), current_plan(), chapters)
+    assert plan2.chapter_weights[0].chapters == chapters[:5]
+    # 单独切换互斥后再原样提交，绑定不变
+    toggled = _fields_from_context(context2) | {"single_type_per_kp": ["1"]}
+    plan3 = parse_plan(Form(toggled), current_plan(), chapters)
+    assert plan3.single_type_per_kp and plan3.chapter_weights[0].chapters == chapters[:5]
+    store.save_edit(library.course_by_id(course.id), plan3)
+    # 新增第 9 章：已有绑定保持，新章进入 rest
+    lecture2 = library.add_lecture(course, 2, [m1_env.tmp_path / "2.wav"])
+    library.save_notes(lecture2.id, LectureNotes(
+        title="t2", outline=["o"], examples=[], homework=[], signals=[],
+        knowledge_points=[{"name": "知识点9", "summary_md": "要点", "slide_pages": [], "segment_ids": [1],
+                           "minutes": 5}],
+    ), "fake", "fake-model")
+    memory.apply(course, lecture2.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=1, key=9, is_new=True, name="知识点9", chapter="第9章",
+                        aliases=[], role="first", minutes=5)], signal_keys=[], references=[]))
+    context3 = plan_context(library, course)
+    rows3 = {row["name"]: row["group"] for row in context3["exam_plan_chapters"]}
+    assert rows3["第5章"] == "前六章" and rows3["第6章"] == "其余章节" and rows3["第9章"] == "其余章节"
+    plan4 = parse_plan(Form(_fields_from_context(context3)), current_plan(), chapters + ["第9章"])
+    assert plan4.chapter_weights[0].chapters == chapters[:5]
+    library.close()
+
+
+def test_plan_percent_precision_normalized_and_rejected_inputs(m1_env):
+    """06：百分比统一两位小数；超精度归一到同一数值，极小正数/超范围拒绝，持久化与求解同值。"""
+    from lecture_analyzer.web.exam_plan_page import parse_plan
+    from lecture_analyzer.web.forms import Form
+    from lecture_analyzer.exam_plans import canonical_percent, percent_units
+
+    _run(m1_env)
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/exam-plan/save"
+    fields = _plan_form(
+        cw_id=["r0", "r1"], cw_ref=["", ""], cw_name=["A", "B"], cw_range=["", ""],
+        cw_percent=["49.999", "50.001"], ch_name=["药理学总论"], ch_group=["r0"],
+    )
+    assert _post(client, url, action="save", **fields).status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [w.percent for w in plan.chapter_weights] == [50.0, 50.0]
+    assert sum(percent_units(w.percent) for w in plan.chapter_weights) == 10000
+    assert canonical_percent(49.999) == 50.0 and canonical_percent(50.005) == 50.01
+    assert PlanChapterWeight(label="A", percent=49.999).percent == 50.0
+    for bad in ("1e-320", "101", "nan", "inf"):
+        bad_fields = _plan_form(
+            cw_id=["r0", "r1"], cw_ref=["", ""], cw_name=["A", "B"], cw_range=["", ""],
+            cw_percent=[bad, "100" if bad == "1e-320" else "50"],
+            ch_name=["药理学总论"], ch_group=["r0"],
+        )
+        assert _post(client, url, action="save", **bad_fields).status_code == 400, bad
+    good = _plan_form(
+        cw_id=["r0", "r1"], cw_ref=["", ""], cw_name=["A", "B"], cw_range=["", ""],
+        cw_percent=["33.33", "66.67"], ch_name=["药理学总论"], ch_group=["r0"],
+    )
+    assert _post(client, url, action="save", **good).status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [w.percent for w in plan.chapter_weights] == [33.33, 66.67]
+
+
+def test_plan_group_row_ids_rename_add_delete_in_one_request(m1_env):
+    """16：分组改名、同请求新增并绑定、删除后改归 rest 都按稳定行标识解析。"""
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+            PlanChapterWeight(label="前6章", chapter_range="1-1", chapters=["药理学总论"], percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ])
+        store.save_draft(course, plan, "m")
+        store.confirm(library.course_by_id(course.id))
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/exam-plan/save"
+    # 重命名 r0 + 把章节绑定到 r0；同请求一次保存
+    rename = _plan_form(
+        cw_id=["r0", "r1"], cw_ref=["0", "1"], cw_name=["总论", "其余章节"], cw_range=["1-1", "rest"],
+        cw_percent=["50", "50"], ch_name=["药理学总论"], ch_group=["r0"],
+    )
+    assert _post(client, url, action="save", **rename).status_code == 303
+    with Library(_db(m1_env)) as library:
+        saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [w.label for w in saved.chapter_weights] == ["总论", "其余章节"]
+    assert saved.chapter_weights[0].chapters == ["药理学总论"]
+    # 新增 n0 并绑定章节；r0 删除，原章节改归 rest
+    add = _plan_form(
+        cw_id=["r1", "n0"], cw_ref=["1", ""], cw_name=["其余章节", "新组"], cw_range=["rest", ""],
+        cw_percent=["40", "60"], ch_name=["药理学总论"], ch_group=["n0"],
+    )
+    assert _post(client, url, action="save", **add).status_code == 303
+    with Library(_db(m1_env)) as library:
+        saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [w.label for w in saved.chapter_weights] == ["其余章节", "新组"]
+    assert saved.chapter_weights[1].chapters == ["药理学总论"]
+    # 删除新组后把章节改归 rest（r1）
+    delete = _plan_form(
+        cw_id=["r1"], cw_ref=["1"], cw_name=["其余章节"], cw_range=["rest"], cw_percent=["100"],
+        ch_name=["药理学总论"], ch_group=["r1"],
+    )
+    assert _post(client, url, action="save", **delete).status_code == 303
+    with Library(_db(m1_env)) as library:
+        saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [w.label for w in saved.chapter_weights] == ["其余章节"] and saved.chapter_weights[0].chapters == []
+
+
+def test_old_text_range_rejects_zero_and_leading_zero_and_bad_refs(m1_env):
+    """19：范围正则不接受前 0 章/前导零；超长/非十进制行引用返回 400。"""
+    assert detect_allocation_suggestions(ExamPlan(scope=[PlanScope(kind="focus", text="前0章50%后面50%")])) == []
+    assert detect_allocation_suggestions(ExamPlan(scope=[PlanScope(kind="focus", text="前06章50%后面50%")])) == []
+    _run(m1_env)
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/exam-plan/save"
+    for ref in ("9" * 4301, "１２", "²"):
+        bad = _plan_form(cw_ref=[ref], cw_id=["r0"], cw_name=["A"], cw_range=[""], cw_percent=["100"],
+                         ch_name=["药理学总论"], ch_group=["r0"])
+        assert _post(client, url, action="save", **bad).status_code == 400, ref[:10]
+    # 正常保存不受影响
+    good = _plan_form(cw_ref=[""], cw_id=["r0"], cw_name=["A"], cw_range=["1-1"], cw_percent=["100"],
+                      ch_name=["药理学总论"], ch_group=["r0"])
+    assert _post(client, url, action="save", **good).status_code == 303

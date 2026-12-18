@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from decimal import Decimal, ROUND_HALF_UP
+from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .library import Course, Lecture, Library, LibraryError
 
@@ -99,14 +101,39 @@ class PlanScope(BaseModel):
     evidence: PlanEvidence = Field(default_factory=PlanEvidence)
 
 
+def canonical_percent(value: float) -> float:
+    """百分比统一成最多两位小数的浮点值（百分之一百分点为单位，四舍五入）。
+
+    表单、模型入口、持久化、指纹和求解都用这一个口径，避免 49.999/50.001 这类值只在指纹里被舍入、
+    求解却用原始浮点数而绕过确认或产生预算漂移。
+    """
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError("百分比必须是有限数字")
+    if number < 0 or number > 100:
+        raise ValueError("百分比要在 0 到 100 之间")
+    rounded = Decimal(str(number)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return float(rounded)
+
+
+def percent_units(value: float) -> int:
+    """百分比换成整数「百分之一百分点」（50.0% → 5000），供精确求和与取整比较。"""
+    return int((Decimal(str(canonical_percent(value))) * 100).to_integral_value())
+
+
 class PlanChapterWeight(BaseModel):
     """章节分值分布的一个分组：如「前六章 50%」「其余章节 50%」。"""
 
     label: str = ""  # 展示名/原话，如「前六章」「其余章节」
     chapter_range: str = ""  # "1-6" | "3" | "7-" | "rest" | ""（预选提示，不是绑定）
     chapters: list[str] = Field(default_factory=list)  # 已绑定的课程记忆章名；空 = 未绑定
-    percent: float = 0  # 0–100
+    percent: float = 0.0  # 0–100，统一两位小数
     evidence: PlanEvidence = Field(default_factory=PlanEvidence)
+
+    @field_validator("percent")
+    @classmethod
+    def _canonical_percent(cls, value: float) -> float:
+        return canonical_percent(value)
 
 
 class ExamPlan(BaseModel):
@@ -131,10 +158,11 @@ class ExamPlan(BaseModel):
                                                  else item.key, "total_points": round(max(total, 0), 2)}))
         # 仅部分题型写明分值而试卷总分已知时，以两者较大值作分母，避免已知题型被放大成 100%
         base = max(sum(item.total_points for item in types), self.total_points)
-        types = [item.model_copy(update={"share": round(item.total_points / base, 4) if base > 0 else 0})
+        types = [item.model_copy(update={"share": round(item.total_points / base, 4) if base > 0 else 0.0})
                  for item in types]
+        weights = [w.model_copy(update={"percent": canonical_percent(w.percent)}) for w in self.chapter_weights]
         return self.model_copy(update={"question_types": types,
-                                       "chapter_weights": _computed_weights(self.chapter_weights)})
+                                       "chapter_weights": _computed_weights(weights)})
 
     @property
     def types_total(self) -> float:
@@ -234,12 +262,33 @@ def _computed_weights(weights: list[PlanChapterWeight]) -> list[PlanChapterWeigh
     rest_index = next((i for i, w in enumerate(weights) if w.chapter_range == "rest"), None)
     if rest_index is None:
         return weights
-    total = sum(w.percent for i, w in enumerate(weights) if i != rest_index)
-    if weights[rest_index].percent == 0 and total < 100:
-        updated = [w.model_copy(update={"percent": round(100 - total, 2)}) if i == rest_index else w
-                   for i, w in enumerate(weights)]
-        return updated
+    total_units = sum(percent_units(w.percent) for i, w in enumerate(weights) if i != rest_index)
+    if weights[rest_index].percent == 0 and total_units < 10000:
+        rest = canonical_percent((10000 - total_units) / 100)
+        return [w.model_copy(update={"percent": rest}) if i == rest_index else w
+                for i, w in enumerate(weights)]
     return weights
+
+
+def plan_with_effective_rules(plan: ExamPlan | None, rules: Any) -> ExamPlan | None:
+    """给模型提示词、复习指纹等下游用的方案：只保留当前真正生效的分配规则。
+
+    方案有未确认修改（M3）时三项规则都暂停，这里剔除三个结构化字段，但保留原 scope 文本；
+    章节分布失效时只剔除 chapter_weights，独立的互斥/每章保底仍保留。
+    """
+    if plan is None or rules is None:
+        return plan
+    keep_weights = bool(getattr(rules, "groups", ()))
+    keep_exclusive = bool(getattr(rules, "exclusive", False))
+    keep_min = bool(getattr(rules, "cover_required", False))
+    if (bool(plan.chapter_weights) == keep_weights and bool(plan.single_type_per_kp) == keep_exclusive
+            and (plan.min_per_chapter >= 1) == keep_min):
+        return plan
+    return plan.model_copy(update={
+        "chapter_weights": plan.chapter_weights if keep_weights else [],
+        "single_type_per_kp": keep_exclusive,
+        "min_per_chapter": 1 if keep_min else 0,
+    })
 
 
 def _allocation_fingerprint_payload(content: dict) -> dict:
@@ -249,7 +298,7 @@ def _allocation_fingerprint_payload(content: dict) -> dict:
     else:
         content["chapter_weights"] = [
             {**w, "chapters": sorted(set(w.get("chapters") or [])),
-             "percent": round(float(w.get("percent", 0)), 2)}
+             "percent": canonical_percent(float(w.get("percent", 0)))}
             for w in content["chapter_weights"]
         ]
     if not content.get("single_type_per_kp"):
@@ -264,7 +313,7 @@ def _allocation_fingerprint_payload(content: dict) -> dict:
 _CN_RANGE = re.compile(r"前([一二三四五六七八九十]+)章")
 _CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 _DISTRIBUTION_RE = re.compile(
-    r"(?:分值分布)?前(\d+)章(?:出|占)?(\d{1,3}(?:\.\d{1,2})?)%[、,，/]?(?:后面|其余|剩下)(?:章节|章)?(?:出|占)?"
+    r"(?:分值分布)?前([1-9][0-9]*)章(?:出|占)?(\d{1,3}(?:\.\d{1,2})?)%[、,，/]?(?:后面|其余|剩下)(?:章节|章)?(?:出|占)?"
     r"(\d{1,3}(?:\.\d{1,2})?)%"
 )
 _EXCLUSIVE_RE = re.compile(
@@ -323,8 +372,9 @@ def detect_allocation_suggestions(plan: ExamPlan) -> list[AllocationSuggestion]:
         if not has_distribution:
             match = _DISTRIBUTION_RE.fullmatch(text)
             if match:
-                n, p1, p2 = int(match.group(1)), float(match.group(2)), float(match.group(3))
-                if p1 > 0 and p2 > 0 and abs(p1 + p2 - 100) <= 0.01:
+                n = int(match.group(1))
+                p1, p2 = canonical_percent(float(match.group(2))), canonical_percent(float(match.group(3)))
+                if p1 > 0 and p2 > 0 and percent_units(p1) + percent_units(p2) == 10000:
                     suggestions.append(AllocationSuggestion(
                         "distribution", item.text,
                         weights=(
@@ -484,11 +534,13 @@ def stale_note_lectures(library: Library, course: Course) -> list[Lecture]:
 
 def maybe_rebase_notes_on_allocation_change(
     library: Library, course: Course, old_plan: ExamPlan | None, old_fp: str, new_plan: ExamPlan | None,
+    new_fp: str | None = None,
 ) -> int:
     """确认方案后：如果只是改了分配规则（内容指纹不变），让按旧指纹整理的笔记跟着新指纹走。
 
     - 旧的已确认方案内容可得（old_plan.fingerprint() == old_fp）且内容指纹与新版一致时才 rebase；
-    - 旧方案内容不可得（例如只保存已覆盖确认版）时不 rebase（保守，笔记会被判成按旧方案整理）。
+    - 旧方案内容不可得（例如只保存已覆盖确认版）时不 rebase（保守，笔记会被判成按旧方案整理）；
+    - new_fp 是确认后从库里读回记录的实际 confirmed_fingerprint，用来写 marker；不给时用 new_plan 的指纹。
     """
     if not old_fp or old_plan is None or new_plan is None:
         return 0
@@ -496,7 +548,10 @@ def maybe_rebase_notes_on_allocation_change(
         return 0
     if old_plan.content_fingerprint() != new_plan.content_fingerprint():
         return 0
-    return rebase_notes_plan(library, course, old_fp, new_plan.fingerprint())
+    target_fp = new_fp if new_fp is not None else new_plan.fingerprint()
+    if not target_fp:
+        return 0
+    return rebase_notes_plan(library, course, old_fp, target_fp)
 
 
 def rebase_notes_plan(library: Library, course: Course, old: str, new: str) -> int:
