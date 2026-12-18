@@ -11,10 +11,12 @@ from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.cli import app as cli_app
 from lecture_analyzer.config import ScoringConfig
 from lecture_analyzer.exam_plans import (
-    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanEvidence, PlanQuestionType, is_phantom_other_type, legacy_review_plan_block,
-    normalize_type, notes_plan_fingerprint, plan_block, plan_fingerprint_text, plan_has_unconfirmed_edits,
+    QUESTION_TYPES, ExamPlan, ExamPlanStore, PlanChapterWeight, PlanEvidence, PlanQuestionType, PlanScope,
+    detect_allocation_suggestions, is_phantom_other_type, legacy_review_plan_block, normalize_type,
+    notes_plan_fingerprint, plan_block, plan_fingerprint_text, plan_has_unconfirmed_edits, plan_text,
     rebase_notes_plan, stale_note_lectures, strip_phantom_other_types,
 )
+from lecture_analyzer.pipeline.allocation import allocation_rules
 from lecture_analyzer.job_handlers import run_job
 from lecture_analyzer.job_runner import JobRunner
 from lecture_analyzer.jobs import JobStore
@@ -49,6 +51,7 @@ PLAN_OUTPUT = {
     "answer_rules": [{"text": "简答题要写出作用机制和临床应用", "question_type": "简答题", "source": "user", "quote": "",
                       "segment_ids": []}],
     "scope": [{"kind": "exclude", "text": "药物经济学不考", "source": "user", "quote": "", "segment_ids": []}],
+    "chapter_weights": [], "single_type_per_kp": False, "min_per_chapter": 0,
     "not_mentioned": ["考试范围"],
 }
 DB = "lecture.db"
@@ -642,3 +645,363 @@ def test_clean_phantom_other_preserves_unconfirmed_edits_and_genuinely_stale_not
         assert stored.confirmed_fingerprint == confirmed_fp
         assert plan_has_unconfirmed_edits(library, course)
         assert [t.name for t in stored.plan.question_types] == ["简答题"]
+
+
+# ---------- 阶段 B：考试方案结构化规则 ----------
+
+# course 3（微生物药物学）v0.9.0 已确认方案的内容（不含出处）；无新规则时指纹必须保持 26f0f3ec3c7a7ad8
+COURSE3_PLAN = {
+    "exam_form": "", "duration_minutes": 0, "total_points": 0.0,
+    "components": [{"name": "课堂纠错加分（老师讲错时指出可加分，比例未说明）", "percent": 0.0}],
+    "question_types": [
+        {"name": "名词解释", "key": "term", "count": 0, "points_each": 0.0, "total_points": 0.0, "share": 0.0, "note": ""},
+        {"name": "选择题", "key": "choice", "count": 0, "points_each": 0.0, "total_points": 0.0, "share": 0.0, "note": ""},
+        {"name": "论述题", "key": "essay", "count": 0, "points_each": 0.0, "total_points": 0.0, "share": 0.0, "note": ""},
+        {"name": "简答题", "key": "short", "count": 0, "points_each": 0.0, "total_points": 0.0, "share": 0.0, "note": ""},
+    ],
+    "answer_rules": [],
+    "scope": [{"kind": "focus", "text": "分值分布前六章出50%后面50%", "evidence": {}},
+              {"kind": "focus", "text": "同个知识点只可能出一种题目", "evidence": {}}],
+    "not_mentioned": ["考核方式", "分值", "答题要求"],
+}
+
+
+def _rules_plan(**updates):
+    """构造像从库里读出、已 computed 的方案（走一次 JSON 往返，数值类型与 stored 一致）。"""
+    plan = ExamPlan.model_validate(COURSE3_PLAN | updates).computed()
+    return ExamPlan.model_validate_json(plan.model_dump_json())
+
+
+def test_old_plan_json_has_new_field_defaults_and_course3_fingerprint_unchanged():
+    plan = ExamPlan.model_validate(COURSE3_PLAN)
+    assert plan.chapter_weights == [] and plan.single_type_per_kp is False and plan.min_per_chapter == 0
+    assert plan.fingerprint() == "26f0f3ec3c7a7ad8"
+    assert plan.content_fingerprint() == plan.fingerprint() == "26f0f3ec3c7a7ad8"
+    # 默认值字段不出现在指纹载荷里：序列化时显式带上默认值，指纹仍不变
+    with_defaults = plan.model_dump()
+    assert ExamPlan.model_validate(with_defaults).fingerprint() == "26f0f3ec3c7a7ad8"
+    # 旧 JSON 没有新字段（例如资料条目的最小 JSON）也能读出默认值
+    tiny = ExamPlan.model_validate({"exam_form": "闭卷", "question_types": [], "scope": [], "not_mentioned": []})
+    assert tiny.chapter_weights == [] and not tiny.single_type_per_kp and tiny.min_per_chapter == 0
+
+
+def test_content_fingerprint_ignores_allocation_rules_and_fingerprint_changes():
+    plan = _rules_plan(single_type_per_kp=True)
+    assert plan.fingerprint() != ExamPlan.model_validate(COURSE3_PLAN).fingerprint()
+    assert plan.content_fingerprint() == "26f0f3ec3c7a7ad8"
+    # chapters 排序去重、percent 规范化为最多 2 位小数；只改出处不影响指纹
+    a = ExamPlan(question_types=[PlanQuestionType(name="简答题", key="short", count=4, points_each=10)],
+                 chapter_weights=[
+                     PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=["b", "a", "a"], percent=50.0),
+                     PlanChapterWeight(label="其余", chapter_range="rest", percent=50.001),
+                 ]).computed()
+    b = a.model_copy(update={"chapter_weights": [
+        PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=["a", "b"], percent=50,
+                          evidence=PlanEvidence(source="lecture", quote="另一句", verified=False)),
+        PlanChapterWeight(label="其余", chapter_range="rest", percent=50.0),
+    ]})
+    assert a.fingerprint() == b.fingerprint()
+    # 只改约束字段也算未确认修改
+    changed = a.model_dump() | {"single_type_per_kp": True}
+    assert ExamPlan.model_validate(changed).fingerprint() != a.fingerprint()
+
+
+def test_plan_text_allocation_lines_only_when_rules_exist():
+    plain = ExamPlan.model_validate(COURSE3_PLAN)
+    assert plan_text(plain) == plan_text(plain, include_allocation=False)
+    assert "章节分值分布" not in plan_text(plain) and "出题约束" not in plan_text(plain)
+    assert plan_block(plain, "report") != plan_block(plain, "extract")
+    assert "章节分值分布" not in plan_block(plain, "report") and "出题约束" not in plan_block(plain, "extract")
+    plan = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="1-6", percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    assert "章节分值分布：前六章（待绑定章节） 50%；其余章节 50%" in plan_text(plan)
+    bound = plan.model_copy(update={"chapter_weights": [
+        plan.chapter_weights[0].model_copy(update={"chapters": ["总论", "各论"]}), plan.chapter_weights[1]]})
+    text = plan_text(bound, include_allocation=True)
+    assert "前六章（总论、各论） 50%；其余章节 50%" in text
+    assert "章节分值分布" not in plan_text(bound, include_allocation=False)
+    constrained = _rules_plan(single_type_per_kp=True, min_per_chapter=1)
+    assert "出题约束：同一知识点只出一种题型、每章至少 1 个考点" in plan_text(constrained)
+    # 笔记/总复习/问答的 plan_block 不带分配规则，报告带
+    for use in ("extract", "review", "qa", "qa_multi"):
+        assert "章节分值分布" not in plan_block(constrained, use) and "出题约束" not in plan_block(constrained, use)
+    assert "出题约束" in plan_block(constrained, "report")
+    assert "章节分值分布" in plan_block(bound, "report")
+    assert "章节分值分布" not in plan_fingerprint_text(bound)  # 默认 False：模式一不因改分布变脏
+    assert "章节分值分布" in plan_fingerprint_text(bound, include_allocation=True)
+    assert "章节分值分布" not in legacy_review_plan_block(bound)  # 旧兼容指纹不含新规则
+
+
+def test_rest_group_and_effective_conditions():
+    chapters = ["总论", "第一章", "第二章", "第三章", "第四章", "第五章", "第六章", "第七章"]
+    plan = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="1-6",
+                          chapters=["总论", "第一章", "第二章", "第三章", "第四章", "第五章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    rules = allocation_rules(plan, chapters)
+    assert rules.active and rules.groups
+    assert rules.groups[0].chapters == ("总论", "第一章", "第二章", "第三章", "第四章", "第五章")
+    assert rules.groups[1].chapters == ("第六章", "第七章")
+    assert rules.cover_chapters and not rules.cover_required and not rules.exclusive
+    # rest 动态吸收新章节
+    grown = allocation_rules(plan, [*chapters, "第八章"])
+    assert grown.groups[1].chapters == ("第六章", "第七章", "第八章")
+    # 未绑定：不生效并给原因
+    unbound = _rules_plan(chapter_weights=[PlanChapterWeight(label="前六章", chapter_range="1-6", percent=100)])
+    rules = allocation_rules(unbound, chapters)
+    assert not rules.active and "「前六章」尚未选择对应章节" in rules.reasons
+    # 绑定的章名已不存在 → 视为未绑定并提示复核
+    gone = _rules_plan(chapter_weights=[PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=["总论", "已删章"],
+                                                          percent=100)])
+    rules = allocation_rules(gone, chapters)
+    assert not rules.active and any("已不存在" in w and "复核" in w for w in rules.warnings)
+    # 组间重叠
+    overlap = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="A", chapter_range="", chapters=["总论", "第一章"], percent=50),
+        PlanChapterWeight(label="B", chapter_range="", chapters=["第一章", "第二章"], percent=50),
+    ])
+    rules = allocation_rules(overlap, chapters)
+    assert not rules.active and any("多个组" in r for r in rules.reasons)
+    # 百分比合计 / 大于 0
+    bad_sum = _rules_plan(chapter_weights=[PlanChapterWeight(label="A", chapter_range="", chapters=["总论"], percent=80)])
+    assert not allocation_rules(bad_sum, chapters).active
+    zero = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="A", chapter_range="", chapters=["总论"], percent=100),
+        PlanChapterWeight(label="B", chapter_range="", chapters=["第一章"], percent=0),
+    ])
+    assert not allocation_rules(zero, chapters).active
+    # M4：没有 rest 组且有章未分组 → 不生效
+    partial = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="", chapters=["总论", "第一章"], percent=100)])
+    rules = allocation_rules(partial, chapters)
+    assert not rules.active and "未分组" in rules.reasons[0] and "第3章《第二章》" in rules.reasons[0]
+    # 最多一个 rest 组
+    two_rest = _rules_plan(chapter_weights=[
+        PlanChapterWeight(label="R1", chapter_range="rest", percent=50),
+        PlanChapterWeight(label="R2", chapter_range="rest", percent=50)])
+    assert not allocation_rules(two_rest, chapters).active
+
+
+def test_exclusive_and_min_per_chapter_and_unconfirmed_rules_suspend():
+    chapters = ["总论", "第一章"]
+    only = _rules_plan(single_type_per_kp=True)
+    rules = allocation_rules(only, chapters)
+    assert rules.active and rules.exclusive and not rules.cover_chapters and rules.groups == ()
+    minimum = _rules_plan(min_per_chapter=1)
+    rules = allocation_rules(minimum, chapters)
+    assert rules.active and rules.cover_chapters and rules.cover_required and not rules.exclusive
+    # min_per_chapter 只支持 0/1：to_plan 超出按 1 存
+    output = ExamPlanOutput.model_validate(PLAN_OUTPUT | {"min_per_chapter": 5})
+    assert to_plan(output, None, []).min_per_chapter == 1
+    # M3：方案有未确认修改时三项规则都不生效
+    both = _rules_plan(single_type_per_kp=True, chapter_weights=only.chapter_weights)
+    rules = allocation_rules(both, chapters, has_unconfirmed_edits=True)
+    assert not rules.active and rules.reasons == ("方案有未确认的修改，规则暂停生效，请点保存并确认",)
+
+
+def test_rule_only_change_does_not_stale_notes_but_is_unconfirmed_until_confirm(m1_env):
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        store.save_draft(course, ExamPlan(exam_form="闭卷"), "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        old = store.get(course).plan
+        old_fp = store.get(course).confirmed_fingerprint
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == old_fp
+        new = old.model_copy(update={"single_type_per_kp": True})
+        store.save_edit(course, new)
+        assert plan_has_unconfirmed_edits(library, course)
+        # 确认（只改了规则）后：确认时 rebase，把按旧指纹整理的笔记跟着新指纹走，不把笔记判成按旧方案整理
+        from lecture_analyzer.exam_plans import maybe_rebase_notes_on_allocation_change
+        course, changed = store.confirm(library.course_by_id(course.id))
+        assert changed and not plan_has_unconfirmed_edits(library, course)
+        new_fp = store.get(course).confirmed_fingerprint
+        assert maybe_rebase_notes_on_allocation_change(library, course, old, old_fp, new) == 1
+        assert notes_plan_fingerprint(library.lecture_by_id(m1_env.lecture_id)) == new_fp
+        assert stale_note_lectures(library, course) == []
+        # 旧方案内容不可得（确认指纹被别的编辑覆盖）时不 rebase：保守
+        assert maybe_rebase_notes_on_allocation_change(library, course, None, old_fp, new) == 0
+
+
+def test_detect_allocation_suggestions_positive_and_negative_cases():
+    def detect(text, kind="focus"):
+        return detect_allocation_suggestions(ExamPlan(scope=[PlanScope(kind=kind, text=text)]))
+
+    hits = detect("分值分布前六章出50%后面50%")
+    [hit] = hits
+    assert hit.kind == "distribution"
+    assert [(w.label, w.chapter_range, w.percent) for w in hit.weights] == [("前6章", "1-6", 50), ("其余章节", "rest", 50)]
+    exclusive = detect("同个知识点只可能出一种题目")
+    assert [s.kind for s in exclusive] == ["exclusive"] and exclusive[0].single_type_per_kp
+    assert [s.kind for s in detect("每个知识点只出一种题型")] == ["exclusive"]
+    assert [s.kind for s in detect("同一考点仅考1种题型")] == ["exclusive"]
+    [minimum] = detect("每章至少一道题")
+    assert minimum.kind == "min_per_chapter" and minimum.min_per_chapter == 1
+    assert [s.kind for s in detect("每章最少1题")] == ["min_per_chapter"]
+    assert [s.kind for s in detect("分值分布前六章占50%、其余章节占50%")] == ["distribution"]
+    assert [s.kind for s in detect("前3章出40%，后面50%")] == []  # 合计不是 100
+    for text in ("未必只出一种题型", "每题只有一个答案", "前六章重点", "总评50%", "前六章占平时成绩50%", "知识点分布很广"):
+        assert detect(text) == [], text
+    assert detect("同个知识点只可能出一种题目", kind="exclude") == []  # 只扫 focus
+    # 已结构化的字段非空时不再给建议
+    plan = ExamPlan(scope=[PlanScope(kind="focus", text="同个知识点只可能出一种题目")], single_type_per_kp=True)
+    assert detect_allocation_suggestions(plan) == []
+    plan = ExamPlan(scope=[PlanScope(kind="focus", text="同个知识点只可能出一种题目")],
+                    chapter_weights=[PlanChapterWeight(label="A", chapter_range="rest", percent=100)])
+    assert [s.kind for s in detect_allocation_suggestions(plan)] == ["exclusive"]
+
+
+def test_rules_form_save_validation_and_rest_computed(m1_env):
+    """表单解析：保存分布 + 章节归组；rest 组余数由 computed 补齐、chapters 清空；非法输入返回表单错误。"""
+    _run(m1_env)  # 建立课程记忆（章节：药理学总论）
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}/exam-plan/save"
+    form = _plan_form(
+        cw_ref=["", ""], cw_name=["全部", ""], cw_range=["rest", ""], cw_percent=["", ""],
+        single_type_per_kp="1", ch_name=["药理学总论"], ch_group=["全部"],
+    )
+    saved = _post(client, url, action="save", **form)
+    assert saved.status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert plan.single_type_per_kp and plan.min_per_chapter == 0
+    [weight] = plan.chapter_weights
+    assert (weight.label, weight.chapter_range, weight.percent, weight.chapters) == ("全部", "rest", 100, [])
+    assert plan.chapter_weights[0].evidence.source == "user"
+
+    # 分组名称非空、百分比 0–100、合计 100、最多一个 rest、章名存在、不重复提交
+    bad_forms = [
+        dict(cw_name=["A"], cw_range=["1-1"], cw_percent=["50"], ch_name=["药理学总论"], ch_group=["A"]),
+        dict(cw_name=["A"], cw_range=[""], cw_percent=["101"]),
+        dict(cw_name=[""], cw_range=["rest"], cw_percent=["100"]),
+        dict(cw_name=["A", "A"], cw_range=["", ""], cw_percent=["50", "50"]),
+        dict(cw_name=["A", "B"], cw_range=["rest", "rest"], cw_percent=["50", "50"]),
+        dict(cw_name=["A"], cw_range=[""], cw_percent=["100"], ch_name=["不存在的章"], ch_group=["A"]),
+        dict(cw_name=["A"], cw_range=[""], cw_percent=["100"], ch_name=["药理学总论", "药理学总论"],
+             ch_group=["A", "A"]),
+        dict(cw_name=["A"], cw_range=[""], cw_percent=["100"], ch_name=["药理学总论"], ch_group=["不存在"]),
+    ]
+    for bad in bad_forms:
+        fields = _plan_form(**bad)
+        assert _post(client, url, action="save", **fields).status_code == 400, bad
+
+    # 已有章节绑定再次保存（不提交 ch_name）：保留原绑定；提交 ch_full 清空则解除绑定
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        old = store.get(course).plan
+        bound = old.model_copy(update={"chapter_weights": [old.chapter_weights[0].model_copy(
+            update={"label": "前几章", "chapter_range": "1-1", "chapters": ["药理学总论"], "percent": 100})]})
+        store.save_edit(course, bound)
+    form2 = _plan_form(cw_ref=["0", ""], cw_name=["前几章", ""], cw_range=["1-1", ""], cw_percent=["100", ""])
+    assert _post(client, url, action="save", **form2).status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert plan.chapter_weights[0].chapters == ["药理学总论"]
+    form3 = _plan_form(cw_ref=["0", ""], cw_name=["前几章", ""], cw_range=["1-1", ""], cw_percent=["100", ""],
+                       ch_name=["药理学总论"], ch_group=[""])
+    assert _post(client, url, action="save", **form3).status_code == 303
+    with Library(_db(m1_env)) as library:
+        plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert plan.chapter_weights[0].chapters == []
+
+
+def test_plan_page_fill_rules_prefills_without_saving_and_shows_binding_table(m1_env):
+    from lecture_analyzer.exam_plans import PlanChapterWeight
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        plan = ExamPlan(scope=[
+            PlanScope(kind="focus", text="分值分布前六章出50%后面50%"),
+            PlanScope(kind="focus", text="同个知识点只可能出一种题目"),
+        ])
+        ExamPlanStore(library).save_draft(course, plan, "m")
+    client = _client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "发现 2 条可以转成程序规则的重点" in page
+    assert f'href="/courses/{m1_env.course_id}?fill_rules=1#exam-plan">填入规则</a>' in page
+    assert "章节归组" in page and "药理学总论" in page
+    assert 'name="cw_name" maxlength="40" value="前6章"' not in page  # 未点填入规则：表单里没有建议
+    filled = client.get(f"/courses/{m1_env.course_id}?fill_rules=1").text
+    assert 'name="cw_name" maxlength="40" value="前6章"' in filled
+    assert 'value="1-6"' in filled and 'value="50"' in filled and 'name="cw_percent" inputmode="decimal" value="50"' in filled
+    assert "已选" in filled and "可考" in filled
+    assert 'name="single_type_per_kp" value="1" checked' in filled
+    # GET 只预填表单，不写库，原 focus 文本保留
+    with Library(_db(m1_env)) as library:
+        stored = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert stored.chapter_weights == [] and not stored.single_type_per_kp
+    assert [s.text for s in stored.scope] == ["分值分布前六章出50%后面50%", "同个知识点只可能出一种题目"]
+
+
+def test_plan_page_shows_unconfirmed_line_and_readonly_rules_and_binding_alert(m1_env):
+    from lecture_analyzer.exam_plans import PlanChapterWeight
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        plan = ExamPlan(exam_form="闭卷", single_type_per_kp=True, chapter_weights=[
+            PlanChapterWeight(label="前几章", chapter_range="1-1", chapters=["药理学总论"], percent=100)])
+        store.save_draft(course, plan, "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+    client = _client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "章节分值分布" in page and "生效" in page and "同一知识点只出一种题型" in page
+    assert "当前有未确认的修改" not in page
+    # 只保存一个规则修改：未确认 → 规则暂停生效并提示
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        stored = ExamPlanStore(library).get(course)
+        ExamPlanStore(library).save_edit(course, stored.plan.model_copy(update={"min_per_chapter": 1}))
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "当前有未确认的修改" in page and "规则暂停生效，请点保存并确认" in page
+
+
+def test_reanalyze_preserves_bound_chapters(m1_env):
+    from lecture_analyzer.pipeline.exam_plan import _preserve_chapter_bindings, analyze_exam_plan
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        old = ExamPlan(chapter_weights=[
+            PlanChapterWeight(label="前几章", chapter_range="1-1", chapters=["药理学总论"], percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ])
+        ExamPlanStore(library).save_draft(course, old, "m")
+    output = PLAN_OUTPUT | {
+        "chapter_weights": [
+            {"label": "前几章", "chapter_range": "1-1", "percent": 50, "source": "user", "quote": "", "segment_ids": []},
+            {"label": "其余章节", "chapter_range": "rest", "percent": 50, "source": "user", "quote": "",
+             "segment_ids": []},
+        ],
+        "single_type_per_kp": True, "min_per_chapter": 0,
+    }
+    m1_env.routes["ExamPlanOutput"] = [json.dumps(output, ensure_ascii=False)]
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        result = analyze_exam_plan(m1_env.cfg, library, course, user_text="按说明分析")
+    assert result.plan.chapter_weights[0].chapters == ["药理学总论"]
+    assert result.plan.chapter_weights[1].chapters == []
+    assert result.plan.single_type_per_kp
+    # 组名/范围提示不同的新组不沿用旧绑定（模型重新分析的组 chapters 为空）
+    changed = old.model_copy(update={"chapter_weights": [old.chapter_weights[0].model_copy(
+        update={"label": "另一个组", "chapters": []})]})
+    merged = _preserve_chapter_bindings(changed, old)
+    assert merged.chapter_weights[0].chapters == []
+
+
+def test_book_plan_payload_omits_default_new_keys():
+    from lecture_analyzer.books import _plan_book_payload
+    plain = ExamPlan.model_validate(COURSE3_PLAN)
+    payload = _plan_book_payload(plain)
+    assert "chapter_weights" not in payload and "single_type_per_kp" not in payload and "min_per_chapter" not in payload
+    assert set(payload) == set(COURSE3_PLAN)
+    with_rules = _rules_plan(single_type_per_kp=True, min_per_chapter=1,
+                             chapter_weights=[PlanChapterWeight(label="全部", chapter_range="rest", percent=100)])
+    payload = _plan_book_payload(with_rules)
+    assert payload["single_type_per_kp"] is True and payload["min_per_chapter"] == 1 and payload["chapter_weights"]

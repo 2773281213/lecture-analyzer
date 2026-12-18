@@ -18,8 +18,8 @@ from dataclasses import dataclass
 from ..asr.base import Segment
 from ..config import AppConfig
 from ..exam_plans import (
-    MAX_ITEMS, MAX_TEXT, MAX_TYPES, ExamPlan, ExamPlanStore, PlanComponent, PlanEvidence, PlanQuestionType,
-    PlanRule, PlanScope, normalize_type, stamp_notes_plan,
+    MAX_ITEMS, MAX_TEXT, MAX_TYPES, ExamPlan, ExamPlanStore, PlanChapterWeight, PlanComponent, PlanEvidence,
+    PlanQuestionType, PlanRule, PlanScope, maybe_rebase_notes_on_allocation_change, normalize_type, stamp_notes_plan,
 )
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
@@ -37,6 +37,7 @@ PLAN_MATERIAL_KINDS = ("notice", "review_outline")
 KEYWORDS = re.compile(
     r"考试|考核|考查|期末|期中|题型|分值|满分|总分|卷面|闭卷|开卷|平时成绩|平时分|总评|及格|出题|考题|试卷|"
     r"名词解释|简答|论述|病例分析|案例分析|选择题|填空题|判断题|计算题|答题|得分|扣分|不考|要考|必考|"
+    r"占比|分布|总论|各论|前.{0,3}章|知识点.{0,10}题型|只出一种|"
     r"\b(?:final[- ]exam|midterm[- ]exam|exams?|quiz(?:zes)?|grading|syllabus|open[- ]book|closed[- ]book|"
     r"multiple[- ]choice|short[- ]answer|essay[- ]questions?|true[- /]false|fill[- ]in[- ]the[- ]blank)\b|"
     r"중간고사|기말고사|중간\s*시험|기말\s*시험|시험|배점|만점|총점|객관식|주관식|서술형|단답형|논술|오픈북|클로즈드북|"
@@ -195,7 +196,7 @@ def analyze_exam_plan(
         raise
     used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手
     library.log_call(None, "exam_plan", used, result.usage, course_id=course.id)
-    plan = to_plan(result.output, source, segments).computed()
+    plan = _preserve_chapter_bindings(to_plan(result.output, source, segments), stored.plan if stored else None).computed()
     course = store.save_draft(course, plan, used.model)
     unverified = sum(not e.verified for e in plan_evidences(plan))
     notes = [f"题型 {len(plan.question_types)} 种、答题要求 {len(plan.answer_rules)} 条、考试范围 {len(plan.scope)} 条"]
@@ -250,13 +251,35 @@ def to_plan(output: ExamPlanOutput, source: Lecture | None, segments: Sequence[S
                       for r in output.answer_rules if r.text.strip()][:MAX_ITEMS],
         scope=[PlanScope(kind=s.kind, text=s.text.strip()[:MAX_TEXT], evidence=evidence(s.source, s.quote, s.segment_ids))
                for s in output.scope if s.text.strip()][:MAX_ITEMS],
+        chapter_weights=[PlanChapterWeight(
+            label=w.label.strip()[:40], chapter_range=w.chapter_range.strip()[:10], percent=max(w.percent, 0),
+            evidence=evidence(w.source, w.quote, w.segment_ids),
+        ) for w in output.chapter_weights if w.label.strip()][:MAX_ITEMS],
+        single_type_per_kp=bool(output.single_type_per_kp),
+        min_per_chapter=1 if output.min_per_chapter >= 1 else 0,
         not_mentioned=[x.strip()[:20] for x in output.not_mentioned if x.strip()][:10],
     )
 
 
+def _preserve_chapter_bindings(plan: ExamPlan, old: ExamPlan | None) -> ExamPlan:
+    """重新分析时：新结果的组若与旧组 label/chapter_range 相同，沿用旧绑定 chapters（rest 组始终清空）。"""
+    if old is None or not plan.chapter_weights or not old.chapter_weights:
+        return plan
+    old_bindings = {(w.label, w.chapter_range): list(w.chapters) for w in old.chapter_weights}
+    weights = []
+    for weight in plan.chapter_weights:
+        if weight.chapter_range == "rest":
+            weights.append(weight.model_copy(update={"chapters": []}))
+        elif (weight.label, weight.chapter_range) in old_bindings:
+            weights.append(weight.model_copy(update={"chapters": old_bindings[(weight.label, weight.chapter_range)]}))
+        else:
+            weights.append(weight)
+    return plan.model_copy(update={"chapter_weights": weights})
+
+
 def plan_evidences(plan: ExamPlan) -> list[PlanEvidence]:
-    return [x.evidence for group in (plan.components, plan.question_types, plan.answer_rules, plan.scope)
-            for x in group]
+    return [x.evidence for group in (plan.components, plan.question_types, plan.answer_rules, plan.scope,
+                                     plan.chapter_weights) for x in group]
 
 
 # ---------- 关卡 ----------
@@ -284,10 +307,12 @@ def ensure_exam_plan(cfg: AppConfig, library: Library, course: Course, report: R
     if cfg.exam_plan.auto_confirm:
         stored = store.get(course)
         previous = stored.confirmed_fingerprint if stored else ""
+        old_plan = stored.plan if stored else None
         noted = library.noted_lecture_count(course.id)
         course, changed = store.confirm(course)
         if changed and noted:  # 自动采用时按默认选项处理：已有笔记保持不变，页面会提示按旧方案整理
             stamp_notes_plan(library, course, previous)
+            maybe_rebase_notes_on_allocation_change(library, course, old_plan, previous, stored.plan if stored else None)
         report("已按配置自动采用考试方案（auto_confirm）")
         return course
     raise AwaitingExamPlan(f"已分析出「{course.name}」的考试方案，请到课程页核对、修改并确认，确认后接着整理笔记"

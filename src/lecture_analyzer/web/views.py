@@ -138,7 +138,8 @@ class KPRow:
     review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
 
 
-def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfig) -> dict[str, Any]:
+def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfig,
+                fill_rules: bool = False) -> dict[str, Any]:
     tags = library.course_tags(course)
     lectures = library.lectures(course)
     chapters = _kp_chapters(library, course)
@@ -171,7 +172,7 @@ def course_view(library: Library, course: Course, tag: str | None, cfg: AppConfi
         **progress([row for _, rows in chapters for row in rows]),
         **review_status(library, course, chapters),
         "review_pending": review_pending(library, course),
-        **plan_context(library, course, cfg),
+        **plan_context(library, course, cfg, fill_rules=fill_rules),
     }
 
 

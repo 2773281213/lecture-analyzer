@@ -99,6 +99,16 @@ class PlanScope(BaseModel):
     evidence: PlanEvidence = Field(default_factory=PlanEvidence)
 
 
+class PlanChapterWeight(BaseModel):
+    """章节分值分布的一个分组：如「前六章 50%」「其余章节 50%」。"""
+
+    label: str = ""  # 展示名/原话，如「前六章」「其余章节」
+    chapter_range: str = ""  # "1-6" | "3" | "7-" | "rest" | ""（预选提示，不是绑定）
+    chapters: list[str] = Field(default_factory=list)  # 已绑定的课程记忆章名；空 = 未绑定
+    percent: float = 0  # 0–100
+    evidence: PlanEvidence = Field(default_factory=PlanEvidence)
+
+
 class ExamPlan(BaseModel):
     exam_form: str = ""
     duration_minutes: int = 0
@@ -108,9 +118,12 @@ class ExamPlan(BaseModel):
     answer_rules: list[PlanRule] = Field(default_factory=list)
     scope: list[PlanScope] = Field(default_factory=list)
     not_mentioned: list[str] = Field(default_factory=list)
+    chapter_weights: list[PlanChapterWeight] = Field(default_factory=list)  # 章节分值分布（v0.10）
+    single_type_per_kp: bool = False  # 同一知识点只出一种题型（v0.10）
+    min_per_chapter: int = 0  # 每章至少 1 个考点（v0.10，只支持 0 或 1）
 
     def computed(self) -> ExamPlan:
-        """补上各题型的题型代码、合计分值和占比（全部由代码算）。"""
+        """补上各题型的题型代码、合计分值和占比，以及 rest 组的余数百分比（全部由代码算）。"""
         types = []
         for item in self.question_types:
             total = item.count * item.points_each if item.count > 0 and item.points_each > 0 else item.total_points
@@ -120,7 +133,8 @@ class ExamPlan(BaseModel):
         base = max(sum(item.total_points for item in types), self.total_points)
         types = [item.model_copy(update={"share": round(item.total_points / base, 4) if base > 0 else 0})
                  for item in types]
-        return self.model_copy(update={"question_types": types})
+        return self.model_copy(update={"question_types": types,
+                                       "chapter_weights": _computed_weights(self.chapter_weights)})
 
     @property
     def types_total(self) -> float:
@@ -141,17 +155,35 @@ class ExamPlan(BaseModel):
         return next((item for item in self.question_types if item.key == key), None)
 
     def fingerprint(self) -> str:
-        """方案内容的指纹（不含出处）：确认时与上次确认的比较，内容没变就不重新整理笔记。"""
+        """方案内容的指纹（不含出处）：确认时与上次确认的比较，内容没变就不重新整理笔记。
+
+        新增的三个分配规则字段在默认值（[] / False / 0）时从载荷中删除，保证无规则方案的指纹
+        与 v0.9.0 逐字节一致；有规则时纳入（chapters 排序去重，percent 规范化为最多 2 位小数）。
+        """
+        content = self.model_dump(exclude={"components": {"__all__": {"evidence"}},
+                                           "question_types": {"__all__": {"evidence"}},
+                                           "answer_rules": {"__all__": {"evidence"}},
+                                           "scope": {"__all__": {"evidence"}},
+                                           "chapter_weights": {"__all__": {"evidence"}}})
+        return hashlib.sha256(json.dumps(_allocation_fingerprint_payload(content), ensure_ascii=False,
+                                          sort_keys=True).encode()).hexdigest()[:16]
+
+    def content_fingerprint(self) -> str:
+        """不含三个新字段的方案指纹：无规则时等于 fingerprint()。"""
         content = self.model_dump(exclude={"components": {"__all__": {"evidence"}},
                                            "question_types": {"__all__": {"evidence"}},
                                            "answer_rules": {"__all__": {"evidence"}},
                                            "scope": {"__all__": {"evidence"}}})
+        content.pop("chapter_weights", None)
+        content.pop("single_type_per_kp", None)
+        content.pop("min_per_chapter", None)
         return hashlib.sha256(json.dumps(content, ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:16]
 
     @property
     def is_empty(self) -> bool:
         return not (self.exam_form or self.duration_minutes or self.total_points or self.components
-                    or self.question_types or self.answer_rules or self.scope)
+                    or self.question_types or self.answer_rules or self.scope
+                    or self.chapter_weights or self.single_type_per_kp or self.min_per_chapter)
 
 
 def is_phantom_other_type(item: PlanQuestionType) -> bool:
@@ -195,6 +227,116 @@ def normalize_plan_types(plan: ExamPlan) -> ExamPlan:
     if not changed:
         return plan
     return plan.model_copy(update={"question_types": kept}).computed()
+
+
+def _computed_weights(weights: list[PlanChapterWeight]) -> list[PlanChapterWeight]:
+    """补上 rest 组的余数百分比：rest 组 percent == 0 且其余组合计 < 100 时自动补成余数。"""
+    rest_index = next((i for i, w in enumerate(weights) if w.chapter_range == "rest"), None)
+    if rest_index is None:
+        return weights
+    total = sum(w.percent for i, w in enumerate(weights) if i != rest_index)
+    if weights[rest_index].percent == 0 and total < 100:
+        updated = [w.model_copy(update={"percent": round(100 - total, 2)}) if i == rest_index else w
+                   for i, w in enumerate(weights)]
+        return updated
+    return weights
+
+
+def _allocation_fingerprint_payload(content: dict) -> dict:
+    """指纹载荷里对分配规则字段做规范化：默认值时删除，有值时 chapters 排序去重、percent 保留最多 2 位小数。"""
+    if not content.get("chapter_weights"):
+        content.pop("chapter_weights", None)
+    else:
+        content["chapter_weights"] = [
+            {**w, "chapters": sorted(set(w.get("chapters") or [])),
+             "percent": round(float(w.get("percent", 0)), 2)}
+            for w in content["chapter_weights"]
+        ]
+    if not content.get("single_type_per_kp"):
+        content.pop("single_type_per_kp", None)
+    if not content.get("min_per_chapter"):
+        content.pop("min_per_chapter", None)
+    return content
+
+
+# ---------- 旧重点文本识别（确定性，零模型费用） ----------
+
+_CN_RANGE = re.compile(r"前([一二三四五六七八九十]+)章")
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_DISTRIBUTION_RE = re.compile(
+    r"(?:分值分布)?前(\d+)章(?:出|占)?(\d{1,3}(?:\.\d{1,2})?)%[、,，/]?(?:后面|其余|剩下)(?:章节|章)?(?:出|占)?"
+    r"(\d{1,3}(?:\.\d{1,2})?)%"
+)
+_EXCLUSIVE_RE = re.compile(
+    r"(?:同个|同一(?:个)?|每个)(?:知识点|考点)(?:只(?:可能|能|会)?|仅)(?:出|考)(?:一|1)种(?:题目|题型)")
+_MIN_PER_RE = re.compile(r"每章(?:至少|最少)(?:一|1)(?:道)?题")
+
+
+def _cn_to_arabic(text: str) -> str:
+    """一～二十的中文数字 → 阿拉伯数字（十、十一…十九、二十）。"""
+    if text.isdigit():
+        return text
+    if text == "十":
+        return "10"
+    if text == "二十":
+        return "20"
+    if text.startswith("十") and len(text) == 2 and text[1] in _CN_DIGITS:
+        return str(10 + _CN_DIGITS[text[1]])
+    if text in _CN_DIGITS:
+        return str(_CN_DIGITS[text])
+    return text
+
+
+def _normalize_sentence(text: str) -> str:
+    """旧文本识别的归一化：全角转半角、去空白、去末尾句号；中文数字只把范围数字（前N章）转成阿拉伯数字。"""
+    import unicodedata
+
+    value = unicodedata.normalize("NFKC", text)
+    value = re.sub(r"\s+", "", value).rstrip("。.")
+    return _CN_RANGE.sub(lambda match: "前" + _cn_to_arabic(match.group(1)) + "章", value)
+
+
+@dataclass(frozen=True)
+class AllocationSuggestion:
+    """一条可以转成程序规则的旧重点文本建议。"""
+
+    kind: str  # distribution / exclusive / min_per_chapter
+    text: str  # 原 scope 文本
+    weights: tuple[PlanChapterWeight, ...] = ()  # distribution 建议的两个分组
+    single_type_per_kp: bool = False
+    min_per_chapter: int = 0
+
+
+def detect_allocation_suggestions(plan: ExamPlan) -> list[AllocationSuggestion]:
+    """只扫 scope 里 kind=focus 的条目，整句识别可转成结构化规则的重点文本。
+
+    只在对应结构化字段为空时给出建议（已结构化的规则不再重复提示）。
+    """
+    suggestions: list[AllocationSuggestion] = []
+    has_distribution = bool(plan.chapter_weights)
+    has_exclusive = plan.single_type_per_kp
+    has_min = plan.min_per_chapter >= 1
+    for item in plan.scope:
+        if item.kind != "focus":
+            continue
+        text = _normalize_sentence(item.text)
+        if not has_distribution:
+            match = _DISTRIBUTION_RE.fullmatch(text)
+            if match:
+                n, p1, p2 = int(match.group(1)), float(match.group(2)), float(match.group(3))
+                if p1 > 0 and p2 > 0 and abs(p1 + p2 - 100) <= 0.01:
+                    suggestions.append(AllocationSuggestion(
+                        "distribution", item.text,
+                        weights=(
+                            PlanChapterWeight(label=f"前{n}章", chapter_range=f"1-{n}", percent=p1),
+                            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=p2),
+                        ),
+                    ))
+        if not has_exclusive and _EXCLUSIVE_RE.fullmatch(text):
+            suggestions.append(AllocationSuggestion("exclusive", item.text, single_type_per_kp=True))
+        if not has_min and _MIN_PER_RE.fullmatch(text):
+            suggestions.append(AllocationSuggestion("min_per_chapter", item.text, min_per_chapter=1))
+    return suggestions
 
 
 @dataclass(frozen=True)
@@ -340,6 +482,23 @@ def stale_note_lectures(library: Library, course: Course) -> list[Lecture]:
     return stale
 
 
+def maybe_rebase_notes_on_allocation_change(
+    library: Library, course: Course, old_plan: ExamPlan | None, old_fp: str, new_plan: ExamPlan | None,
+) -> int:
+    """确认方案后：如果只是改了分配规则（内容指纹不变），让按旧指纹整理的笔记跟着新指纹走。
+
+    - 旧的已确认方案内容可得（old_plan.fingerprint() == old_fp）且内容指纹与新版一致时才 rebase；
+    - 旧方案内容不可得（例如只保存已覆盖确认版）时不 rebase（保守，笔记会被判成按旧方案整理）。
+    """
+    if not old_fp or old_plan is None or new_plan is None:
+        return 0
+    if old_plan.fingerprint() != old_fp:
+        return 0
+    if old_plan.content_fingerprint() != new_plan.content_fingerprint():
+        return 0
+    return rebase_notes_plan(library, course, old_fp, new_plan.fingerprint())
+
+
 def rebase_notes_plan(library: Library, course: Course, old: str, new: str) -> int:
     """把「按 old 版方案整理」的笔记改记为 new 版，返回改了几讲。
 
@@ -401,8 +560,8 @@ def type_line(item: PlanQuestionType) -> str:
     return "，".join(parts)
 
 
-def plan_text(plan: ExamPlan) -> str:
-    """方案的文字说明（提示词、导出共用）。"""
+def plan_text(plan: ExamPlan, include_allocation: bool = True) -> str:
+    """方案的文字说明（提示词、导出共用）。include_allocation 为真时才追加章节分布与出题约束。"""
     lines: list[str] = []
     head = [plan.exam_form or "",
             f"考试 {plan.duration_minutes} 分钟" if plan.duration_minutes else "",
@@ -422,9 +581,34 @@ def plan_text(plan: ExamPlan) -> str:
     if plan.scope:
         lines.append("- 考试范围：")
         lines += [f"  - {SCOPE_LABELS[item.kind]}：{item.text}" for item in plan.scope]
+    if include_allocation:
+        lines += _allocation_lines(plan)
     if plan.not_mentioned:
         lines.append("- 老师没有提到：" + "、".join(plan.not_mentioned))
     return "\n".join(lines)
+
+
+def _allocation_lines(plan: ExamPlan) -> list[str]:
+    """章节分布与出题约束的文字：只有存在新规则时才追加。"""
+    lines: list[str] = []
+    if plan.chapter_weights:
+        parts = []
+        for weight in plan.chapter_weights:
+            label = weight.label or ("其余章节" if weight.chapter_range == "rest" else "未命名分组")
+            if weight.chapter_range == "rest":
+                body = label
+            else:
+                body = f"{label}（{'、'.join(weight.chapters) if weight.chapters else '待绑定章节'}）"
+            parts.append(f"{body} {_points(weight.percent)}%")
+        lines.append("- 章节分值分布：" + "；".join(parts))
+    constraints = []
+    if plan.single_type_per_kp:
+        constraints.append("同一知识点只出一种题型")
+    if plan.min_per_chapter >= 1:
+        constraints.append("每章至少 1 个考点")
+    if constraints:
+        lines.append("- 出题约束：" + "、".join(constraints))
+    return lines
 
 
 # 各步骤怎么用考试方案（附在方案后面）
@@ -457,11 +641,11 @@ _PLAN_USES = {
 
 def plan_block(plan: ExamPlan | None, use: str = "") -> str:
     """附加在整理笔记、总复习、考前报告、问答提示词里的考试方案，use 为步骤（附上这一步怎么用方案）；
-    没有方案时为空字符串，提示词与没有这个功能时完全一样。"""
+    没有方案时为空字符串，提示词与没有这个功能时完全一样。只有考前报告（report）能看到章节分布与出题约束。"""
     if plan is None or plan.is_empty:
         return ""
-    return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n" + plan_text(plan) + "\n"
-            + _PLAN_USES.get(use, ""))
+    return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n"
+            + plan_text(plan, include_allocation=use == "report") + "\n" + _PLAN_USES.get(use, ""))
 
 
 # v0.7.0 及以前的总复习用法句，冻结在这里只用于识别旧记录（见 legacy_review_plan_block）
@@ -472,16 +656,22 @@ _LEGACY_REVIEW_PLAN_USE = (
 )
 
 
-def plan_fingerprint_text(plan: ExamPlan | None) -> str:
-    """只含方案内容本身（不含内置用法句），专供总复习算材料指纹。"""
-    return "" if plan is None or plan.is_empty else plan_text(plan)
+def plan_fingerprint_text(plan: ExamPlan | None, include_allocation: bool = False) -> str:
+    """只含方案内容本身（不含内置用法句），专供总复习算材料指纹。
+
+    模式一（按章节）用 False：改章节分布不会让章节讲义全部变脏；模式二（按题型）用 True：规则变化 → 题型记录 stale。
+    """
+    return "" if plan is None or plan.is_empty else plan_text(plan, include_allocation=include_allocation)
 
 
 def legacy_review_plan_block(plan: ExamPlan | None) -> str:
-    """v0.7.0 及以前算总复习指纹所用的旧 plan_block，只用于把旧记录识别为 upgradable。"""
+    """v0.7.0 及以前算总复习指纹所用的旧 plan_block，只用于把旧记录识别为 upgradable。
+
+    旧版不含章节分布与出题约束，所以这里用 include_allocation=False（改规则不会让旧章节误判为 upgradable）。
+    """
     if plan is None or plan.is_empty:
         return ""
-    return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n" + plan_text(plan) + "\n"
+    return ("\n本课程的考试方案（已由用户确认，后续分析以此为准）：\n" + plan_text(plan, include_allocation=False) + "\n"
             + _LEGACY_REVIEW_PLAN_USE)
 
 

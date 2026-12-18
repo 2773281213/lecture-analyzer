@@ -20,15 +20,16 @@ from pydantic import BaseModel
 from ..config import AppConfig, ScoringConfig
 from ..exam_plans import (
     SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanQuestionType, legacy_review_plan_block, normalize_plan_types,
-    normalize_type, plan_fingerprint_text,
+    normalize_type, plan_fingerprint_text, plan_has_unconfirmed_edits,
 )
 from ..knowledge import CourseMemory, KnowledgePoint, StoredTypeMap
 from ..library import Course, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile
 from ..prompts import load_prompt
-from ..render import display_aliases
+from ..render import display_aliases, group_by_chapter
 from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import demote_headings, normalize_zh
+from .allocation import AllocRules, allocation_rules
 from .extract import instructions_block, instructions_fingerprint_block
 from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
@@ -529,6 +530,21 @@ def _type_group_input(material: CourseMaterial, target: TargetType, primary: Seq
     return data
 
 
+def course_chapters(library: Library, course: Course) -> tuple[str, ...]:
+    """当前课程记忆的章节顺序（与页面、分配器共用同一口径）。"""
+    return tuple(chapter for chapter, _ in group_by_chapter(CourseMemory(library).tree(course)))
+
+
+def course_allocation_rules(library: Library, course: Course, plan: ExamPlan | None = None) -> AllocRules:
+    """按方案与当前课程章节解析分配规则；方案有未确认修改时规则一律不生效（M3）。"""
+    if plan is None:
+        plan = ExamPlanStore(library).active(course)
+    if plan is None:
+        return allocation_rules(None, ())
+    return allocation_rules(plan, course_chapters(library, course),
+                            has_unconfirmed_edits=plan_has_unconfirmed_edits(library, course))
+
+
 def plan_type_review(
     library: Library, course: Course, regenerate_all: bool = False, *,
     assignments: dict[int, list[str]] | None = None, material: CourseMaterial | None = None,
@@ -541,8 +557,10 @@ def plan_type_review(
     """
     material = material or CourseMaterial(library, course)
     active_plan = ExamPlanStore(library).active(course)
-    exam_plan = plan_fingerprint_text(active_plan)
-    legacy_plan = legacy_review_plan_block(active_plan)
+    exam_plan = plan_fingerprint_text(active_plan, include_allocation=True)
+    # M12：规则生效时禁用旧兼容指纹匹配，旧记录不能以 upgradable 绕过新规则
+    rules = course_allocation_rules(library, course, active_plan)
+    legacy_plan = "" if rules.active else legacy_review_plan_block(active_plan)
     if assignments is None:
         plan = build_assignment_plan(library, course, material)
         stored = CourseMemory(library).type_map(course.id)

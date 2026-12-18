@@ -323,6 +323,17 @@ class PlanScopeOut(BaseModel):
     segment_ids: list[int] = Field(description="lecture 出处的转写句子编号；其他出处为空列表")
 
 
+class PlanChapterWeightOut(BaseModel):
+    """章节分值分布的一个分组（模型只给预选提示，不能直接绑定章名）。"""
+
+    label: str = Field(description="分组展示名，如 前六章、其余章节")
+    chapter_range: str = Field(description="章节范围提示，如 1-6、3、7-、rest；无法确定时为空字符串")
+    percent: float = Field(description="这组占卷面的百分比，如 50；没有说时填 0")
+    source: PlanSourceType = Field(description=_SOURCE_DESC)
+    quote: str = Field(description=_QUOTE_DESC)
+    segment_ids: list[int] = Field(description="lecture 出处的转写句子编号；其他出处为空列表")
+
+
 class ExamPlanOutput(BaseModel):
     exam_form: str = Field(description="考核方式，如 闭卷笔试、开卷、机考、论文；来源里没有提到时填空字符串")
     duration_minutes: int = Field(description="考试时长（分钟）；没有说时填 0")
@@ -331,6 +342,9 @@ class ExamPlanOutput(BaseModel):
     question_types: list[PlanQuestionTypeOut] = Field(description="题型及分值；没有说时为空列表")
     answer_rules: list[PlanRuleOut] = Field(description="老师规定的答题方向和要求；没有说时为空列表")
     scope: list[PlanScopeOut] = Field(description="考试范围、不考的内容、重点；没有说时为空列表")
+    chapter_weights: list[PlanChapterWeightOut] = Field(description="章节分值分布；没有说时为空列表")
+    single_type_per_kp: bool = Field(description="老师是否要求同一知识点只出一种题型；没有说时填 false")
+    min_per_chapter: int = Field(description="老师是否要求每章至少出一道题：是填 1，否填 0")
     not_mentioned: list[str] = Field(
         description="来源里没有提到的项目，从 考核方式、成绩构成、题型、分值、答题要求、考试范围 里选")
 

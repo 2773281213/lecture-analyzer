@@ -111,7 +111,8 @@ def test_d6_5_ensure_exam_plan_allows_imported_notice_without_transcript(m1_env)
     db = m1_env.cfg.data_dir / "lecture.db"
     m1_env.routes["ExamPlanOutput"] = [json.dumps({
         "exam_form": "闭卷", "duration_minutes": 90, "total_points": 100,
-        "components": [], "question_types": [], "answer_rules": [], "scope": [], "not_mentioned": [],
+        "components": [], "question_types": [], "answer_rules": [], "scope": [],
+        "chapter_weights": [], "single_type_per_kp": False, "min_per_chapter": 0, "not_mentioned": [],
     }, ensure_ascii=False)]
     with Library(db) as library:
         course = library.update_course(m1_env.course_id, exam_plan="unset")

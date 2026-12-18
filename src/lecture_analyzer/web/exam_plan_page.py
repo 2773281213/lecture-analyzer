@@ -14,25 +14,32 @@
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, TypeVar
+import re
+from typing import Any, Callable, Sequence, TypeVar
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 
 from ..config import AppConfig
 from ..exam_plans import (
-    MAX_ITEMS, MAX_TEXT, MAX_TYPES, QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanComponent,
-    PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, is_phantom_other_type,
-    plan_has_unconfirmed_edits, rebase_notes_plan, stale_note_lectures, stamp_notes_plan, strip_phantom_other_types,
+    MAX_ITEMS, MAX_TEXT, MAX_TYPES, QUESTION_TYPES, SCOPE_LABELS, ExamPlan, ExamPlanStore, PlanChapterWeight,
+    PlanComponent, PlanEvidence, PlanQuestionType, PlanRule, PlanScope, clean_user_text, detect_allocation_suggestions,
+    is_phantom_other_type, maybe_rebase_notes_on_allocation_change, plan_has_unconfirmed_edits, rebase_notes_plan,
+    stale_note_lectures, stamp_notes_plan, strip_phantom_other_types,
 )
+from ..knowledge import CourseMemory
 from ..library import Course, Library
+from ..pipeline.allocation import allocation_rules
+from ..pipeline.materials import material_hits
 from ..pipeline.renotes import estimate_renotes
+from ..pipeline.review import kp_priority
+from ..render import group_by_chapter
 from .forms import (
     LONG_FORM_BYTES, Form, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job,
 )
 
 router = APIRouter()
-PLAN_FORM_FIELDS = 600  # 题型 12 行 × 7 列，答题要求、范围、成绩构成各 30 行 × 3 列
+PLAN_FORM_FIELDS = 1200  # 原有表格 + 章节分组（最多 30 行 × 3 列 + 每章一行归属），随章节下拉扩大
 CATEGORY_FILLED: dict[str, Callable[[ExamPlan], bool]] = {
     "考核方式": lambda p: bool(p.exam_form),
     "考试时长": lambda p: bool(p.duration_minutes),
@@ -72,7 +79,8 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         stored = store.get(course)
         previous = stored.plan if stored and stored.plan else ExamPlan()
         previous_fingerprint = stored.confirmed_fingerprint if stored else ""
-        plan = parse_plan(form, previous)
+        chapters = [chapter for chapter, _ in group_by_chapter(CourseMemory(library).tree(course))]
+        plan = parse_plan(form, previous, chapters)
         store.save_edit(course, plan)
         if form.get("action") != "confirm":
             flash(request, "已保存考试方案（还没有确认）")
@@ -85,6 +93,8 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         if changed and noted:
             # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
             stamp_notes_plan(library, course, previous_fingerprint)
+            # 只改了分配规则（内容指纹不变）时，让旧笔记跟着新指纹走，不被判成按旧方案整理
+            maybe_rebase_notes_on_allocation_change(library, course, previous, previous_fingerprint, plan)
         if requested and course.slides == "unset":
             flash(request, "已确认考试方案。这门课还没有选择是否提供课件，所以没有重新整理笔记；"
                            "请先在课程页选择，再点「按新方案重新整理」")
@@ -198,22 +208,127 @@ def _continue(request: Request, library: Library, course: Course) -> int | None:
 # ---------- 表格 → 方案 ----------
 
 
-def parse_plan(form: Form, previous: ExamPlan) -> ExamPlan:
-    """读表格。每行的 ref 是原来那一条的序号：内容没改时保留原来的出处，改过或新增的行记为用户填写。"""
+def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] | None = None) -> ExamPlan:
+    """读表格。每行的 ref 是原来那一条的序号：内容没改时保留原来的出处，改过或新增的行记为用户填写。
+
+    chapters_in_order 给出当前课程记忆的章节顺序时，核对章名存在；不给（旧测试直接构造表单）时跳过该核对。
+    """
     components = _rows(form, "comp", ("name", "percent"), previous.components, MAX_ITEMS,
                        lambda row, old: _component(row, old))
     types = _rows(form, "qt", ("name", "key", "count", "points", "total", "note"), previous.question_types, MAX_TYPES,
                   lambda row, old: _question_type(row, old))
     rules = _rows(form, "rule", ("text", "type"), previous.answer_rules, MAX_ITEMS, lambda row, old: _rule(row, old))
     scope = _rows(form, "scope", ("kind", "text"), previous.scope, MAX_ITEMS, lambda row, old: _scope(row, old))
+    weights = _rows(form, "cw", ("name", "range", "percent"), previous.chapter_weights, MAX_ITEMS,
+                    lambda row, old: _chapter_weight(row, old))
+    weights = _assign_chapters(form, weights, chapters_in_order)
     plan = ExamPlan(
         exam_form=_text(form.get("exam_form", ""), 60),
         duration_minutes=int(_number(form.get("duration_minutes", ""), "考试时长")),
         total_points=_number(form.get("total_points", ""), "卷面总分"),
         components=components, question_types=types, answer_rules=rules, scope=scope,
+        chapter_weights=weights,
+        single_type_per_kp=form.get("single_type_per_kp") == "1",
+        min_per_chapter=1 if form.get("min_per_chapter") == "1" else 0,
     )
+    plan = plan.computed()  # 先补齐 rest 组余数，再校验合计 = 100（M13）
+    _validate_chapter_weights(plan, chapters_in_order)
     filled = {name for name, check in CATEGORY_FILLED.items() if check(plan)}
     return plan.model_copy(update={"not_mentioned": [x for x in previous.not_mentioned if x not in filled]})
+
+
+def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanChapterWeight | None:
+    """章节分布表格的一行：名称非空才算一组；空行返回 None。"""
+    label = _text(row["name"], 40)
+    chapter_range = _text(row["range"], 10)
+    percent_text = row["percent"].strip()
+    if not label:
+        if chapter_range or percent_text:
+            raise HTTPException(400, "分组名称不能为空")
+        return None
+    percent = _number(percent_text, "章节占比")
+    if percent > 100:
+        raise HTTPException(400, f"章节占比要在 0 到 100 之间：{percent_text}")
+    same = old is not None and (old.label, old.chapter_range, old.percent) == (label, chapter_range, percent)
+    chapters = list(old.chapters) if old is not None and same else []
+    return PlanChapterWeight(label=label, chapter_range=chapter_range, percent=percent, chapters=chapters,
+                             evidence=_evidence(old, same))
+
+
+def _assign_chapters(
+    form: Form, weights: list[PlanChapterWeight], chapters_in_order: Sequence[str] | None,
+) -> list[PlanChapterWeight]:
+    """章节归组表 → 每组绑定的章名；rest 组的 chapters 始终清空（动态取剩余章节）。
+
+    表单没有提交任何章节行（ch_name 全缺，例如旧表单或接口只改了分组）时，保留原有绑定（按同组名沿用）。
+    """
+    names = [name.strip() for name in form.getlist("ch_name")]
+    groups = [group.strip() for group in form.getlist("ch_group")]
+    labels = [w.label for w in weights]
+    by_label: dict[str, list[str]] = {}
+    submitted_rows = any(names)
+    if submitted_rows:
+        if len(groups) < len(names):
+            groups += [""] * (len(names) - len(groups))
+        seen_rows: set[str] = set()
+        order = list(chapters_in_order) if chapters_in_order is not None else []
+        for name, group in zip(names, groups):
+            if not name:
+                continue
+            if name in seen_rows:
+                raise HTTPException(400, f"章节「{name}」被重复提交")
+            seen_rows.add(name)
+            if chapters_in_order is not None and name not in order:
+                raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
+            if group:
+                if group not in labels:
+                    raise HTTPException(400, f"所属分组「{group}」不存在")
+                by_label.setdefault(group, []).append(name)
+        # 组间不重叠：每章只允许提交一行，天然不重叠；再把绑定按课程记忆顺序排好
+        position = {name: index for index, name in enumerate(order)}
+        for group, chosen in by_label.items():
+            chosen.sort(key=lambda item: position.get(item, len(position)))
+    updated: list[PlanChapterWeight] = []
+    for w in weights:
+        if w.chapter_range == "rest":
+            updated.append(w.model_copy(update={"chapters": []}))
+            continue
+        if submitted_rows:
+            chosen = by_label.get(w.label, [])
+        else:
+            chosen = list(w.chapters)  # 没提交章节行（旧表单/接口只改分组）：保留同组原绑定
+        updated.append(w.model_copy(update={"chapters": chosen}))
+    return updated
+
+
+def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] | None) -> None:
+    """保存前校验：组名非空不重复、百分比 0–100、至多一个 rest 组、合计 100、章名存在且组间不重叠。"""
+    weights = plan.chapter_weights
+    if not weights:
+        return
+    labels = [w.label.strip() for w in weights]
+    if any(not label for label in labels):
+        raise HTTPException(400, "分组名称不能为空")
+    if len(set(labels)) != len(labels):
+        raise HTTPException(400, "分组名称不能重复")
+    if sum(1 for w in weights if w.chapter_range == "rest") > 1:
+        raise HTTPException(400, "最多只能有一个「其余章节」分组（rest）")
+    for w in weights:
+        if not (0 <= w.percent <= 100):
+            raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间")
+    if abs(sum(w.percent for w in weights) - 100) > 0.01:
+        raise HTTPException(400, "各组占比合计必须等于 100%")
+    order = list(chapters_in_order) if chapters_in_order is not None else None
+    used: set[str] = set()
+    for w in weights:
+        if w.chapter_range == "rest":
+            continue
+        for chapter in w.chapters:
+            if order is not None and chapter not in order:
+                raise HTTPException(400, f"章节「{chapter}」在当前课程记忆中不存在")
+            if chapter in used:
+                raise HTTPException(400, f"章节「{chapter}」不能同时属于多个分组")
+            used.add(chapter)
 
 
 def _rows(form: Form, prefix: str, columns: tuple[str, ...], previous: list[T], limit: int,
@@ -311,7 +426,144 @@ def _number(value: str, label: str) -> float:
     return number
 
 
-def plan_context(library: Library, course: Course, cfg: AppConfig | None = None) -> dict[str, Any]:
+_CHAPTER_NO_RE = re.compile(r"第\s*([0-9一二三四五六七八九十]+)\s*章")
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_number(text: str) -> int | None:
+    """章号里的中文数字（一～二十）或阿拉伯数字 → 整数。"""
+    if text.isdigit():
+        return int(text)
+    if text in _CN_DIGITS:
+        return _CN_DIGITS[text]
+    if text.startswith("十") and len(text) == 2 and text[1] in _CN_DIGITS:
+        return 10 + _CN_DIGITS[text[1]]
+    if text == "二十":
+        return 20
+    return None
+
+
+def _range_indices(range_text: str, total: int) -> list[int]:
+    """chapter_range 提示在课程记忆顺序上对应的章序号（1 起）。"""
+    text = range_text.strip()
+    if not text or text == "rest":
+        return []
+    match = re.fullmatch(r"(\d+)(?:-(\d*))?", text)
+    if match is None:
+        return []
+    start = int(match.group(1))
+    if match.group(2) is None:
+        end = start
+    else:
+        end = int(match.group(2)) if match.group(2) else total
+    return [i for i in range(max(start, 1), min(end, total) + 1)]
+
+
+def _preset_chapter_groups(weights: Sequence[PlanChapterWeight], chapters: Sequence[str]) -> dict[str, str]:
+    """章节归组下拉的默认值：已绑定的章用绑定；否则按 chapter_range 在课程记忆顺序上预选，rest 取剩余。"""
+    preset: dict[str, str] = {}
+    for weight in weights:
+        if weight.chapter_range == "rest":
+            continue
+        for chapter in weight.chapters:
+            if chapter in chapters and chapter not in preset:
+                preset[chapter] = weight.label
+    total = len(chapters)
+    for index, chapter in enumerate(chapters, start=1):
+        if chapter in preset:
+            continue
+        for weight in weights:
+            if weight.chapter_range == "rest":
+                continue
+            if index in _range_indices(weight.chapter_range, total):
+                preset[chapter] = weight.label
+                break
+    rest = next((w for w in weights if w.chapter_range == "rest"), None)
+    if rest is not None:
+        for chapter in chapters:
+            if chapter not in preset:
+                preset[chapter] = rest.label
+    return preset
+
+
+def chapter_rows(library: Library, course: Course, memory: CourseMemory, chapters: Sequence[str],
+                 preset: dict[str, str]) -> tuple[list[dict[str, Any]], str]:
+    """章节归组表的行（序号、章名、讲次、知识点数、可考数、线索、默认所属组）与章号不一致告警。"""
+    tree = memory.tree(course)
+    seqs_by_chapter: dict[str, set[int]] = {}
+    lecture_ids_by_chapter: dict[str, set[int]] = {}
+    signals_by_kp: dict[int, list] = {}
+    for signal in memory.history_signals(course):
+        signals_by_kp.setdefault(signal.key, []).append(signal)
+    hits = material_hits(library, course)
+    stats_by_chapter: dict[str, list[int]] = {}
+    for kp in tree:
+        chapter = kp.chapter or "未分章节"
+        stat = stats_by_chapter.setdefault(chapter, [0, 0])
+        stat[0] += 1
+        priority = kp_priority(signals_by_kp.get(kp.key, []), len({a.seq for a in kp.appearances}),
+                               hits.get(kp.key, []))
+        if priority > 0:
+            stat[1] += 1
+        for appearance in kp.appearances:
+            seqs_by_chapter.setdefault(chapter, set()).add(appearance.seq)
+            lecture_ids_by_chapter.setdefault(chapter, set()).add(appearance.lecture_id)
+    lectures = library.lectures(course)
+    seq_of_id = {lecture.id: lecture.seq for lecture in lectures}
+    title_of_id = {lecture.id: lecture.title or "" for lecture in lectures}
+    refs_by_lecture = {lecture.id: library.note_pages(lecture.id) for lecture in lectures}
+    from ..materials import MaterialStore
+    all_refs = list(dict.fromkeys(ref for refs in refs_by_lecture.values() for ref in refs))
+    page_titles = MaterialStore(library).page_titles(all_refs) if all_refs else {}
+
+    rows: list[dict[str, Any]] = []
+    mismatches: list[str] = []
+    for index, chapter in enumerate(chapters, start=1):
+        lecture_ids = sorted(lecture_ids_by_chapter.get(chapter, set()),
+                             key=lambda lid: seq_of_id.get(lid, 0))
+        seqs = sorted(seqs_by_chapter.get(chapter, set()))
+        clues: list[str] = []
+        numbers: list[int] = []
+        for lid in lecture_ids:
+            title = title_of_id.get(lid, "")
+            found = [n for text in _CHAPTER_NO_RE.findall(title) if (n := _cn_number(text)) is not None]
+            if found:
+                clues.append(title[:24])
+                numbers.extend(found)
+        slide_titles = list(dict.fromkeys(
+            page_titles[ref] for lid in lecture_ids for ref in refs_by_lecture.get(lid, [])
+            if ref in page_titles and page_titles[ref]
+        ))
+        for title in slide_titles:
+            found = [n for text in _CHAPTER_NO_RE.findall(title) if (n := _cn_number(text)) is not None]
+            if found:
+                numbers.extend(found)
+        if slide_titles:
+            clues.append("课件：" + "、".join(t[:16] for t in slide_titles[:2]))
+        clue = "；".join(clues)
+        if len(clue) > 60:
+            clue = clue[:59] + "…"
+        for number in numbers:
+            if number != index:
+                mismatches.append(f"第{index}章《{chapter}》的线索是第{number}章")
+                break
+        stat = stats_by_chapter.get(chapter, [0, 0])
+        rows.append({
+            "index": index, "name": chapter,
+            "lectures": "、".join(str(seq) for seq in seqs) if seqs else "—",
+            "kp_total": stat[0], "kp_studiable": stat[1],
+            "clue": clue or "—",
+            "group": preset.get(chapter, ""),
+        })
+    warning = ""
+    if mismatches:
+        warning = ("检测到教材/课件章号与课程章节顺序不完全一致（如 " + "；".join(mismatches[:3])
+                   + "），当前按课程章节顺序预选，请核对每章所属分组。")
+    return rows, warning
+
+
+def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
+                 fill_rules: bool = False) -> dict[str, Any]:
     """课程页考试方案卡片要用的数据（cfg 给出时才计算「重新整理全部笔记」的费用与耗时预估）。"""
     stored = ExamPlanStore(library).get(course)
     lectures = library.lectures(course)
@@ -329,6 +581,50 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None)
             estimate = estimate_renotes(cfg, library, course).describe()
         except Exception:  # 档案没配好等：不挡住页面，只是不显示预估
             estimate = None
+
+    memory = CourseMemory(library)
+    chapters = [chapter for chapter, _ in group_by_chapter(memory.tree(course))]
+    rules = allocation_rules(plan, chapters, has_unconfirmed_edits=changed) if plan is not None else None
+    suggestions = detect_allocation_suggestions(plan) if plan is not None else []
+    form_plan = plan
+    if fill_rules and plan is not None and suggestions:
+        update: dict[str, Any] = {}
+        for suggestion in suggestions:
+            if suggestion.kind == "distribution":
+                update["chapter_weights"] = list(suggestion.weights)
+            elif suggestion.kind == "exclusive":
+                update["single_type_per_kp"] = True
+            elif suggestion.kind == "min_per_chapter":
+                update["min_per_chapter"] = 1
+        if update:
+            form_plan = plan.model_copy(update=update)
+
+    preset = _preset_chapter_groups(form_plan.chapter_weights if form_plan else (), chapters)
+    rows, warning = chapter_rows(library, course, memory, chapters, preset) if chapters else ([], "")
+    summaries: dict[str, dict[str, int]] = {}
+    for weight in (form_plan.chapter_weights if form_plan else ()):
+        chosen = [row for row in rows if row["group"] == weight.label]
+        summaries[weight.label] = {"count": len(chosen),
+                                   "kp_total": sum(row["kp_total"] for row in chosen),
+                                   "kp_studiable": sum(row["kp_studiable"] for row in chosen)}
+
+    # 只读视图：已确认时展示分组、各组章节与生效状态
+    distribution_state = ""
+    constraints_state = ""
+    if plan is not None and rules is not None:
+        reasons = "；".join(rules.reasons)
+        if plan.chapter_weights:
+            distribution_state = "生效" if (rules.groups and not rules.reasons) else f"未生效：{reasons or '条件不满足'}"
+        if plan.single_type_per_kp or plan.min_per_chapter >= 1:
+            constraints_state = "生效" if rules.active else f"未生效：{reasons or '条件不满足'}"
+    if rules is not None and rules.groups:
+        rest_labels = {w.label for w in (plan.chapter_weights if plan else ()) if w.chapter_range == "rest"}
+        display_groups = [{"label": g.label, "chapters": list(g.chapters), "percent": g.percent,
+                           "rest": g.label in rest_labels} for g in rules.groups]
+    else:
+        display_groups = [{"label": w.label, "chapters": list(w.chapters), "percent": w.percent,
+                           "rest": w.chapter_range == "rest"}
+                          for w in (plan.chapter_weights if plan else ())]
     return {
         "exam_plan": plan,
         "exam_plan_stored": stored,
@@ -343,6 +639,19 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None)
         "exam_plan_stale_label": _stale_label([lecture.seq for lecture in stale]),
         # 旧版本留下的空白「其他」题型行数：大于 0 时在题型表格上方提示一键清理
         "exam_plan_phantom_other_count": sum(is_phantom_other_type(t) for t in plan.question_types) if plan else 0,
+        # 章节分布与出题约束
+        "exam_plan_form": form_plan,
+        "exam_plan_rules": rules,
+        "exam_plan_unconfirmed": changed,
+        "exam_plan_suggestions": suggestions,
+        "exam_plan_suggestion_text": "；".join(s.text for s in suggestions)[:200],
+        "exam_plan_fill_rules": bool(fill_rules and suggestions),
+        "exam_plan_distribution_state": distribution_state,
+        "exam_plan_constraints_state": constraints_state,
+        "exam_plan_display_groups": display_groups,
+        "exam_plan_chapters": rows,
+        "exam_plan_chapter_warning": warning,
+        "exam_plan_group_summaries": summaries,
         "QUESTION_TYPES": QUESTION_TYPES,
         "SCOPE_LABELS": SCOPE_LABELS,
     }

@@ -47,6 +47,33 @@
   <p class="muted">已跳过考试方案：后续分析不使用考试方案。可以随时分析或填写，确认后按方案重新整理。</p>
   {% endif %}
 
+  {% if course.exam_plan == "confirmed" and exam_plan_unconfirmed %}
+  <p class="notice small">当前有未确认的修改，点「保存并确认」后才生效</p>
+  {% endif %}
+
+  {% if exam_plan_suggestions %}
+  <p class="notice small" id="plan-rule-suggestions">
+    发现 {{ exam_plan_suggestions | length }} 条可以转成程序规则的重点：{{ exam_plan_suggestion_text }}
+    <a class="button button-quiet small" href="/courses/{{ course.id }}?fill_rules=1#exam-plan">填入规则</a>
+  </p>
+  {% endif %}
+
+  {% if course.exam_plan == "confirmed" and exam_plan and (exam_plan.chapter_weights or exam_plan.single_type_per_kp or exam_plan.min_per_chapter) %}
+  <div class="plan-rules-readonly" id="exam-plan-rules">
+    {% if exam_plan.chapter_weights %}
+    <p class="small"><strong>章节分值分布</strong>（{{ exam_plan_distribution_state }}）</p>
+    <ul class="plan-list small">
+      {% for g in exam_plan_display_groups %}
+      <li>{{ g.label }} {{ '%g' | format(g.percent) }}%{% if not g.rest %}：{{ g.chapters | join('、') if g.chapters else '待绑定章节' }}{% elif g.chapters %}（{{ g.chapters | join('、') }}）{% endif %}</li>
+      {% endfor %}
+    </ul>
+    {% endif %}
+    {% if exam_plan.single_type_per_kp or exam_plan.min_per_chapter >= 1 %}
+    <p class="small"><strong>出题约束</strong>（{{ exam_plan_constraints_state }}）：{% if exam_plan.single_type_per_kp %}同一知识点只出一种题型{% if exam_plan.min_per_chapter >= 1 %}；{% endif %}{% endif %}{% if exam_plan.min_per_chapter >= 1 %}每章至少 1 个考点{% endif %}</p>
+    {% endif %}
+  </div>
+  {% endif %}
+
   {% if not exam_plan %}
   {{ analyze_form("分析考试方案") }}
   {% endif %}
@@ -54,7 +81,7 @@
   {% if exam_plan or course.exam_plan != "skipped" %}
   <details class="plan-edit"{{ " open" if exam_plan }}>
     <summary>{{ "核对和修改" if exam_plan else "不分析，直接填写" }}</summary>
-    {% set plan = exam_plan %}
+    {% set plan = exam_plan_form if exam_plan_form is defined and exam_plan_form else exam_plan %}
     <form method="post" action="/courses/{{ course.id }}/exam-plan/save" class="form-card plan-form">
       {{ csrf_field() }}
       <div class="field-row">
@@ -135,6 +162,74 @@
           <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明"></li>
         {% endfor %}
       </ul>
+
+      <h3>章节分值分布与出题约束</h3>
+      <label class="check-label"><input type="checkbox" name="single_type_per_kp" value="1"{{ " checked" if plan and plan.single_type_per_kp }}> 同一知识点只出一种题型</label>
+      <label class="check-label"><input type="checkbox" name="min_per_chapter" value="1"{{ " checked" if plan and plan.min_per_chapter >= 1 }}> 每章至少 1 个考点</label>
+      <div class="table-wrap">
+        <table class="plan-table">
+          <thead><tr><th>名称</th><th>范围提示</th><th>占比 %</th><th></th></tr></thead>
+          <tbody>
+          {% for w in (plan.chapter_weights if plan else []) %}
+          <tr>
+            <td><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
+            <td><input name="cw_range" maxlength="10" value="{{ w.chapter_range }}" placeholder="如 1-6 / rest" aria-label="范围提示"></td>
+            <td><input name="cw_percent" inputmode="decimal" value="{{ '%g' | format(w.percent) if w.percent else '' }}" aria-label="占比"></td>
+            <td><button type="button" class="button button-quiet small" onclick="this.closest('tr').remove()">删除</button></td>
+          </tr>
+          {% if exam_plan_group_summaries and w.label in exam_plan_group_summaries %}
+          {% set summary = exam_plan_group_summaries[w.label] %}
+          <tr class="plan-evidence"><td colspan="4">已选 {{ summary.count }} 章 · 共 {{ summary.kp_total }} 个知识点（可考 {{ summary.kp_studiable }}）</td></tr>
+          {% endif %}
+          <tr class="plan-evidence"><td colspan="4">{{ evidence_line(w.evidence) }}</td></tr>
+          {% endfor %}
+          {% for _ in range(2) %}
+          <tr class="plan-blank">
+            <td><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
+            <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
+            <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
+            <td></td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      {% if exam_plan and exam_plan.chapter_weights and exam_plan_distribution_state %}
+      <p class="muted small">章节分布：{{ exam_plan_distribution_state }}</p>
+      {% endif %}
+
+      {% if exam_plan_chapters %}
+      {% if exam_plan_chapter_warning %}<p class="notice small">{{ exam_plan_chapter_warning }}</p>{% endif %}
+      <h4>章节归组</h4>
+      <div class="table-wrap">
+        <table class="plan-table chapter-group-table">
+          <thead><tr><th>序号</th><th>章名</th><th>讲次</th><th>知识点数（可考）</th><th>线索</th><th>所属组</th></tr></thead>
+          <tbody>
+          {% for row in exam_plan_chapters %}
+          <tr>
+            <td>{{ row.index }}</td>
+            <td>{{ row.name }}</td>
+            <td>{{ row.lectures }}</td>
+            <td>{{ row.kp_total }}（{{ row.kp_studiable }}）</td>
+            <td class="small">{{ row.clue }}</td>
+            <td>
+              <input type="hidden" name="ch_name" value="{{ row.name }}">
+              <select name="ch_group" aria-label="所属组">
+                <option value="">未分组</option>
+                {% for w in (plan.chapter_weights if plan else []) %}
+                <option value="{{ w.label }}"{{ " selected" if row.group == w.label }}>{{ w.label }}</option>
+                {% endfor %}
+              </select>
+            </td>
+          </tr>
+          {% endfor %}
+          </tbody>
+        </table>
+      </div>
+      <p class="muted small">每组下方显示已选章数与知识点数；之后新增的章节会自动归入「其余章节」（rest）组。</p>
+      {% else %}
+      <p class="muted small">整理出课程章节后，可在这里为各组选择对应章节</p>
+      {% endif %}
 
       <h3>成绩构成</h3>
       <ul class="plan-list">

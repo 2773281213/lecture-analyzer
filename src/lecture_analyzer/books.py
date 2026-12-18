@@ -230,8 +230,22 @@ def export_course(library: Library, data_dir: Path, course: Course) -> dict[int,
 
 def _exam_plan_info(course: Course, stored: StoredPlan | None) -> dict[str, Any]:
     plan = stored.plan if stored else None
-    return {"state": course.exam_plan, "plan": plan.model_dump() if plan else None,
+    return {"state": course.exam_plan, "plan": _plan_book_payload(plan),
             "confirmed_at": stored.confirmed_at if stored else ""}
+
+
+def _plan_book_payload(plan: ExamPlan | None) -> dict[str, Any] | None:
+    """book.json 里的考试方案：无新规则时剔除三个新键，保证旧书 JSON 逐字节不变（M1）。"""
+    if plan is None:
+        return None
+    data = plan.model_dump()
+    if not data.get("chapter_weights"):
+        data.pop("chapter_weights", None)
+    if not data.get("single_type_per_kp"):
+        data.pop("single_type_per_kp", None)
+    if not data.get("min_per_chapter"):
+        data.pop("min_per_chapter", None)
+    return data
 
 
 def render_exam_plan_markdown(course: Course, plan: ExamPlan) -> str:

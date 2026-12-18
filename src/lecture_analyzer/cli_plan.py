@@ -14,7 +14,10 @@ import typer
 from rich.markup import escape
 
 from .cli_common import ConfigOption, console, friendly_errors, load_cfg, open_library, progress
-from .exam_plans import SOURCE_LABELS, ExamPlanStore, plan_text, stale_note_lectures, stamp_notes_plan
+from .exam_plans import (
+    SOURCE_LABELS, ExamPlanStore, maybe_rebase_notes_on_allocation_change, plan_text, stale_note_lectures,
+    stamp_notes_plan,
+)
 from .library import EXAM_PLAN_LABELS
 
 plan_app = typer.Typer(help="考试方案：考核方式、题型分值、答题要求、考试范围（先于知识点分析）", no_args_is_help=True)
@@ -91,12 +94,14 @@ def confirm(
         target = library.course(course)
         stored = ExamPlanStore(library).get(target)
         previous = stored.confirmed_fingerprint if stored else ""
+        old_plan = stored.plan if stored else None
         target, changed = ExamPlanStore(library).confirm(target)
         noted = library.noted_lecture_count(target.id)
         console.print(f"[green]已确认[/green]「{escape(target.name)}」的考试方案")
         if changed and noted:
             # 先把没有版本记录的旧笔记标成上一版方案；选重新整理时，重做完的讲会改记成新版本
             stamp_notes_plan(library, target, previous)
+            maybe_rebase_notes_on_allocation_change(library, target, old_plan, previous, stored.plan if stored else None)
         if renotes and noted:
             # 明确要求重新整理就一定要执行：方案指纹没变（例如之后才补点 --renotes）也要做，
             # 只重做过时的讲；没有过时的讲时重做全部已有笔记的讲。

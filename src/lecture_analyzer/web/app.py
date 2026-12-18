@@ -242,9 +242,11 @@ def _register_pages(app: FastAPI, templates: Jinja2Templates, db_path: Path) -> 
 
     @app.get("/courses/{course_id}", response_class=HTMLResponse)
     def course_page(request: Request, course_id: int, tag: str | None = None, gate: int = 0,
-                    lecture: list[int] = Query(default=[]), force: str = "") -> HTMLResponse:
+                    lecture: list[int] = Query(default=[]), force: str = "",
+                    fill_rules: int = 0) -> HTMLResponse:
         with Library(db_path) as library:
-            context = course_view(library, _course_or_404(library, course_id), tag, app.state.cfg)
+            context = course_view(library, _course_or_404(library, course_id), tag, app.state.cfg,
+                                  fill_rules=bool(fill_rules))
         context["gate"] = gate_request(gate, lecture, force)
         return templates.TemplateResponse(request, "course.html", context)
 
