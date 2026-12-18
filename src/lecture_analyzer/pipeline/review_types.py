@@ -1086,7 +1086,8 @@ def type_review_stale_notice(book: TypeReviewBook) -> str:
 
     页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套。
     """
-    stale = [group.question_type for group in book.groups if group.state == "stale"]
+    stale = [group.question_type for group in book.groups
+             if group.state == "stale" and (group.entries or not group.extra_entries)]
     parts = []
     if stale:
         parts.append(f"{len(stale)} 种题型待更新")

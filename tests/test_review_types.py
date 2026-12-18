@@ -1253,6 +1253,7 @@ def test_exclusive_appendix_only_group_visible_on_page_tabs_and_exports(tmp_path
     assert len(context["type_groups"][0].extra_entries) == 1
     # 仅主项参与生成和待更新统计：选择题（有主项）未生成计 1；仅附录的填空题不计
     assert "填空题" in [tab["name"] for tab in context["type_tabs"]]
+    assert next(tab for tab in context["type_tabs"] if tab["name"] == "填空题")["state"] == "ready"
     assert context["missing_types"] == ["选择题"] and context["stale_types"] == []
     assert context["pending_type_count"] == 1
     markdown = render_type_review_markdown(course, book)
@@ -1278,6 +1279,53 @@ def test_rules_active_exports_and_book_json_include_allocation_but_no_rules_omit
     data = build_course_book(library2, memory2, course2, type_review=book2)
     assert "review_allocation" in data
     assert data["review_allocation"]["type_counts"]["简答题"] == 1
+
+
+def test_rules_active_disables_legacy_fingerprint_match(tmp_path):
+    """M12：规则生效时旧兼容指纹不能再把旧记录变成 upgradable，必须按当前材料指纹判 stale。"""
+    from lecture_analyzer.exam_plans import legacy_review_plan_block
+    library, course, memory, _ = _chapter_course(tmp_path, [(1, "甲", "第一章", ["简答题"])])
+    course = _confirm(library, course, _rule_plan(exclusive=True))
+    active_plan = ExamPlanStore(library).active(course)
+    material = CourseMaterial(library, course)
+    targets, _ = resolve_target_types(active_plan)
+    [kp] = material.tree
+    data = review_types._type_group_input(material, targets[0], [kp], [])
+    old_fp = data.material_fingerprint(course, legacy_review_plan_block(active_plan))
+    memory.save_type_review(course.id, targets[0].name, targets[0].key, old_fp,
+                            StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile())
+    book = type_review_book(library, course)
+    group = next(g for g in book.groups if g.question_type == targets[0].name)
+    assert group.state == "stale"  # 若旧兼容仍生效会是 upgradable
+    planned, _ = plan_type_review_with_allocation(library, course)
+    p = next(p for p in planned if p.input.target.name == targets[0].name)
+    assert p.legacy_fingerprint == ""
+
+
+def test_no_rules_allocation_none_and_old_selection_unchanged(tmp_path):
+    library, course = _single_kp_course(tmp_path)
+    book, _, _, planned = type_review_book_with_plan(library, course)
+    assert book.allocation is None and book.no_suitable == 0
+    plan2, allocation = plan_type_review_with_allocation(library, course)
+    assert allocation is None
+    assert [(p.input.target.name, [kp.key for kp in p.input.primary]) for p in plan2] == \
+           [(p.input.target.name, [kp.key for kp in p.input.primary]) for p in planned]
+
+
+def test_review_page_unconfirmed_edit_pauses_rules_with_same_sentence(tmp_path):
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["选择题"]),
+    ])
+    plan = _rule_plan(exclusive=True)
+    course = _confirm(library, course, plan)
+    store = ExamPlanStore(library)
+    # 已确认方案后再改规则但不确认（save_edit 保持状态，产生未确认修改）
+    store.save_edit(course, plan.model_copy(update={"single_type_per_kp": False}))
+    book, _, _, _ = type_review_book_with_plan(library, course)
+    assert book.allocation is None
+    context = web_views.review_view(library, course, focus=False, mode="types")
+    assert context["allocation_notice"] == "方案有未确认的修改，规则暂停生效，请点保存并确认"
+    assert context["allocation"] is None
 
 
 

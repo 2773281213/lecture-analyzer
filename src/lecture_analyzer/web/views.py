@@ -300,7 +300,7 @@ def review_view(library: Library, course: Course, focus: bool, mode: str = "poin
         ]
         type_tabs = [
             {"name": group.question_type, "type_key": group.type_key, "count": len(shown.entries),
-             "total": len(group.entries), "state": group.state}
+             "total": len(group.entries), "state": (group.state if group.entries else "ready")}
             for group, shown in zip(active_groups, filtered_groups)
         ]
         # 题型名 → 页签序号（1 起）：页面上每个题型一套隐藏表单（gen-type-N / del-type-N），

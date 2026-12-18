@@ -232,9 +232,9 @@ def test_report_exclusive_rule_truncates_point_types_after_merge(m1_env, monkeyp
         # 速记输入也使用同一最终题型
         brief_calls = [call for provider in created for call in provider.calls
                        if call["schema"].__name__ == "ReportBrief"]
-        if brief_calls:
-            text = brief_calls[0]["parts"][0].text
-            assert "[K1] 第一章甲｜选择题" in text
+        assert brief_calls, "应调用速记模型"
+        text = brief_calls[0]["parts"][0].text
+        assert "[K1] 第一章甲｜选择题" in text
     finally:
         library.close()
 
