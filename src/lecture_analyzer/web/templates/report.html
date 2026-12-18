@@ -132,6 +132,7 @@
       <tbody>{% for group in chapter_distribution.groups %}<tr><td>{{ group.label }}</td><td>{{ group.chapters | join("、") }}</td><td>{{ "%g" | format(group.percent) }}%</td><td>{{ group.target }}</td><td>{{ group.actual }}</td><td class="small">{{ group.note }}</td></tr>{% endfor %}</tbody>
     </table></div>
     {% endif %}
+    <p class="meta">承接 {{ chapter_distribution.accepted }} 个、未补足 {{ chapter_distribution.unfilled }} 个</p>
     <p class="meta">未覆盖章：{{ chapter_distribution.uncovered | join("、") if chapter_distribution.uncovered else "无" }}</p>
     <p class="meta">程序补位：{{ chapter_distribution.fill_count }} 个考点（按考试方案章节分布补位）</p>
   </section>

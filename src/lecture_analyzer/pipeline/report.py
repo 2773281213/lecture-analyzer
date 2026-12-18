@@ -22,7 +22,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -273,36 +273,44 @@ class ReportContext:
         uncovered = [chapter for _label, chapters, _percent in normalized
                      for chapter in chapters if chapter_counts.get(chapter, 0) == 0]
         fill_count = sum(1 for key, (_, source, _) in selected.items() if source == "coverage_fill")
-        warnings: list[str] = []
-        if is_local:
-            warnings.append("局部报告：所选讲次只覆盖部分章节，章节分布按与范围相交的组重新归一")
-        for index, (label, _chapters, _percent) in enumerate(normalized):
-            target, actual = targets[index], group_actual[index]
-            if actual < target:
-                warnings.append(f"「{label}」组目标 {target} 个、实际 {actual} 个（供给不足，其余组顺延补位）")
-            elif actual > target:
-                warnings.append(f"「{label}」组目标 {target} 个、实际 {actual} 个（承接其他组顺延补位）")
-        self.distribution_warnings = warnings
+        group_gaps = [max(targets[i] - group_actual[i], 0) for i in range(len(normalized))]
+        group_accepted = [max(group_actual[i] - targets[i], 0) for i in range(len(normalized))]
+        accepted_total = sum(group_accepted)
+        unfilled = max(0, self.top_n - len(selected))
         group_notes: list[str] = []
         for index, (label, chapters, _percent) in enumerate(normalized):
             target, actual = targets[index], group_actual[index]
             notes: list[str] = []
-            if actual < target:
-                notes.append(f"供给不足，缺口 {target - actual} 个已顺延给其他组")
-            elif actual > target:
-                notes.append(f"承接其他组顺延补位 {actual - target} 个")
+            if group_gaps[index]:
+                notes.append(f"供给不足，缺口 {group_gaps[index]} 个")
+            elif group_accepted[index]:
+                notes.append(f"承接其他组顺延补位 {group_accepted[index]} 个")
             missing_chapters = [chapter for chapter in chapters if chapter_counts.get(chapter, 0) == 0]
             if missing_chapters:
                 notes.append("未覆盖：" + "、".join(missing_chapters))
             group_notes.append("；".join(notes))
+        warnings: list[str] = []
+        if is_local:
+            warnings.append("局部报告：所选讲次只覆盖部分章节，章节分布按与范围相交的组重新归一")
+        for index, (label, _chapters, _percent) in enumerate(normalized):
+            if group_notes[index]:
+                warnings.append(f"「{label}」组目标 {targets[index]} 个、实际 {group_actual[index]} 个"
+                                f"（{group_notes[index]}）")
+        if accepted_total or unfilled or any(group_gaps):
+            warnings.append(f"章节分布顺延：承接 {accepted_total} 个、未补足 {unfilled} 个")
+        self.distribution_warnings = warnings
         self.chapter_distribution = {
             "ratio_note": "按复习主项数近似卷面分布",
             "is_local": is_local,
             "groups": [
                 {"label": label, "chapters": list(chapters), "percent": percent,
-                 "target": targets[index], "actual": group_actual[index], "note": group_notes[index]}
+                 "target": targets[index], "actual": group_actual[index],
+                 "gap": group_gaps[index], "accepted": group_accepted[index],
+                 "note": group_notes[index]}
                 for index, (label, chapters, percent) in enumerate(normalized)
             ],
+            "accepted": accepted_total,
+            "unfilled": unfilled,
             "uncovered": uncovered,
             "fill_count": fill_count,
         }
@@ -404,11 +412,20 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
         }
         scope_chapters = tuple(chapter for chapter in all_chapters if chapter in covered)
         scope_local = set(scope_chapters) != set(all_chapters)
-    return ReportContext(cfg, plan.course, scoring, evidence, scope_statements(scoring, evidence),
-                         type_stats(library, plan.course, plan.scope.material_ids), plan=exam_plan,
-                         top_n=effective_top_n(cfg.report.top_n, exam_plan), rules=rules, allocation=allocation,
-                         scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local,
-                         full_priorities=full_priorities)
+    ctx = ReportContext(cfg, plan.course, scoring, evidence, scope_statements(scoring, evidence),
+                        type_stats(library, plan.course, plan.scope.material_ids), plan=exam_plan,
+                        top_n=effective_top_n(cfg.report.top_n, exam_plan), rules=rules, allocation=allocation,
+                        scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local,
+                        full_priorities=full_priorities)
+    if ctx._distribution_active():
+        # C：分布生效时排名前就按 M9 资格集合准备候选；不把不合格点（含标注不考的）发进排名请求
+        qualified = ctx.qualified_items()
+        if not qualified:
+            raise LibraryError("所选范围里没有符合当前考试方案分配资格的合格知识点：请调整所选的讲或资料范围后再试")
+        ctx.scoring = replace(ctx.scoring, ranked=qualified, excluded=[])
+        ctx.evidence = build_evidence(library, plan.course, ctx.scoring, plan.scope)
+        ctx.statements = scope_statements(ctx.scoring, ctx.evidence)
+    return ctx
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:

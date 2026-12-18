@@ -341,6 +341,132 @@ def test_report_overflow_fill_first_covers_unselected_chapters(m1_env, monkeypat
         library.close()
 
 
+def test_report_distribution_preflight_rejects_empty_qualified_set_without_model_calls(m1_env, monkeypatch):
+    """C：分布生效时排名前先按 M9 资格集过滤；为空直接提示调整范围，provider 与账单均 0。"""
+    from lecture_analyzer.library import LibraryError
+    from lecture_analyzer.pipeline.report import build_plan, generate_report
+
+    library, course, memory = _make_course(m1_env, "零合格报告课", [
+        (1, [(1, "唯一考点", "第一章", ["简答题"])]),
+        (2, [(1, "唯一考点", "第一章", [], False), (2, "第二章考点", "第二章", ["简答题"])]),
+    ])
+    try:
+        lecture2 = next(lecture for lecture in library.lectures(course) if lecture.seq == 2)
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_exclude', ?, 3, '明确不考', '', '[]', '[1]', 1, 'exact')",
+            (lecture2.id, "唯一考点"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_row = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=1",
+                                     (course.id,)).fetchone()
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_row["id"]))
+        memory.conn.commit()
+        course = _confirm(library, course, _dist_plan(["第一章"], ["第二章"]))
+        created = _patch_models(monkeypatch, _ranking([1]), [1, 2])
+        plan = build_plan(m1_env.cfg, library, course, lectures=[1], profiles=["claude"])
+        import pytest
+        with pytest.raises(LibraryError) as excinfo:
+            generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+        assert "调整" in str(excinfo.value) and "范围" in str(excinfo.value)
+        assert created == [] or all(not provider.calls for provider in created)
+        calls = library.conn.execute("SELECT COUNT(*) FROM llm_call WHERE course_id = ?", (course.id,)).fetchone()[0]
+        assert calls == 0
+    finally:
+        library.close()
+
+
+def test_report_distribution_preflight_removes_unqualified_from_ranking_candidates(m1_env, monkeypatch):
+    """C 非空：不合格点不作为普通候选发给模型，结果校验仍会丢弃它。"""
+    from lecture_analyzer.pipeline.report import build_plan, generate_report
+
+    library, course, memory = _make_course(m1_env, "资格过滤报告课", [
+        (1, [(1, "被排除点", "第一章", ["简答题"]), (2, "合格点", "第一章", ["简答题"])]),
+        (2, [(1, "被排除点", "第一章", [], False)]),
+    ])
+    try:
+        lecture2 = next(lecture for lecture in library.lectures(course) if lecture.seq == 2)
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_exclude', ?, 3, '明确不考', '', '[]', '[1]', 1, 'exact')",
+            (lecture2.id, "被排除点"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_row = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=1",
+                                     (course.id,)).fetchone()
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_row["id"]))
+        memory.conn.commit()
+        plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+            PlanChapterWeight(label="第一章组", chapter_range="1-1", chapters=["第一章"], percent=50),
+            PlanChapterWeight(label="空余组", chapter_range="rest", percent=50),
+        ])
+        course = _confirm(library, course, plan)
+        result, created, _plan = _report(
+            m1_env, library, course, lectures=[1], top_n=2, monkeypatch=monkeypatch,
+            ranking=_ranking([1, 2]), keys=[1, 2],
+        )
+        ranking_calls = [call for provider in created for call in provider.calls
+                         if call["schema"].__name__ == "KPRanking"]
+        assert ranking_calls
+        prompt = "\n".join(part.text for part in ranking_calls[0]["parts"])
+        assert "[K1] 被排除点" not in prompt
+        assert "[K2] 合格点" in prompt
+        assert [point["key"] for point in result["points"]] == [2]
+    finally:
+        library.close()
+
+
+def test_report_shortage_notes_dont_claim_unfilled_as_accepted(m1_env, monkeypatch):
+    """F：供给不足时逐组只写缺口/承接；总承接=超出目标之和，未补足=Top N-实际选点数。"""
+    library, course, _memory = _make_course(m1_env, "缺口说明课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"])]),
+        (2, [(2, "第二章甲", "第二章", ["简答题"])]),
+    ])
+    try:
+        course = _confirm(library, course, _dist_plan(["第一章"], ["第二章"]))
+        result, _created, plan = _report(
+            m1_env, library, course, top_n=6, monkeypatch=monkeypatch,
+            ranking=_ranking([1]), keys=[1, 2],
+        )
+        dist = result["chapter_distribution"]
+        assert [(g["target"], g["actual"]) for g in dist["groups"]] == [(3, 1), (3, 1)]
+        assert dist["groups"][0]["gap"] == 2 and dist["groups"][1]["gap"] == 2
+        assert dist["groups"][0]["accepted"] == 0 and dist["groups"][1]["accepted"] == 0
+        assert dist["accepted"] == 0 and dist["unfilled"] == 4
+        for group in dist["groups"]:
+            assert "缺口 2 个" in group["note"] and "已顺延" not in group["note"]
+        assert not any("已顺延" in warning for warning in result["warnings"])
+        assert any("承接 0 个、未补足 4 个" in warning for warning in result["warnings"])
+        markdown = render_report_markdown("报告", result)
+        assert "承接 0 个、未补足 4 个" in markdown and "已顺延" not in markdown
+        report_id, _path = save_report(library, m1_env.cfg.data_dir, plan, result)
+        page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
+        assert "承接 0 个、未补足 4 个" in page and "已顺延" not in page
+    finally:
+        library.close()
+
+
+def test_report_local_shortage_note_and_summary(m1_env, monkeypatch):
+    """F 局部报告：只剩一组时缺口如实记录，不写成已顺延；未补足=Top N-实际点数。"""
+    library, course, _memory = _make_course(m1_env, "局缺口报告课", [
+        (1, [(1, "第一章甲", "第一章", ["简答题"])]),
+        (2, [(2, "第二章甲", "第二章", ["简答题"])]),
+    ])
+    try:
+        course = _confirm(library, course, _dist_plan(["第一章"], ["第二章"]))
+        result, _created, _plan = _report(
+            m1_env, library, course, lectures=[1], top_n=3, monkeypatch=monkeypatch,
+            ranking=_ranking([1]), keys=[1, 2],
+        )
+        dist = result["chapter_distribution"]
+        assert [(g["target"], g["actual"]) for g in dist["groups"]] == [(3, 1)]
+        assert dist["groups"][0]["gap"] == 2 and dist["groups"][0]["accepted"] == 0
+        assert dist["accepted"] == 0 and dist["unfilled"] == 2
+        assert "缺口 2 个" in dist["groups"][0]["note"] and "已顺延" not in dist["groups"][0]["note"]
+        markdown = render_report_markdown("报告", result)
+        assert "承接 0 个、未补足 2 个" in markdown and "已顺延" not in markdown
+    finally:
+        library.close()
+
+
 def test_report_local_scope_excludes_point_excluded_in_other_lecture(m1_env, monkeypatch):
     """07：局部报告资格还要满足全课最终星级 > 0；别的讲明确不考的点不能当补位。"""
     library, course, memory = _make_course(m1_env, "跨讲排除报告课", [

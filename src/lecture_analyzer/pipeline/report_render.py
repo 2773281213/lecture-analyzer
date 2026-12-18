@@ -195,6 +195,9 @@ def _chapter_distribution_lines(result: Mapping[str, Any]) -> list[str]:
             note = table_cell(str(group.get("note") or "")) or "—"
             lines.append(f"| {table_cell(str(group.get('label') or ''))} | {table_cell(chapters)} | "
                          f"{percent:g}% | {group.get('target', 0)} | {group.get('actual', 0)} | {note} |")
+    accepted = distribution.get("accepted", 0) or 0
+    unfilled = distribution.get("unfilled", 0) or 0
+    lines += ["", f"承接 {accepted} 个、未补足 {unfilled} 个"]
     uncovered = distribution.get("uncovered") or []
     lines += ["", "未覆盖章：" + ("、".join(uncovered) if uncovered else "无")]
     fill_count = distribution.get("fill_count") or 0
