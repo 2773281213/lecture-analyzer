@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -211,6 +212,17 @@ def analyze_exam_plan(
     return PlanAnalysis(course, plan, result.usage, used.model, "；".join(notes))
 
 
+def _safe_model_percent(value: object) -> float:
+    """模型给的章节占比越界/非有限时降级为 0（保留组行与原话，规则阶段如实提示未生效），不抛异常。"""
+    try:
+        number = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(number) or number < 0 or number > 100:
+        return 0.0
+    return number
+
+
 def to_plan(output: ExamPlanOutput, source: Lecture | None, segments: Sequence[Segment]) -> ExamPlan:
     """模型输出 → 方案：截断过长的内容，课堂出处的原话与转写核对（核对上时出处改成原话实际所在的句子）。"""
     index = TranscriptIndex(segments) if segments else None
@@ -252,7 +264,8 @@ def to_plan(output: ExamPlanOutput, source: Lecture | None, segments: Sequence[S
         scope=[PlanScope(kind=s.kind, text=s.text.strip()[:MAX_TEXT], evidence=evidence(s.source, s.quote, s.segment_ids))
                for s in output.scope if s.text.strip()][:MAX_ITEMS],
         chapter_weights=[PlanChapterWeight(
-            label=w.label.strip()[:40], chapter_range=w.chapter_range.strip()[:10], percent=max(w.percent, 0),
+            label=w.label.strip()[:40], chapter_range=w.chapter_range.strip()[:10],
+            percent=_safe_model_percent(w.percent),
             evidence=evidence(w.source, w.quote, w.segment_ids),
         ) for w in output.chapter_weights if w.label.strip()][:MAX_ITEMS],
         single_type_per_kp=bool(output.single_type_per_kp),

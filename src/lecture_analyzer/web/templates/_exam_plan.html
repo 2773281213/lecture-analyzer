@@ -175,7 +175,7 @@
             <td><input type="hidden" name="cw_id" value="r{{ loop.index0 }}"><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
             <td><input name="cw_range" maxlength="10" value="{{ w.chapter_range }}" placeholder="如 1-6 / rest" aria-label="范围提示"></td>
             <td><input name="cw_percent" inputmode="decimal" value="{{ '%g' | format(w.percent) if w.percent else '' }}" aria-label="占比"></td>
-            <td><button type="button" class="button button-quiet small" onclick="this.closest('tr').remove()">删除</button></td>
+            <td><button type="button" class="button button-quiet small cw-remove">删除</button></td>
           </tr>
           {% if exam_plan_group_summaries and w.label in exam_plan_group_summaries %}
           {% set summary = exam_plan_group_summaries[w.label] %}
@@ -215,7 +215,7 @@
             <td>
               <input type="hidden" name="ch_name" value="{{ row.name }}">
               <select name="ch_group" aria-label="所属组">
-                <option value="">未分组</option>
+                <option value=""{{ " selected" if not row.group }}>请选择</option>
                 {% for w in (plan.chapter_weights if plan else []) %}
                 <option value="r{{ loop.index0 }}"{{ " selected" if row.group == w.label }}>{{ w.label }}</option>
                 {% endfor %}
@@ -285,6 +285,21 @@
       form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
         input.addEventListener("input", function () { syncOption(input); });
         syncOption(input);
+      });
+      form.querySelectorAll('button.cw-remove').forEach(function (button) {
+        button.addEventListener("click", function () {
+          var row = button.closest('tr');
+          var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
+          if (!idInput) return;
+          var id = idInput.value;
+          form.querySelectorAll('select[name="ch_group"]').forEach(function (select) {
+            Array.prototype.forEach.call(select.options, function (option) {
+              if (option.value === id) option.remove();
+            });
+            if (select.value === id) select.value = "";
+          });
+          row.remove();
+        });
       });
     })();
     </script>

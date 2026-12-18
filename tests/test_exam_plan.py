@@ -1333,3 +1333,166 @@ def test_old_text_range_rejects_zero_and_leading_zero_and_bad_refs(m1_env):
     good = _plan_form(cw_ref=[""], cw_id=["r0"], cw_name=["A"], cw_range=["1-1"], cw_percent=["100"],
                       ch_name=["药理学总论"], ch_group=["r0"])
     assert _post(client, url, action="save", **good).status_code == 303
+
+
+# ---------- 修复轮 2：旧文本越界、模型越界、开放范围、章节复核与稳定行缺失 ----------
+
+
+def test_old_text_over_100_percent_is_skipped_and_course_page_stays_200(m1_env):
+    plan = ExamPlan(exam_form="闭卷", scope=[
+        PlanScope(kind="focus", text="前六章出150%后面50%"),
+        PlanScope(kind="focus", text="前六章出60%后面400%"),
+    ])
+    assert detect_allocation_suggestions(plan) == []
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        store.save_draft(course, plan, "m")
+        course, _ = store.confirm(library.course_by_id(course.id))
+    client = _client(m1_env)
+    for suffix in ("", "?fill_rules=1"):
+        response = client.get(f"/courses/{m1_env.course_id}{suffix}")
+        assert response.status_code == 200
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    with Library(_db(m1_env)) as library:
+        context = plan_context(library, library.course_by_id(m1_env.course_id))
+    assert context["exam_plan_suggestions"] == []
+
+
+def test_model_percent_over_100_or_nonfinite_degrades_without_failing_analysis(m1_env):
+    from lecture_analyzer.pipeline.exam_plan import analyze_exam_plan
+    output = PLAN_OUTPUT | {
+        "chapter_weights": [
+            {"label": "前六章", "chapter_range": "1-6", "percent": 120, "source": "user", "quote": "前六章120",
+             "segment_ids": []},
+            {"label": "其余章节", "chapter_range": "rest", "percent": 80, "source": "user", "quote": "",
+             "segment_ids": []},
+        ],
+    }
+    for value in (120, 100.004, float("nan"), float("inf")):
+        payload = json.loads(json.dumps(output))
+        payload["chapter_weights"][0]["percent"] = value
+        out = ExamPlanOutput.model_validate(payload)
+        plan = to_plan(out, None, [])
+        assert plan.chapter_weights[0].percent == 0.0
+        assert plan.chapter_weights[0].label == "前六章" and plan.chapter_weights[0].chapter_range == "1-6"
+    with Library(_db(m1_env)) as library:
+        for value in (120, float("nan"), float("inf")):
+            payload = json.loads(json.dumps(output))
+            payload["chapter_weights"][0]["percent"] = value
+            m1_env.routes["ExamPlanOutput"] = [json.dumps(payload, ensure_ascii=False)]
+            course = library.course_by_id(m1_env.course_id)
+            result = analyze_exam_plan(m1_env.cfg, library, course, user_text="前六章占120分，总分200")
+            assert result.plan.chapter_weights[0].percent == 0.0
+            stored = ExamPlanStore(library).get(library.course_by_id(course.id))
+            assert stored is not None and stored.plan.chapter_weights[0].percent == 0.0
+        rules = allocation_rules(stored.plan, ["药理学总论"])
+        assert not rules.active and "占比无效" in "；".join(rules.reasons)
+
+
+def test_range_hint_open_interval_and_preset_ranges(tmp_path):
+    from lecture_analyzer.web.exam_plan_page import _range_indices, plan_context
+    assert _range_indices("1-6", 11) == [1, 2, 3, 4, 5, 6]
+    assert _range_indices("7-", 11) == [7, 8, 9, 10, 11]
+    assert _range_indices("3", 11) == [3]
+    assert _range_indices("rest", 11) == []
+    assert _range_indices("0-6", 11) == [] and _range_indices("06", 11) == [] and _range_indices("0", 11) == []
+    from .test_review_types import _chapter_course, _confirm
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (index, f"点{index}", f"第{index}章", ["简答题"]) for index in range(1, 12)
+    ])
+    plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="1-6", percent=50),
+        PlanChapterWeight(label="第七章起", chapter_range="7-", percent=50),
+    ])
+    course = _confirm(library, course, plan)
+    context = plan_context(library, course)
+    by_chapter = {row["name"]: row["group"] for row in context["exam_plan_chapters"]}
+    assert [by_chapter[f"第{index}章"] for index in range(1, 7)] == ["前六章"] * 6
+    assert [by_chapter[f"第{index}章"] for index in range(7, 12)] == ["第七章起"] * 5
+
+
+def test_renamed_chapter_is_not_preselected_into_rest_and_requires_explicit_choice(tmp_path, m1_env):
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]), (3, "丙", "第三章", ["简答题"]),
+    ])
+    plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+        PlanChapterWeight(label="前两章", chapter_range="1-2", chapters=["第一章", "第二章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ], single_type_per_kp=True)
+    course = _confirm(library, course, plan)
+    memory.conn.execute("UPDATE knowledge_point SET chapter = ? WHERE course_id = ? AND key = 2",
+                        ("第二章（新版）", course.id))
+    memory.conn.commit()
+    course = library.course_by_id(course.id)
+    context = plan_context(library, course)
+    rows = {row["name"]: row["group"] for row in context["exam_plan_chapters"]}
+    assert rows["第二章（新版）"] == "" and rows["第一章"] == "前两章"
+    assert "第二章" in context["exam_plan_chapter_warning"] and "已不存在" in context["exam_plan_chapter_warning"]
+    cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
+    client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{course.id}").text
+    assert "请选择" in page and "绑定的章节在课程记忆中已不存在" in page and "第二章" in page
+    fields = _fields_from_context(context)
+    bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fields)
+    assert bad.status_code == 400
+    assert "还没有选择所属分组" in bad.text and "第二章（新版）" in bad.text
+    assert "r0" not in bad.text and "n0" not in bad.text
+    # 用户显式把未归组的章选进其余章节后才能保存，绑定和规则生效
+    fixed = {key: list(value) for key, value in fields.items()}
+    fixed["ch_group"] = ["r0" if name == "第一章" else "r1" for name in fixed["ch_name"]]
+    ok = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fixed)
+    assert ok.status_code == 303
+    with Library(tmp_path / DB) as fetched:
+        saved = ExamPlanStore(fetched).get(fetched.course_by_id(course.id)).plan
+        rules = allocation_rules(saved, ["第一章", "第二章（新版）", "第三章"])
+        assert rules.active and rules.groups[0].chapters == ("第一章",)
+        assert rules.groups[1].chapters == ("第二章（新版）", "第三章")
+
+
+def test_removed_group_or_unfilled_new_row_returns_readable_error_without_internal_ids(tmp_path, m1_env):
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]),
+    ])
+    plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+        PlanChapterWeight(label="前六章", chapter_range="1-1", chapters=["第一章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    course = _confirm(library, course, plan)
+    context = plan_context(library, course)
+    cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
+    client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{course.id}").text
+    assert "button.cw-remove" in page and "option.remove()" in page and 'select.value = ""' in page
+    fields = _fields_from_context(context)
+    # 删除 r0 整行字段，但章节下拉仍指向 r0
+    deleted = {key: list(value) for key, value in fields.items()}
+    for key in ("cw_id", "cw_ref", "cw_name", "cw_range", "cw_percent"):
+        deleted[key] = deleted[key][1:]
+    bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **deleted)
+    assert bad.status_code == 400
+    assert "第1章《第一章》选择的分组已删除或未填写名称" in bad.text
+    assert "r0" not in bad.text and "n0" not in bad.text
+    # 选了未填写的空白新行 n0
+    blank = {key: list(value) for key, value in fields.items()}
+    blank["ch_group"] = ["r0", "n0"]
+    bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **blank)
+    assert bad.status_code == 400
+    assert "第2章《第二章》选择的分组已删除或未填写名称" in bad.text
+    assert "n0" not in bad.text
+
+
+def test_exam_plan_int_fields_reject_unicode_digits_and_huge_numbers(m1_env):
+    client = _client(m1_env)
+    for value in ("²", "١", "1" * 4301):
+        for path, label in ((f"/courses/{m1_env.course_id}/exam-plan/renotes", "讲的编号"),
+                            (f"/courses/{m1_env.course_id}/exam-plan/analyze", "来源讲")):
+            response = _post(client, path, lecture=value)
+            assert response.status_code == 400, (path, value[:5], response.status_code)
+            assert f"{label}必须是正整数" in response.text

@@ -121,6 +121,12 @@ def percent_units(value: float) -> int:
     return int((Decimal(str(canonical_percent(value))) * 100).to_integral_value())
 
 
+def has_allocation_rules(plan: ExamPlan | None) -> bool:
+    """方案是否实际带有三项分配规则中的任意一项（只影响规则暂停提示是否出现的判断）。"""
+    return bool(plan is not None and (
+        bool(plan.chapter_weights) or plan.single_type_per_kp or plan.min_per_chapter >= 1))
+
+
 class PlanChapterWeight(BaseModel):
     """章节分值分布的一个分组：如「前六章 50%」「其余章节 50%」。"""
 
@@ -373,15 +379,24 @@ def detect_allocation_suggestions(plan: ExamPlan) -> list[AllocationSuggestion]:
             match = _DISTRIBUTION_RE.fullmatch(text)
             if match:
                 n = int(match.group(1))
-                p1, p2 = canonical_percent(float(match.group(2))), canonical_percent(float(match.group(3)))
-                if p1 > 0 and p2 > 0 and percent_units(p1) + percent_units(p2) == 10000:
-                    suggestions.append(AllocationSuggestion(
-                        "distribution", item.text,
-                        weights=(
-                            PlanChapterWeight(label=f"前{n}章", chapter_range=f"1-{n}", percent=p1),
-                            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=p2),
-                        ),
-                    ))
+                try:
+                    raw1, raw2 = float(match.group(2)), float(match.group(3))
+                except ValueError:
+                    raw1 = raw2 = float("nan")
+                if (math.isfinite(raw1) and math.isfinite(raw2)
+                        and 0 < raw1 <= 100 and 0 < raw2 <= 100):
+                    try:
+                        p1, p2 = canonical_percent(raw1), canonical_percent(raw2)
+                    except ValueError:
+                        p1 = p2 = 0.0
+                    if p1 > 0 and p2 > 0 and percent_units(p1) + percent_units(p2) == 10000:
+                        suggestions.append(AllocationSuggestion(
+                            "distribution", item.text,
+                            weights=(
+                                PlanChapterWeight(label=f"前{n}章", chapter_range=f"1-{n}", percent=p1),
+                                PlanChapterWeight(label="其余章节", chapter_range="rest", percent=p2),
+                            ),
+                        ))
         if not has_exclusive and _EXCLUSIVE_RE.fullmatch(text):
             suggestions.append(AllocationSuggestion("exclusive", item.text, single_type_per_kp=True))
         if not has_min and _MIN_PER_RE.fullmatch(text):

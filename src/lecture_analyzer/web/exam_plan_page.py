@@ -319,11 +319,14 @@ def _assign_chapters(
     id_to_label = dict(zip(row_ids, labels))
     by_label: dict[str, list[str]] = {}
     submitted_rows = any(names)
+    order = list(chapters_in_order) if chapters_in_order is not None else []
     if submitted_rows:
         if len(groups) < len(names):
             groups += [""] * (len(names) - len(groups))
+        missing_bound = any(
+            w.chapter_range != "rest" and any(c not in order for c in w.chapters) for w in weights
+        )
         seen_rows: set[str] = set()
-        order = list(chapters_in_order) if chapters_in_order is not None else []
         for name, group in zip(names, groups):
             if not name:
                 continue
@@ -332,6 +335,10 @@ def _assign_chapters(
             seen_rows.add(name)
             if chapters_in_order is not None and name not in order:
                 raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
+            if missing_bound and not group:
+                index = order.index(name) + 1 if name in order else 0
+                prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
+                raise HTTPException(400, f"{prefix}还没有选择所属分组，请选择后再保存")
             if group:
                 label = id_to_label.get(group)
                 if label is None:
@@ -339,7 +346,10 @@ def _assign_chapters(
                     if group in labels:
                         label = group
                     else:
-                        raise HTTPException(400, f"所属分组「{group}」不存在")
+                        index = order.index(name) + 1 if name in order else 0
+                        prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
+                        raise HTTPException(
+                            400, f"{prefix}选择的分组已删除或未填写名称，请重新选择所属分组")
                 by_label.setdefault(label, []).append(name)
         # 组间不重叠：每章只允许提交一行，天然不重叠；再把绑定按课程记忆顺序排好
         position = {name: index for index, name in enumerate(order)}
@@ -517,14 +527,14 @@ def _range_indices(range_text: str, total: int) -> list[int]:
     text = range_text.strip()
     if not text or text == "rest":
         return []
-    match = re.fullmatch(r"([1-9][0-9]*)(?:-([1-9][0-9]*)?)?", text)
+    match = re.fullmatch(r"([1-9][0-9]*)(-([1-9][0-9]*)?)?", text)
     if match is None:
         return []
     start = int(match.group(1))
     if match.group(2) is None:
         end = start
     else:
-        end = int(match.group(2)) if match.group(2) else total
+        end = int(match.group(3)) if match.group(3) else total
     return [i for i in range(max(start, 1), min(end, total) + 1)]
 
 
@@ -536,12 +546,20 @@ def _preset_chapter_groups(weights: Sequence[PlanChapterWeight], chapters: Seque
     - 没有绑定也没有范围提示的章，有 rest 时归 rest，否则未分组。
     """
     preset: dict[str, str] = {}
+    present = set(chapters)
+    missing_bound = any(
+        weight.chapter_range != "rest" and any(chapter not in present for chapter in weight.chapters)
+        for weight in weights
+    )
     for weight in weights:
         if weight.chapter_range == "rest":
             continue
         for chapter in weight.chapters:
-            if chapter in chapters and chapter not in preset:
+            if chapter in present and chapter not in preset:
                 preset[chapter] = weight.label
+    if missing_bound:
+        # 任一组的绑定章消失：整张归组表进入「需要复核」状态，不再把未归组的章自动塞进范围提示/rest
+        return preset
     unbound = [weight for weight in weights if weight.chapter_range != "rest" and not weight.chapters]
     total = len(chapters)
     for index, chapter in enumerate(chapters, start=1):
@@ -674,6 +692,15 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
 
     preset = _preset_chapter_groups(form_plan.chapter_weights if form_plan else (), chapters)
     rows, warning = chapter_rows(library, course, memory, chapters, preset) if chapters else ([], "")
+    if form_plan is not None:
+        missing_names = list(dict.fromkeys(
+            chapter for weight in form_plan.chapter_weights if weight.chapter_range != "rest"
+            for chapter in weight.chapters if chapter not in chapters
+        ))
+        if missing_names:
+            note = ("绑定的章节在课程记忆中已不存在：" + "、".join(missing_names)
+                    + "。请核对下列章节归组，重新选择缺失章对应的分组后再保存。")
+            warning = f"{warning} {note}".strip()
     summaries: dict[str, dict[str, int]] = {}
     for weight in (form_plan.chapter_weights if form_plan else ()):
         chosen = [row for row in rows if row["group"] == weight.label]

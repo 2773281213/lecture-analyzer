@@ -95,19 +95,24 @@ def inline_headers(filename: str) -> dict[str, str]:
     return {"Content-Disposition": "inline; filename*=UTF-8''" + quote(filename)}
 
 
+def _small_ascii_digits(value: str) -> bool:
+    """只接受不超过 9 位的 ASCII 数字（str.isdigit 会放过 ² 等 int 无法解析的字符）。"""
+    return 0 < len(value) <= 9 and value.isascii() and value.isdigit()
+
+
 def int_field(form: dict[str, str], name: str, label: str, required: bool = True) -> int | None:
     value = form.get(name, "").strip()
     if not value and not required:
         return None
-    if not value.isdigit() or int(value) < 1:
+    if not _small_ascii_digits(value) or int(value) < 1:
         raise HTTPException(400, f"{label}必须是正整数")
     return int(value)
 
 
 def numbers(values: list[str], label: str) -> list[int]:
-    if any(not value.isdigit() for value in values):
+    if any(not _small_ascii_digits(value.strip()) for value in values):
         raise HTTPException(400, f"{label}必须是正整数")
-    return [int(value) for value in values]
+    return [int(value.strip()) for value in values]
 
 
 def text_field(form: dict[str, str], name: str, label: str, limit: int = MAX_NAME_CHARS) -> str:
