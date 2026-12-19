@@ -1872,3 +1872,71 @@ def test_tiny_nonzero_percent_not_omitted_and_raw_error_precision(m1_env):
     with Library(_db(m1_env)) as library:
         saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
         assert [w.percent for w in saved.chapter_weights] == [60.0, 40.0]
+
+
+def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_requires_review(tmp_path):
+    """Q2：章节暂时为空时只改考核方式并确认，旧绑定保留；章节恢复后原样生效，改名则走复核。"""
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+
+    names = [f"知识点{i}" for i in range(1, 6)]
+    chapters = [f"第{i}章" for i in range(1, 6)]
+
+    def make(tmp_dir):
+        tmp_dir.mkdir()
+        library, course, memory, _ = _chapter_course(tmp_dir, [
+            (key, name, chapter, ["简答题"]) for key, (name, chapter) in enumerate(zip(names, chapters), 1)
+        ])
+        plan = ExamPlan(exam_form="闭卷", question_types=[], chapter_weights=[
+            PlanChapterWeight(label="首组", chapter_range="1-5", chapters=list(chapters), percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ])
+        course = _confirm(library, course, plan)
+        lecture = library.lectures(course)[0]
+        memory.reset(course.id)
+        cfg = AppConfig(root=tmp_dir, paths=PathsConfig(data_dir=tmp_dir))
+        client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+        return library, course, memory, lecture, client
+
+    def restore(memory, course, lecture, current_chapters):
+        memory.apply(course, lecture.id, ResolvedIntegration(
+            kps=[ResolvedKP(note_index=index, key=index, is_new=True, name=name,
+                            chapter=current_chapters[index - 1], aliases=[], role="first", minutes=5)
+                 for index, name in enumerate(names, 1)],
+            signal_keys=[], references=[]))
+
+    def confirm_without_chapters(client, course_id):
+        fields = _PlanFormParser().parse(client.get(f"/courses/{course_id}").text)
+        assert "ch_name" not in fields and "ch_group" not in fields
+        fields["exam_form"] = ["开卷"]
+        response = _post(client, f"/courses/{course_id}/exam-plan/save", action="confirm", **fields)
+        assert response.status_code == 303, response.text
+        return fields
+
+    # 恢复原章节：确认后旧绑定仍在，章节回来分布直接生效
+    library, course, memory, lecture, client = make(tmp_path / "same")
+    confirm_without_chapters(client, course.id)
+    saved = ExamPlanStore(library).get(library.course_by_id(course.id)).plan
+    assert saved.exam_form == "开卷" and saved.chapter_weights[0].chapters == chapters
+    restore(memory, library.course_by_id(course.id), lecture, chapters)
+    course = library.course_by_id(course.id)
+    assert course.exam_plan == "confirmed"
+    assert plan_context(library, course)["exam_plan_distribution_state"] == "生效"
+    assert ExamPlanStore(library).get(course).plan.chapter_weights[0].chapters == chapters
+
+    # 恢复时其中一章改名：旧绑定保留在库，页面要求重新选择所属分组
+    library2, course2, memory2, lecture2, client2 = make(tmp_path / "renamed")
+    confirm_without_chapters(client2, course2.id)
+    renamed = ["第1章", "第2章", "第3章", "第4章", "第5章（新版）"]
+    restore(memory2, library2.course_by_id(course2.id), lecture2, renamed)
+    course2 = library2.course_by_id(course2.id)
+    context = plan_context(library2, course2)
+    fields = _fields_from_context(context)
+    response = _post(client2, f"/courses/{course2.id}/exam-plan/save", action="confirm", **fields)
+    assert response.status_code == 400
+    assert "第5章（新版）" in response.text and "还没有选择所属分组" in response.text
+    assert ExamPlanStore(library2).get(course2).plan.chapter_weights[0].chapters == chapters
+    library.close()
+    library2.close()

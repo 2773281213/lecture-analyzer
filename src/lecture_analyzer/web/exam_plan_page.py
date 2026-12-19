@@ -317,7 +317,8 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
         raise HTTPException(400, f"章节占比要大于 0：{percent_text}")
     same = old is not None and (old.label, old.chapter_range, canonical_percent(old.percent)) == (
         label, chapter_range, percent)
-    chapters = list(old.chapters) if old is not None and same else []
+    # 暂存旧行的绑定：普通提交由章节行覆盖；章节暂时为空时保留旧绑定，章节恢复后继续生效
+    chapters = list(old.chapters) if old is not None else []
     return PlanChapterWeight(label=label, chapter_range=chapter_range, percent=percent, chapters=chapters,
                              evidence=_evidence(old, same))
 
@@ -344,8 +345,9 @@ def _assign_chapters(
     submitted_rows = any(names)
     order = list(chapters_in_order) if chapters_in_order is not None else []
     if not submitted_rows and chapters_in_order is not None and not order:
-        # 当前课程确实还没有任何章节：允许保存分组，旧绑定随之清空等待章节出现后重选
-        return [w.model_copy(update={"chapters": []}) for w in weights]
+        # 当前课程确实还没有任何章节：允许保存分组，保留旧行已有绑定；章节恢复后继续生效或走复核
+        return [w.model_copy(update={"chapters": [] if w.chapter_range == "rest" else list(w.chapters)})
+                for w in weights]
     if not submitted_rows and order and weights and previous_bound:
         raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
     submitted_groups: dict[str, str] = {}
@@ -423,7 +425,7 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
         if w.chapter_range == "rest":
             continue
         for chapter in w.chapters:
-            if order is not None and chapter not in order:
+            if order and chapter not in order:
                 raise HTTPException(400, f"章节「{chapter}」在当前课程记忆中不存在")
             if chapter in used:
                 raise HTTPException(400, f"章节「{chapter}」不能同时属于多个分组")
