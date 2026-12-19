@@ -188,7 +188,7 @@
       {% elif group.get("assigned_elsewhere") is not none and group.get("assigned_elsewhere") > 0 %}
       <p class="muted">有 {{ group.get("assigned_elsewhere") }} 个知识点适合这种题型，但已经按其他题型排进本次报告。</p>
       {% elif group.get("candidates") is not none %}
-      <p class="muted">方案里有这种题型，但所选范围的笔记里没有标注适合它的知识点；可以扩大范围，或按方案重新整理笔记。</p>
+      <p class="muted">所选范围内没有符合条件的候选。</p>
       {% else %}
       <p class="muted">这种题型没有排进前列的考点。</p>
       {% endif %}

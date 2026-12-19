@@ -710,3 +710,57 @@ def test_report_distribution_keeps_explicit_excluded_in_all_outputs(m1_env, monk
         assert "不考的知识点" in xml and "明确不考点" in xml
     finally:
         library.close()
+
+
+def test_local_report_empty_type_excludes_unqualified_points_from_candidates(m1_env, monkeypatch):
+    """N2：局部报告的空题型不把全课已排除、未参加排名的点算成落榜候选。"""
+    library, course, memory = _make_course(m1_env, "局部空题型报告课", [
+        (1, [(1, "不合格简答", "第一章", ["简答题"]), (2, "选择甲", "第一章", ["选择题"]),
+             (3, "选择乙", "第二章", ["选择题"])]),
+        (2, [(1, "不合格简答", "第一章", [], False)]),
+    ])
+    try:
+        lecture2 = next(lecture for lecture in library.lectures(course) if lecture.seq == 2)
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_exclude', ?, 3, '明确不考', '', '[]', '[1]', 1, 'exact')",
+            (lecture2.id, "不合格简答"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_id = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=1",
+                                    (course.id,)).fetchone()[0]
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_id))
+        memory.conn.commit()
+        plan = ExamPlan(exam_form="闭卷", question_types=[
+            PlanQuestionType(name="简答题", key="short", count=0, points_each=0),
+            PlanQuestionType(name="选择题", key="choice", count=0, points_each=0),
+        ], chapter_weights=[
+            PlanChapterWeight(label="第一章组", chapter_range="", chapters=["第一章"], percent=50),
+            PlanChapterWeight(label="第二章组", chapter_range="", chapters=["第二章"], percent=50),
+        ], single_type_per_kp=True)
+        course = _confirm(library, course, plan)
+        result, _created, built = _report(
+            m1_env, library, course, lectures=[1], monkeypatch=monkeypatch,
+            ranking=_ranking([2, 3]), keys=[1, 2, 3],
+        )
+        assert [point["key"] for point in result["points"]] == [2, 3]
+        sections = {group["type"]: group for group in result["groups"]}
+        assert sections["简答题"]["candidates"] == 0
+        assert sections["简答题"]["assigned_elsewhere"] == 0
+        report_id, _path = save_report(library, m1_env.cfg.data_dir, built, result)
+        page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
+        assert "所选范围内没有符合条件的候选" in page
+        assert "可以在总复习里查看" not in page
+        assert "适合这种题型" not in page
+        # 全课报告仍把明确不考的 K1 列入排除清单，且不被算作落榜候选
+        full, _created2, full_plan = _report(
+            m1_env, library, course, monkeypatch=monkeypatch,
+            ranking=_ranking([2, 3]), keys=[1, 2, 3],
+        )
+        assert any(item["key"] == 1 for item in full["excluded"])
+        full_sections = {group["type"]: group for group in full["groups"]}
+        assert full_sections["简答题"]["candidates"] == 0
+        full_id, _path2 = save_report(library, m1_env.cfg.data_dir, full_plan, full)
+        full_page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{full_id}").text
+        assert "所选范围内没有符合条件的候选" in full_page and "不合格简答" in full_page
+    finally:
+        library.close()

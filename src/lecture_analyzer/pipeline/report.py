@@ -693,7 +693,7 @@ def assemble_report(ctx: ReportContext, plan: ReportPlan, runs: Sequence[ModelRu
         "warnings": list(warnings),
     }
     if ctx.plan is not None and ctx.plan.question_types:
-        result.update(plan_sections(ctx.plan, result["points"], ctx.scoring))
+        result.update(plan_sections(ctx.plan, result["points"], ctx.ranking_scoring or ctx.scoring))
     if ctx.chapter_distribution is not None:
         result["chapter_distribution"] = ctx.chapter_distribution
     return result
