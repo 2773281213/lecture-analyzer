@@ -80,8 +80,10 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         previous = stored.plan if stored and stored.plan else ExamPlan()
         previous_fingerprint = stored.confirmed_fingerprint if stored else ""
         chapters = [chapter for chapter, _ in group_by_chapter(CourseMemory(library).tree(course))]
-        plan = parse_plan(form, previous, chapters,
-                          memory_incomplete=course_memory_incomplete(library, course))
+        has_groups = bool(previous.chapter_weights) or any(
+            name.strip() for name in form.getlist("cw_name"))
+        memory_incomplete = course_memory_incomplete(library, course) if has_groups else False
+        plan = parse_plan(form, previous, chapters, memory_incomplete=memory_incomplete)
         store.save_edit(course, plan)
         if form.get("action") != "confirm":
             flash(request, "已保存考试方案（还没有确认）")
@@ -220,23 +222,35 @@ MEMORY_INCOMPLETE_MESSAGE = "课程记忆正在重建或尚未整合完，完成
 
 
 def course_memory_incomplete(library: Library, course: Course) -> bool:
-    """课程记忆是否处于重建中/未整合完：有记忆任务在跑，或有笔记的讲还没进入当前记忆。"""
+    """课程记忆是否处于重建中/未整合完：有记忆任务在跑，或有笔记的讲还没完整进入当前记忆。
+
+    笔记知识点数用 SQL 计数，按讲调用 Library.notes 会反序列化整份笔记 JSON，课程页每次打开都走这里；
+    不逐讲解析笔记正文。
+    """
     from ..jobs import JobStore
     from ..pipeline.integrate import up_to_date
 
     if any(job.kind in ("rebuild", "run") for job in JobStore(library).active_jobs(course)):
         return True
+    note_counts = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
+        "SELECT n.lecture_id AS lecture_id, "
+        "COALESCE(json_array_length(n.notes_json, '$.knowledge_points'), 0) AS n "
+        "FROM lecture_note n JOIN lecture l ON l.id = n.lecture_id WHERE l.course_id = ?",
+        (course.id,))}
+    if not note_counts:
+        return False
     memory = CourseMemory(library)
     touched = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
-        "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture GROUP BY lecture_id")}
+        "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture "
+        "WHERE lecture_id IN (SELECT id FROM lecture WHERE course_id = ?) GROUP BY lecture_id",
+        (course.id,))}
     for lecture in library.lectures(course):
-        notes = library.notes(lecture.id)
-        if notes is None:
+        if lecture.id not in note_counts:
             continue
         state = lecture.step_state("integrate")
         if state in ("stale", "failed") or (state not in ("", "done") and not up_to_date(memory, lecture)):
             return True
-        if touched.get(lecture.id, 0) != len(notes.knowledge_points):
+        if touched.get(lecture.id, 0) != note_counts[lecture.id]:
             return True
     return False
 
@@ -379,10 +393,22 @@ def _reconcile_chapter_bindings(
     current = set(order) if order is not None else None
     old_bindings = [(chapter, w.label) for w in previous_weights
                     if w.chapter_range != "rest" for chapter in w.chapters]
-    if memory_incomplete and old_bindings:
-        raise HTTPException(400, MEMORY_INCOMPLETE_MESSAGE)
     labels = [w.label for w in weights]
     id_to_label = dict(zip(row_ids, labels))
+    rest_labels = {w.label for w in weights if w.chapter_range == "rest"}
+    would_bind = False
+    if memory_incomplete:
+        for name, choice in zip(names, choices):
+            if not name or not choice:
+                continue
+            label = id_to_label.get(choice)
+            if label is None and choice in labels:
+                label = choice
+            if label is not None and label not in rest_labels:
+                would_bind = True
+                break
+    if memory_incomplete and (old_bindings or would_bind):
+        raise HTTPException(400, MEMORY_INCOMPLETE_MESSAGE)
     by_label: dict[str, list[str]] = {}
     submitted: dict[str, str] = {}
     submitted_rows = any(names)
@@ -786,9 +812,12 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
 
     preset = _preset_chapter_groups(form_plan.chapter_weights if form_plan else (), chapters)
     rows, warning = chapter_rows(library, course, memory, chapters, preset) if chapters else ([], "")
-    memory_incomplete = course_memory_incomplete(library, course)
     has_bound_chapters = any(w.chapter_range != "rest" and w.chapters
                              for w in (plan.chapter_weights if plan else ()))
+    has_group_rows = bool(plan and plan.chapter_weights) and bool(rows)
+    memory_incomplete = bool(
+        (has_bound_chapters or has_group_rows) and course_memory_incomplete(library, course)
+    )
     if form_plan is not None:
         missing_names = list(dict.fromkeys(
             chapter for weight in form_plan.chapter_weights if weight.chapter_range != "rest"
@@ -846,7 +875,7 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
         "exam_plan_form": form_plan,
         "exam_plan_rules": rules,
         "exam_plan_unconfirmed": changed,
-        "exam_plan_memory_incomplete": bool(memory_incomplete and has_bound_chapters),
+        "exam_plan_memory_incomplete": memory_incomplete,
         "exam_plan_memory_incomplete_message": MEMORY_INCOMPLETE_MESSAGE,
         "exam_plan_suggestions": suggestions,
         "exam_plan_suggestion_text": "；".join(s.text for s in suggestions)[:200],

@@ -318,7 +318,8 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
     assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
     assert page.index('id="g-2"') < page.index('id="p-1"')
-    assert "已经按其他题型排进本次报告" in page and "所选范围内没有符合条件的候选" in page
+    assert "已经按其他题型排进本次报告" in page and "没有标注适合它的知识点" in page
+    assert "所选范围内没有符合条件的候选" not in page
     assert (path.parent / "考试方案.md").read_text(encoding="utf-8").startswith("# 药理学 · 考试方案（已确认）")
 
 
@@ -2080,14 +2081,20 @@ def test_chapter_binding_invariant_randomized_property():
                 label=old_labels[i], chapter_range="rest" if i not in old_nonrest else "",
                 chapters=[], percent=float(old_percents[i])))
         old_bindings = []
+        force_first = _case % 12 == 0
+        force_group_only = _case % 12 == 1
         for chapter in pool:
-            if rng.random() < 0.55:
+            if not (force_first or force_group_only) and rng.random() < 0.55:
                 old_index = rng.choice(old_nonrest)
                 old_bindings.append((chapter, old_index, old_labels[old_index]))
                 old_weights[old_index].chapters.append(chapter)
         old_bound_chapters = {ch for ch, _, _ in old_bindings}
         previous = ExamPlan(exam_form="闭卷", chapter_weights=old_weights)
         current = [chapter for chapter in pool if rng.random() < 0.65]
+        if force_first:
+            current = pool[:rng.randint(1, 4)]
+        if force_group_only:
+            current = []
 
         # 新分组：可保留/改名旧行、删除旧行或新增行，也可能整套删除
         if rng.random() < 0.12:
@@ -2115,10 +2122,17 @@ def test_chapter_binding_invariant_randomized_property():
             for row, percent in zip(new_rows, new_percents):
                 row["percent"] = percent
                 row["id"] = f"g{len([r for r in new_rows if 'id' in r])}"
+        if force_first and not new_rows:
+            new_rows = [{"ref": "", "label": "新组0", "range": "", "percent": "100"}]
+        if force_first:
+            new_rows[0]["range"] = ""
+        if force_group_only and not new_rows:
+            new_rows = [{"ref": "", "label": "新组0", "range": "", "percent": "100"}]
         for index, row in enumerate(new_rows):
             row["id"] = f"g{index}"
         token_to_label = {row["id"]: row["label"] for row in new_rows}
         new_labels = {row["label"] for row in new_rows}
+        rest_labels = {row["label"] for row in new_rows if row["range"] == "rest"}
 
         # 提交行：当前章节的任意子集，选择任意新组或留空
         submitted = []
@@ -2127,9 +2141,13 @@ def test_chapter_binding_invariant_randomized_property():
                 if rng.random() < 0.75:
                     choices = [""] + [row["id"] for row in new_rows]
                     submitted.append((chapter, rng.choice(choices)))
+        if force_first:
+            submitted = [(current[0], "g0")] + [item for item in submitted if item[0] != current[0]]
         submitted_map = {chapter: (token_to_label.get(token, "") if token else "")
                          for chapter, token in submitted}
-        memory_incomplete = rng.random() < 0.3
+        would_bind = any(submitted_map.get(chapter) and submitted_map[chapter] not in rest_labels
+                         for chapter, _token in submitted)
+        memory_incomplete = rng.random() < 0.3 or force_first or force_group_only
 
         fields_extra = {
             "cw_id": [row["id"] for row in new_rows],
@@ -2151,6 +2169,8 @@ def test_chapter_binding_invariant_randomized_property():
         if not new_rows:
             expected_success = True
         elif memory_incomplete and old_bindings:
+            expected_success = False
+        elif memory_incomplete and would_bind:
             expected_success = False
         else:
             current_set = set(current)
@@ -2181,3 +2201,173 @@ def test_chapter_binding_invariant_randomized_property():
             with pytest.raises(HTTPException) as excinfo:
                 parse_plan(Form(fields), previous, current, memory_incomplete=memory_incomplete)
             assert excinfo.value.status_code == 400
+
+
+def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowed(tmp_path):
+    """S1：首次绑定在记忆不完整时也拒绝；无绑定/无分组/无章节的合法保存和按钮不受阻。"""
+    import re
+
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+
+    chapters = [f"第{i}章" for i in range(1, 7)]
+    names = [f"知识点{i}" for i in range(1, 7)]
+    memory_msg = "课程记忆正在重建或尚未整合完，完成后再核对章节分组"
+
+    def build(directory, with_groups):
+        directory.mkdir()
+        library, course, memory, _ = _chapter_course(directory, [
+            (key, name, chapter, ["简答题"]) for key, (name, chapter) in enumerate(zip(names, chapters), 1)
+        ])
+        plan = ExamPlan(exam_form="闭卷", question_types=[], chapter_weights=[
+            PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=[], percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ] if with_groups else [])
+        course = _confirm(library, course, plan)
+        lecture = library.lectures(course)[0]
+        cfg = AppConfig(root=directory, paths=PathsConfig(data_dir=directory))
+        client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+        return library, course, memory, lecture, client
+
+    def restore(memory, course, lecture, keys):
+        memory.reset(course.id)
+        memory.apply(course, lecture.id, ResolvedIntegration(
+            kps=[ResolvedKP(note_index=key, key=key, is_new=True, name=names[key - 1],
+                            chapter=chapters[key - 1], aliases=[], role="first", minutes=5)
+                 for key in keys],
+            signal_keys=[], references=[]))
+
+    def snapshot(library, course):
+        return dict(library.conn.execute("SELECT * FROM exam_plan WHERE course_id=?",
+                                         (course.id,)).fetchone())
+
+    # ① 无旧绑定 + 记忆只恢复 5 章（不完整）+ 提交首次绑定 → 400，库不变
+    library, course, memory, lecture, client = build(tmp_path / "first_binding", True)
+    restore(memory, course, lecture, range(1, 6))
+    page = client.get(f"/courses/{course.id}").text
+    assert memory_msg in page
+    assert re.search(r'name="action" value="confirm"[^>]*disabled', page)
+    assert re.search(r'name="action" value="save"[^>]*disabled', page)
+    fields = _PlanFormParser().parse(page)
+    assert fields["ch_name"] == chapters[:5] and fields["ch_group"]
+    assert all(choice != "" for choice in fields["ch_group"])
+    for action in ("save", "confirm"):
+        before = snapshot(library, course)
+        response = _post(client, f"/courses/{course.id}/exam-plan/save", action=action, **fields)
+        assert response.status_code == 400 and memory_msg in response.text
+        assert snapshot(library, course) == before
+    # 记忆完整后同样绑定操作成功，首组 6 章
+    restore(memory, course, lecture, range(1, 7))
+    page = client.get(f"/courses/{course.id}").text
+    assert memory_msg not in page
+    assert not re.search(r'name="action" value="confirm"[^>]*disabled', page)
+    fields = _PlanFormParser().parse(page)
+    fields["exam_form"] = ["开卷"]
+    response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fields)
+    assert response.status_code == 303, response.text
+    saved = ExamPlanStore(library).get(library.course_by_id(course.id)).plan
+    assert saved.exam_form == "开卷" and saved.chapter_weights[0].chapters == chapters
+    assert plan_context(library, library.course_by_id(course.id))["exam_plan_distribution_state"] == "生效"
+
+    # ② 无旧绑定 + 记忆不完整 + 没有分组，只改考核方式：按钮可用且保存成功
+    library2, course2, memory2, lecture2, client2 = build(tmp_path / "no_groups", False)
+    memory2.reset(course2.id)
+    page2 = client2.get(f"/courses/{course2.id}").text
+    assert memory_msg not in page2
+    assert not re.search(r'name="action" value="confirm"[^>]*disabled', page2)
+    assert not re.search(r'name="action" value="save"[^>]*disabled', page2)
+    fields2 = _PlanFormParser().parse(page2)
+    fields2["exam_form"] = ["开卷"]
+    response = _post(client2, f"/courses/{course2.id}/exam-plan/save", action="save", **fields2)
+    assert response.status_code == 303, response.text
+    saved2 = ExamPlanStore(library2).get(library2.course_by_id(course2.id)).plan
+    assert saved2.exam_form == "开卷" and saved2.chapter_weights == []
+
+    # ③ 还没有任何章节时确认只含名称和占比的分组：允许
+    library3, course3, memory3, lecture3, client3 = build(tmp_path / "group_only", True)
+    memory3.reset(course3.id)
+    page3 = client3.get(f"/courses/{course3.id}").text
+    assert memory_msg not in page3
+    assert not re.search(r'name="action" value="confirm"[^>]*disabled', page3)
+    fields3 = _PlanFormParser().parse(page3)
+    assert "ch_name" not in fields3 and fields3["cw_name"][:2] == ["前六章", "其余章节"]
+    fields3["exam_form"] = ["开卷"]
+    response = _post(client3, f"/courses/{course3.id}/exam-plan/save", action="confirm", **fields3)
+    assert response.status_code == 303, response.text
+    saved3 = ExamPlanStore(library3).get(library3.course_by_id(course3.id)).plan
+    assert saved3.exam_form == "开卷"
+    assert [w.chapters for w in saved3.chapter_weights[:2]] == [[], []]
+    library.close()
+    library2.close()
+    library3.close()
+
+
+def test_course_memory_incomplete_sql_matches_parsed_notes_without_library_notes(tmp_path, monkeypatch):
+    """S3：记忆完整度用 SQL 计数判断，不逐讲反序列化笔记，且与逐讲解析结论一致。"""
+    from lecture_analyzer.jobs import JobStore
+    from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.pipeline.integrate import up_to_date
+    from lecture_analyzer.web.exam_plan_page import course_memory_incomplete
+    from .test_review_types import _chapter_course
+
+    names = [f"知识点{i}" for i in range(1, 5)]
+    chapters = [f"第{i}章" for i in range(1, 5)]
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (key, name, chapter, ["简答题"]) for key, (name, chapter) in enumerate(zip(names, chapters), 1)
+    ])
+    lecture = library.lectures(course)[0]
+    original_notes = Library.notes
+
+    def restore():
+        memory.reset(course.id)
+        memory.apply(course, lecture.id, ResolvedIntegration(
+            kps=[ResolvedKP(note_index=key, key=key, is_new=True, name=names[key - 1],
+                            chapter=chapters[key - 1], aliases=[], role="first", minutes=5)
+                 for key in range(1, 5)],
+            signal_keys=[], references=[]))
+        library.reset_steps(lecture.id, ["integrate"])
+
+    def parsed_incomplete(library, course):
+        if any(job.kind in ("rebuild", "run") for job in JobStore(library).active_jobs(course)):
+            return True
+        memory = CourseMemory(library)
+        counts = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
+            "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture GROUP BY lecture_id")}
+        for lecture in library.lectures(course):
+            notes = original_notes(library, lecture.id)
+            if notes is None:
+                continue
+            state = lecture.step_state("integrate")
+            if state in ("stale", "failed") or (state not in ("", "done") and not up_to_date(memory, lecture)):
+                return True
+            if counts.get(lecture.id, 0) != len(notes.knowledge_points):
+                return True
+        return False
+
+    def check(label):
+        expected = parsed_incomplete(library, course)
+        actual = course_memory_incomplete(library, course)
+        assert actual is expected, label
+
+    def forbidden_notes(*_args, **_kwargs):
+        raise AssertionError("课程记忆完整度检查不应调用 Library.notes 反序列化")
+
+    monkeypatch.setattr(Library, "notes", forbidden_notes)
+    restore()
+    check("完整")
+    library.set_step(lecture.id, "integrate", "stale", "重建待更新")
+    check("integrate stale")
+    library.reset_steps(lecture.id, ["integrate"])
+    library.set_step(lecture.id, "integrate", "failed", "整合失败")
+    check("integrate failed")
+    restore()
+    memory.conn.execute("DELETE FROM kp_lecture WHERE lecture_id = ? AND note_index = 4", (lecture.id,))
+    memory.conn.commit()
+    check("整合数量不符")
+    restore()
+    memory.conn.execute("DELETE FROM kp_lecture WHERE lecture_id = ?", (lecture.id,))
+    memory.conn.commit()
+    check("某讲未整合")
+    library.close()
