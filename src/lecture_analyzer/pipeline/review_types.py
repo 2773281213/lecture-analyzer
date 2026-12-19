@@ -1247,12 +1247,28 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     lines = [f"# {course.name} · {heading}", ""]
     if book.generic:
         lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
-    notice = type_review_stale_notice(book, groups)
-    if notice:
+    # P4：先做题型与星级筛选，按这份文件实际输出的主项计算提示；待归类是全课信息，单独写
+    output: list[tuple[TypeGroupView, list[TypeEntryView], list[TypeEntryView]]] = []
+    for group in groups:
+        entries = [entry for entry in group.entries if entry.priority >= 2] if focus_only else group.entries
+        extras = [] if focus_only else group.extra_entries
+        if entries or extras:
+            output.append((group, entries, extras))
+    stale_types = [group.question_type for group, entries, _extras in output
+                   if group.state == "stale" and entries]
+    missing_types = [group.question_type for group, entries, _extras in output
+                     if group.state == "missing" and entries]
+    has_preview = any(not entry.generated for _group, entries, _extras in output for entry in entries)
+    if stale_types:
+        notice = f"> 注意：{len(stale_types)} 种题型待更新"
+        if has_preview:
+            notice += "，以下部分内容为当前笔记预览"
+        notice += "，请在课程书架里更新按题型总复习后重新导出。"
         lines += [notice, ""]
-    missing_types = [group.question_type for group in groups if group.entries and group.state == "missing"]
     if missing_types:
         lines += [f"> 注意：{len(missing_types)} 种题型尚未生成，以下为笔记预览。", ""]
+    if book.unclassified_pending:
+        lines += [f"> 注意：全课还有 {book.unclassified_pending} 个知识点待归类。", ""]
     if book.rule_reasons:
         lines += ["> 分配规则未生效：" + "；".join(book.rule_reasons), ""]
     if book.allocation is not None:
@@ -1260,11 +1276,7 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
-    for group in groups:
-        entries = [entry for entry in group.entries if entry.priority >= 2] if focus_only else group.entries
-        extras = [] if focus_only else group.extra_entries
-        if not entries and not extras:
-            continue  # 方案里有这个题型但当前没有候选知识点：不导出空标题
+    for group, entries, extras in output:
         brief = type_brief(group.plan_row) if group.plan_row else ""
         lines += ["", f"## {group.question_type}" + (f"（{brief}）" if brief else "")]
         rules = [rule for rule in group.rules if rule not in global_rules]

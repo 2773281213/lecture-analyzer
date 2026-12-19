@@ -1775,6 +1775,122 @@ def test_review_star_legend_follows_exclusive_rule_active_and_paused(tmp_path):
     assert "方案有未确认的修改" in page and "可能出现在多个题型里" in page
 
 
+def test_type_review_download_notices_follow_actual_filtered_output(tmp_path):
+    """P4：下载提示按筛选后的实际输出主项计算；待归类与是否存在预览正文分开写。"""
+    import io
+    import zipfile
+
+    from lecture_analyzer.pipeline.review import CURRENT_REVIEW_FORMAT_VERSION
+
+    def save_generated_choice(library, course, memory, fingerprint):
+        memory.save_type_review(
+            course.id, "选择题", "choice", fingerprint,
+            StoredTypeGroup(strategy_md="", entries=[StoredTypeEntry(
+                key=1, kp_name="选择点", answer_md="已生成选择正文", signals=[], examples=[],
+                generated=True)], format_version=CURRENT_REVIEW_FORMAT_VERSION).model_dump_json(),
+            make_profile(),
+        )
+
+    def mark_three_star(memory, course, lecture, key, name):
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_include', ?, 3, '必考', '', '[]', '[1]', 1, 'exact')",
+            (lecture.id, name))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_id = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=?",
+                                    (course.id, key)).fetchone()[0]
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_id))
+        memory.conn.commit()
+
+    plan = ExamPlan(exam_form="闭卷", question_types=[
+        PlanQuestionType(name="选择题", key="choice"), PlanQuestionType(name="简答题", key="short"),
+    ])
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "选择点", "第一章", ["选择题"]), (2, "简答点", "第一章", ["简答题"]),
+    ])
+    course = _confirm(library, course, plan)
+    mark_three_star(memory, course, library.lectures(course)[0], 1, "选择点")
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    choice = next(p for p in planned if p.input.target.name == "选择题")
+    save_generated_choice(library, course, memory, choice.fingerprint)
+    book = type_review_book(library, course)
+    assert book.unclassified_pending == 0
+    full = render_type_review_markdown(course, book)
+    assert "1 种题型尚未生成，以下为笔记预览" in full and "简答点" in full
+    focused = render_type_review_markdown(course, book, focus_only=True)
+    assert "已生成选择正文" in focused
+    assert "尚未生成" not in focused and "笔记预览" not in focused and "简答点" not in focused
+    chosen = render_type_review_markdown(course, book, question_type="选择题")
+    assert "尚未生成" not in chosen and "已生成选择正文" in chosen
+    missing = render_type_review_markdown(course, book, question_type="简答题")
+    assert "1 种题型尚未生成，以下为笔记预览" in missing
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    client = TestClient(create_app(cfg), base_url="http://127.0.0.1")
+    md = client.get(f"/courses/{course.id}/review/markdown?mode=types&focus=1").text
+    assert "已生成选择正文" in md and "尚未生成" not in md and "笔记预览" not in md
+    docx = client.get(f"/courses/{course.id}/review/docx?mode=types&focus=1").content
+    with zipfile.ZipFile(io.BytesIO(docx)) as archive:
+        xml = archive.read("word/document.xml").decode("utf-8")
+    assert "已生成选择正文" in xml and "尚未生成" not in xml and "笔记预览" not in xml
+
+    # 加一个尚未归类的点：单型下载仍提示全课待归类，但本文件没有预览正文时不写预览说明
+    pending_dir = tmp_path / "pending"
+    pending_dir.mkdir()
+    library2, course2, memory2, _ = _chapter_course(pending_dir, [
+        (1, "选择点", "第一章", ["选择题"]), (2, "简答点", "第一章", ["简答题"]),
+        (3, "待归类新点", "第一章", []),
+    ])
+    course2 = _confirm(library2, course2, plan)
+    mark_three_star(memory2, course2, library2.lectures(course2)[0], 1, "选择点")
+    planned2, _ = plan_type_review_with_allocation(library2, course2, include_batches=False)
+    choice2 = next(p for p in planned2 if p.input.target.name == "选择题")
+    save_generated_choice(library2, course2, memory2, choice2.fingerprint)
+    book2 = type_review_book(library2, course2)
+    assert book2.unclassified_pending == 1
+    single = render_type_review_markdown(course2, book2, question_type="选择题")
+    assert "待归类" in single and "1 个知识点待归类" in single and "已生成选择正文" in single
+    assert "以下部分内容为当前笔记预览" not in single and "以下为笔记预览" not in single
+    assert "尚未生成" not in single
+    cfg2 = AppConfig(root=pending_dir, paths=PathsConfig(data_dir=pending_dir))
+    client2 = TestClient(create_app(cfg2), base_url="http://127.0.0.1")
+    md2 = client2.get(f"/courses/{course2.id}/review/markdown?mode=types&type=选择题").text
+    assert "待归类" in md2 and "已生成选择正文" in md2
+    assert "以下部分内容为当前笔记预览" not in md2 and "以下为笔记预览" not in md2
+    library.close()
+    library2.close()
+
+
+def test_no_rules_partial_type_archive_keeps_all_groups_in_disk_book_json(tmp_path):
+    """T2：无规则课程部分题型存档时，磁盘 book.json 的 review_by_type 仍列全部题型（v0.9.0 兼容）。"""
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "名词点", "第一章", ["名词解释"]), (2, "简答点", "第一章", ["简答题"]),
+        (3, "选择点", "第一章", ["选择题"]), (4, "填空点", "第一章", ["填空题"]),
+    ])
+    plan = ExamPlan(exam_form="闭卷", question_types=[
+        PlanQuestionType(name="名词解释", key="term"), PlanQuestionType(name="简答题", key="short"),
+        PlanQuestionType(name="选择题", key="choice"), PlanQuestionType(name="填空题", key="fill"),
+    ])
+    course = _confirm(library, course, plan)
+    planned, _ = plan_type_review_with_allocation(library, course, include_batches=False)
+    assert {p.input.target.name for p in planned} == {"名词解释", "简答题", "选择题", "填空题"}
+    for item in planned:
+        name = item.input.target.name
+        if name == "名词解释":
+            continue
+        memory.save_type_review(
+            course.id, name, item.input.target.key, item.fingerprint,
+            StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), make_profile(),
+        )
+    out = tmp_path / "data"
+    export_course(library, out, course)
+    disk = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
+    review = disk["review_by_type"]
+    assert {group["question_type"] for group in review} == {"名词解释", "简答题", "选择题", "填空题"}
+    missing = next(group for group in review if group["question_type"] == "名词解释")
+    assert missing["state"] == "missing" and missing["entries"]
+    library.close()
+
+
 
 
 

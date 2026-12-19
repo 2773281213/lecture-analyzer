@@ -150,9 +150,9 @@ def build_course_book(
     lectures = lectures if lectures is not None else library.lectures(course)
     tags = library.course_tags(course)
     review = review if review is not None else review_book(library, course)
+    rules = course_allocation_rules(library, course)
     if type_review is None:
         # 只有规则生效或带规则但未生效（需展示原因）时才自动补建诊断；无规则课程网页下载保持 v0.9.0 结构
-        rules = course_allocation_rules(library, course)
         if rules.active or rules.reasons:
             type_review = type_review_book(library, course)
     plan_record = stored_plan if plan_loaded else ExamPlanStore(library).get(course)
@@ -191,16 +191,26 @@ def build_course_book(
         book["review_allocation"] = type_review.allocation.to_dict()
     if type_review is not None and type_review.rule_reasons:
         book["review_rule_reasons"] = list(type_review.rule_reasons)
-    if type_review is not None and any(group.entries and group.state != "missing"
-                                       for group in type_review.groups):
-        book["review_by_type"] = [
-            {"question_type": group.question_type, "type_key": group.type_key, "state": group.state,
-             "generated_at": group.generated_at, "model": group.model, "strategy_md": group.strategy_md,
-             "entries": [{"kp_key": entry.key, "priority": entry.priority, "answer_md": entry.answer_md,
-                          "generated": entry.generated, "reviewed": entry.reviewed}
-                         for entry in group.entries]}
-            for group in type_review.groups if group.entries and group.state != "missing"
-        ]
+    if type_review is not None:
+        if rules.active or rules.reasons:
+            # 分配规则有效/待核对时，按「有主项且有存档」过滤
+            type_groups = [group for group in type_review.groups
+                           if group.entries and group.state != "missing"]
+        elif any(group.state != "missing" and (group.entries or not group.extra_entries)
+                 for group in type_review.groups):
+            # 无规则课程保持 v0.9.0：部分题型有存档时仍列全部题型（含未生成的预览）
+            type_groups = list(type_review.groups)
+        else:
+            type_groups = []
+        if type_groups:
+            book["review_by_type"] = [
+                {"question_type": group.question_type, "type_key": group.type_key, "state": group.state,
+                 "generated_at": group.generated_at, "model": group.model, "strategy_md": group.strategy_md,
+                 "entries": [{"kp_key": entry.key, "priority": entry.priority, "answer_md": entry.answer_md,
+                              "generated": entry.generated, "reviewed": entry.reviewed}
+                             for entry in group.entries]}
+                for group in type_groups
+            ]
     return book
 
 
