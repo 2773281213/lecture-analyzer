@@ -427,13 +427,31 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
     if ctx._distribution_active():
         # C：分布生效时排名前就按 M9 资格集合准备候选；不把不合格点（含标注不考的）发进排名请求。
         # P2：只替换排名用的评分/材料，ctx.scoring 保持原范围评分，报告末尾仍输出明确不考清单。
+        # Q1：排名证据从原证据按合格点过滤，保留原编号，避免发给模型的编号与校验证据错位。
         qualified = ctx.qualified_items()
         if not qualified:
             raise LibraryError("所选范围里没有符合当前考试方案分配资格的合格知识点：请调整所选的讲或资料范围后再试")
+        qualified_keys = {item.kp.key for item in qualified}
         ctx.ranking_scoring = replace(ctx.scoring, ranked=qualified, excluded=[])
-        ctx.ranking_evidence = build_evidence(library, plan.course, ctx.ranking_scoring, plan.scope)
+        ctx.ranking_evidence = _filter_evidence(ctx.evidence, qualified_keys)
         ctx.ranking_statements = scope_statements(ctx.ranking_scoring, ctx.ranking_evidence)
     return ctx
+
+
+def _filter_evidence(evidence: Evidence, keys: set[int]) -> Evidence:
+    """按知识点集合过滤证据：只删只属于不合格点的编号，保留原编号及多知识点共用证据。"""
+    owners: dict[str, set[int]] = {}
+    for key, numbers in evidence.by_kp.items():
+        for number in numbers:
+            owners.setdefault(number, set()).add(key)
+    keep = {number for number, own in owners.items() if own & keys}
+    return Evidence(
+        views={number: view for number, view in evidence.views.items() if number in keep},
+        by_kp={key: [number for number in numbers if number in keep]
+               for key, numbers in evidence.by_kp.items() if key in keys},
+        item_ids={item_id: number for item_id, number in evidence.item_ids.items() if number in keep},
+        page_ids={ref: number for ref, number in evidence.page_ids.items() if number in keep},
+    )
 
 
 def clean_exam_plan(plan: ExamPlan | None) -> ExamPlan | None:
@@ -518,8 +536,9 @@ def _finish_rank(ctx: ReportContext, library: Library, report: Report, task: _Ra
     if ctx._distribution_active():
         valid = ctx.qualified_keys()
     stats: dict[str, int] = {}
+    evidence = ctx.ranking_evidence if ctx.ranking_evidence is not None else ctx.evidence
     ranking = resolve_ranking(
-        task.result.output, valid, ctx.top_n, evidence=ctx.evidence, plan=ctx.plan, stats=stats
+        task.result.output, valid, ctx.top_n, evidence=evidence, plan=ctx.plan, stats=stats
     )
     return ModelRun(task.name, used.model, ranking, note=task.note, demoted=stats.get("demoted", 0),
                     foreign=stats.get("foreign", 0))

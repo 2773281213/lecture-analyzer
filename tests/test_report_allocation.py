@@ -543,6 +543,121 @@ def test_web_download_and_disk_export_share_review_allocation_even_before_record
         library.close()
 
 
+def _evidence_number_course(m1_env):
+    """跨讲排除点 K1 在所选第 1 讲有原话，但全课星级为 0；K2/K3 合格。"""
+    library, course, memory = _make_course(m1_env, "证据编号课", [
+        (1, [(1, "跨讲排除点", "第一章", ["简答题"]), (2, "合格点二", "第一章", ["简答题"]),
+             (3, "合格点三", "第一章", ["简答题"])]),
+        (2, [(1, "跨讲排除点", "第一章", [], False)]),
+    ])
+    lecture1 = next(lecture for lecture in library.lectures(course) if lecture.seq == 1)
+    lecture2 = next(lecture for lecture in library.lectures(course) if lecture.seq == 2)
+
+    def add_signal(lecture, key, name, kind, quote):
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, ?, ?, 3, ?, '', '[]', '[1]', 1, 'exact')",
+            (lecture.id, kind, name, quote))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_id = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=?",
+                                    (course.id, key)).fetchone()[0]
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_id))
+
+    add_signal(lecture1, 1, "跨讲排除点", "emphasis", "原话K1")
+    add_signal(lecture1, 2, "合格点二", "emphasis", "原话K2")
+    add_signal(lecture1, 3, "合格点三", "emphasis", "原话K3")
+    add_signal(lecture2, 1, "跨讲排除点", "scope_exclude", "不考K1")
+    memory.conn.commit()
+    plan = ExamPlan(exam_form="闭卷", question_types=[
+        PlanQuestionType(name="简答题", key="short", count=0, points_each=0),
+    ], chapter_weights=[
+        PlanChapterWeight(label="全章组", chapter_range="1-1", chapters=["第一章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    return library, _confirm(library, course, plan), memory
+
+
+def test_distribution_ranking_evidence_preserves_original_numbers_and_views(m1_env):
+    """Q1：排名证据按合格点过滤，但保留 ctx.evidence 的原编号与原内容的对应。"""
+    library, course, _memory = _evidence_number_course(m1_env)
+    try:
+        plan = build_plan(m1_env.cfg, library, course, lectures=[1], profiles=["claude"])
+        ctx = report_module.prepare_context(m1_env.cfg, library, plan)
+        assert ctx.ranking_evidence is not None and ctx.ranking_evidence.views
+        for number, view in ctx.ranking_evidence.views.items():
+            assert number in ctx.evidence.views
+            assert ctx.evidence.views[number] == view
+        # 不合格的 K1 的原话编号不再属于排名证据，合格点保留自己的原编号
+        assert ctx.evidence.of(1) and ctx.evidence.of(2)
+        assert not (set(ctx.evidence.of(1)) & set(ctx.ranking_evidence.views))
+        for key in (2, 3):
+            assert ctx.ranking_evidence.of(key) == ctx.evidence.of(key)
+    finally:
+        library.close()
+
+
+def test_distribution_ranking_citations_resolve_to_filtered_evidence_without_foreign(m1_env, monkeypatch):
+    """Q1：模拟 provider 引用排名提示里看到的编号，报告校验要按同一编号解析，foreign/demoted 为 0。"""
+    import re
+    from lecture_analyzer.pipeline import review as review_module
+
+    library, course, _memory = _evidence_number_course(m1_env)
+    review = {"overview_md": "", "entries": [
+        {"kp": f"K{key}", "summary_md": f"要点{key}", "sources": [], "emphasis": [], "examples": []}
+        for key in (2, 3)
+    ]}
+    brief = {"items": [{"kp": f"K{key}", "brief_md": f"- 速记{key}"} for key in (2, 3)]}
+    routes = {
+        "KPRanking": [json.dumps(_ranking([2]), ensure_ascii=False)],
+        "ReviewChapter": [json.dumps(review, ensure_ascii=False)],
+        "ReportBrief": [json.dumps(brief, ensure_ascii=False)],
+    }
+
+    class DynamicProvider(RoutingProvider):
+        def _complete(self, parts, *, system, schema, effort, max_tokens):
+            if schema is not None and schema.__name__ == "KPRanking":
+                text = "\n".join(getattr(part, "text", str(part)) for part in parts)
+                evidence_ids = []
+                for line in text.splitlines():
+                    match = re.match(r"\[Q(\d+)\]\s+(\S+)\s+·", line)
+                    if match and "K2" in match.group(2).split("、"):
+                        evidence_ids.append(f"Q{match.group(1)}")
+                assert evidence_ids
+                self.routes["KPRanking"] = [json.dumps({"ranking": [
+                    {"kp": "K2", "reason": "模型判断", "question_types": [], "evidence": [evidence_ids[0]]},
+                ]}, ensure_ascii=False)]
+            return super()._complete(parts, system=system, schema=schema, effort=effort, max_tokens=max_tokens)
+
+    def provider(profile):
+        return DynamicProvider(routes, profile.model_copy(update={"model": "fake-model"}))
+
+    monkeypatch.setattr(report_module, "create_provider", provider)
+    monkeypatch.setattr(review_module, "create_provider", provider)
+    captured = []
+    original_resolve = report_module.resolve_ranking
+
+    def resolve(output, valid_keys, top_n, *, evidence, plan=None, stats=None):
+        entries = original_resolve(output, valid_keys, top_n, evidence=evidence, plan=plan, stats=stats)
+        captured.append((entries, evidence, dict(stats or {})))
+        return entries
+
+    monkeypatch.setattr(report_module, "resolve_ranking", resolve)
+    try:
+        plan = build_plan(m1_env.cfg, library, course, lectures=[1], profiles=["claude"])
+        result = generate_report(m1_env.cfg, library, plan, report=lambda _: None)
+        assert len(captured) == 1
+        entries, evidence, stats = captured[0]
+        assert stats["foreign"] == 0 and stats["demoted"] == 0
+        assert entries[0].key == 2 and len(entries[0].evidence) == 1
+        evidence_id = entries[0].evidence[0]
+        assert evidence.views[evidence_id]["quote"] == "原话K2"
+        assert not any("没给出有效证据" in warning or "不属于所引用的知识点" in warning
+                       for warning in result["warnings"])
+        assert [point["key"] for point in result["points"]] == [2, 3]
+    finally:
+        library.close()
+
+
 def test_report_distribution_keeps_explicit_excluded_in_all_outputs(m1_env, monkeypatch):
     """P2：排名候选过滤不抹掉报告输出用的明确不考清单；四处导出都保留 K1。"""
     import io
