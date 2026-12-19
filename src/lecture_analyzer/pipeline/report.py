@@ -123,6 +123,10 @@ class ReportContext:
     point_meta: dict[int, dict[str, Any]] = field(default_factory=dict)
     distribution_warnings: list[str] = field(default_factory=list)
     full_priorities: dict[int, int] = field(default_factory=dict)  # 全课最终星级（跨讲排除也要排除）
+    # 排名候选与报告输出分开：分布生效时只过滤交给模型的候选/材料，最终报告仍用 scoring.excluded
+    ranking_scoring: Scoring | None = None
+    ranking_evidence: Evidence | None = None
+    ranking_statements: list[dict[str, Any]] | None = None
 
     def qualified_items(self) -> list[KPScore]:
         """M9：所选讲次有出现记录 ∧ 范围内未排除（scoring.ranked）∧ 全课最终星级 > 0。"""
@@ -334,7 +338,10 @@ def generate_report(
     """
     ensure_mapped(cfg, library, plan.course, report)
     ctx = prepare_context(cfg, library, plan)
-    sections = rank_sections(ctx.scoring, ctx.evidence, ctx.statements, ctx.stats)
+    rank_scoring = ctx.ranking_scoring or ctx.scoring
+    rank_evidence = ctx.ranking_evidence if ctx.ranking_evidence is not None else ctx.evidence
+    rank_statements = ctx.ranking_statements if ctx.ranking_statements is not None else ctx.statements
+    sections = rank_sections(rank_scoring, rank_evidence, rank_statements, ctx.stats)
     prepared: list[tuple[str, ModelProfile | BaseException]] = []
     for name in plan.profiles:
         try:
@@ -418,13 +425,14 @@ def prepare_context(cfg: AppConfig, library: Library, plan: ReportPlan) -> Repor
                         scope=plan.scope, scope_chapters=scope_chapters, scope_local=scope_local,
                         full_priorities=full_priorities)
     if ctx._distribution_active():
-        # C：分布生效时排名前就按 M9 资格集合准备候选；不把不合格点（含标注不考的）发进排名请求
+        # C：分布生效时排名前就按 M9 资格集合准备候选；不把不合格点（含标注不考的）发进排名请求。
+        # P2：只替换排名用的评分/材料，ctx.scoring 保持原范围评分，报告末尾仍输出明确不考清单。
         qualified = ctx.qualified_items()
         if not qualified:
             raise LibraryError("所选范围里没有符合当前考试方案分配资格的合格知识点：请调整所选的讲或资料范围后再试")
-        ctx.scoring = replace(ctx.scoring, ranked=qualified, excluded=[])
-        ctx.evidence = build_evidence(library, plan.course, ctx.scoring, plan.scope)
-        ctx.statements = scope_statements(ctx.scoring, ctx.evidence)
+        ctx.ranking_scoring = replace(ctx.scoring, ranked=qualified, excluded=[])
+        ctx.ranking_evidence = build_evidence(library, plan.course, ctx.ranking_scoring, plan.scope)
+        ctx.ranking_statements = scope_statements(ctx.ranking_scoring, ctx.ranking_evidence)
     return ctx
 
 

@@ -541,3 +541,57 @@ def test_web_download_and_disk_export_share_review_allocation_even_before_record
         assert web["review_allocation"]["pending_classify"] == []
     finally:
         library.close()
+
+
+def test_report_distribution_keeps_explicit_excluded_in_all_outputs(m1_env, monkeypatch):
+    """P2：排名候选过滤不抹掉报告输出用的明确不考清单；四处导出都保留 K1。"""
+    import io
+    import zipfile
+
+    library, course, memory = _make_course(m1_env, "排除清单报告课", [
+        (1, [(1, "明确不考点", "第一章", ["简答题"]), (2, "合格点甲", "第一章", ["简答题"]),
+             (3, "合格点乙", "第一章", ["简答题"])]),
+    ])
+    try:
+        lecture = library.lectures(course)[0]
+        memory.conn.execute(
+            "INSERT INTO signal (lecture_id, type, knowledge_point, strength, quote, meaning, slide_pages,"
+            " segment_ids, valid, match_method) VALUES (?, 'scope_exclude', ?, 3, '明确不考', '', '[]', '[1]', 1, 'exact')",
+            (lecture.id, "明确不考点"))
+        signal_id = memory.conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        kp_id = memory.conn.execute("SELECT id FROM knowledge_point WHERE course_id=? AND key=1",
+                                    (course.id,)).fetchone()[0]
+        memory.conn.execute("INSERT INTO kp_signal (signal_id, kp_id) VALUES (?, ?)", (signal_id, kp_id))
+        memory.conn.commit()
+        plan = ExamPlan(exam_form="闭卷", chapter_weights=[
+            PlanChapterWeight(label="全章组", chapter_range="1-1", chapters=["第一章"], percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ])
+        course = _confirm(library, course, plan)
+        result, created, built = _report(
+            m1_env, library, course, top_n=2, monkeypatch=monkeypatch,
+            ranking=_ranking([2, 3]), keys=[1, 2, 3],
+        )
+        assert [point["key"] for point in result["points"]] == [2, 3]
+        assert [(item["key"], item["name"]) for item in result["excluded"]] == [(1, "明确不考点")]
+        ranking_calls = [call for provider in created for call in provider.calls
+                         if call["schema"].__name__ == "KPRanking"]
+        assert ranking_calls
+        prompt = "\n".join(part.text for part in ranking_calls[0]["parts"])
+        assert "[K1] 明确不考点" not in prompt and "[K2] 合格点甲" in prompt
+        full = render_report_markdown("报告", result)
+        combined = render_report_markdown("报告", result, content="both")
+        for text in (full, combined):
+            assert "## 不考的知识点" in text and "明确不考点" in text
+        report_id, path = save_report(library, m1_env.cfg.data_dir, built, result)
+        disk = path.read_text(encoding="utf-8")
+        assert "## 不考的知识点" in disk and "明确不考点" in disk
+        client = TestClient(create_app(m1_env.cfg), base_url=BASE)
+        page = client.get(f"/reports/{report_id}").text
+        assert "不考的知识点" in page and "明确不考点" in page
+        docx = client.get(f"/reports/{report_id}/docx").content
+        with zipfile.ZipFile(io.BytesIO(docx)) as archive:
+            xml = archive.read("word/document.xml").decode("utf-8")
+        assert "不考的知识点" in xml and "明确不考点" in xml
+    finally:
+        library.close()
