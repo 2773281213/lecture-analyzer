@@ -201,6 +201,7 @@
       {% if exam_plan_chapters %}
       {% if exam_plan_chapter_warning %}<p class="notice small">{{ exam_plan_chapter_warning }}</p>{% endif %}
       <h4>章节归组</h4>
+      {% if exam_plan_memory_incomplete %}<p class="notice small exam-plan-memory-warning">{{ exam_plan_memory_incomplete_message }}</p>{% endif %}
       <div class="table-wrap">
         <table class="plan-table chapter-group-table">
           <thead><tr><th>序号</th><th>章名</th><th>讲次</th><th>知识点数（可考）</th><th>线索</th><th>所属组</th></tr></thead>
@@ -231,6 +232,10 @@
       </div>
       <p class="muted small">每组下方显示已选章数与知识点数；之后新增的章节会自动归入「其余章节」（rest）组。</p>
       {% else %}
+      {% if exam_plan_memory_incomplete %}
+      <h4>章节归组</h4>
+      <p class="notice small exam-plan-memory-warning">{{ exam_plan_memory_incomplete_message }}</p>
+      {% endif %}
       <p class="muted small">整理出课程章节后，可在这里为各组选择对应章节</p>
       {% endif %}
 
@@ -266,8 +271,8 @@
       {% endif %}
 
       <p class="form-actions">
-        <button class="button" name="action" value="confirm">保存并确认</button>
-        <button class="button button-quiet" name="action" value="save">只保存</button>
+        <button class="button" name="action" value="confirm"{% if exam_plan_memory_incomplete %} disabled{% endif %}>保存并确认</button>
+        <button class="button button-quiet" name="action" value="save"{% if exam_plan_memory_incomplete %} disabled{% endif %}>只保存</button>
       </p>
     </form>
     <script>

@@ -80,7 +80,8 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         previous = stored.plan if stored and stored.plan else ExamPlan()
         previous_fingerprint = stored.confirmed_fingerprint if stored else ""
         chapters = [chapter for chapter, _ in group_by_chapter(CourseMemory(library).tree(course))]
-        plan = parse_plan(form, previous, chapters)
+        plan = parse_plan(form, previous, chapters,
+                          memory_incomplete=course_memory_incomplete(library, course))
         store.save_edit(course, plan)
         if form.get("action") != "confirm":
             flash(request, "已保存考试方案（还没有确认）")
@@ -215,7 +216,33 @@ def _continue(request: Request, library: Library, course: Course) -> int | None:
 # ---------- 表格 → 方案 ----------
 
 
-def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] | None = None) -> ExamPlan:
+MEMORY_INCOMPLETE_MESSAGE = "课程记忆正在重建或尚未整合完，完成后再核对章节分组"
+
+
+def course_memory_incomplete(library: Library, course: Course) -> bool:
+    """课程记忆是否处于重建中/未整合完：有记忆任务在跑，或有笔记的讲还没进入当前记忆。"""
+    from ..jobs import JobStore
+    from ..pipeline.integrate import up_to_date
+
+    if any(job.kind in ("rebuild", "run") for job in JobStore(library).active_jobs(course)):
+        return True
+    memory = CourseMemory(library)
+    touched = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
+        "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture GROUP BY lecture_id")}
+    for lecture in library.lectures(course):
+        notes = library.notes(lecture.id)
+        if notes is None:
+            continue
+        state = lecture.step_state("integrate")
+        if state in ("stale", "failed") or (state not in ("", "done") and not up_to_date(memory, lecture)):
+            return True
+        if touched.get(lecture.id, 0) != len(notes.knowledge_points):
+            return True
+    return False
+
+
+def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] | None = None, *,
+               memory_incomplete: bool = False) -> ExamPlan:
     """读表格。每行的 ref 是原来那一条的序号：内容没改时保留原来的出处，改过或新增的行记为用户填写。
 
     chapters_in_order 给出当前课程记忆的章节顺序时，核对章名存在；不给（旧测试直接构造表单）时跳过该核对。
@@ -227,17 +254,9 @@ def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] 
     rules = _rows(form, "rule", ("text", "type"), previous.answer_rules, MAX_ITEMS, lambda row, old: _rule(row, old))
     scope = _rows(form, "scope", ("kind", "text"), previous.scope, MAX_ITEMS, lambda row, old: _scope(row, old))
     weights, weight_ids = _chapter_weights(form, previous.chapter_weights)
-    review_required = bool(
-        chapters_in_order is not None and any(
-            weight.chapter_range != "rest"
-            and any(chapter not in chapters_in_order for chapter in weight.chapters)
-            for weight in previous.chapter_weights
-        )
-    )
     weights = _assign_chapters(form, weights, weight_ids, chapters_in_order,
-                               review_required=review_required,
-                               previous_bound=any(w.chapter_range != "rest" and w.chapters
-                                                  for w in previous.chapter_weights))
+                               previous_weights=previous.chapter_weights,
+                               memory_incomplete=memory_incomplete)
     plan = ExamPlan(
         exam_form=_text(form.get("exam_form", ""), 60),
         duration_minutes=int(_number(form.get("duration_minutes", ""), "考试时长")),
@@ -325,69 +344,110 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
 
 def _assign_chapters(
     form: Form, weights: list[PlanChapterWeight], row_ids: Sequence[str],
-    chapters_in_order: Sequence[str] | None, *, review_required: bool = False,
-    previous_bound: bool = False,
+    chapters_in_order: Sequence[str] | None, *, previous_weights: Sequence[PlanChapterWeight] = (),
+    memory_incomplete: bool = False,
 ) -> list[PlanChapterWeight]:
-    """章节归组表 → 每组绑定的章名；rest 组的 chapters 始终清空（动态取剩余章节）。
+    """章节归组表 → 每组绑定的章名；所有保存路径经过同一条绑定不变量。"""
+    return _reconcile_chapter_bindings(
+        previous_weights, weights, row_ids,
+        [name.strip() for name in form.getlist("ch_name")],
+        [group.strip() for group in form.getlist("ch_group")],
+        chapters_in_order, memory_incomplete=memory_incomplete,
+    )
 
-    表单没有提交任何章节行（ch_name 全缺，例如旧表单或接口只改了分组）时，保留原有绑定（按同一行沿用）。
-    提交了 ch_group 时，值可以是本次表单的稳定行标识，也可以是旧表单直接提交的分组名（向后兼容）。
-    保存前方案已绑定的章在当前课程记忆中消失时（review_required），只要本次仍保留分布，
-    每个当前章都必须在表单里显式选择所属分组；整套删除分布（weights 为空）允许保存。
+
+def _reconcile_chapter_bindings(
+    previous_weights: Sequence[PlanChapterWeight],
+    weights: list[PlanChapterWeight],
+    row_ids: Sequence[str],
+    submitted_names: Sequence[str],
+    submitted_choices: Sequence[str],
+    chapters_in_order: Sequence[str] | None,
+    *, memory_incomplete: bool = False,
+) -> list[PlanChapterWeight]:
+    """统一执行章节绑定不变量；保留分布时只允许三类合法离开，其他提交返回 400。
+
+    1. 提交里有该章的行，且显式选了别的组；
+    2. 删除该组或整套分布（删除组后原章仍须逐章显式重选）；
+    3. 记忆完整、该章确实已不存在，且当前每一章都显式选组（改名复核完成）。
     """
     if not weights:
-        return []
-    names = [name.strip() for name in form.getlist("ch_name")]
-    groups = [group.strip() for group in form.getlist("ch_group")]
+        return []  # 整套删除分布始终允许
+    names = [name.strip() for name in submitted_names]
+    choices = [choice.strip() for choice in submitted_choices]
+    order = list(chapters_in_order) if chapters_in_order is not None else None
+    current = set(order) if order is not None else None
+    old_bindings = [(chapter, w.label) for w in previous_weights
+                    if w.chapter_range != "rest" for chapter in w.chapters]
+    if memory_incomplete and old_bindings:
+        raise HTTPException(400, MEMORY_INCOMPLETE_MESSAGE)
     labels = [w.label for w in weights]
     id_to_label = dict(zip(row_ids, labels))
     by_label: dict[str, list[str]] = {}
+    submitted: dict[str, str] = {}
     submitted_rows = any(names)
-    order = list(chapters_in_order) if chapters_in_order is not None else []
-    if not submitted_rows and chapters_in_order is not None and not order:
-        # 当前课程确实还没有任何章节：允许保存分组，保留旧行已有绑定；章节恢复后继续生效或走复核
-        return [w.model_copy(update={"chapters": [] if w.chapter_range == "rest" else list(w.chapters)})
-                for w in weights]
-    if not submitted_rows and order and weights and previous_bound:
-        raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
-    submitted_groups: dict[str, str] = {}
+    review_required = bool(
+        order is not None and any(chapter not in current for chapter, _label in old_bindings)
+    )
     if submitted_rows:
-        if len(groups) < len(names):
-            groups += [""] * (len(names) - len(groups))
-        missing_bound = any(
-            w.chapter_range != "rest" and any(c not in order for c in w.chapters) for w in weights
-        )
+        if len(choices) < len(names):
+            choices += [""] * (len(names) - len(choices))
         seen_rows: set[str] = set()
-        for name, group in zip(names, groups):
+        for name, choice in zip(names, choices):
             if not name:
                 continue
             if name in seen_rows:
                 raise HTTPException(400, f"章节「{name}」被重复提交")
             seen_rows.add(name)
-            if chapters_in_order is not None and name not in order:
+            if order is not None and name not in current:
                 raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
-            submitted_groups[name] = group
-            if (review_required or missing_bound) and not group:
-                index = order.index(name) + 1 if name in order else 0
+            if review_required and not choice:
+                index = order.index(name) + 1 if name in current else 0
                 prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
                 raise HTTPException(400, f"{prefix}还没有选择所属分组，请选择后再保存")
-            if group:
-                label = id_to_label.get(group)
+            chosen = ""
+            if choice:
+                label = id_to_label.get(choice)
                 if label is None:
                     # 兼容旧表单：ch_group 直接提交分组名
-                    if group in labels:
-                        label = group
+                    if choice in labels:
+                        label = choice
                     else:
-                        index = order.index(name) + 1 if name in order else 0
+                        index = order.index(name) + 1 if name in current else 0
                         prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
                         raise HTTPException(
                             400, f"{prefix}选择的分组已删除或未填写名称，请重新选择所属分组")
+                chosen = label
                 by_label.setdefault(label, []).append(name)
-    if review_required and chapters_in_order is not None and order:
-        for chapter in order:
-            if not submitted_groups.get(chapter):
-                index = order.index(chapter) + 1
-                raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+            submitted[name] = chosen
+        if review_required and order is not None:
+            for chapter in order:
+                if not submitted.get(chapter):
+                    index = order.index(chapter) + 1
+                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+    if order is not None:
+        if not submitted_rows and not order:
+            # 当前课程确实还没有任何章节：旧行保留原有绑定，新行保持未绑定
+            return [w.model_copy(update={"chapters": [] if w.chapter_range == "rest"
+                                         else list(w.chapters)}) for w in weights]
+        if old_bindings:
+            if submitted_rows:
+                for chapter, old_label in old_bindings:
+                    if chapter not in current:
+                        # 记忆完整且已通过上面的逐章复核检查：确实改名/消失，允许离开
+                        continue
+                    if chapter not in submitted:
+                        raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
+                    chosen = submitted[chapter]
+                    if chosen == old_label or (chosen and chosen != old_label):
+                        continue
+                    index = order.index(chapter) + 1
+                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+            else:
+                if order and any(chapter in current for chapter, _label in old_bindings):
+                    raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
+                if review_required and order:
+                    raise HTTPException(400, f"第1章《{order[0]}》还没有选择所属分组，请选择后再保存")
     updated: list[PlanChapterWeight] = []
     for w in weights:
         if w.chapter_range == "rest":
@@ -396,7 +456,7 @@ def _assign_chapters(
         if submitted_rows:
             chosen = by_label.get(w.label, [])
         else:
-            chosen = list(w.chapters)  # 没提交章节行（旧表单/接口只改分组）：保留同组原绑定
+            chosen = list(w.chapters)  # 没提交章节行（只改分组）：保留同组原绑定
         updated.append(w.model_copy(update={"chapters": chosen}))
     return updated
 
@@ -726,6 +786,9 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
 
     preset = _preset_chapter_groups(form_plan.chapter_weights if form_plan else (), chapters)
     rows, warning = chapter_rows(library, course, memory, chapters, preset) if chapters else ([], "")
+    memory_incomplete = course_memory_incomplete(library, course)
+    has_bound_chapters = any(w.chapter_range != "rest" and w.chapters
+                             for w in (plan.chapter_weights if plan else ()))
     if form_plan is not None:
         missing_names = list(dict.fromkeys(
             chapter for weight in form_plan.chapter_weights if weight.chapter_range != "rest"
@@ -783,6 +846,8 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
         "exam_plan_form": form_plan,
         "exam_plan_rules": rules,
         "exam_plan_unconfirmed": changed,
+        "exam_plan_memory_incomplete": bool(memory_incomplete and has_bound_chapters),
+        "exam_plan_memory_incomplete_message": MEMORY_INCOMPLETE_MESSAGE,
         "exam_plan_suggestions": suggestions,
         "exam_plan_suggestion_text": "；".join(s.text for s in suggestions)[:200],
         "exam_plan_fill_rules": bool(fill_rules and suggestions),
