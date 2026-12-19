@@ -235,7 +235,9 @@ def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] 
         )
     )
     weights = _assign_chapters(form, weights, weight_ids, chapters_in_order,
-                               review_required=review_required)
+                               review_required=review_required,
+                               previous_bound=any(w.chapter_range != "rest" and w.chapters
+                                                  for w in previous.chapter_weights))
     plan = ExamPlan(
         exam_form=_text(form.get("exam_form", ""), 60),
         duration_minutes=int(_number(form.get("duration_minutes", ""), "考试时长")),
@@ -309,6 +311,8 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
     if raw_percent > 100:
         raise HTTPException(400, f"章节占比要在 0 到 100 之间：{percent_text}")
     percent = canonical_percent(raw_percent)
+    if raw_percent > 0 and percent <= 0:
+        raise HTTPException(400, f"章节占比要在 0 到 100 之间且保留两位小数后大于 0：{percent_text}")
     if percent <= 0 and chapter_range != "rest":
         raise HTTPException(400, f"章节占比要大于 0：{percent_text}")
     same = old is not None and (old.label, old.chapter_range, canonical_percent(old.percent)) == (
@@ -321,6 +325,7 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
 def _assign_chapters(
     form: Form, weights: list[PlanChapterWeight], row_ids: Sequence[str],
     chapters_in_order: Sequence[str] | None, *, review_required: bool = False,
+    previous_bound: bool = False,
 ) -> list[PlanChapterWeight]:
     """章节归组表 → 每组绑定的章名；rest 组的 chapters 始终清空（动态取剩余章节）。
 
@@ -338,6 +343,12 @@ def _assign_chapters(
     by_label: dict[str, list[str]] = {}
     submitted_rows = any(names)
     order = list(chapters_in_order) if chapters_in_order is not None else []
+    if not submitted_rows and chapters_in_order is not None and not order:
+        # 当前课程确实还没有任何章节：允许保存分组，旧绑定随之清空等待章节出现后重选
+        return [w.model_copy(update={"chapters": []}) for w in weights]
+    if not submitted_rows and order and weights and previous_bound:
+        raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
+    submitted_groups: dict[str, str] = {}
     if submitted_rows:
         if len(groups) < len(names):
             groups += [""] * (len(names) - len(groups))
@@ -345,7 +356,6 @@ def _assign_chapters(
             w.chapter_range != "rest" and any(c not in order for c in w.chapters) for w in weights
         )
         seen_rows: set[str] = set()
-        submitted_groups: dict[str, str] = {}
         for name, group in zip(names, groups):
             if not name:
                 continue
@@ -371,11 +381,11 @@ def _assign_chapters(
                         raise HTTPException(
                             400, f"{prefix}选择的分组已删除或未填写名称，请重新选择所属分组")
                 by_label.setdefault(label, []).append(name)
-        if review_required:
-            for chapter in order:
-                if not submitted_groups.get(chapter):
-                    index = order.index(chapter) + 1
-                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+    if review_required and chapters_in_order is not None and order:
+        for chapter in order:
+            if not submitted_groups.get(chapter):
+                index = order.index(chapter) + 1
+                raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
     updated: list[PlanChapterWeight] = []
     for w in weights:
         if w.chapter_range == "rest":

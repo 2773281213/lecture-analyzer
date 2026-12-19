@@ -898,7 +898,7 @@ def test_rules_form_save_validation_and_rest_computed(m1_env):
         fields = _plan_form(**bad)
         assert _post(client, url, action="save", **fields).status_code == 400, bad
 
-    # 已有章节绑定再次保存（不提交 ch_name）：保留原绑定；提交 ch_full 清空则解除绑定
+    # 已有章节绑定再次保存（不提交 ch_name）：课程已有章时拒绝，保留原绑定；显式提交章节行清空则解除绑定
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         store = ExamPlanStore(library)
@@ -907,7 +907,8 @@ def test_rules_form_save_validation_and_rest_computed(m1_env):
             update={"label": "前几章", "chapter_range": "1-1", "chapters": ["药理学总论"], "percent": 100})]})
         store.save_edit(course, bound)
     form2 = _plan_form(cw_ref=["0", ""], cw_name=["前几章", ""], cw_range=["1-1", ""], cw_percent=["100", ""])
-    assert _post(client, url, action="save", **form2).status_code == 303
+    rejected = _post(client, url, action="save", **form2)
+    assert rejected.status_code == 400 and "课程章节已更新，请刷新页面后重新核对分组" in rejected.text
     with Library(_db(m1_env)) as library:
         plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
     assert plan.chapter_weights[0].chapters == ["药理学总论"]
@@ -1702,3 +1703,172 @@ def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_dele
     stored_plan = store.get(library.course_by_id(course.id)).plan
     expected = f"# 药理学 · 考试方案（已确认）\n\n{plan_text(stored_plan) or '（没有内容）'}\n"
     assert md_path.read_text(encoding="utf-8") == expected
+
+
+def test_stale_no_chapter_form_rejected_after_chapters_recover_and_empty_course_allowed(tmp_path):
+    """P1：无章节旧页面不能覆盖恢复后的绑定；整套删除与当前无章节可保存。"""
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
+    from lecture_analyzer.web.exam_plan_page import plan_context
+    from .test_review_types import _chapter_course, _confirm
+
+    library, course, memory, _ = _chapter_course(tmp_path, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]),
+        (3, "丙", "第三章", ["简答题"]),
+    ])
+    lecture = library.lectures(course)[0]
+    plan = ExamPlan(exam_form="闭卷", question_types=[], chapter_weights=[
+        PlanChapterWeight(label="首组", chapter_range="1-1", chapters=["第一章"], percent=50),
+        PlanChapterWeight(label="过渡组", chapter_range="2-2", chapters=["第二章"], percent=10),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=40),
+    ])
+    course = _confirm(library, course, plan)
+    cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
+    client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
+
+    def snapshot():
+        return (dict(library.conn.execute("SELECT * FROM exam_plan WHERE course_id=?",
+                                          (course.id,)).fetchone()),
+                library.course_by_id(course.id).exam_plan)
+
+    # 真实的无章节页面：课程记忆清空后页面没有 ch_name / ch_group 字段
+    memory.reset(course.id)
+    assert plan_context(library, course)["exam_plan_chapters"] == []
+    old_fields = _PlanFormParser().parse(client.get(f"/courses/{course.id}").text)
+    assert "ch_name" not in old_fields and "ch_group" not in old_fields
+    assert old_fields["cw_name"][:3] == ["首组", "过渡组", "其余章节"]
+    # 恢复课程章节并改名第二章：当前课程又有章，旧绑定与旧无章节页面都过期
+    memory.apply(course, lecture.id, ResolvedIntegration(
+        kps=[
+            ResolvedKP(note_index=1, key=1, is_new=True, name="甲", chapter="第一章", aliases=[],
+                       role="first", minutes=5),
+            ResolvedKP(note_index=2, key=2, is_new=True, name="乙改名", chapter="第二章（新版）", aliases=[],
+                       role="first", minutes=5),
+            ResolvedKP(note_index=3, key=3, is_new=True, name="丙", chapter="第三章", aliases=[],
+                       role="first", minutes=5),
+        ], signal_keys=[], references=[]))
+    # 原样提交无章节旧表单：只改组名 / 只改比例 / 删除过渡组改 rest，均拒绝且库不变
+    variants = []
+    renamed = {key: list(values) for key, values in old_fields.items()}
+    renamed["cw_name"][0] = "总论"
+    variants.append(renamed)
+    reweighted = {key: list(values) for key, values in old_fields.items()}
+    reweighted["cw_percent"] = ["60", "10", "30"]
+    variants.append(reweighted)
+    deleted = {key: list(values) for key, values in old_fields.items()}
+    for key in ("cw_id", "cw_ref", "cw_name", "cw_range", "cw_percent"):
+        if key in deleted:
+            del deleted[key][1]
+    deleted["cw_percent"][1] = "50"
+    variants.append(deleted)
+    for fields in variants:
+        before = snapshot()
+        response = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **fields)
+        assert response.status_code == 400, response.text
+        assert "课程章节已更新，请刷新页面后重新核对分组" in response.text
+        assert snapshot() == before
+
+    # 整套删除分布可保存
+    removed = {key: list(values) for key, values in old_fields.items()
+               if not key.startswith("cw_")}
+    response = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **removed)
+    assert response.status_code == 303, response.text
+    assert ExamPlanStore(library).get(library.course_by_id(course.id)).plan.chapter_weights == []
+
+    # 另一门确实没有任何章节的课程：没有章节行时仍可保存分组
+    empty = tmp_path / "empty_course"
+    empty.mkdir()
+    library2, course2, memory2, _ = _chapter_course(empty, [
+        (1, "甲", "第一章", ["简答题"]), (2, "乙", "第二章", ["简答题"]),
+    ])
+    plan2 = ExamPlan(exam_form="闭卷", question_types=[], chapter_weights=[
+        PlanChapterWeight(label="首组", chapter_range="1-1", chapters=["第一章"], percent=50),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+    ])
+    course2 = _confirm(library2, course2, plan2)
+    memory2.reset(course2.id)
+    cfg2 = AppConfig(root=empty, paths=PathsConfig(data_dir=empty))
+    client2 = TestClient(create_app(cfg2), base_url=BASE, follow_redirects=False)
+    fields2 = _PlanFormParser().parse(client2.get(f"/courses/{course2.id}").text)
+    assert "ch_name" not in fields2 and "ch_group" not in fields2
+    response = _post(client2, f"/courses/{course2.id}/exam-plan/save", action="save", **fields2)
+    assert response.status_code == 303, response.text
+    saved2 = ExamPlanStore(library2).get(library2.course_by_id(course2.id)).plan
+    assert len(saved2.chapter_weights) == 2
+    library.close()
+    library2.close()
+
+
+def test_tiny_nonzero_percent_not_omitted_and_raw_error_precision(m1_env):
+    """P3/T3：0 < 原值且舍入为 0 不当作省略；原值 0/留空仍补余数；异常原值保留可还原字符串。"""
+    from lecture_analyzer.pipeline.exam_plan import to_plan
+    from lecture_analyzer.web.exam_plan_page import plan_context
+
+    def output(ordinary, rest):
+        return ExamPlanOutput.model_validate(PLAN_OUTPUT | {"chapter_weights": [
+            {"label": "前六章", "chapter_range": "1-6", "percent": ordinary, "source": "user", "quote": "前六章",
+             "segment_ids": []},
+            {"label": "其余章节", "chapter_range": "rest", "percent": rest, "source": "user", "quote": "后面",
+             "segment_ids": []},
+        ]})
+
+    for value, should_error, expected in ((0.001, True, 0.0), (0.004, True, 0.0), (0.005, False, 0.01),
+                                           (0.1, False, 0.1)):
+        for rest_side in (False, True):
+            ordinary, rest = (60, value) if rest_side else (value, 60)
+            plan = to_plan(output(ordinary, rest), None, [])
+            weight = plan.chapter_weights[1 if rest_side else 0]
+            if should_error:
+                assert weight.percent == 0.0 and weight.percent_error
+                computed = plan.computed()
+                target = computed.chapter_weights[1 if rest_side else 0]
+                assert target.percent == 0.0 and target.percent_error == weight.percent_error
+                if rest_side:
+                    assert computed.chapter_weights[0].percent == 60.0
+                    assert computed.chapter_weights[1].percent == 0.0  # 不得补成 40
+            else:
+                assert weight.percent == expected and weight.percent_error == ""
+                if rest_side:
+                    assert plan.computed().chapter_weights[1].percent == expected
+    # 真正省略（0 或表单留空）继续补余数
+    assert to_plan(output(60, 0), None, []).computed().chapter_weights[1].percent == 40.0
+    # T3：越界原值保留能还原数值的文本
+    out = to_plan(output(60, 100.00001), None, [])
+    assert out.chapter_weights[1].percent_error == "100.00001"
+    assert any("模型给出的占比无效：100.00001，请填写" in reason
+               for reason in allocation_rules(out, ["药理学总论"]).reasons)
+
+    # 真实表单：rest 填 0.001 / 0.004 返回 400；填 0 仍补余数并保存
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        baseline = ExamPlan(exam_form="闭卷", chapter_weights=[
+            PlanChapterWeight(label="首组", chapter_range="1-1", chapters=["药理学总论"], percent=50),
+            PlanChapterWeight(label="其余章节", chapter_range="rest", percent=50),
+        ])
+        ExamPlanStore(library).save_draft(course, baseline.computed(), "m")
+        course = library.course_by_id(course.id)
+        context = plan_context(library, course)
+    client = _client(m1_env)
+    fields = _fields_from_context(context)
+    for tiny in ("0.001", "0.004"):
+        with Library(_db(m1_env)) as library:
+            before = dict(library.conn.execute(
+                "SELECT * FROM exam_plan WHERE course_id=?", (m1_env.course_id,)).fetchone())
+        bad = {key: list(values) for key, values in fields.items()}
+        bad["cw_percent"] = ["60", tiny]
+        response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **bad)
+        assert response.status_code == 400, response.text
+        with Library(_db(m1_env)) as library:
+            assert dict(library.conn.execute(
+                "SELECT * FROM exam_plan WHERE course_id=?", (m1_env.course_id,)).fetchone()) == before
+        bad = {key: list(values) for key, values in fields.items()}
+        bad["cw_percent"] = [tiny, "40"]
+        response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **bad)
+        assert response.status_code == 400, response.text
+    zero = {key: list(values) for key, values in fields.items()}
+    zero["cw_percent"] = ["60", "0"]
+    response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **zero)
+    assert response.status_code == 303, response.text
+    with Library(_db(m1_env)) as library:
+        saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+        assert [w.percent for w in saved.chapter_weights] == [60.0, 40.0]

@@ -20,7 +20,8 @@ from ..asr.base import Segment
 from ..config import AppConfig
 from ..exam_plans import (
     MAX_ITEMS, MAX_TEXT, MAX_TYPES, ExamPlan, ExamPlanStore, PlanChapterWeight, PlanComponent, PlanEvidence,
-    PlanQuestionType, PlanRule, PlanScope, maybe_rebase_notes_on_allocation_change, normalize_type, stamp_notes_plan,
+    PlanQuestionType, PlanRule, PlanScope, canonical_percent, maybe_rebase_notes_on_allocation_change,
+    normalize_type, stamp_notes_plan,
 )
 from ..library import Course, Lecture, Library, LibraryError
 from ..llm import LLMError, TextPart, Usage, billed_profile, create_provider
@@ -213,7 +214,7 @@ def analyze_exam_plan(
 
 
 def _model_percent(value: object) -> tuple[float, str]:
-    """模型给的占比：合法返回 (数值, "")；越界/非有限返回 (0, 原始值说明)，阻止自动补余数并提示用户填写。"""
+    """模型给的占比：合法返回 (数值, "")；越界/非有限/正数舍入为 0 返回 (0, 原值)，阻止自动补余数并提示填写。"""
     try:
         number = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -222,7 +223,10 @@ def _model_percent(value: object) -> tuple[float, str]:
         raw = "NaN" if math.isnan(number) else ("Inf" if number > 0 else "-Inf")
         return 0.0, raw
     if number < 0 or number > 100:
-        return 0.0, f"{number:g}"
+        return 0.0, repr(number)
+    if number > 0 and canonical_percent(number) == 0.0:
+        # 规范化会丢掉的极小非零值按显式无效处理，不能当成用户/模型省略了占比
+        return 0.0, repr(number)
     return number, ""
 
 
