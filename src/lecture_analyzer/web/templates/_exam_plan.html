@@ -82,7 +82,7 @@
   <details class="plan-edit"{{ " open" if exam_plan }}>
     <summary>{{ "核对和修改" if exam_plan else "不分析，直接填写" }}</summary>
     {% set plan = exam_plan_form if exam_plan_form is defined and exam_plan_form else exam_plan %}
-    <form method="post" action="/courses/{{ course.id }}/exam-plan/save" class="form-card plan-form">
+    <form method="post" action="/courses/{{ course.id }}/exam-plan/save" class="form-card plan-form" data-memory-incomplete="{{ '1' if exam_plan_memory_incomplete else '' }}">
       {{ csrf_field() }}
       <div class="field-row">
         <label class="field"><span class="field-label">考核方式</span>
@@ -279,6 +279,17 @@
     (function () {
       var form = document.currentScript ? document.currentScript.previousElementSibling : null;
       if (!form || !form.classList.contains("plan-form")) return;
+      // 记忆不完整时按钮默认禁用，但用户删光全部分组行（或清空全部组名）后应恢复可用：
+      // 服务端本就放行「整套删除分布」，前端据此解除两个保存按钮的禁用。
+      var saveButtons = Array.prototype.slice.call(form.querySelectorAll('button[name="action"]'));
+      function refreshSaveButtons() {
+        var incomplete = form.getAttribute("data-memory-incomplete") === "1";
+        var anyGroup = Array.prototype.some.call(
+          form.querySelectorAll('input[name="cw_name"]'),
+          function (input) { return (input.value || "").trim() !== ""; }
+        );
+        saveButtons.forEach(function (button) { button.disabled = incomplete && anyGroup; });
+      }
       function syncOption(input) {
         var row = input.closest("tr");
         var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
@@ -288,7 +299,7 @@
         });
       }
       form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
-        input.addEventListener("input", function () { syncOption(input); });
+        input.addEventListener("input", function () { syncOption(input); refreshSaveButtons(); });
         syncOption(input);
       });
       form.querySelectorAll('button.cw-remove').forEach(function (button) {
@@ -310,8 +321,10 @@
             sibling = next;
           }
           row.remove();
+          refreshSaveButtons();
         });
       });
+      refreshSaveButtons();
     })();
     </script>
     {% if exam_plan_phantom_other_count %}
