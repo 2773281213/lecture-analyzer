@@ -1881,6 +1881,7 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
     from lecture_analyzer.config import AppConfig, PathsConfig
     from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
     from lecture_analyzer.web.exam_plan_page import plan_context
+    from .conftest import make_profile
     from .test_review_types import _chapter_course, _confirm
 
     names = [f"知识点{i}" for i in range(1, 6)]
@@ -1897,7 +1898,17 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
         ])
         course = _confirm(library, course, plan)
         lecture = library.lectures(course)[0]
+        # 这一讲原本已完整处理：validate done + integrate done + 有整合日志
+        library.set_step(lecture.id, "validate", "done")
+        library.set_step(lecture.id, "integrate", "done", "完整")
+        memory.save_log(lecture.id, ResolvedIntegration(
+            kps=[ResolvedKP(note_index=index, key=index, is_new=True, name=name, chapter=chapter,
+                            aliases=[], role="first", minutes=5)
+                 for index, (name, chapter) in enumerate(zip(names, chapters), 1)],
+            signal_keys=[], references=[]), make_profile())
+        # 重建中断：清空 L2 并重置 integrate（记忆尚未恢复）
         memory.reset(course.id)
+        library.reset_steps(lecture.id, ["integrate"])
         cfg = AppConfig(root=tmp_dir, paths=PathsConfig(data_dir=tmp_dir))
         client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
         return library, course, memory, lecture, client
@@ -1908,6 +1919,7 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
                             chapter=current_chapters[index - 1], aliases=[], role="first", minutes=5)
                  for index, name in enumerate(names, 1)],
             signal_keys=[], references=[]))
+        memory.library.set_step(lecture.id, "integrate", "done", "完整")
 
     def submit_without_chapters(client, course_id):
         fields = _PlanFormParser().parse(client.get(f"/courses/{course_id}").text)
@@ -1961,6 +1973,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
     from lecture_analyzer.jobs import JobStore
     from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
     from lecture_analyzer.web.exam_plan_page import plan_context
+    from .conftest import make_profile
     from .test_review_types import _chapter_course, _confirm
 
     chapters = [f"第{i}章" for i in range(1, 7)]
@@ -1974,6 +1987,14 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
     ])
     course = _confirm(library, course, plan)
     lecture = library.lectures(course)[0]
+    # 这一讲原本已完整处理：validate done + integrate done + 有整合日志，重建失败/取消时才真实反映
+    library.set_step(lecture.id, "validate", "done")
+    library.set_step(lecture.id, "integrate", "done", "完整")
+    memory.save_log(lecture.id, ResolvedIntegration(
+        kps=[ResolvedKP(note_index=index, key=index, is_new=True, name=name, chapter=chapter,
+                        aliases=[], role="first", minutes=5)
+             for index, (name, chapter) in enumerate(zip(names, chapters), 1)],
+        signal_keys=[], references=[]), make_profile())
     cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     url = f"/courses/{course.id}/exam-plan/save"
@@ -2014,6 +2035,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
 
     # 记忆不完整且没有活跃任务（重建被取消/失败，记忆尚未恢复）
     memory.reset(course.id)
+    library.reset_steps(lecture.id, ["integrate"])  # 重建中断：integrate 未完成
     no_chapters = _PlanFormParser().parse(client.get(f"/courses/{course.id}").text)
     assert "ch_name" not in no_chapters and "ch_group" not in no_chapters
     no_chapters["exam_form"] = ["开卷"]
@@ -2041,7 +2063,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
     assert snapshot() == before
 
     # 完整记忆 + 新取完整页面：合法确认，六章绑定与分布保持生效
-    library.reset_steps(lecture.id, ["integrate"])
+    library.set_step(lecture.id, "integrate", "done", "完整")
     full_fields = _PlanFormParser().parse(client.get(f"/courses/{course.id}").text)
     full_fields["exam_form"] = ["开卷"]
     response = _post(client, url, action="confirm", **full_fields)
@@ -2211,6 +2233,7 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
     import re
 
     from lecture_analyzer.config import AppConfig, PathsConfig
+    from lecture_analyzer.jobs import JobStore
     from lecture_analyzer.knowledge import ResolvedIntegration, ResolvedKP
     from lecture_analyzer.web.exam_plan_page import plan_context
     from .test_review_types import _chapter_course, _confirm
@@ -2246,9 +2269,10 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
         return dict(library.conn.execute("SELECT * FROM exam_plan WHERE course_id=?",
                                          (course.id,)).fetchone())
 
-    # ① 无旧绑定 + 记忆只恢复 5 章（不完整）+ 提交首次绑定 → 400，库不变
+    # ① 无旧绑定 + 重建进行中（记忆只恢复 5 章）+ 提交首次绑定 → 400，库不变
     library, course, memory, lecture, client = build(tmp_path / "first_binding", True)
     restore(memory, course, lecture, range(1, 6))
+    job = JobStore(library).add(course, "rebuild", {"from_seq": None})  # 重建进行中
     page = client.get(f"/courses/{course.id}").text
     assert memory_msg in page
     assert re.search(r'name="action" value="confirm"[^>]*disabled', page)
@@ -2262,6 +2286,7 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
         assert response.status_code == 400 and memory_msg in response.text
         assert snapshot(library, course) == before
     # 记忆完整后同样绑定操作成功，首组 6 章
+    JobStore(library).cancel(job.id)
     restore(memory, course, lecture, range(1, 7))
     page = client.get(f"/courses/{course.id}").text
     assert memory_msg not in page
@@ -2307,12 +2332,12 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
     library3.close()
 
 
-def test_course_memory_incomplete_sql_matches_parsed_notes_without_library_notes(tmp_path, monkeypatch):
-    """S3：记忆完整度用 SQL 计数判断，不逐讲反序列化笔记，且与逐讲解析结论一致。"""
-    from lecture_analyzer.jobs import JobStore
+def test_course_memory_incomplete_uses_plan_rebuild_without_notes_deserialization(tmp_path, monkeypatch):
+    """完整度改用 plan_rebuild 判断：不逐讲反序列化笔记，结论与「重建课程记忆」按钮的判断一致。"""
     from lecture_analyzer.knowledge import CourseMemory, ResolvedIntegration, ResolvedKP
-    from lecture_analyzer.pipeline.integrate import up_to_date
+    from lecture_analyzer.pipeline.integrate import plan_rebuild
     from lecture_analyzer.web.exam_plan_page import course_memory_incomplete
+    from .conftest import make_profile
     from .test_review_types import _chapter_course
 
     names = [f"知识点{i}" for i in range(1, 5)]
@@ -2321,56 +2346,31 @@ def test_course_memory_incomplete_sql_matches_parsed_notes_without_library_notes
         (key, name, chapter, ["简答题"]) for key, (name, chapter) in enumerate(zip(names, chapters), 1)
     ])
     lecture = library.lectures(course)[0]
-    original_notes = Library.notes
-
-    def restore():
-        memory.reset(course.id)
-        memory.apply(course, lecture.id, ResolvedIntegration(
-            kps=[ResolvedKP(note_index=key, key=key, is_new=True, name=names[key - 1],
-                            chapter=chapters[key - 1], aliases=[], role="first", minutes=5)
-                 for key in range(1, 5)],
-            signal_keys=[], references=[]))
-        library.reset_steps(lecture.id, ["integrate"])
-
-    def parsed_incomplete(library, course):
-        if any(job.kind in ("rebuild", "run") for job in JobStore(library).active_jobs(course)):
-            return True
-        memory = CourseMemory(library)
-        counts = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
-            "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture GROUP BY lecture_id")}
-        for lecture in library.lectures(course):
-            notes = original_notes(library, lecture.id)
-            if notes is None:
-                continue
-            state = lecture.step_state("integrate")
-            if state in ("stale", "failed") or (state not in ("", "done") and not up_to_date(memory, lecture)):
-                return True
-            if counts.get(lecture.id, 0) != len(notes.knowledge_points):
-                return True
-        return False
-
-    def check(label):
-        expected = parsed_incomplete(library, course)
-        actual = course_memory_incomplete(library, course)
-        assert actual is expected, label
+    resolved = ResolvedIntegration(
+        kps=[ResolvedKP(note_index=key, key=key, is_new=True, name=names[key - 1], chapter=chapters[key - 1],
+                        aliases=[], role="first", minutes=5) for key in range(1, 5)],
+        signal_keys=[], references=[])
+    # 这一讲原本已完整处理：validate done + integrate done + 有整合日志
+    library.set_step(lecture.id, "validate", "done")
+    library.set_step(lecture.id, "integrate", "done", "完整")
+    memory.save_log(lecture.id, resolved, make_profile())
 
     def forbidden_notes(*_args, **_kwargs):
         raise AssertionError("课程记忆完整度检查不应调用 Library.notes 反序列化")
 
     monkeypatch.setattr(Library, "notes", forbidden_notes)
-    restore()
+
+    def check(label):
+        expected = bool(plan_rebuild(library, CourseMemory(library), course, None))
+        assert course_memory_incomplete(library, course) is expected, label
+
     check("完整")
     library.set_step(lecture.id, "integrate", "stale", "重建待更新")
     check("integrate stale")
     library.reset_steps(lecture.id, ["integrate"])
     library.set_step(lecture.id, "integrate", "failed", "整合失败")
     check("integrate failed")
-    restore()
-    memory.conn.execute("DELETE FROM kp_lecture WHERE lecture_id = ? AND note_index = 4", (lecture.id,))
-    memory.conn.commit()
-    check("整合数量不符")
-    restore()
-    memory.conn.execute("DELETE FROM kp_lecture WHERE lecture_id = ?", (lecture.id,))
-    memory.conn.commit()
-    check("某讲未整合")
+    # 上游重置（validate 不再 done）：plan_rebuild 无课可做，判为完整，不会锁死方案
+    library.reset_steps(lecture.id, ["validate", "integrate"])
+    check("上游重置后")
     library.close()

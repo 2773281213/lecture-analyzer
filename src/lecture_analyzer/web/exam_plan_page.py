@@ -222,37 +222,20 @@ MEMORY_INCOMPLETE_MESSAGE = "课程记忆正在重建或尚未整合完，完成
 
 
 def course_memory_incomplete(library: Library, course: Course) -> bool:
-    """课程记忆是否处于重建中/未整合完：有记忆任务在跑，或有笔记的讲还没完整进入当前记忆。
+    """课程记忆是否处于重建中/未整合完。
 
-    笔记知识点数用 SQL 计数，按讲调用 Library.notes 会反序列化整份笔记 JSON，课程页每次打开都走这里；
-    不逐讲解析笔记正文。
+    口径与「重建课程记忆」按钮一致：本课有排队或运行中的 rebuild/run 任务，或 plan_rebuild
+    认为还有讲需要处理（validate 已完成但 integrate 不是最新）。不再自行比较笔记与 kp_lecture 的
+    数量：上游步骤（transcribe/extract/validate）已重置的讲，其残留旧笔记不会参与判断，避免
+    移入讲、追加一节后重建等场景被永久误判为「未整合完」而锁死方案。plan_rebuild 只看讲状态和
+    整合日志，不反序列化整份笔记，课程页打开不会因此变慢。
     """
     from ..jobs import JobStore
-    from ..pipeline.integrate import up_to_date
+    from ..pipeline.integrate import plan_rebuild
 
     if any(job.kind in ("rebuild", "run") for job in JobStore(library).active_jobs(course)):
         return True
-    note_counts = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
-        "SELECT n.lecture_id AS lecture_id, "
-        "COALESCE(json_array_length(n.notes_json, '$.knowledge_points'), 0) AS n "
-        "FROM lecture_note n JOIN lecture l ON l.id = n.lecture_id WHERE l.course_id = ?",
-        (course.id,))}
-    if not note_counts:
-        return False
-    memory = CourseMemory(library)
-    touched = {row["lecture_id"]: int(row["n"]) for row in library.conn.execute(
-        "SELECT lecture_id, COUNT(*) AS n FROM kp_lecture "
-        "WHERE lecture_id IN (SELECT id FROM lecture WHERE course_id = ?) GROUP BY lecture_id",
-        (course.id,))}
-    for lecture in library.lectures(course):
-        if lecture.id not in note_counts:
-            continue
-        state = lecture.step_state("integrate")
-        if state in ("stale", "failed") or (state not in ("", "done") and not up_to_date(memory, lecture)):
-            return True
-        if touched.get(lecture.id, 0) != note_counts[lecture.id]:
-            return True
-    return False
+    return bool(plan_rebuild(library, CourseMemory(library), course, None))
 
 
 def parse_plan(form: Form, previous: ExamPlan, chapters_in_order: Sequence[str] | None = None, *,
