@@ -2172,6 +2172,9 @@ def test_chapter_binding_invariant_randomized_property():
             expected_success = False
         elif memory_incomplete and would_bind:
             expected_success = False
+        elif submitted_map and any(chapter not in submitted_map for chapter in current):
+            # F1：提交了章节行且保留分布时，必须覆盖当前每一章；不再区分有没有旧绑定
+            expected_success = False
         else:
             current_set = set(current)
             expected_success = True

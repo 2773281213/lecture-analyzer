@@ -456,14 +456,18 @@ def _reconcile_chapter_bindings(
             # 当前课程确实还没有任何章节：旧行保留原有绑定，新行保持未绑定
             return [w.model_copy(update={"chapters": [] if w.chapter_range == "rest"
                                          else list(w.chapters)}) for w in weights]
+        # 只要本次提交带了章节行且保留章节分布，就必须覆盖当前课程的每一章：
+        # 缺任何一章（例如重建中打开旧页、重建完成后提交）统一拒绝，不再区分有没有旧绑定
+        if submitted_rows:
+            for chapter in order:
+                if chapter not in submitted:
+                    raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
         if old_bindings:
             if submitted_rows:
                 for chapter, old_label in old_bindings:
                     if chapter not in current:
                         # 记忆完整且已通过上面的逐章复核检查：确实改名/消失，允许离开
                         continue
-                    if chapter not in submitted:
-                        raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
                     chosen = submitted[chapter]
                     if chosen == old_label or (chosen and chosen != old_label):
                         continue
@@ -814,7 +818,7 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
     rows, warning = chapter_rows(library, course, memory, chapters, preset) if chapters else ([], "")
     has_bound_chapters = any(w.chapter_range != "rest" and w.chapters
                              for w in (plan.chapter_weights if plan else ()))
-    has_group_rows = bool(plan and plan.chapter_weights) and bool(rows)
+    has_group_rows = bool(form_plan and form_plan.chapter_weights) and bool(rows)
     memory_incomplete = bool(
         (has_bound_chapters or has_group_rows) and course_memory_incomplete(library, course)
     )
