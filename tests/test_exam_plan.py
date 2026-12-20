@@ -2374,3 +2374,93 @@ def test_course_memory_incomplete_uses_plan_rebuild_without_notes_deserializatio
     library.reset_steps(lecture.id, ["validate", "integrate"])
     check("上游重置后")
     library.close()
+
+
+def test_plan_form_dynamic_row_controls_and_extra_rows_roundtrip(m1_env):
+    """考试方案 5 个多行区均提供新增/删除行模板，动态追加超出默认空行数后可正常保存并保留未删行的出处。"""
+    from lecture_analyzer.exam_plans import MAX_ITEMS, MAX_TYPES
+
+    _run(m1_env)
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        ExamPlanStore(library).save_draft(course, ExamPlan(), "m")
+    client = _client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    for kind in ("qt", "rule", "scope", "cw", "comp"):
+        assert f'data-plan-list="{kind}"' in page
+        assert f'data-plan-add="{kind}"' in page
+        assert f'data-plan-limit="{kind}"' in page
+        assert f'data-plan-tpl="{kind}"' in page
+    assert f'data-plan-max="{MAX_TYPES}"' in page
+    assert f'data-plan-max="{MAX_ITEMS}"' in page
+    # <template> 放在 </form> 外，不污染表单字段数量
+    initial = _PlanFormParser().parse(page)
+    assert len(initial["qt_name"]) == 3
+    assert len(initial["rule_text"]) == 2
+    assert len(initial["scope_text"]) == 2
+    assert len(initial["cw_name"]) == 2
+    assert len(initial["comp_name"]) == 2
+
+    url = f"/courses/{m1_env.course_id}/exam-plan/save"
+    # 动态追加超出初始空行数的表单（5 种题型、3 条答题要求、3 条考试范围、3 个章节分组含 n2 绑定、3 条成绩构成）
+    extra = _plan_form(
+        exam_form="闭卷笔试", duration_minutes="120", total_points="100",
+        qt_ref=["", "", "", "", ""],
+        qt_name=["单选题", "多选题", "填空题", "简答题", "论述题"],
+        qt_key=["choice", "choice", "fill", "short", "essay"],
+        qt_count=["20", "5", "10", "4", "2"],
+        qt_points=["1", "2", "1", "5", "20"],
+        qt_total=["", "", "", "", ""],
+        qt_note=["", "", "", "", ""],
+        rule_ref=["", "", ""],
+        rule_type=["简答题", "论述题", ""],
+        rule_text=["分点作答", "结合临床病例", "字迹工整"],
+        scope_ref=["", "", ""],
+        scope_kind=["include", "focus", "exclude"],
+        scope_text=["第1-8章", "机制与不良反应", "第14章不考"],
+        cw_id=["n0", "n1", "n2"], cw_ref=["", "", ""],
+        cw_name=["前两章", "中两章", "其余章节"],
+        cw_range=["1-2", "3-4", "rest"],
+        cw_percent=["30", "30", "40"],
+        ch_name=["药理学总论"], ch_group=["n2"],
+        comp_ref=["", "", ""],
+        comp_name=["平时", "实验", "期末"],
+        comp_percent=["20", "20", "60"],
+    )
+    response = _post(client, url, action="confirm", **extra)
+    assert response.status_code == 303, response.text
+    with Library(_db(m1_env)) as library:
+        saved = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [t.name for t in saved.question_types] == ["单选题", "多选题", "填空题", "简答题", "论述题"]
+    assert saved.types_total == 100.0
+    assert len(saved.answer_rules) == 3
+    assert len(saved.scope) == 3
+    assert [w.label for w in saved.chapter_weights] == ["前两章", "中两章", "其余章节"]
+    assert len(saved.components) == 3
+
+    # 给第 2 个题型打上课堂出处，删除第 1 行并新增 1 行，验证第 2 行通过 ref=1 保留原出处
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        store = ExamPlanStore(library)
+        current = store.get(course).plan
+        qts = list(current.question_types)
+        qts[1] = qts[1].model_copy(update={"evidence": PlanEvidence(source="lecture", quote="多选五道", seq=1)})
+        store.save_edit(course, current.model_copy(update={"question_types": qts}))
+    after_delete = _plan_form(
+        exam_form="闭卷笔试", duration_minutes="120", total_points="100",
+        qt_ref=["1", ""],
+        qt_name=["多选题", "病例分析"],
+        qt_key=["choice", "case"],
+        qt_count=["5", "1"],
+        qt_points=["2", "20"],
+        qt_total=["", ""],
+        qt_note=["", ""],
+    )
+    response2 = _post(client, url, action="save", **after_delete)
+    assert response2.status_code == 303, response2.text
+    with Library(_db(m1_env)) as library:
+        updated = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
+    assert [t.name for t in updated.question_types] == ["多选题", "病例分析"]
+    assert updated.question_types[0].evidence.source == "lecture"
+    assert updated.question_types[0].evidence.quote == "多选五道"
+    assert updated.question_types[1].evidence.source == "user"

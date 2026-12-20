@@ -875,6 +875,8 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
         "exam_plan_group_summaries": summaries,
         "QUESTION_TYPES": QUESTION_TYPES,
         "SCOPE_LABELS": SCOPE_LABELS,
+        "EXAM_PLAN_MAX_TYPES": MAX_TYPES,
+        "EXAM_PLAN_MAX_ITEMS": MAX_ITEMS,
     }
 
 

@@ -102,9 +102,9 @@
       </p>
       {% endif %}
       <div class="table-wrap">
-        <table class="plan-table">
-          <thead><tr><th>题型</th><th>归类</th><th>题数</th><th>每题分值</th><th>合计</th><th>占比</th><th>说明</th></tr></thead>
-          <tbody>
+        <table class="plan-table plan-qt-table">
+          <thead><tr><th>题型</th><th>归类</th><th>题数</th><th>每题分值</th><th>合计</th><th>占比</th><th>说明</th><th class="plan-row-actions"></th></tr></thead>
+          <tbody data-plan-list="qt" data-plan-max="{{ EXAM_PLAN_MAX_TYPES | default(12) }}">
           {% for t in (plan.question_types if plan else []) %}
           <tr>
             <td><input type="hidden" name="qt_ref" value="{{ loop.index0 }}"><input name="qt_name" maxlength="40" value="{{ t.name }}" aria-label="题型"></td>
@@ -114,8 +114,9 @@
             <td><input name="qt_total" inputmode="decimal" value="{{ '%g' | format(t.total_points) if t.total_points else '' }}" aria-label="合计分值" title="有题数和每题分值时自动计算"></td>
             <td class="small">{{ '%.0f%%' | format(t.share * 100) if t.share else '—' }}</td>
             <td><input name="qt_note" maxlength="300" value="{{ t.note }}" aria-label="说明"></td>
+            <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
           </tr>
-          <tr class="plan-evidence"><td colspan="7">{{ evidence_line(t.evidence) }}</td></tr>
+          <tr class="plan-evidence"><td colspan="8">{{ evidence_line(t.evidence) }}</td></tr>
           {% endfor %}
           {% for _ in range(3) %}
           <tr class="plan-blank">
@@ -126,56 +127,73 @@
             <td><input name="qt_total" inputmode="decimal" aria-label="合计分值"></td>
             <td></td>
             <td><input name="qt_note" maxlength="300" aria-label="说明"></td>
+            <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
           </tr>
           {% endfor %}
           </tbody>
         </table>
       </div>
-      <p class="muted small">清空题型名称就删除这一行。有题数和每题分值时合计和占比自动计算{% if plan and plan.types_total %}；现在各题型合计 {{ '%g' | format(plan.types_total) }} 分{% endif %}。</p>
+      <div class="plan-row-bar">
+        <button type="button" class="button button-quiet small plan-add" data-plan-add="qt"><svg class="i"><use href="#i-plus"/></svg>新增题型</button>
+        <span class="muted small plan-limit-hint" data-plan-limit="qt" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_TYPES | default(12) }} 行）</span>
+      </div>
+      <p class="muted small">点「删除」或清空整行内容可删除这一行。有题数和每题分值时合计和占比自动计算{% if plan and plan.types_total %}；现在各题型合计 {{ '%g' | format(plan.types_total) }} 分{% endif %}。</p>
 
       <h3>答题要求</h3>
-      <ul class="plan-list">
+      <ul class="plan-list" data-plan-list="rule" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
         {% for r in (plan.answer_rules if plan else []) %}
         <li><input type="hidden" name="rule_ref" value="{{ loop.index0 }}">
           <input name="rule_type" maxlength="40" value="{{ r.question_type }}" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
           <input name="rule_text" maxlength="300" value="{{ r.text }}" class="plan-long" aria-label="答题要求">
-          <br>{{ evidence_line(r.evidence) }}</li>
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
+          <div class="plan-item-evidence">{{ evidence_line(r.evidence) }}</div></li>
         {% endfor %}
         {% for _ in range(2) %}
         <li><input type="hidden" name="rule_ref" value="">
           <input name="rule_type" maxlength="40" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
-          <input name="rule_text" maxlength="300" placeholder="新增答题要求，如「简答题要写出作用机制和临床应用」" class="plan-long" aria-label="答题要求"></li>
+          <input name="rule_text" maxlength="300" placeholder="新增答题要求，如「简答题要写出作用机制和临床应用」" class="plan-long" aria-label="答题要求">
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
         {% endfor %}
       </ul>
+      <div class="plan-row-bar">
+        <button type="button" class="button button-quiet small plan-add" data-plan-add="rule"><svg class="i"><use href="#i-plus"/></svg>新增答题要求</button>
+        <span class="muted small plan-limit-hint" data-plan-limit="rule" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
+      </div>
 
       <h3>考试范围</h3>
-      <ul class="plan-list">
+      <ul class="plan-list" data-plan-list="scope" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
         {% for s in (plan.scope if plan else []) %}
         <li><input type="hidden" name="scope_ref" value="{{ loop.index0 }}">
           <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}"{{ " selected" if key == s.kind }}>{{ label }}</option>{% endfor %}</select>
           <input name="scope_text" maxlength="300" value="{{ s.text }}" class="plan-long" aria-label="范围说明">
-          <br>{{ evidence_line(s.evidence) }}</li>
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
+          <div class="plan-item-evidence">{{ evidence_line(s.evidence) }}</div></li>
         {% endfor %}
         {% for _ in range(2) %}
         <li><input type="hidden" name="scope_ref" value="">
           <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
-          <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明"></li>
+          <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明">
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
         {% endfor %}
       </ul>
+      <div class="plan-row-bar">
+        <button type="button" class="button button-quiet small plan-add" data-plan-add="scope"><svg class="i"><use href="#i-plus"/></svg>新增考试范围</button>
+        <span class="muted small plan-limit-hint" data-plan-limit="scope" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
+      </div>
 
       <h3>章节分值分布与出题约束</h3>
       <label class="check-label"><input type="checkbox" name="single_type_per_kp" value="1"{{ " checked" if plan and plan.single_type_per_kp }}> 同一知识点只出一种题型</label>
       <label class="check-label"><input type="checkbox" name="min_per_chapter" value="1"{{ " checked" if plan and plan.min_per_chapter >= 1 }}> 每章至少 1 个考点</label>
       <div class="table-wrap">
         <table class="plan-table">
-          <thead><tr><th>名称</th><th>范围提示</th><th>占比 %</th><th></th></tr></thead>
-          <tbody>
+          <thead><tr><th>名称</th><th>范围提示</th><th>占比 %</th><th class="plan-row-actions"></th></tr></thead>
+          <tbody data-plan-list="cw" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
           {% for w in (plan.chapter_weights if plan else []) %}
           <tr>
             <td><input type="hidden" name="cw_id" value="r{{ loop.index0 }}"><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
             <td><input name="cw_range" maxlength="10" value="{{ w.chapter_range }}" placeholder="如 1-6 / rest" aria-label="范围提示"></td>
             <td><input name="cw_percent" inputmode="decimal" value="{{ '%g' | format(w.percent) if w.percent else '' }}" aria-label="占比"></td>
-            <td><button type="button" class="button button-quiet small cw-remove">删除</button></td>
+            <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
           </tr>
           {% if exam_plan_group_summaries and w.label in exam_plan_group_summaries %}
           {% set summary = exam_plan_group_summaries[w.label] %}
@@ -188,11 +206,15 @@
             <td><input type="hidden" name="cw_id" value="n{{ loop.index0 }}"><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
             <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
             <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
-            <td></td>
+            <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
           </tr>
           {% endfor %}
           </tbody>
         </table>
+      </div>
+      <div class="plan-row-bar">
+        <button type="button" class="button button-quiet small plan-add" data-plan-add="cw"><svg class="i"><use href="#i-plus"/></svg>新增分组</button>
+        <span class="muted small plan-limit-hint" data-plan-limit="cw" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
       </div>
       {% if exam_plan and exam_plan.chapter_weights and exam_plan_distribution_state %}
       <p class="muted small">章节分布：{{ exam_plan_distribution_state }}</p>
@@ -240,19 +262,25 @@
       {% endif %}
 
       <h3>成绩构成</h3>
-      <ul class="plan-list">
+      <ul class="plan-list" data-plan-list="comp" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
         {% for c in (plan.components if plan else []) %}
         <li><input type="hidden" name="comp_ref" value="{{ loop.index0 }}">
           <input name="comp_name" maxlength="40" value="{{ c.name }}" class="plan-short" aria-label="组成部分">
-          <input name="comp_percent" inputmode="decimal" value="{{ '%g' | format(c.percent) if c.percent else '' }}" class="plan-num" aria-label="占比"> %
-          <br>{{ evidence_line(c.evidence) }}</li>
+          <input name="comp_percent" inputmode="decimal" value="{{ '%g' | format(c.percent) if c.percent else '' }}" class="plan-num" aria-label="占比"> <span>%</span>
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
+          <div class="plan-item-evidence">{{ evidence_line(c.evidence) }}</div></li>
         {% endfor %}
         {% for _ in range(2) %}
         <li><input type="hidden" name="comp_ref" value="">
           <input name="comp_name" maxlength="40" placeholder="如 期末考试" class="plan-short" aria-label="组成部分">
-          <input name="comp_percent" inputmode="decimal" class="plan-num" aria-label="占比"> %</li>
+          <input name="comp_percent" inputmode="decimal" class="plan-num" aria-label="占比"> <span>%</span>
+          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
         {% endfor %}
       </ul>
+      <div class="plan-row-bar">
+        <button type="button" class="button button-quiet small plan-add" data-plan-add="comp"><svg class="i"><use href="#i-plus"/></svg>新增成绩构成</button>
+        <span class="muted small plan-limit-hint" data-plan-limit="comp" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
+      </div>
 
       {% if plan and plan.not_mentioned %}<p class="muted small">老师没有提到：{{ plan.not_mentioned | join("、") }}</p>{% endif %}
 
@@ -275,10 +303,83 @@
         <button class="button button-quiet" name="action" value="save"{% if exam_plan_memory_incomplete %} disabled{% endif %}>只保存</button>
       </p>
     </form>
+    <template data-plan-tpl="qt">
+      <tr class="plan-blank">
+        <td><input type="hidden" name="qt_ref" value=""><input name="qt_name" maxlength="40" placeholder="新增题型" aria-label="题型"></td>
+        <td><select name="qt_key" aria-label="归类">{{ type_options("other") }}</select></td>
+        <td><input name="qt_count" inputmode="numeric" aria-label="题数"></td>
+        <td><input name="qt_points" inputmode="decimal" aria-label="每题分值"></td>
+        <td><input name="qt_total" inputmode="decimal" aria-label="合计分值"></td>
+        <td></td>
+        <td><input name="qt_note" maxlength="300" aria-label="说明"></td>
+        <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
+      </tr>
+    </template>
+    <template data-plan-tpl="rule">
+      <li><input type="hidden" name="rule_ref" value="">
+        <input name="rule_type" maxlength="40" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
+        <input name="rule_text" maxlength="300" placeholder="新增答题要求，如「简答题要写出作用机制和临床应用」" class="plan-long" aria-label="答题要求">
+        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
+    </template>
+    <template data-plan-tpl="scope">
+      <li><input type="hidden" name="scope_ref" value="">
+        <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
+        <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明">
+        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
+    </template>
+    <template data-plan-tpl="cw">
+      <tr class="plan-blank">
+        <td><input type="hidden" name="cw_id" value=""><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
+        <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
+        <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
+        <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
+      </tr>
+    </template>
+    <template data-plan-tpl="comp">
+      <li><input type="hidden" name="comp_ref" value="">
+        <input name="comp_name" maxlength="40" placeholder="如 期末考试" class="plan-short" aria-label="组成部分">
+        <input name="comp_percent" inputmode="decimal" class="plan-num" aria-label="占比"> <span>%</span>
+        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
+    </template>
     <script>
     (function () {
-      var form = document.currentScript ? document.currentScript.previousElementSibling : null;
-      if (!form || !form.classList.contains("plan-form")) return;
+      var container = document.currentScript ? document.currentScript.parentElement : null;
+      var form = container ? container.querySelector("form.plan-form") : null;
+      if (!form) return;
+      var focusSelectors = {
+        qt: 'input[name="qt_name"]',
+        rule: 'input[name="rule_type"]',
+        scope: 'input[name="scope_text"]',
+        cw: 'input[name="cw_name"]',
+        comp: 'input[name="comp_name"]'
+      };
+      var nextCwIndex = 0;
+      form.querySelectorAll('input[name="cw_id"]').forEach(function (input) {
+        var match = /^n(\d+)$/.exec(input.value || "");
+        if (match) {
+          var idx = parseInt(match[1], 10);
+          if (idx >= nextCwIndex) nextCwIndex = idx + 1;
+        }
+      });
+
+      function rowCount(list) {
+        if (!list) return 0;
+        if (list.tagName === "TBODY") return list.querySelectorAll("tr:not(.plan-evidence)").length;
+        return list.children.length;
+      }
+
+      function refreshAddButtons() {
+        form.querySelectorAll("button[data-plan-add]").forEach(function (button) {
+          var kind = button.getAttribute("data-plan-add");
+          var list = form.querySelector('[data-plan-list="' + kind + '"]');
+          var max = parseInt(list && list.getAttribute("data-plan-max") || "0", 10);
+          var full = max > 0 && rowCount(list) >= max;
+          button.disabled = full;
+          var hint = form.querySelector('[data-plan-limit="' + kind + '"]');
+          if (hint) hint.hidden = !full;
+        });
+      }
+
       // 记忆不完整时按钮默认禁用，但用户删光全部分组行（或清空全部组名）后应恢复可用：
       // 服务端本就放行「整套删除分布」，前端据此解除两个保存按钮的禁用。
       var saveButtons = Array.prototype.slice.call(form.querySelectorAll('button[name="action"]'));
@@ -290,6 +391,7 @@
         );
         saveButtons.forEach(function (button) { button.disabled = incomplete && anyGroup; });
       }
+
       function syncOption(input) {
         var row = input.closest("tr");
         var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
@@ -298,14 +400,55 @@
           if (option.value === idInput.value) option.textContent = input.value || "（未命名新分组）";
         });
       }
-      form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
-        input.addEventListener("input", function () { syncOption(input); refreshSaveButtons(); });
-        syncOption(input);
+
+      function addRow(kind) {
+        var list = form.querySelector('[data-plan-list="' + kind + '"]');
+        var tpl = container.querySelector('template[data-plan-tpl="' + kind + '"]');
+        if (!list || !tpl || !tpl.content) return;
+        var max = parseInt(list.getAttribute("data-plan-max") || "0", 10);
+        if (max > 0 && rowCount(list) >= max) {
+          refreshAddButtons();
+          return;
+        }
+        var fragment = tpl.content.cloneNode(true);
+        var row = fragment.firstElementChild;
+        if (!row) return;
+        if (kind === "cw") {
+          var newId = "n" + nextCwIndex++;
+          var idInput = row.querySelector('input[name="cw_id"]');
+          if (idInput) idInput.value = newId;
+          form.querySelectorAll('select[name="ch_group"]').forEach(function (select) {
+            var opt = document.createElement("option");
+            opt.value = newId;
+            opt.textContent = "（未命名新分组）";
+            select.appendChild(opt);
+          });
+        }
+        list.appendChild(row);
+        form.dataset.dirty = "1";
+        refreshSaveButtons();
+        refreshAddButtons();
+        var focusTarget = focusSelectors[kind] ? row.querySelector(focusSelectors[kind]) : null;
+        if (focusTarget) focusTarget.focus();
+      }
+
+      form.addEventListener("input", function (event) {
+        if (event.target && event.target.matches('input[name="cw_name"]')) {
+          syncOption(event.target);
+          refreshSaveButtons();
+        }
       });
-      form.querySelectorAll('button.cw-remove').forEach(function (button) {
-        button.addEventListener("click", function () {
-          var row = button.closest('tr');
-          var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
+
+      form.addEventListener("click", function (event) {
+        var addBtn = event.target.closest("button[data-plan-add]");
+        if (addBtn) {
+          addRow(addBtn.getAttribute("data-plan-add"));
+          return;
+        }
+        var cwRemove = event.target.closest("button.cw-remove");
+        if (cwRemove) {
+          var cwRow = cwRemove.closest("tr");
+          var idInput = cwRow ? cwRow.querySelector('input[name="cw_id"]') : null;
           if (!idInput) return;
           var id = idInput.value;
           form.querySelectorAll('select[name="ch_group"]').forEach(function (select) {
@@ -314,17 +457,43 @@
             });
             if (select.value === id) select.value = "";
           });
-          var sibling = row.nextElementSibling;
-          while (sibling && sibling.tagName === "TR" && !sibling.querySelector('input[name="cw_id"]')) {
-            var next = sibling.nextElementSibling;
-            sibling.remove();
-            sibling = next;
+          var cwSibling = cwRow.nextElementSibling;
+          while (cwSibling && cwSibling.tagName === "TR" && !cwSibling.querySelector('input[name="cw_id"]')) {
+            var cwNext = cwSibling.nextElementSibling;
+            cwSibling.remove();
+            cwSibling = cwNext;
           }
-          row.remove();
+          cwRow.remove();
+          form.dataset.dirty = "1";
           refreshSaveButtons();
-        });
+          refreshAddButtons();
+          return;
+        }
+        var removeBtn = event.target.closest("button.plan-row-remove");
+        if (removeBtn) {
+          var tr = removeBtn.closest("tr");
+          if (tr) {
+            var sibling = tr.nextElementSibling;
+            while (sibling && sibling.classList.contains("plan-evidence")) {
+              var next = sibling.nextElementSibling;
+              sibling.remove();
+              sibling = next;
+            }
+            tr.remove();
+          } else {
+            var li = removeBtn.closest("li");
+            if (li) li.remove();
+          }
+          form.dataset.dirty = "1";
+          refreshAddButtons();
+        }
+      });
+
+      form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
+        syncOption(input);
       });
       refreshSaveButtons();
+      refreshAddButtons();
     })();
     </script>
     {% if exam_plan_phantom_other_count %}

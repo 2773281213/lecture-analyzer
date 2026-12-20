@@ -1029,15 +1029,30 @@ details.form-card[open] > .form-summary { margin-bottom: 12px; }
 .plan-edit > summary, .plan-reanalyze > summary { padding: 6px 0; cursor: pointer; color: var(--ac-text); font-weight: 600; }
 .plan-form h3 { margin: 18px 0 6px; font-size: 1.07143rem; }
 .plan-table input, .plan-table select { width: 100%; min-width: 0; }
+.plan-table th { white-space: nowrap; }
 .plan-table td { padding: 4px 6px; vertical-align: middle; }
 .plan-table td:nth-child(3), .plan-table td:nth-child(4), .plan-table td:nth-child(5) { width: 72px; }
 .plan-table td:nth-child(6) { width: 52px; text-align: right; }
+.plan-qt-table td:nth-child(1) { min-width: 110px; }
+.plan-qt-table td:nth-child(2) { min-width: 96px; }
+.plan-qt-table td:nth-child(2) select { white-space: nowrap; }
+.plan-qt-table td:nth-child(3), .plan-qt-table td:nth-child(4), .plan-qt-table td:nth-child(5) { min-width: 64px; }
+.plan-qt-table td:nth-child(7) { min-width: 140px; }
+.plan-table td.plan-row-actions, .plan-table th.plan-row-actions { width: 1%; white-space: nowrap; text-align: right; }
 .plan-table tr.plan-evidence td { padding-top: 0; border-top: none; }
 .plan-list { list-style: none; padding: 0; margin: 0; }
 .plan-list li { margin: 0 0 8px; }
+.plan-form .plan-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.plan-form .plan-item-evidence { flex-basis: 100%; }
 .plan-list .plan-short { width: 150px; }
 .plan-list .plan-long { width: min(520px, 100%); }
+.plan-form .plan-list .plan-long { flex: 1 1 280px; width: auto; max-width: 520px; min-width: 0; }
 .plan-list .plan-num { width: 64px; }
+.plan-row-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; margin: 6px 0 10px; }
+.plan-form .plan-table .button.small,
+.plan-form .plan-list .button.small,
+.plan-row-bar .button.small { padding: 3px 10px; font-size: 0.89286rem; }
+.plan-add:disabled { cursor: not-allowed; }
 .plan-source { color: var(--muted); font-size: 0.85714rem; }
 .plan-source.is-unverified { color: var(--danger); }
 .plan-analyze textarea { width: 100%; }
