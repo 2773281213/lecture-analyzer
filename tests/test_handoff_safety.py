@@ -381,7 +381,10 @@ def test_agy_settings_also_deny_mcp(env):
     assert "mcp(*)" in json.loads((root / AGY_SETTINGS).read_text(encoding="utf-8"))["permissions"]["deny"]
 
 
-def test_page_says_antigravity_will_not_ask(env, client):
+def test_page_says_antigravity_will_not_ask(env, client, monkeypatch):
+    from lecture_analyzer.web import handoff_page
+
+    monkeypatch.setattr(handoff_page, "resolve_harness_command", lambda kind, path="": ("agy",))
     page = client.get(f"/courses/{env.course_id}/review?mode=ai").text
     assert "写文件、运行命令都不会逐条问你" in page.split('value="antigravity"', 1)[1].split("</label>", 1)[0]
 
