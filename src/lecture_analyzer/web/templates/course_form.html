@@ -1,95 +1,82 @@
-{% extends "base.html" %}
-{% from "_forms.html" import csrf_field %}
-{% from "_nav.html" import course_side %}
-{% set nav = "course-settings" if course else "shelf" %}
-{% block title %}{{ ("课程设置 · " ~ course.name) if course else "新建课程" }} · 课程书架{% endblock %}
-{% block side %}{% if course %}{{ course_side(course, active="settings") }}{% endif %}{% endblock %}
-{% block body %}
-<main class="course-page"{% if course %} style="--spine: {{ spine_var(course.id) }}"{% endif %}>
-  <header class="book-head">
-    <p class="eyebrow">{{ course.name if course else "一门课是一本书，一讲是书里的一章" }}</p>
-    <h1>{{ "课程设置" if course else "新建课程" }}</h1>
-  </header>
+{# 这门课的设置，和新开一门课：同一张表单。封面、重做这些只有已经开好的课才有 #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% from "_fields.html" import csrf, interpreter, like_summary, redo_choices with context %}
+{% set nav = "course-settings" if course else "add" %}
+{% set css = "lesson.css" %}
+{% set url = "/courses/%d" % course.id if course else "" %}
+{% block title %}{{ ("设置 · " ~ course.name) if course else "新开一门课 · 课程书架" }}{% endblock %}
+{% block head %}<script defer src="/static/lesson.js?v={{ static_version }}"></script>{% endblock %}
+{% block main %}
+<main class="page flow" id="main" tabindex="-1" data-reveal>
+<div class="wrap solo settings">
+  <header class="head"><div><h1>{{ "这门课的设置" if course else "新开一门课" }}</h1>{% if not course %}<p>写上课名就行，其余以后再改。</p>{% endif %}</div></header>
 
   {% if saved %}
-  <div class="notice">
-    <p>已保存。{% if not rerun %}已处理的讲不需要重做。{% endif %}</p>
-    {% if rerun %}
-    <form method="post" action="/courses/{{ course.id }}/run" class="form-actions">
-      {{ csrf_field() }}<input type="hidden" name="force" value="{{ rerun }}">
-      <span>已经处理过的讲要按新设置从「{{ rerun_label }}」起重做：</span>
-      <button class="button">按新设置重新处理所有讲</button>
-    </form>
-    {% endif %}
-  </div>
+  <div class="strip-note"><div><b>存好了</b><p>{% if not rerun %}整理过的不用重做。{% else %}以后新加的录音按新的来。整理过的想用上，要重做一遍，会换掉现在的内容。{% endif %}</p></div>
+    {% if rerun %}<form method="post" action="{{ url }}/run" data-confirm="全部重做会换掉现在的笔记，有时会变少，还要花不少时间。确定吗？">{{ csrf() }}<input type="hidden" name="force" value="{{ rerun }}"><button class="btn line">全部重做一遍</button></form>{% endif %}</div>
   {% endif %}
 
-  <form method="post" action="{{ ('/courses/' ~ course.id ~ '/settings') if course else '/courses' }}" class="form-card">
-    {{ csrf_field() }}
-    {% if not course %}
-    <label class="field"><span class="field-label">课程名</span>
-      <input name="name" required maxlength="60" placeholder="如：病毒学" autofocus></label>
-    {% endif %}
-    <label class="field"><span class="field-label">学科</span>
-      <input name="subject" maxlength="40" value="{{ defaults.subject }}" placeholder="写进提示词，如 病毒学、药理学"></label>
-    <fieldset class="field">
-      <legend class="field-label">授课语言（老师讲课用的语言；混用几种就都勾上）</legend>
-      <div class="check-row">
-        {% for code in COMMON_LANGUAGES %}<label class="check-label"><input type="checkbox" name="teaching" value="{{ code }}"{{ " checked" if code in defaults.languages }}> {{ LANGUAGE_NAMES[code] }}</label>{% endfor %}
-      </div>
-      <label class="field"><span class="field-label">其他语言（可选，写语言代码，如 fr 法语、de 德语，多个用逗号分隔）</span>
-        <input name="teaching_other" maxlength="60" value="{{ teaching_other }}" list="languages"></label>
-    </fieldset>
-    <datalist id="languages">{% for code, name in LANGUAGE_NAMES.items() %}<option value="{{ code }}">{{ name }}</option>{% endfor %}</datalist>
-    <label class="field"><span class="field-label">现场翻译成</span>
-      <select name="interpreted_to">
-        <option value="">没有现场翻译</option>
-        {% for code in COMMON_LANGUAGES %}<option value="{{ code }}"{{ " selected" if code == defaults.interpreted_to }}>{{ LANGUAGE_NAMES[code] }}</option>{% endfor %}
-        {% if defaults.interpreted_to and defaults.interpreted_to not in COMMON_LANGUAGES %}<option value="{{ defaults.interpreted_to }}" selected>{{ LANGUAGE_NAMES.get(defaults.interpreted_to, defaults.interpreted_to) }}</option>{% endif %}
-      </select></label>
-    <p class="muted small">笔记、课程记忆、总复习、考前报告和问答一律用中文。老师讲韩语、有人现场翻译成中文时：授课语言勾「韩语」，现场翻译选「中文」。</p>
-    <label class="field"><span class="field-label">转写方案</span>
-      <select name="asr">
-        <option value=""{{ " selected" if current_asr == "" }}>{{ asr_groups.default_label }}</option>
-        <option value="auto"{{ " selected" if current_asr == "auto" }}>{{ asr_groups.auto_label }}</option>
-        {% if asr_groups.api %}<optgroup label="大模型转写 · API / 中转站">{% for opt in asr_groups.api %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
-        {% if asr_groups.harness %}<optgroup label="大模型转写 · 本机 Harness">{% for opt in asr_groups.harness %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
-        <optgroup label="本地语音识别">{% for value, label in asr_groups.local.items() %}<option value="{{ value }}"{{ " selected" if value == current_asr }}>{{ label }}</option>{% endfor %}</optgroup>
-        {% if asr_groups.missing %}<option value="{{ asr_groups.missing.value }}" selected>{{ asr_groups.missing.label }}</option>{% endif %}
-      </select></label>
-    {% if not course %}
-    <fieldset class="field">
-      <legend class="field-label">课件</legend>
-      <label class="check-label"><input type="radio" name="slides" value="unset" checked> 有课件（建好课程后导入，会自动匹配到各讲）</label>
-      <label class="check-label"><input type="radio" name="slides" value="none"> 这门课没有课件</label>
-    </fieldset>
-    {% endif %}
-    <label class="field"><span class="field-label">课程提示词（可选）</span>
-      <textarea name="instructions" rows="5" maxlength="4000" placeholder="告诉模型这门课的特点，例如：老师常考名词解释；实验步骤要记清顺序">{{ course.instructions if course else "" }}</textarea></label>
-    <p class="form-actions">
-      <button class="button">{{ "保存设置" if course else "建立课程" }}</button>
-      <a class="pill" href="{{ ('/courses/' ~ course.id) if course else '/' }}">返回</a>
-    </p>
+  <form method="post" action="{{ (url ~ '/settings') if course else '/courses' }}" class="form" id="course-form">
+    {{ csrf() }}
+    <label class="field"><span>课名</span><input name="name"{% if not course %} required autofocus{% endif %} maxlength="60" value="{{ course.name if course else '' }}" placeholder="比如：病毒学"{% if organizing %} disabled aria-describedby="name-wait"{% endif %}></label>
+    {% if organizing %}<p class="note" id="name-wait">正在整理录音，做完就能改。</p>{% endif %}
   </form>
+  {% if course %}<h2 class="sec">封面</h2>{{ part.cover_picker(course, bar.cover) }}{% endif %}
+
+  {# 封面自己是一张表单，点一下就在后台换，不刷新页面；下面这些和课名是同一张，用 form="course-form" 连起来 #}
+  <div class="form">
+    <fieldset><legend>老师讲课说什么话，混着说就都勾上</legend>
+      <div class="btns">{% for code in COMMON_LANGUAGES %}<label class="tick"><input form="course-form" type="checkbox" name="teaching" value="{{ code }}"{{ " checked" if code in defaults.languages }}>{{ LANGUAGE_NAMES[code] }}</label>{% endfor %}</div></fieldset>
+    {% if not course %}<details class="fold extra">{{ like_summary() }}<div class="more">{% endif %}
+    {{ interpreter(defaults.interpreted_to, 'form="course-form"') }}
+    <p class="note">不管老师说什么话，笔记和回答一律用中文。</p>
+    {% if not course %}
+    <fieldset><legend>有课件吗</legend>
+      <label class="tick"><input form="course-form" type="radio" name="slides" value="unset" checked>有，开好以后再加</label>
+      <label class="tick"><input form="course-form" type="radio" name="slides" value="none">没有</label></fieldset>
+    {% endif %}
+    <label class="field"><span>写给 AI 的要求，可不填</span>
+      <textarea form="course-form" name="instructions" rows="4" maxlength="4000" placeholder="比如：老师常考名词解释；实验步骤要记清顺序">{{ course.instructions if course else "" }}</textarea></label>
+    {% if course %}<details class="fold"><summary>学科、别的语言、录音怎么转成文字</summary><div class="more">{% endif %}
+      <label class="field"><span>学科</span><input form="course-form" name="subject" maxlength="40" value="{{ defaults.subject if course else "" }}" placeholder="{{ "比如：病毒学、药理学" if course else "不填就用课名" }}"></label>
+      <label class="field"><span>别的语言，写代码，用逗号隔开，如 fr 法语、de 德语</span><input form="course-form" name="teaching_other" maxlength="60" value="{{ teaching_other }}" list="languages"></label>
+      <datalist id="languages">{% for code, name in LANGUAGE_NAMES.items() %}<option value="{{ code }}">{{ name }}</option>{% endfor %}</datalist>
+      <label class="field"><span>录音怎么转成文字</span>
+        <select form="course-form" name="asr">
+          <option value=""{{ " selected" if current_asr == "" }}>{{ asr_groups.default_label }}</option>
+          <option value="auto"{{ " selected" if current_asr == "auto" }}>{{ asr_groups.auto_label }}</option>
+          {% if asr_groups.api %}<optgroup label="交给 AI，用密钥">{% for opt in asr_groups.api %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+          {% if asr_groups.harness %}<optgroup label="交给电脑上装的工具">{% for opt in asr_groups.harness %}<option value="{{ opt.value }}"{{ " selected" if opt.selected }}>{{ opt.label }}</option>{% endfor %}</optgroup>{% endif %}
+          <optgroup label="在这台电脑上转">{% for value, label in asr_groups.local.items() %}<option value="{{ value }}"{{ " selected" if value == current_asr }}>{{ label }}</option>{% endfor %}</optgroup>
+          {% if asr_groups.missing %}<option value="{{ asr_groups.missing.value }}" selected>{{ asr_groups.missing.label }}</option>{% endif %}
+        </select></label></div>
+    </details>
+    <div class="btns"><button class="btn go" form="course-form">{{ "存好" if course else "开这门课" }}</button>{% if not course %}<a class="btn plain" href="/">先不开</a>{% endif %}</div>
+  </div>
 
   {% if course %}
-  <section class="block">
-    <h2>本机 Harness 上下文</h2>
-    <p>清除本课在本机 Harness 里的持久会话映射、已登记的原生会话与课程工作区（会取消正在进行的提问/整理调用；不影响已生成的笔记和问答记录）。</p>
-    <form method="post" action="/courses/{{ course.id }}/harness/reset" class="inline-form" data-confirm="重置本课 Harness 上下文？">
-      {{ csrf_field() }}
-      <button class="button button-quiet">重置本课 Harness 上下文</button>
-    </form>
-  </section>
-  <section class="block danger-zone">
-    <h2>删除课程</h2>
-    <p>删除书库里这门课的讲、转写、笔记、课程记忆、资料副本、考前报告和问答。原始音视频不会删除。</p>
-    <form method="post" action="/courses/{{ course.id }}/delete" class="inline-form" data-confirm="确定删除「{{ course.name }}」的全部数据吗？">
-      {{ csrf_field() }}
-      <input name="confirm" required autocomplete="off" placeholder="输入「{{ course.name }}」确认" aria-label="输入课程名确认删除">
-      <button class="button button-danger">删除这门课</button>
-    </form>
-  </section>
+  <h2 class="sec" id="costs">花了多少</h2>
+  {% if costs %}<p>一共用了 AI {{ cost_calls }} 次{% if has_cost_price %}，约 {{ "%.2f" | format(cost_usd) }} 美元{% endif %}。<span class="note">包月的账号不按次收费，没有算进来。</span></p>
+  <details class="fold"><summary>看每一步用了多少</summary><div class="table-wrap"><table class="plain-table"><thead><tr><th>步骤</th><th>AI</th><th>次数</th><th>读入</th><th>写出</th><th>费用</th></tr></thead><tbody>{% for r in costs %}<tr><td>{{ r.step }}</td><td>{{ r.model }}</td><td class="n">{{ r.calls }}</td><td class="n">{{ "{:,}".format(r.input_tokens or 0) }}</td><td class="n">{{ "{:,}".format(r.output_tokens or 0) }}</td><td class="n">{{ "%.2f 美元" | format(r.cost_usd) if r.cost_usd is not none else "没有单价" }}</td></tr>{% endfor %}</tbody></table></div>
+    <p class="note">读入和写出按字词量估算（单位 token）。全部课程的在<a class="link" href="/settings#costs">设置</a>里。</p></details>{% else %}<p class="note">还没有用过。</p>{% endif %}
+
+  <h2 class="sec">其他</h2>
+  <div class="acts">
+    {% if all_lectures %}
+    <a class="do" href="/api/courses/{{ course.id }}?download=1"><span>导出这门课</span><small>笔记、考点、老师的话，存成一个文件</small></a>
+    <details class="act" id="redo-all"><summary class="do"><span>重做全部 {{ all_lectures | length }} 讲</span><small>笔记普遍写得不好时用，会换掉现在的</small></summary><div class="inside">
+      <form class="redo" method="post" action="{{ url }}/run" data-ask="重做会换掉现在的笔记，有时会变少，还要花不少时间。确定吗？">{{ csrf() }}{{ redo_choices() }}<p class="note">写好以前，旧的照常能看。</p><div class="btns"><button class="btn line">开始重做</button></div></form></div></details>
+    <form method="post" action="{{ url }}/rebuild">{{ csrf() }}<button class="do"{% if not rebuild %} disabled{% endif %}><span>重新给考点分章</span><small>{{ "笔记更新过，可以重新分一次，不改动笔记" if rebuild else "已经是最新的，不用重新分" }}</small></button></form>
+    {% if leftover_review %}<form method="post" action="{{ url }}/review/delete" data-confirm="删掉这门课剩下的讲义？笔记和看过的记录不受影响。">{{ csrf() }}<input type="hidden" name="mode" value="both"><input type="hidden" name="back" value="settings"><button class="do"><span>删掉剩下的讲义</span></button></form>{% endif %}
+    {% endif %}
+    <details class="act"><summary class="do"><span>让 AI 忘掉这门课聊过的</span><small>觉得它答得越来越偏时用一次</small></summary><div class="inside">
+      <form method="post" action="{{ url }}/harness/reset" data-confirm="让 AI 忘掉这门课聊过的？正在进行的提问和整理会停下。">{{ csrf() }}<p class="note">Claude Code、Antigravity 这些工具会记着这门课之前聊过的。忘掉以后，笔记和问过的问题都还在；正在做的会停下。</p><div class="btns"><button class="btn line">忘掉</button></div></form></div></details>
+    <details class="act" id="delete"><summary class="do"><span>删掉这门课</span><small>删掉以后找不回来</small></summary><div class="inside">
+      <form method="post" action="{{ url }}/delete" data-confirm="删掉「{{ course.name }}」？删掉以后找不回来。">{{ csrf() }}<p class="note">笔记、老师的话、课件、考前报告和问过的问题都会删掉。原来的录音不动。</p>
+        <label class="field"><span>写上课名「{{ course.name }}」才能删</span><input name="confirm" required autocomplete="off"></label><div class="btns"><button class="btn danger">删掉这门课</button></div></form></div></details>
+  </div>
   {% endif %}
+</div>
 </main>
 {% endblock %}

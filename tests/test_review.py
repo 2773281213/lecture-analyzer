@@ -164,8 +164,8 @@ def test_review_page_and_command(m1_env, monkeypatch):
         LectureRunner(m1_env.cfg, library, library.lecture_by_id(m1_env.lecture_id), report=lambda _: None).run()
     client = TestClient(create_app(m1_env.cfg), base_url="http://127.0.0.1")
     page = client.get(f"/courses/{m1_env.course_id}/review")
-    assert page.status_code == 200 and "还没有生成复习讲义" in page.text
-    assert "阿司匹林的剂量分段" in page.text and "这个期末一定会考" in page.text and "★★★" in page.text
+    assert page.status_code == 200 and "现在显示的是每节课笔记里的原文" in page.text
+    assert "阿司匹林的剂量分段" in page.text and "这个期末一定会考" in page.text and "老师说会考" in page.text
     assert "阿司匹林的剂量分段" in client.get(f"/courses/{m1_env.course_id}/review?focus=1").text
 
     from lecture_analyzer import cli
@@ -179,7 +179,7 @@ def test_review_page_and_command(m1_env, monkeypatch):
     assert "将调用模型生成 1 章" in result.output and "药理学总论：1 个知识点" in result.output
     assert "复习讲义已是最新" in CliRunner().invoke(cli.app, ["review", "药理学", *args]).output
     exported = (m1_env.cfg.data_dir / "books" / "药理学" / "总复习.md").read_text(encoding="utf-8")
-    assert "药理学总论导语" in exported and "### 阿司匹林的剂量分段 ★★★" in exported
+    assert "药理学总论导语" in exported and "### 阿司匹林的剂量分段 【老师说会考】" in exported
     page = client.get(f"/courses/{m1_env.course_id}/review").text
     assert "药理学总论导语" in page and "<strong>三段剂量</strong>" in page
 
@@ -292,25 +292,23 @@ def test_generate_review_splits_large_chapter_over_15_kps(tmp_path):
 def test_review_estimate_describe_and_points_calculation(course_env, m1_env):  # noqa: F811
     """ReviewEstimate 覆盖有单价、无单价、归类后批次数待定三种文案；按章节估算直接复用 planned。"""
     priced = ReviewEstimate(calls=18, input_chars=106_000, cost_usd=1.65)
-    assert priced.describe() == "预计调用 18 次、输入约 10.6 万字（约 $1.65，仅供参考）"
-    assert priced.brief() == "约 18 次调用 · 约 $1.65"
+    assert priced.describe() == "大约分 18 步，要等一阵，可以先去做别的，大约花 $1.65"
+    assert priced.brief() == "大约 18 步，$1.65"
 
     with_cls = ReviewEstimate(calls=4, input_chars=32_000, cost_usd=0.63, classify_calls=1)
-    assert with_cls.describe() == "预计调用 4 次（含 1 次自动归类）、输入约 3.2 万字（约 $0.63，仅供参考）"
+    assert with_cls.describe() == "大约分 4 步，要几分钟，大约花 $0.63"
 
     unpriced = ReviewEstimate(calls=3, input_chars=6_500, cost_usd=None)
-    assert unpriced.describe() == "预计调用 3 次、输入约 6.5 千字（仅供参考）"
-    assert "$" not in unpriced.describe() and unpriced.brief() == "约 3 次调用"
+    assert unpriced.describe() == "大约分 3 步，要几分钟"
+    assert "$" not in unpriced.describe() and unpriced.brief() == "大约 3 步"
 
     uncertain_priced = ReviewEstimate(calls=1, input_chars=6_000, cost_usd=0.08, classify_calls=1,
                                       uncertain_after_classify=True)
-    assert uncertain_priced.describe() == "预计先调用 1 次自动归类（输入约 6 千字，约 $0.08），归类后再按题型分批生成（仅供参考）"
-    assert uncertain_priced.classify_brief() == "1 次调用，约 $0.08"
+    assert uncertain_priced.describe() == "先通读全课判断题型，再分几步写答案，要等一阵。只判断题型大约花 $0.08"
 
     uncertain_unpriced = ReviewEstimate(calls=1, input_chars=850, cost_usd=None, classify_calls=1,
                                         uncertain_after_classify=True)
-    assert uncertain_unpriced.describe() == "预计先调用 1 次自动归类（输入约 850 字），归类后再按题型分批生成（仅供参考）"
-    assert uncertain_unpriced.classify_brief() == "1 次调用"
+    assert uncertain_unpriced.describe() == "先通读全课判断题型，再分几步写答案，要等一阵"
 
     library, course, _ = _integrated(course_env)
     planned = plan_review(library, course)
@@ -477,7 +475,7 @@ def test_balanced_chunks_and_calibrated_output_ratios(course_env, m1_env):  # no
     assert [len(c) for c in balanced_chunks(range(18), 15)] == [9, 9]
 
     assert REVIEW_OUTPUT_RATIO == 0.45
-    assert CLASSIFY_OUTPUT_RATIO == 0.18
+    assert CLASSIFY_OUTPUT_RATIO == 0.45  # 综合判断要输出理由和大题清单，三门课实测 0.33–0.42
 
     library, course, _ = _integrated(course_env)
     planned = plan_review(library, course)
@@ -494,9 +492,9 @@ def test_balanced_chunks_and_calibrated_output_ratios(course_env, m1_env):  # no
 
 
 def test_generate_review_switches_to_backup_profile_on_refusal(course_env):  # noqa: F811
-    """主档案在总复习里被拒答（中转站透传的 claude refusal (bio)）时，由备用档案接手写完整章并落库。
+    """主档案在总复习里被拒答（中转站透传的 claude refusal (bio)）时，由备用模型接手写完整章并落库。
 
-    走的是完整的生成链路（generate_review）：断言讲义落库用的是实际作答的备用档案，llm_call 也记在它名下。
+    走的是完整的生成链路（generate_review）：断言讲义落库用的是实际作答的备用模型，llm_call 也记在它名下。
     """
     from dataclasses import replace
 
@@ -506,14 +504,14 @@ def test_generate_review_switches_to_backup_profile_on_refusal(course_env):  # n
     planned = [replace(item, needed=item.input.chapter == "命名") for item in plan_review(library, course)]
     assert [item.input.chapter for item in planned if item.needed] == ["命名"]
 
-    refusal = RefusalError("模型档案「claude」的模型以安全原因拒答（category=bio）", Usage(100, 0), "bio")
+    refusal = RefusalError("「claude」的模型以安全原因拒答（category=bio）", Usage(100, 0), "bio")
     primary = RoutingProvider({"ReviewChapter": [refusal]}, make_profile(name="claude", model="claude-x"))
     backup = RoutingProvider({"ReviewChapter": [_chapter("命名一章", [("K1", "按宿主命名", ["L1N1"], [])])]},
                              make_profile(name="gpt", model="gpt-x"))
     notes = generate_review(ReviewContext(library, FallbackProvider(primary, backup)), course, planned)
     assert notes == ["命名：1 个知识点"]  # 整章生成成功，没有把拒答抛出去
 
-    # 换备用档案重跑的是同一次请求：输入与系统提示词都一样
+    # 换备用模型重跑的是同一次请求：输入与系统提示词都一样
     assert len(primary.calls) == 1 and len(backup.calls) == 1
     assert backup.calls[0]["parts"] == primary.calls[0]["parts"]
     assert backup.calls[0]["system"] == primary.calls[0]["system"]
@@ -521,12 +519,12 @@ def test_generate_review_switches_to_backup_profile_on_refusal(course_env):  # n
     chapters = {chapter.chapter: chapter for chapter in review_book(library, course)}
     assert chapters["命名"].state == "ready" and chapters["命名"].entries[0].summary_md == "按宿主命名"
 
-    # 落库记录的是实际作答的备用档案
+    # 落库记录的是实际作答的备用模型
     row = library.conn.execute("SELECT model_profile, model FROM review_chapter WHERE course_id = ? AND chapter = ?",
                                (course.id, "命名")).fetchone()
     assert (row["model_profile"], row["model"]) == ("gpt", "gpt-x")
 
-    # 账单按 used_profile 记在备用档案上，被拒答那次已消耗的 100 输入也计入
+    # 账单按 used_profile 记在备用模型上，被拒答那次已消耗的 100 输入也计入
     [review_cost] = [row for row in library.cost_summary(course) if row["step"] == "review"]
     assert (review_cost["model"], review_cost["calls"], review_cost["input_tokens"], review_cost["output_tokens"]) == (
         "gpt-x", 1, 110, 5)

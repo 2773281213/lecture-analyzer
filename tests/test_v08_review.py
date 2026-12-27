@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from urllib.parse import unquote
 
 from fastapi.testclient import TestClient
 
+from lecture_analyzer.web import review_page
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.docx_render import DOCX_MIME
 from lecture_analyzer.exam_plans import ExamPlan, PlanQuestionType, PlanScope
@@ -25,10 +27,12 @@ from lecture_analyzer.schemas import LectureNotes
 from lecture_analyzer.web import create_app, views
 from lecture_analyzer.web.exam_plan_page import parse_plan
 
+from .conftest import dialog, notice
 from .test_docx_render import docx_text
 from .test_pipeline_run import _run
 
 BASE = "http://127.0.0.1"
+STATIC = Path(review_page.__file__).with_name("static")
 DB = "lecture.db"
 
 
@@ -133,38 +137,35 @@ def _entry_view(env, *, priority: int = 3, reviewed: bool = False, review_days: 
 def _page(env, monkeypatch, path: str, **patches) -> str:
     """打开总复习页面；patches 替换 views 里的数据来源。"""
     for name, value in patches.items():
-        monkeypatch.setattr(views, name, value)
+        monkeypatch.setattr(review_page if hasattr(review_page, name) else views, name, value)
     client = TestClient(create_app(env.cfg), base_url=BASE, follow_redirects=False)
     response = client.get(path)
     assert response.status_code == 200
     return response.text
 
 
-def test_review_card_head_lecture_capsule_and_example_seq_are_evidence(m1_env, monkeypatch):
-    """卡片头讲次胶囊与例题里的「（第X讲）」都是出处：挂在 data-evidence 上，依据关时页面与打印都不出现。"""
+def test_review_card_shows_lectures_and_teacher_quote_as_evidence(m1_env, monkeypatch):
+    """每条都看得到出处：第几讲（带时间，点了能去听）、老师原话、例题在第几讲。"""
     chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "ready", "", "")]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert 'class="appear" data-evidence href="/lectures/' in page
-    assert "第1讲·首次讲" in page  # 仍然渲染，只是被 data-evidence 默认隐藏
-    assert "<span data-evidence>（第1讲）</span>" in page
+    assert f'data-source href="/lectures/{m1_env.lecture_id}?t=2000" title="第 1 讲首次讲">第 1 讲</a>' in page
+    assert '<span class="hl">这个期末一定会考</span>' in page and '>说到考试<u>看' in page and "data-play>听这一句</button>" in page
+    assert "例题：剂量计算例题（第 1 讲）" in page
 
 
-def test_review_progress_line_only_mentions_stale_when_nonzero(m1_env, monkeypatch):
-    """没有超过 7 天未回顾的知识点时，进度行不再写「0 个超过 7 天未回顾」。"""
-    fresh = [ChapterView("药理学总论", "", [_entry_view(m1_env, reviewed=True, review_days=1)], "ready", "", "")]
-    page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
-                 review_book_with_plan=lambda library, course: (fresh, [], ""))
-    assert "已复习 1/1 个知识点" in page and "超过 7 天未回顾" not in page
-
-    stale = [ChapterView("药理学总论", "", [_entry_view(m1_env, reviewed=True, review_days=10)], "ready", "", "")]
-    old_page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
-                     review_book_with_plan=lambda library, course: (stale, [], ""))
-    assert "其中 1 个超过 7 天未回顾" in old_page
+def test_seen_note_says_how_many_days_only_when_known(m1_env, monkeypatch):
+    """看过的那一个写着几天前看过；今天看的、没看过、或不知道哪天看的，不写天数。"""
+    for days, expected in ((1, "1 天前看过了"), (10, "10 天前看过了"), (0, ""), (None, "")):
+        chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env, reviewed=days is not None, review_days=days)],
+                                "ready", "", "")]
+        page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
+                     review_book_with_plan=lambda library, course, rows=chapters: (rows, [], ""))
+        assert expected in page if expected else "天前看过了" not in page
 
 
 def test_not_generated_notice_is_the_only_entry_when_orphan_reviews_remain(m1_env, monkeypatch):
-    """还有残留旧讲义但当前章节都没生成时，只出现一条提示（带删除入口），不再叠一个大提示框和「管理复习讲义」。"""
+    """还有残留旧讲义但当前章节都没生成时，页顶不提；删除和「写成讲义」都在「讲义」里。"""
     from .conftest import make_profile
     from lecture_analyzer.knowledge import CourseMemory
     from lecture_analyzer.pipeline.review import StoredChapter
@@ -179,23 +180,21 @@ def test_not_generated_notice_is_the_only_entry_when_orphan_reviews_remain(m1_en
     chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "missing", "", "")]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert "还没有生成复习讲义，下面先按章节列出各讲笔记要点" in page
-    assert "列出各讲笔记原文和老师原话" not in page
-    assert 'class="review-manage' not in page
-    assert 'form="del-review-points"' in page and "删除旧版总复习" in page
+    box = dialog(page, "handout")
+    assert "现在显示的是每节课笔记里的原文" in box and ">写成讲义</button>" in box
+    assert not notice(page)
+    assert ">删除全部讲义</button>" in box and page.count(">删除全部讲义</button>") == 1
+    assert 'name="chapter" value="旧章节"' not in box  # 旧章节不在当前目录里，只能整份删
 
 
-def test_upgradable_chapters_show_one_muted_hint_and_no_per_chapter_rewrite(m1_env, monkeypatch):
-    """8 章都是旧格式时：顶部只有 1 行不带提示框样式的小灰字，章节标题旁不再挂 8 个「重写本章」。"""
+def test_upgradable_chapters_are_only_mentioned_in_the_handout_dialog(m1_env, monkeypatch):
+    """8 章都是旧格式时：正文里不提，「讲义」表里每章写明状态并能重写。"""
     chapters = [ChapterView(f"第{i}章", "", [_entry_view(m1_env)], "upgradable", "", "") for i in range(1, 9)]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert page.count("还是旧版讲义格式，照常可用") == 1
-    assert '<p class="meta hint no-print">有 8 章还是旧版讲义格式，照常可用' in page
-    assert 'class="notice no-print">有 8 章' not in page
-    assert not any("重写本章" in head for head in re.findall(r"<h2>(.*?)</h2>", page, re.S))
-    assert "重写本章" in page  # 逐章重写入口收进「管理复习讲义」
-    assert '<span class="chip state-hint">可用新格式重写</span>' in page
+    box = dialog(page, "handout")
+    assert not notice(page) and page.count("以前的格式") == box.count("以前的格式") == 8
+    assert box.count(">重写这一章</button>") == 8 and page.count("重写这一章") == 8
 
 
 def test_type_tab_hides_generated_strategy_and_prints_clean(m1_env, monkeypatch):
@@ -216,14 +215,14 @@ def test_type_tab_hides_generated_strategy_and_prints_clean(m1_env, monkeypatch)
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
                  type_review_book_with_plan=lambda library, course: (book_with(("答案要分点写。",)), None, None, []))
     assert strategy not in page
-    assert "本题答题要求" in page and "答案要分点写。" in page
-    assert '<span class="chip state-stale no-print">待更新</span>' in page  # 状态胶囊不进打印
-    assert f'class="appear no-print" href="/courses/{m1_env.course_id}/review#k-1">原知识点</a>' in page
-    assert 'class="appear" data-evidence href="/lectures/' in page
+    assert '<div data-part-rules><h3>答题要求</h3>' in page and page.count("答案要分点写。") == 1
+    assert "这些答案旧了" in notice(page) and "现在照样能看，不做也行" in notice(page)
+    assert f'href="/courses/{m1_env.course_id}/review?mode=points#k-1">看笔记里怎么写的</a>' in page
+    assert f'data-source href="/lectures/{m1_env.lecture_id}?t=2000"' in page
 
     bare = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
                  type_review_book_with_plan=lambda library, course: (book_with(()), None, None, []))
-    assert "type-strategy" not in bare and strategy not in bare
+    assert "答题要求" not in bare and strategy not in bare
 
 
 def _point(key: int, priority: int, name: str = "", summary: str = "") -> EntryView:
@@ -232,47 +231,55 @@ def _point(key: int, priority: int, name: str = "", summary: str = "") -> EntryV
                      quotes=[], examples=[])
 
 
-def test_not_taken_points_are_collected_at_page_end(m1_env, monkeypatch):
-    """不考的知识点不出现在章节卡片与侧栏子目录里，全课统一收在页面最末的折叠清单里（只列名称）。"""
+def test_not_taken_points_are_marked_and_left_out_of_the_default_scope(m1_env, monkeypatch):
+    """老师说不考的：标明「老师说不考」，翻的时候不放进来，只在目录最后折着。"""
     chapters = [ChapterView("高通量测序技术", "", [
         _point(1, 3, "第三代测序技术的基本原理"),
         _point(2, 1, "测序读长的一般知识"),
-        _point(3, 0, "第三代测序技术的技术创新", "SMRT 酶学改进：采用耐激光照射的高活性修饰聚合酶……" * 5),
+        _point(3, 0, "第三代测序技术的技术创新"),
     ], "ready", "", "")]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert 'id="excluded"' in page and "不考的知识点（1 个）" in page
-    assert '<li>第三代测序技术的技术创新</li>' in page
-    assert 'id="k-3"' not in page and 'href="#k-3"' not in page  # 章节卡片与侧栏都不列
-    assert "SMRT 酶学改进" not in page  # 不再展开长正文
-    assert "其余 1 个一般知识点（★" in page  # 一般知识点仍折在章末
+    card = page[page.index('id="k-3"'):]
+    assert 'data-level="0"' in card[:400] and '<p class="weight">老师说不考</p>' in card[:1200]
+    assert page.count(">老师说不考</p>") == 1
+    toc = page[page.index('id="toc"'):page.index("</main>")]
+    listed, skipped = toc.split("老师说不考的 1 个</summary>")
+    assert 'data-for="k-3"' in skipped and 'data-for="k-3"' not in listed and "第三代测序技术的技术创新" in skipped
+    assert 'data-scope="key" data-start="k-1"' in page and "全部 <span data-n>2</span>" in toc
 
 
-def test_chapter_with_only_excluded_points_is_hidden(m1_env, monkeypatch):
-    """整章都只有不考知识点时页面不渲染这个章节、侧栏也不列（与导出一致）；
-    未生成 / 待更新的章节照常显示，「生成本章 / 更新本章」按钮保留。"""
+def test_not_taken_points_fold_on_screen_and_print_only_the_name():
+    """不考的内容不占地方：哪个范围里都翻不到，要从目录最后点进去；打印只留名字。"""
+    script = (STATIC / "review.js").read_text(encoding="utf-8")
+    assert "all: { name: \"\", test: (card) => card.level > 0 }" in script
+    printing = (STATIC / "review.css").read_text(encoding="utf-8").split("@media print")[-1]
+    assert '.leaves[data-level="0"] :is(.quotes, .leaf.r) { display: none !important; }' in printing
+
+
+def test_chapter_with_only_excluded_points_stays_reachable(m1_env, monkeypatch):
+    """整章都是老师说不考的：翻不到，但目录最后能点进去；哪种状态的章都能在「讲义」里写、更新、删除。"""
     chapters = [ChapterView("只有不考的一章", "", [_point(1, 0, "不考的小节")], "ready", "", ""),
                 ChapterView("还没生成的一章", "", [_point(2, 0, "不考的小节二")], "missing", "", ""),
-                ChapterView("待更新的一章", "", [_point(3, 0, "不考的小节三")], "stale", "", "")]
+                ChapterView("待更新的一章", "", [_point(3, 0, "不考的小节三")], "stale", "", ""),
+                ChapterView("要考的一章", "", [_point(4, 3)], "ready", "", "")]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert 'id="ch-1"' not in page and 'href="#ch-1"' not in page  # 正文与侧栏都没有这一章
-    assert "<h2>只有不考的一章" not in page
-    assert 'id="ch-2"' in page and 'href="#ch-2"' in page and "生成本章" in page  # 未生成：照常显示
-    assert 'id="ch-3"' in page and "更新本章" in page  # 待更新：照常显示
-    assert "不考的知识点（3 个）" in page and "<li>不考的小节</li>" in page  # 名称仍收在文末清单
+    assert 'data-scope="key" data-start="k-4"' in page and "老师说不考的 3 个</summary>" in page
+    assert re.findall(r'<article [^>]*data-level="(\d)"', page) == ["0", "0", "0", "3"]
+    box = dialog(page, "handout")
+    assert ">写这一章</button>" in box and ">更新这一章</button>" in box and box.count(">重写这一章</button>") == 2
 
 
 def test_upgradable_chapter_with_only_excluded_points_keeps_manage_forms(m1_env, monkeypatch):
-    """旧格式（upgradable）、全是「不考」、没有导语的章节：正文与目录都不渲染，
-    但「管理复习讲义」里的重写 / 删除按钮要靠的 gen-ch-N、del-ch-N 两个隐藏表单仍在。"""
+    """旧格式、全是「不考」、没有导语的章：「讲义」里的重写和删除仍在；没有别的内容时就从它看起，打开不是空的。"""
     chapters = [ChapterView("只有不考的一章", "", [_point(1, 0, "不考的小节")], "upgradable", "", "")]
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review",
                  review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert 'id="ch-1"' not in page and 'href="#ch-1"' not in page
-    assert "<h2>只有不考的一章" not in page
-    assert 'id="gen-ch-1"' in page and 'id="del-ch-1"' in page
-    assert 'form="gen-ch-1"' in page and 'form="del-ch-1"' in page
+    assert "老师说不考的 1 个" in page and 'data-start="k-1"' in page and "不考的小节" in page
+    box = dialog(page, "handout")
+    assert box.count('name="chapter" value="只有不考的一章"') == 2  # 重写、删除各一个表单
+    assert ">重写这一章</button>" in box and ">删除</button>" in box
 
 
 def test_markdown_puts_not_taken_points_in_a_final_list(tmp_path):
@@ -413,8 +420,8 @@ def test_type_export_has_no_double_blank_lines_with_generic_and_global_rules(tmp
     assert "**通用答题要求**" in markdown and "**本题答题要求**" in markdown
 
 
-def test_single_type_page_hides_type_tabs_and_merges_range_toggle(m1_env, monkeypatch):
-    """只有一种题型时不显示题型页签；范围切换只剩一份，放进 meta-bar 与进度同一行。"""
+def test_scope_row_leaves_out_empty_and_duplicate_levels(m1_env, monkeypatch):
+    """只有一种题型、一条划重点时：目录里不列空的「老师说会考的」，也不列和「全部」一样多的。"""
     entry = TypeEntryView(key=1, name="阿司匹林的剂量分段", aliases=(), norm_name="阿司匹林的剂量分段",
                           priority=3, answer_md="小于 75 mg 抗血凝", generated=True, reviewed=False,
                           sources=[], quotes=[], examples=[])
@@ -424,12 +431,9 @@ def test_single_type_page_hides_type_tabs_and_merges_range_toggle(m1_env, monkey
                           single_type_hint=True)
     page = _page(m1_env, monkeypatch, f"/courses/{m1_env.course_id}/review?mode=types",
                  type_review_book_with_plan=lambda library, course: (book, None, None, []))
-    assert 'aria-label="选择题型"' not in page
-    assert page.count('aria-label="显示范围"') == 1
-    start = page.index('<div class="meta-bar no-print">')
-    bar = page[start:page.index("</div>", start)]
-    assert 'aria-label="显示范围"' in bar and "data-review-full-kp" in bar
-    assert "wide-only" not in page and "narrow-only" not in page
+    toc = page[page.index('id="toc"'):page.index("</main>")]
+    assert re.findall(r'data-scope="\w+"[^>]*>([^<]+) <span data-n>(\d+)', toc) == [("全部", "1"), ("没看过的", "1")]
+
 
 # ---------- 导出多选项（全部 / 仅重点、全部题型 / 当前题型）与 Word ----------
 
@@ -522,7 +526,7 @@ def test_review_docx_route_returns_valid_word_for_both_modes(m1_env):
         assert unquote(response.headers["content-disposition"]).rsplit("''", 1)[1].endswith(suffix)
         text = docx_text(response.content)
         assert "阿司匹林的剂量分段" in text
-        assert "这个期末一定会考" not in text and "生成时间" not in text
+        assert "课内原文：「这个期末一定会考」" in text and "生成时间" not in text
 
     types = client.get(f"{base}/docx?mode=types")
     assert types.status_code == 200
@@ -535,23 +539,20 @@ def test_review_docx_route_returns_valid_word_for_both_modes(m1_env):
     assert "$" not in docx_text(client.get(f"{base}/docx").content)
 
 
-def test_export_menu_offers_word_and_markdown_per_scope(m1_env, monkeypatch):
-    """导出菜单：每个内容选项右侧并排 Word 与 MD；按题型时还多一行「当前题型」。"""
+def test_export_dialog_offers_word_and_markdown(m1_env, monkeypatch):
+    """「打印」：Word 和 Markdown 带着现在的排法；按题型时能只选一种。选范围后由 review.js 填上。"""
     base = f"/courses/{m1_env.course_id}/review"
-    chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env)], "ready", "", "")]
-    page = _page(m1_env, monkeypatch, base,
-                 review_book_with_plan=lambda library, course: (chapters, [], ""))
-    assert "全部知识点" in page and "仅重点（★★ 以上）" in page
-    for query in ("mode=points", "mode=points&focus=1"):
-        assert f'href="{base}/docx?{query}">Word' in page
-        assert f'href="{base}/markdown?{query}">MD' in page
+    chapters = [ChapterView("药理学总论", "", [_entry_view(m1_env), _point(2, 1)], "ready", "", "")]
+    box = dialog(_page(m1_env, monkeypatch, base,
+                       review_book_with_plan=lambda library, course: (chapters, [], "")), "export")
+    assert "重点和强调过的 1 个" in box and "全部 2 个" in box
+    form = box[box.index("<form"):]
+    assert form.startswith(f'<form method="get" action="{base}/docx"') and '<button class="btn go" data-word>存成 Word</button>' in form
+    assert 'name="mode" value="points"' in form and 'name="which" value="all" checked' in form and 'name="size"' in form
+    assert f'data-file href="{base}/markdown?mode=points">Markdown</a>' in box
 
     book = _two_type_book()
-    type_page = _page(m1_env, monkeypatch, f"{base}?mode=types&type=简答题",
-                      type_review_book_with_plan=lambda library, course: (book, None, None, []))
-    encoded = "%E7%AE%80%E7%AD%94%E9%A2%98"
-    assert "当前题型（简答题）" in type_page
-    assert f'href="{base}/docx?mode=types&type={encoded}">Word' in type_page
-    assert f'href="{base}/markdown?mode=types&type={encoded}">MD' in type_page
-    assert "全部题型" in type_page and "全部题型（仅重点）" in type_page
-    assert f'href="{base}/docx?mode=types&focus=1">Word' in type_page
+    box = dialog(_page(m1_env, monkeypatch, f"{base}?mode=types&type=简答题",
+                       type_review_book_with_plan=lambda library, course: (book, None, None, [])), "export")
+    assert 'name="mode" value="types"' in box and '<select name="part" data-print-parts><option value="">全部</option>' in box
+    assert re.search(r'<option value="(t-\d+)" data-part="\1">简答题</option>', box)

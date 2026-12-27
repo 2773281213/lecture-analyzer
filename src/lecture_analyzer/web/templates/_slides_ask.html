@@ -1,0 +1,17 @@
+{# 「这门课有课件吗」：整理前要先选。gate 是原本要整理的讲和步骤，选好以后接着做；从页顶那一条点开时没有。 #}
+{% from "_fields.html" import csrf, paths with context %}
+{% macro then_run() -%}
+{% if gate %}<input type="hidden" name="then_run" value="1">{% for id in gate.lectures %}<input type="hidden" name="lecture" value="{{ id }}">{% endfor %}<input type="hidden" name="force" value="{{ gate.force }}">{% endif %}
+{%- endmacro %}
+<dialog class="card" id="slides-ask"{% if gate %} data-open{% endif %} aria-labelledby="slides-ask-title">
+  <h2 id="slides-ask-title">{{ course.name }}有课件吗？</h2>
+  <p class="note">有的话，笔记会标出老师讲的是第几页。以后再加也行。</p>
+  <form method="post" action="/courses/{{ course.id }}/materials">
+    {{ csrf() }}{{ then_run() }}<input type="hidden" name="kind" value="slides"><input type="hidden" name="process" value="1">
+    {{ paths("paths", "课件，可以一次选好几份", "gate-paths", pick="any", types="documents", placeholder="每行一个，如 D:\\课件\\第1章.pdf") }}
+    <div class="btns"><button class="btn go">{{ "加课件，开始整理" if gate else "加课件" }}</button><button type="button" class="btn plain" data-close>以后再说</button></div>
+  </form>
+  <form method="post" action="/courses/{{ course.id }}/slides" class="no-slides">
+    {{ csrf() }}{{ then_run() }}<button class="btn line">{{ "没有课件，直接开始整理" if gate else "这门课没有课件" }}</button>
+  </form>
+</dialog>

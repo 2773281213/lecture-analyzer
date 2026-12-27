@@ -1,0 +1,64 @@
+{# 讲义：软件自己写的那份（写、更新、重写、删除、下载），以及重点和题型是怎么分的。从「更多 › 可做可不做」进来 #}
+{% set state_words = {"missing": "还没写", "stale": "旧了，笔记更新过", "ready": "最新", "upgradable": "最新（以前的格式，可以重写）"} %}
+{% set types = mode == "types" %}
+{% set due = stale or missing or types and (book.unclassified_pending or book.needs_judgement) %}
+<dialog class="card wide" id="handout" aria-labelledby="handout-h">
+  <h2 id="handout-h">软件自己写的讲义</h2>
+  <p class="note">{% if types %}给每种题型写好答案，写好了就显示在按题型里。{% else %}{{ "现在显示的是每节课笔记里的原文。" if not written }}写成讲义以后，同一个考点会合成一条、变短。{% endif %}不写也能照常看。这和「AI 整理好的」是两份，互不影响。</p>
+  {% if estimate %}<p class="note">{{ estimate.describe() }}</p>{% endif %}
+  <div class="btns">
+    {% if sheet.cards or types and book.unclassified_pending %}
+    <form method="post" action="{{ url }}/review/generate" id="write-all" class="btns"{% if stale %} data-confirm="写新的会换掉旧的那几份。确定吗？"{% elif not due %} data-confirm="全部重写会换掉现在的讲义。确定吗？"{% endif %}>{{ part.csrf() }}<input type="hidden" name="mode" value="{{ mode }}">
+      {% if due %}<button class="btn line">{% if types %}{{ "写答案" if not written else "更新答案" }}{% else %}{{ "写成讲义" if not written else "写完剩下的" if not stale else "更新讲义" }}{% endif %}</button>
+      {% else %}<button class="btn line" name="all" value="1">全部重写</button>{% endif %}
+      {% if types and classify_estimate %}<button class="btn line" name="classify_only" value="1">只分题型，不写答案</button>{% endif %}</form>
+    {% endif %}
+    {% if types and book.allocation %}<button type="button" class="btn plain" data-dialog="split">题型是怎么分的</button>{% endif %}
+    <button type="button" class="btn plain" data-dialog="tiers">重点是怎么分出来的</button>
+  </div>
+  {% macro drop(name, field) -%}
+  <form method="post" action="{{ url }}/review/delete" data-confirm="删掉「{{ name }}」的讲义以后找不回来，想要只能重写。笔记和看过的记录不受影响。">{{ part.csrf() }}<input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="{{ field }}" value="{{ name }}"><button class="link">删除</button></form>
+  {%- endmacro %}
+  {% macro row(name, field, state, count="") %}
+  <tr><td>{{ name }}<small>{{ count }}{% if count and estimates.get(name) %}，{% endif %}{{ estimates.get(name) or "" }}</small></td><td>{{ state_words[state] }}</td><td class="acts">
+    <form method="post" action="{{ url }}/review/generate"{% if state != "missing" %} data-confirm="重写会换掉现在的「{{ name }}」。确定吗？"{% endif %}>{{ part.csrf() }}<input type="hidden" name="mode" value="{{ mode }}"><input type="hidden" name="{{ field }}" value="{{ name }}"><button class="link"{% if state in ("ready", "upgradable") %} name="all" value="1"{% endif %}>{{ {"missing": "写这一", "stale": "更新这一"}.get(state, "重写这一") }}{{ "种" if types else "章" }}</button></form>
+    {% if state != "missing" %}{{ drop(name, field) }}{% endif %}</td></tr>
+  {% endmacro %}
+  <table class="files" aria-label="写到哪了"><tbody>
+  {% if types %}{% for g in groups if g.entries %}{{ row(g.question_type, "question_type", g.state, "%d 个" % (g.entries | length)) }}{% endfor %}
+  {% for name in leftover %}<tr><td>{{ name }}</td><td>以前写的，现在没有归到它的考点</td><td class="acts">{{ drop(name, "question_type") }}</td></tr>{% endfor %}
+  {% else %}{% for ch in chapters %}{{ row(ch.chapter, "chapter", ch.state) }}{% endfor %}{% endif %}
+  </tbody></table>
+  <div class="btns">
+    {% if has_stored %}<button type="button" class="btn plain" data-dialog="export">打印，或存成 Word</button>{% endif %}
+    {% if has_stored or has_type_map %}<form method="post" action="{{ url }}/review/delete" data-confirm="{% if types and not has_stored %}清掉自动分好的题型？你改放过的不受影响。{% elif types %}删掉全部按题型的答案和自动分好的题型以后，找不回来。书库里导出的旧文件也会一起删掉，笔记和看过的记录不受影响。{% else %}删掉全部讲义以后，找不回来。书库里导出的旧文件也会一起删掉，笔记和看过的记录不受影响。{% endif %}">{{ part.csrf() }}<input type="hidden" name="mode" value="{{ mode }}"><button class="btn plain bad">{{ "清掉自动分好的题型" if types and not has_stored else "删除全部" ~ ("答案" if types else "讲义") }}</button></form>{% endif %}
+    <button type="button" class="btn plain" data-close>关上</button>
+  </div>
+</dialog>
+
+<dialog class="card" id="tiers" aria-labelledby="tiers-h">
+  <h2 id="tiers-h">重点是怎么分出来的</h2><p class="note">数的是这里的 {{ sheet.cards | length }} 个考点，照老师说过的话来分。</p>
+  <dl class="tiers">
+    <div><dt>老师说会考</dt><dd>老师明确说这里会考，附原话</dd><dd class="n">{{ counts[4] }} 个</dd></div>
+    <div><dt>划过重点</dt><dd>提示过考试、明确划重点，或者出现在真题、模拟题、复习提纲里</dd><dd class="n">{{ counts[3] - counts[4] }} 个</dd></div>
+    <div><dt>强调过</dt><dd>强调、说容易错、两讲以上讲到，或者复习课上又讲到</dd><dd class="n">{{ counts[2] - counts[3] }} 个</dd></div>
+    <div><dt>其他</dt><dd>讲过一次，或者老师说不考</dd><dd class="n">{{ counts[0] - counts[2] }} 个</dd></div>
+  </dl>
+  <p class="note">只看老师说过的话，不代表考试一定这样出{% if types %}，也不代表一定是论述题{% endif %}。</p>
+  <div class="btns"><button type="button" class="btn plain" data-close>知道了</button></div>
+</dialog>
+
+{% if types and book.allocation %}{% set al = book.allocation %}
+<dialog class="card wide" id="split" aria-labelledby="split-h">
+  <h2 id="split-h">题型是怎么分的</h2>
+  <p class="note">按「考试」里填的题型和分值，给每种题型挑合适的考点（{{ al.ratio_note }}）。{% if al.rules_active.exclusive %}同一个考点只出一种题。{% endif %}分得不对，点那一个标题下面的「改放到」。</p>
+  <div class="prose">
+  {% if al.groups %}<div class="table-wrap"><table><thead><tr><th>哪几章</th><th>具体是</th><th>占多少</th><th>该有几个</th><th>有几个</th></tr></thead><tbody>{% for g in al.groups %}<tr><td>{{ g.label }}</td><td>{{ g.chapters | join("、") }}</td><td>{{ "%g" | format(g.percent) }}%</td><td>{{ g.target }}</td><td>{{ g.actual }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
+  {% if al.chapter_counts %}<div class="table-wrap"><table><thead><tr><th>章</th><th>挑了几个</th></tr></thead><tbody>{% for name, n in al.chapter_counts.items() if n %}<tr><td>{{ name }}</td><td>{{ n }}</td></tr>{% endfor %}</tbody></table></div>{% endif %}
+  {% if al.uncovered %}<p>一个都没挑到的章：{% for item in al.uncovered %}{{ item.chapter }}（{{ item.reason }}）{{ "、" if not loop.last }}{% endfor %}</p>{% endif %}
+  </div>
+  <p class="note">还没分题型的 {{ al.pending_classify | length }} 个{% if al.no_suitable %}，没有合适题型的 {{ al.no_suitable | length }} 个{% endif %}{% if al.over_quota %}，比计划多备了 {{ al.over_quota }} 个{% endif %}。</p>
+  {% for warning in al.warnings %}<p class="note">{{ warning }}</p>{% endfor %}
+  <div class="btns"><button type="button" class="btn plain" data-close>知道了</button></div>
+</dialog>
+{% endif %}

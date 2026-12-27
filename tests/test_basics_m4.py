@@ -188,7 +188,7 @@ def test_download_models_reports_progress(example_config: Path, monkeypatch):
     messages: list[str] = []
     assert models.download_models(cfg, "funasr:paraformer", messages.append) == [repos[0], repos[2]]
     assert downloaded == [repos[0], repos[2]]
-    assert any("下载本地模型 1/2" in m and "已下载 2 / 约 953 MB（0%）" in m for m in messages)
+    assert any("下载录音转文字的模型 1/2" in m and "已下载 2 / 约 953 MB（0%）" in m for m in messages)
     assert models.model_status(cfg, "funasr:paraformer") == [(repo, True) for repo in repos]
     assert models.download_models(cfg, "funasr:paraformer", messages.append) == []
 

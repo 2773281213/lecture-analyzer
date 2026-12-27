@@ -377,7 +377,7 @@ def test_readiness_converges_across_settings_views_cli_and_doctor(example_config
     html = TestClient(create_app(cfg), base_url=BASE).get("/settings").text
     card = html[html.index(f'id="model-{name}"'):]
     card = card[:card.index("</article>")]
-    assert "本机免密·未验证" in card and "缺少密钥" not in card
+    assert "不用密钥，没测过" in card and "缺少密钥" not in card
     if scenario == "existing_profile_local_url":
         assert "本机免密（可选填）" in card and 'name="key"' in card  # 保留密钥框，鉴权网关可以按需填写
 

@@ -23,7 +23,7 @@ from ..prompts import load_prompt
 from ..schemas import PageDigest, PageRange, SlideMatch
 from ..textnorm import normalize_zh
 from ..timecode import format_ms
-from .memory import estimate_tokens, input_budget
+from .memory import estimate_tokens, input_budget, prompt_byte_budget
 
 GAP_FILL = 3  # 两段之间相隔不超过这么多页时补上中间的页
 SAMPLE_CHARS = 12_000  # 转写抽样的字数上限
@@ -97,8 +97,16 @@ def build_input(
 ) -> tuple[list[MatchFile], str]:
     """在预算内组装目录；超出时逐份去掉最不相关的文件。"""
     budget = input_budget(provider.profile, TOC_BUDGET)
+    byte_limit = prompt_byte_budget(provider.profile)
     chosen = list(files)
-    while len(chosen) > 1 and estimate_tokens(render_toc(chosen), provider.profile) > budget:
+    while len(chosen) > 1:
+        toc = render_toc(chosen)
+        over_tokens = estimate_tokens(toc, provider.profile) > budget
+        over_bytes = bool(
+            byte_limit and len(toc.encode("utf-8")) + SAMPLE_CHARS * 3 > byte_limit
+        )
+        if not over_tokens and not over_bytes:
+            break
         chosen = relevant_files(chosen, segments, len(chosen) - 1)
     return chosen, render_toc(chosen)
 

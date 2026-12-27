@@ -183,7 +183,7 @@ def _chapter_distribution_lines(result: Mapping[str, Any]) -> list[str]:
     distribution = result.get("chapter_distribution")
     if not distribution:
         return []
-    lines: Lines = ["", "## 章节分布（按考试方案）" + ("（局部报告）" if distribution.get("is_local") else "")]
+    lines: Lines = ["", "## 章节分布（按考试说明）" + ("（局部报告）" if distribution.get("is_local") else "")]
     note = str(distribution.get("ratio_note") or "按复习主项数近似卷面分布")
     lines += ["", f"> {note}"]
     groups = distribution.get("groups") or []
@@ -201,7 +201,7 @@ def _chapter_distribution_lines(result: Mapping[str, Any]) -> list[str]:
     uncovered = distribution.get("uncovered") or []
     lines += ["", "未覆盖章：" + ("、".join(uncovered) if uncovered else "无")]
     fill_count = distribution.get("fill_count") or 0
-    lines += ["", f"程序补位：{fill_count} 个考点（按考试方案章节分布补位）"]
+    lines += ["", f"程序补位：{fill_count} 个考点（按考试说明的章节分布补位）"]
     return lines
 
 
@@ -209,7 +209,7 @@ def _plan_lines(result: dict[str, Any]) -> list[str]:
     rows = plan_rows(result)
     lines: Lines = []
     if rows:  # 旧报告可能只剩空白「其他」行：那就不写这一段，避免只有一个空标题
-        lines += ["", "## 题型与分值（考试方案）" + (f"：{result['plan_form']}" if result.get("plan_form") else "")]
+        lines += ["", "## 题型与分值（考试说明）" + (f"：{result['plan_form']}" if result.get("plan_form") else "")]
         if not plan_has_numbers(rows):
             # 题数和分值都没写时不画满屏「未提及」的表格，压成一行；备注多是出处说明，这里不写
             names = "、".join(str(row["name"]).strip() for row in rows if str(row.get("name") or "").strip())
@@ -228,5 +228,5 @@ def _plan_lines(result: dict[str, Any]) -> list[str]:
     return lines
 
 
-PRIORITY_LEGEND = ("星级与课程页、总复习相同：★★★ 老师提示考试或明确划重点，或出现在往年真题、模拟题、复习提纲里；"
+PRIORITY_LEGEND = ("星级和复习页的分档一致：★★★ 老师提示考试或明确划重点，或出现在往年真题、模拟题、复习提纲里；"
                    "★★ 强调、易错或多次讲到；★ 一般。")

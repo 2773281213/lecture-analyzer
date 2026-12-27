@@ -376,7 +376,7 @@ def generate_report(
     except ParallelStopped:  # 暂停或取消：不再整理要点，也不出半份报告
         raise
     except Exception as exc:  # 要点只是没能整理成复习讲义：照常出报告，暂用各讲笔记原文
-        report(f"更新总复习失败：{type(exc).__name__}: {exc}")
+        report(f"更新讲义失败：{type(exc).__name__}: {exc}")
         warnings.append(f"知识点要点没能整理成复习讲义，暂用各讲笔记原文：{type(exc).__name__}: {exc}")
         entries = update_review_for(cfg, library, plan.course, [key for key, _ in ctx.consensus], report,
                                     generate=False)
@@ -803,9 +803,10 @@ def save_report(library: Library, data_dir: Path, plan: ReportPlan, result: dict
     params = {"lectures": plan.lecture_seqs, "materials": sorted(plan.scope.material_ids or []),
               "models": plan.profiles}
     report_id = store.add(plan.course, title, params, result, plan.profiles)
-    path = export_report(data_dir, plan.course, store.get(report_id))
-    with hold(memory_lock(data_dir, plan.course.id)):  # 不和删除、移动讲同时导出（见 locks.py）
-        export_course(library, data_dir, plan.course)  # book.json 里列出新报告
+    with hold(memory_lock(data_dir, plan.course.id)):  # 不和删除、移动讲、改课名同时导出（见 locks.py）
+        course = library.course_by_id(plan.course.id)  # 写报告要好几分钟，中途可能改过名
+        path = export_report(data_dir, course, store.get(report_id))
+        export_course(library, data_dir, course)  # book.json 里列出新报告
     return report_id, path
 
 

@@ -1,65 +1,60 @@
-{% extends "base.html" %}
+{% extends "layout.html" %}
+{# 一份资料：题目和条目、对应的考点、每一页的图片（在本页翻着看，_page_viewer.html） #}
+{% import "_parts.html" as part with context %}
 {% from "_katex.html" import katex_head %}
+{% from "_fields.html" import csrf with context %}
+{% set nav = "materials" %}
+{% set css = "pages.css" %}
 {% block title %}{{ material.title }} · {{ course.name }} · 课程书架{% endblock %}
 {% block head %}{{ katex_head(static_version) }}{% endblock %}
-{% from "_forms.html" import csrf_field %}
-{% from "_nav.html" import course_side %}
-{% set nav = "material" %}
-{% block side %}{{ course_side(course, active="materials") }}{% endblock %}
-{% block body %}
-<main class="course-page" style="--spine: {{ spine_var(course.id) }}">
-  <header class="book-head">
-    <p class="eyebrow">{{ material.kind_label }} · 编号 {{ material.id }}</p>
+{% block main %}
+{% set found = namespace(list=[]) %}
+{% for page, has_image in pages if has_image %}{% set found.list = found.list + [{"url": "/materials/%d/pages/%d.png" % (material.id, page.page_no), "label": "%s，第 %d 页" % (material.title, page.page_no)}] %}{% endfor %}
+{% set shown_pages = found.list %}
+<main class="page flow" id="main" tabindex="-1" data-reveal><div class="wrap solo material">
+  <a class="back" href="/courses/{{ course.id }}#materials">{{ part.icon("back") }}课件</a>
+  <header class="head"><div>
     <h1>{{ material.title }}</h1>
-    <p class="meta">{{ material.page_count }} 页 · 来源：{{ material.source }}</p>
-    {% if lectures %}
-    <p class="kp-memory">用到这份资料的讲：{% for l in lectures %}<a class="appear" href="/lectures/{{ l.id }}">第{{ l.seq }}讲</a>{% endfor %}</p>
-    {% endif %}
-    <div class="head-actions">
-      {% if unfinished %}
-      <form method="post" action="/courses/{{ course.id }}/materials/process" class="inline-form">
-        {{ csrf_field() }}<button class="button">继续处理</button>
-      </form>
-      {% endif %}
-      {% if not delete_block %}
-      <form method="post" action="/materials/{{ material.id }}/delete" class="inline-form" data-confirm="删除「{{ material.title }}」及其识别结果和题目？原文件不受影响。">
-        {{ csrf_field() }}<button class="button button-danger">删除这份资料</button>
-      </form>
-      {% endif %}
+    <p>{{ material.kind_label }}，{{ material.page_count }} 页，来自 <span title="{{ material.source }}">{{ (material.source | replace("\\", "/")).rsplit("/", 1)[-1] }}</span></p>
+    {% if lectures %}<p>{% for l in lectures %}<a class="link" href="/lectures/{{ l.id }}">第 {{ l.seq }} 讲</a>{% if not loop.last %}、{% endif %}{% endfor %}用到了它</p>{% endif %}
+  </div>
+    <div class="btns">
+      {% if unfinished %}<form method="post" action="/courses/{{ course.id }}/materials/process">{{ csrf() }}<button class="btn go">接着认完</button></form>
+      {% elif shown_pages %}<a class="btn go" href="{{ shown_pages[0].url }}" data-pages="{{ shown_pages | tojson | forceescape }}">一页一页看</a>{% endif %}
+      {% if not delete_block %}<form method="post" action="/materials/{{ material.id }}/delete" data-confirm="删掉「{{ material.title }}」？认出来的内容和题目会一起删掉，删掉以后找不回来。电脑上的原文件不动。">{{ csrf() }}<button class="btn plain bad">删掉这份</button></form>{% endif %}
     </div>
-    {% if delete_block %}<p class="muted small">{{ delete_block }}（<a href="/jobs">后台任务</a>）。</p>{% endif %}
   </header>
+  {% if delete_block %}<p class="note">{{ delete_block }}。<a href="/jobs">去处理记录</a></p>{% endif %}
 
   {% if items %}
-  <section class="block" id="items">
-    <h2>题目与条目（{{ items | length }}）</h2>
-    {% if stale %}<p class="notice">课程记忆有更新，这些题目与知识点的对应待更新：生成考前报告或总复习时会自动更新。</p>{% endif %}
+  <section id="items">
+    <h2 class="sec">里面的题，{{ items | length }} 道</h2>
+    {% if stale %}<p class="note">考点重新分过章，下面的题对应哪个考点还没跟着改。写考前报告或讲义时会自动改好。</p>{% endif %}
     {% for item, kps in items %}
-    <article class="card">
-      <header class="card-head">
-        <h3>{{ item.label or ("第 " ~ item.idx ~ " 条") }}</h3>
-        <span class="card-meta">{{ ITEM_TYPES.get(item.item_type, "其他") }}{% if item.score %} · {{ "%g" | format(item.score) }} 分{% endif %} · 第 {{ item.pages | join("、") }} 页</span>
-      </header>
+    <article class="item-card">
+      <h3>{{ item.label or ("第 " ~ item.idx ~ " 条") }}</h3>
+      <p class="note">{{ ITEM_TYPES.get(item.item_type, "其他") }}{% if item.score %}，{{ "%g" | format(item.score) }} 分{% endif %}，在第 {{ item.pages | join("、") }} 页</p>
       <div class="prose">{{ item.content_md | md }}</div>
-      {% if item.answer_md %}<details class="solution"><summary>资料上的答案</summary><div class="prose">{{ item.answer_md | md }}</div></details>{% endif %}
-      {% if kps %}<p class="kp-memory">{% for key, name in kps %}<a class="appear" href="{{ kp_url(course.id, key) }}">K{{ key }} {{ name }}</a>{% endfor %}</p>{% endif %}
+      {% if item.answer_md %}<details class="fold"><summary>看资料上的答案</summary><div class="prose">{{ item.answer_md | md }}</div></details>{% endif %}
+      {% if kps %}<p class="note">考的是{% for key, name in kps %} <a class="link" href="{{ kp_url(course.id, key) }}">{{ name or key }}</a>{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
     </article>
     {% endfor %}
   </section>
   {% endif %}
 
-  <section class="block" id="pages">
-    <h2>页面</h2>
-    <ol class="page-list">
+  <section id="pages">
+    <h2 class="sec">每一页</h2>
+    {% if pages %}
+    {% set at = namespace(i=0) %}
+    <ol class="page-list" data-page-set="{{ shown_pages | tojson | forceescape }}">
       {% for page, has_image in pages %}
-      <li>
-        <span class="chapter-seq">第 {{ page.page_no }} 页</span>
-        {% if has_image %}<a class="page-link" href="/materials/{{ material.id }}/pages/{{ page.page_no }}.png" title="「{{ material.title }}」第 {{ page.page_no }} 页">{{ page.title or "（无标题）" }}</a>{% else %}{{ page.title or "（无标题）" }}{% endif %}
-      </li>
-      {% else %}
-      <li class="muted">还没有识别页面：点上面的「继续处理」</li>
+      <li>{% if has_image %}<a class="do page-link" href="/materials/{{ material.id }}/pages/{{ page.page_no }}.png" data-page-at="{{ at.i }}"><i>{{ page.page_no }}</i><span>{{ page.title or "没有标题" }}</span></a>{% set at.i = at.i + 1 %}{% else %}<span class="do"><i>{{ page.page_no }}</i><span>{{ page.title or "没有标题" }}</span></span>{% endif %}</li>
       {% endfor %}
     </ol>
+    {% else %}
+    <p class="note">还没有认出每一页的内容{% if unfinished %}，点上面的「接着认完」{% endif %}。</p>
+    {% endif %}
   </section>
-</main>
+</div></main>
+{% include "_page_viewer.html" %}
 {% endblock %}

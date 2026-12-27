@@ -21,11 +21,16 @@ from ..prompts import load_prompt
 from ..schemas import LectureNotes, PageDigest
 from ..textnorm import strip_foreign_asides
 from ..timecode import format_ms
-from .memory import Window, merge_notes, plan_windows
+from .memory import BudgetError, Window, merge_notes, plan_windows, prompt_byte_budget
 
 
 SLIDES_CHARS = 60_000  # 课件内容的总字数上限，超出时每页按比例截短
 MIN_PAGE_CHARS = 300
+SLIDES_BYTE_RATIO = 0.35  # 分段时先给课件留的字节，占单条消息可用字节的比例；分完段还有空余再加，见 fit_slides
+SLIDES_HEADING = "## 课件\n"
+DIRECTORY_MIN_CHARS = 40  # 每页正文留不到这么多字时改为只列页码和标题
+DIRECTORY_TITLE_CHARS = 40
+DIRECTORY_MIN_TITLE_CHARS = 8
 _COURSEWARE_FINGERPRINT_CHARS = 16
 
 
@@ -57,6 +62,12 @@ def transcript_lines(segments: Sequence[Segment]) -> list[str]:
     ]
 
 
+def slides_byte_limit(profile: ModelProfile | HarnessChannel) -> int:
+    """分段时先给课件内容留的字节；模型没有单条消息上限时为 0。"""
+    budget = prompt_byte_budget(profile)
+    return int(budget * SLIDES_BYTE_RATIO) if budget > 0 else 0
+
+
 def part_starts(segments: Sequence[Segment], offsets: Sequence[int]) -> list[int]:
     """各节第一句的下标（从 0 开始）：按各节在整讲时间轴上的起点查找。"""
     starts = [seg.start_ms for seg in segments]
@@ -76,18 +87,112 @@ def render_transcript(segments: Sequence[Segment], starts: Sequence[int] = (), w
     return "\n".join(rendered)
 
 
-def render_slides(digests: Sequence[PageDigest], sources: Sequence[str] = (), limit: int = SLIDES_CHARS) -> str:
-    """课件页，每页以 [P页码] 开头，sources 给出时在括号里注明出处；总字数超过 limit 时每页按比例截短。"""
-    total = sum(len(d.content_md) for d in digests)
-    share = max(MIN_PAGE_CHARS, limit // max(len(digests), 1)) if total > limit else None
+def _render_slide_pages(
+    digests: Sequence[PageDigest], sources: Sequence[str], share: int | None
+) -> tuple[str, int]:
+    """按统一字数上限渲染课件页；返回（整段文本，正文总字数）。"""
     blocks = []
+    content_chars = 0
     for index, digest in enumerate(digests):
         source = f"（{sources[index]}）" if index < len(sources) and sources[index] else ""
         content = digest.content_md
         if share is not None and len(content) > share:
             content = content[:share] + "…"
+        content_chars += len(content)
         blocks.append(f"[P{digest.page_no}]{source} {digest.title}\n{content}")
-    return "\n\n".join(blocks)
+    return "\n\n".join(blocks), content_chars
+
+
+def _directory_title(digest: PageDigest, limit: int) -> str:
+    title = " ".join((digest.title or "").split()) or "（无标题）"
+    if len(title) <= limit:
+        return title
+    return title[: limit - 1] + "…"
+
+
+def _render_slide_directory(
+    digests: Sequence[PageDigest], *, title_chars: int, keep: int | None = None
+) -> str:
+    """目录模式：只保留页码和标题，标题最多 title_chars 字；keep 指定保留前多少页。"""
+    total = len(digests)
+    kept = total if keep is None else max(0, min(keep, total))
+    header = (
+        f"（本讲匹配到 {total} 页课件，页数过多，以下只列页码和标题；请以课堂转写为准）"
+    )
+    lines = [
+        f"[P{digest.page_no}] {_directory_title(digest, title_chars)}"
+        for digest in digests[:kept]
+    ]
+    text = "\n".join([header, *lines])
+    omitted = total - kept
+    if omitted:
+        text += f"\n\n（已省略 {omitted} 页）"
+    return text
+
+
+def render_slides(
+    digests: Sequence[PageDigest],
+    sources: Sequence[str] = (),
+    limit: int = SLIDES_CHARS,
+    byte_limit: int = 0,
+) -> str:
+    """课件页，每页以 [P页码] 开头，sources 给出时在括号里注明出处。
+
+    不超限时保持原输出；页数多或字节超限时用二分找到每页最多能留多少字，
+    留不到 40 字就改用目录模式。byte_limit 非 0 时保证返回值不超过该 UTF-8 字节数。
+    """
+    if not digests:
+        return ""
+    total = sum(len(d.content_md) for d in digests)
+    legacy_share = max(MIN_PAGE_CHARS, limit // len(digests)) if total > limit else None
+    legacy_text, legacy_chars = _render_slide_pages(digests, sources, legacy_share)
+    legacy_bytes = len(legacy_text.encode("utf-8"))
+    if limit // len(digests) >= MIN_PAGE_CHARS and byte_limit == 0:
+        return legacy_text
+    if legacy_chars <= limit and (byte_limit == 0 or legacy_bytes <= byte_limit):
+        return legacy_text
+
+    def fits(share: int) -> bool:
+        text, chars = _render_slide_pages(digests, sources, share)
+        return chars <= limit and (byte_limit == 0 or len(text.encode("utf-8")) <= byte_limit)
+
+    max_len = max(len(d.content_md) for d in digests)
+    low, high, best = 0, max_len, -1
+    while low <= high:
+        middle = (low + high) // 2
+        if fits(middle):
+            best = middle
+            low = middle + 1
+        else:
+            high = middle - 1
+    # 截短到正文全长时省略号会消失，字节数可能略微回落；向上补查边界。
+    while best >= 0 and best < max_len and fits(best + 1):
+        best += 1
+    if best >= DIRECTORY_MIN_CHARS:
+        text, _ = _render_slide_pages(digests, sources, best)
+        if byte_limit == 0 or len(text.encode("utf-8")) <= byte_limit:
+            return text
+
+    total_pages = len(digests)
+    for title_chars in range(DIRECTORY_TITLE_CHARS, DIRECTORY_MIN_TITLE_CHARS - 1, -1):
+        text = _render_slide_directory(digests, title_chars=title_chars)
+        if byte_limit == 0 or len(text.encode("utf-8")) <= byte_limit:
+            return text
+    low, high = 0, total_pages
+    best_keep: str | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        text = _render_slide_directory(
+            digests, title_chars=DIRECTORY_MIN_TITLE_CHARS, keep=middle
+        )
+        if byte_limit == 0 or len(text.encode("utf-8")) <= byte_limit:
+            best_keep = text
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best_keep is not None:
+        return best_keep
+    return ""
 
 
 # 以课件为参照的信号：没有课件的讲不产生（M4 验收：不提供课件的课也标出了「课件外补充」）
@@ -107,6 +212,49 @@ def _instructions_wrapped(instructions: str, rule: str) -> str:
     if not instructions.strip():
         return ""
     return f"{_INSTRUCTIONS_OPEN}{rule}{_INSTRUCTIONS_CLOSE}{instructions.strip()}\n"
+
+
+def _utf8_len(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _plan_lecture(
+    profile: ModelProfile | HarnessChannel, system: str, slides: str, lines: Sequence[str], starts: Sequence[int]
+) -> list[Window]:
+    """按提示词、课件（不含标题）和转写的实际长度分段；lines 为 transcript_lines 的结果。"""
+    fixed = system + SLIDES_HEADING + slides
+    return plan_windows(
+        [len(line) + 1 for line in lines], starts, len(fixed), profile,
+        line_bytes=[_utf8_len(line) + 1 for line in lines], fixed_bytes=_utf8_len(fixed),
+    )
+
+
+def fit_slides(
+    profile: ModelProfile | HarnessChannel, system: str, segments: Sequence[Segment], starts: Sequence[int],
+    digests: Sequence[PageDigest], sources: Sequence[str] = (),
+) -> str:
+    """送给模型的课件内容，不含标题；没有课件时为 NO_SLIDES。整理笔记和费用预估共用。
+
+    模型有单条消息上限时，先按固定比例给课件留位置并分段，再把消息里没用完的空间让给课件。
+    所有段用同一份课件（持久会话里只发一次，会话重建时每段都要带），所以按转写最长的那一段算空余；
+    放宽后段数变多或放不下，就退回固定比例的结果。
+    """
+    reserved = slides_byte_limit(profile)
+    slides = render_slides(digests, sources, byte_limit=reserved) or NO_SLIDES
+    if not reserved or not digests:
+        return slides
+    lines = transcript_lines(segments)
+    try:
+        windows = _plan_lecture(profile, system, slides, lines, starts)
+        longest = max(sum(_utf8_len(line) + 1 for line in lines[w.start:w.end]) for w in windows)
+        spare = prompt_byte_budget(profile) - _utf8_len(system + SLIDES_HEADING) - longest
+        if spare > reserved:
+            larger = render_slides(digests, sources, byte_limit=spare)
+            if len(_plan_lecture(profile, system, larger, lines, starts)) <= len(windows):
+                return larger
+    except BudgetError:  # 放不下：用固定比例的结果，仍放不下时由正式分段报错
+        pass
+    return slides
 
 
 def instructions_block(instructions: str) -> str:
@@ -166,10 +314,10 @@ def extract_lecture(
     只有确认本讲课件已发进当前完整会话身份（档案名、Harness、型号、运行时指纹、前缀哈希和课件内容指纹都匹配，
     或第一窗确实经该持久会话成功）时，后续窗口才省略课件；API、无状态 Harness 与回落备用路径每窗都带课件。"""
     system = build_system_prompt(settings, instructions, exam_plan)
-    slides = "## 课件\n" + (render_slides(digests, sources) or NO_SLIDES)
+    fitted = fit_slides(provider.profile, system, segments, starts, digests, sources)
+    windows = _plan_lecture(provider.profile, system, fitted, transcript_lines(segments), starts)
+    slides = SLIDES_HEADING + fitted
     slides_fingerprint = _slides_fingerprint(slides)
-    lines = transcript_lines(segments)
-    windows = plan_windows([len(line) + 1 for line in lines], starts, len(system) + len(slides), provider.profile)
     notes: list[LectureNotes] = []
     usage = Usage()
     used_profile = provider.profile

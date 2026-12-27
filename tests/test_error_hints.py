@@ -283,7 +283,7 @@ def test_diagnose_does_not_misclassify_schema_format_or_plain_billing_429():
 
 def test_diagnose_reads_status_from_cause_chain():
     raw = _openai_error(401, "Incorrect API key provided")
-    wrapped = LLMError("模型档案「p」请求失败")
+    wrapped = LLMError("「p」请求失败")
     wrapped.__cause__ = raw
     issue = diagnose(wrapped, _profile())
     assert issue is not None and issue.code == "http.auth"

@@ -181,7 +181,8 @@ def test_meaning_is_stored_and_shown(m1_env):
     assert history[0].meaning == "期末一定会考"
     client = TestClient(create_app(m1_env.cfg), base_url=BASE)
     page = client.get(f"/lectures/{m1_env.lecture_id}").text
-    assert '<span class="quote-meaning">期末一定会考</span><details class="quote-original"><summary>原文</summary>' in page
+    quote = page.split('<div class="quote">', 1)[1].split("</div>", 1)[0]  # 先写中文意思，原话跟在下面
+    assert quote.index("期末一定会考") < quote.index('<p lang="zh-CN">')
     view = {"id": "Q1", "quote": "이건 기말에 꼭 나와요", "meaning": "这个期末一定会考", "label": "提示考试", "seq": 2,
             "t": 61000}
     assert evidence_text(view) == "「这个期末一定会考」（提示考试，第2讲 01:01）"  # 悬停提示只写中文意思

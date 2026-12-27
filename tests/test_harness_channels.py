@@ -514,11 +514,11 @@ fallback = "x"
             delete_target(cfg, "x", library=library)
     message = str(exc_info.value)
     for fragment in (
-        "步骤「课件和资料逐页识别」",
-        "全局大模型转写 [asr].llm_profile",
-        "档案「api」的 fallback",
-        "渠道「other」的 fallback",
-        "课程「测试课」的转写方案（llm:harness:x）",
+        "识别课件和资料",
+        "录音转文字",
+        "「api」的备用",
+        "「other」的备用",
+        "《测试课》的录音转文字",
     ):
         assert fragment in message
 

@@ -1,0 +1,99 @@
+{# 看重点的零件：老师的一句话、一个考点的两页、一节的开头、目录里的一节。数据是 cards.py 的 Said、Card、Part #}
+{% import "_parts.html" as part with context %}
+{% set home = "/courses/%d" % course.id %}
+
+{# 正文的几块：Markdown 渲染好的，或者「老师未公布答案」留的横格 #}
+{% macro blocks(list, ask="") %}{% for b in list %}{% if b.no_answer %}<div class="no-answer"><b>老师未公布答案</b><p>不是漏写。课上没有给出答案，要自己想好再写。</p>{{ b.why }}<i aria-hidden="true"></i>{% if ask %}<a class="link no-print" href="{{ ask }}">拿这题问问看</a>{% endif %}</div>{% else %}{{ b.html }}{% endif %}{% endfor %}{% endmacro %}
+
+{# 老师的一句话：中文在外面，点一下看课堂原话、是第几讲，再点「看前后几句」打开小窗。
+   这一讲的录音在本机时，「看原话」旁边直接露出「听这一句」，不用先点开；按钮里不能套按钮，所以那一行单独放 #}
+{% macro quote(q) %}
+{% set hear = q.local and q.lecture_id and q.t is not none %}{% set more = "看原话" if q.orig else "看是哪一讲" %}
+<div class="quote{{ ' soft' if not q.kind }}">
+  <button type="button" class="q" data-quote aria-expanded="false"><span class="said"{% if not q.orig %} lang="{{ course.settings.html_lang }}"{% endif %}><span{% if q.kind %} class="{{ q.kind }}"{% endif %}>{{ q.text }}</span></span>{% if not hear %}<span class="ask">{{ q.label }}<u>{{ more }}</u></span>{% endif %}</button>
+  {% if hear %}<div class="ask"><button type="button" data-quote aria-expanded="false">{{ q.label }}<u>{{ more }}</u></button><button type="button" class="link" data-hear="{{ q.lecture_id }}" data-t="{{ q.t }}" data-play>听这一句</button></div>{% endif %}
+  {% if q.unchecked %}<p class="unchecked">这句没和录音核对上，听一下再信</p>{% endif %}
+  <div class="orig">{% if q.orig %}<p lang="{{ course.settings.html_lang }}">{{ q.orig }}</p>{% endif %}
+    <p class="from"><span>{{ q.where }}</span>{% if q.lecture_id and q.t is not none %}<button type="button" class="link" data-hear="{{ q.lecture_id }}" data-t="{{ q.t }}">看前后几句</button>{% elif q.lecture_id %}<a class="link" href="/lectures/{{ q.lecture_id }}">打开这一讲</a>{% endif %}</p></div>
+</div>
+{% endmacro %}
+
+{# 改放到别的题型：合成的大题连同组成它的几个考点一起改。back 是改完以后停在哪一个 #}
+{% macro move_menu(c, p, back) %}
+<details class="menu move" data-pop><summary class="link">放错题型了？改放到……</summary><form class="pop" method="post" action="{{ home }}/review/move">{{ part.csrf() }}<input type="hidden" name="type" value="{{ p.title }}">{% if back %}<input type="hidden" name="anchor" value="{{ back }}">{% endif %}
+  {% for key in c.move_keys %}<input type="hidden" name="kp" value="{{ key }}">{% endfor %}
+  {% for name in type_names if name != p.title %}<button class="item" name="to" value="{{ name }}">{{ name }}</button>{% endfor %}
+  {% if c.entry.moved %}<button class="item" name="to" value="">恢复自动判断</button>{% endif %}
+</form></details>
+{% endmacro %}
+
+{# 「看出处」打开时才有的：在哪几讲讲过、第几章、为什么选它 #}
+{% macro sources(c) %}
+{% set e = c.entry %}
+{% if e or c.chapter or c.why %}<div class="src note">
+  {% if e and (e.sources or mode == "types") %}<p>{% if e.sources %}出自{% for s in e.sources | unique(attribute="lecture_id") %}{{ "、" if not loop.first }}<a class="link" data-source href="/lectures/{{ s.lecture_id }}{% if s.t is not none %}?t={{ s.t }}{% endif %}" title="第 {{ s.seq }} 讲{{ s.role }}">第 {{ s.seq }} 讲</a>{% endfor %}{% if e.in_review %}，复习课上又讲到{% endif %}{% if mode == "types" %}，{% endif %}{% endif %}{% if mode == "types" %}<a class="link" href="{{ home }}/review?mode=points#k-{{ e.key }}">看笔记里怎么写的</a>{% endif %}</p>{% endif %}
+  {% if c.chapter %}<p>出自{{ c.chapter }}</p>{% endif %}
+  {% if mode == "points" and e and e.question_types %}<p>适合出成{{ e.question_types | join("、") }}</p>{% endif %}
+  {% if c.why %}<p class="why">{{ c.why }}</p>{% endif %}
+</div>{% endif %}
+{% endmacro %}
+
+{# 正文下面折着的：合成的大题由哪几个组成、例题、练习 #}
+{% macro extras(c) %}
+{% set e = c.entry %}
+{% if e.members %}<details class="fold"><summary>这道大题由 {{ e.members | length }} 个考点合成</summary><ul class="prose">{% for name in e.members %}<li>{{ name }}</li>{% endfor %}</ul></details>{% endif %}
+{% for ex in e.examples %}<details class="fold"><summary>例题：{{ ex.title }}（第 {{ ex.seq }} 讲）</summary><div class="prose">{{ demote_headings(ex.problem_md, 4) | md }}</div>{% if ex.solution_md %}<details class="fold"><summary>看解答</summary><div class="prose">{{ demote_headings(ex.solution_md, 4) | md }}</div></details>{% endif %}</details>{% endfor %}
+{% for m in e.materials %}<details class="fold"><summary>{{ "考试通知" if m.material_kind == "notice" else "相关练习" }}（{{ m.type }}）：「{{ m.title }}」{{ m.label }}</summary><div class="prose">{{ demote_headings(m.content_md, 4) | md }}</div>{% if m.answer_md %}<details class="fold"><summary>看答案</summary><div class="prose">{{ demote_headings(m.answer_md, 4) | md }}</div></details>{% endif %}<p class="note"><a class="link" href="/materials/{{ m.material_id }}">打开这份资料</a></p></details>{% endfor %}
+{% endmacro %}
+
+{# 一个考点：左页是题目、老师有多看重、老师的话，右页是要背的。没有脚本时一个接一个往下排 #}
+{% macro leaves(c, p, start, back="") %}
+<article class="leaves{{ ' seen' if c.seen }}{{ ' open' if c.anchor == start }}{{ ' quiet' if not c.said }}" id="{{ c.anchor }}" data-id="{{ c.id }}" data-keys="{{ c.keys }}" data-key="{{ c.post_key }}" data-name="{{ c.post_name }}" data-title="{{ c.name }}" data-level="{{ c.level }}" tabindex="-1">
+  <header class="leaf l"><div>
+    <h2 class="t kw {{ c.size }}" data-words>{{ c.name }}</h2>{{ c.cite }}{{ c.why_bad }}
+    <p class="weight{{ ' strong' if c.level >= 3 }}">{{ c.weight }}</p>
+    {% if c.also %}<p class="note">也叫：{{ c.also }}</p>{% endif %}
+    {% for text in c.cautions %}<p class="note caution">{{ text }}</p>{% endfor %}
+    {% if c.move_keys %}{{ move_menu(c, p, back) }}{% endif %}
+    {% if c.said %}<div class="quotes" data-n="{{ c.said | length }}">{% for q in c.said %}{{ quote(q) }}{% endfor %}
+      {% if c.said | length > 1 %}<button type="button" class="link rest" data-rest>{% if c.said | length > 3 %}<span class="wide">还有 {{ c.said | length - 3 }} 句</span>{% endif %}<span class="slim">还有 {{ c.said | length - 1 }} 句</span></button>{% endif %}</div>{% endif %}
+    {{ sources(c) }}
+    <p class="note unsee"><span{% if c.days is not none %} data-days="{{ c.days }}"{% endif %}>{{ "%d 天前看过了" % c.days if c.days else "看过了" }}</span>，<button type="button" class="link" data-mark>改成没看过</button></p>
+    <button type="button" class="btn line mark" data-mark aria-pressed="{{ 'true' if c.seen else 'false' }}">{{ "看过了" if c.seen else "标成看过" }}</button>
+  </div></header>
+  <div class="leaf r">
+    <div class="veil"><b>先自己想一想</b><p>{{ c.recall or "想好了，再看答案" }}</p><button type="button" class="btn line" data-peek>看答案</button></div>
+    <div class="body"><div class="prose">{{ blocks(c.body, c.ask) }}</div>{% if c.entry %}{{ extras(c) }}{% endif %}</div>
+  </div>
+</article>
+{% endmacro %}
+
+{# 一节的开头：一长页和打印时才露面；目录里折着的「这一节讲什么」「答题要求」也从这里取（review.js） #}
+{% macro part_head(p) %}
+<header class="part-head"><h2>{{ p.title }}{% if p.note %}<small>{{ p.note }}</small>{% endif %}</h2>{{ p.why_bad }}
+  {% if p.intros %}<div>{% for name, list in p.intros %}{% if name %}<h3>{{ name }}</h3>{% endif %}<div class="prose">{{ blocks(list) }}</div>{% endfor %}</div>{% endif %}
+  {% if p.rules %}<div data-part-rules>{% if p.cards %}<h3>答题要求</h3>{% endif %}<ul class="prose">{% for rule in p.rules %}<li>{{ rule }}</li>{% endfor %}</ul></div>{% endif %}
+</header>
+{% endmacro %}
+
+{# 目录里的一行 #}
+{% macro toc_row(c) %}<li data-for="{{ c.anchor }}"{% if c.seen %} class="seen"{% endif %}><a href="#{{ c.anchor }}"><span class="num">{{ c.number }}</span><span class="txt"><span class="kw{{ ' hl' if c.level == 4 }}" data-words>{{ c.name }}</span>{% if c.bad %} <span class="bad">没通过核对</span>{% endif %}<small class="hit" hidden></small></span><span class="done">看过</span></a></li>{% endmacro %}
+
+{# 目录里的一节 #}
+{% macro toc_part(p) %}
+<section class="toc-part" data-part="{{ p.anchor }}"><h3>{{ p.title }}{% if p.note %}<small>{{ p.note }}</small>{% endif %}{% if p.guess %}<a class="link" href="{{ home }}#exam-plan">题数是估的，去填准</a>{% endif %}</h3>
+  {% if p.told %}<p class="note">{{ p.told }}</p>{% endif %}
+  {% if p.intros or p.rules or p.merges or p.extra %}<div class="toc-folds">
+    {% if p.intros %}<details class="fold" data-from="intro"><summary>{{ "这一节讲什么" if p.cards else "看一看" }}</summary><div></div></details>{% endif %}
+    {% if p.rules %}<details class="fold" data-from="rules"><summary>{{ "答题要求" if p.cards else "看一看" }}</summary><div></div></details>{% endif %}
+    {% if p.merges %}<details class="fold"><summary>还有 {{ p.merges | length }} 处可能合成一道大题</summary><ul class="prose">{% for text in p.merges %}<li>{{ text }}。</li>{% endfor %}</ul></details>{% endif %}
+    {% if p.extra %}<details class="fold extra"><summary>也可能出成{{ p.title }}的 {{ p.extra | length }} 个</summary><p>{% for e in p.extra %}<a class="link" href="{{ home }}/review?mode=points#k-{{ e.key }}">{{ e.name }}</a>{% endfor %}</p></details>{% endif %}
+  </div>{% endif %}
+  {% if p.walked %}<ol>{% for c in p.walked %}{{ toc_row(c) }}{% endfor %}</ol>{% endif %}
+</section>
+{% endmacro %}
+
+{# 三种排法：目录最上面，和一个考点都没有的页面。从这里换的才算数，地址带 keep，见 app.review_html #}
+{% macro views() %}
+<nav class="views" aria-label="换一种排法">{% for key, label in [("ai", "AI 整理好的"), ("points", "按章节"), ("types", "按题型")] %}<a class="view" href="{{ home }}/review?mode={{ key }}&keep=1"{% if mode == key %} aria-current="page"{% endif %}>{% if key == "ai" and not sizes.ai %}让 AI 整理一份<small>照着考试题型写</small>{% else %}{{ label }}<small>{{ sizes[key] or 0 }} 个，{{ {"ai": "每条有出处", "points": "跟着课本走", "types": "跟着考卷走"}[key] }}</small>{% endif %}</a>{% endfor %}</nav>
+{% endmacro %}

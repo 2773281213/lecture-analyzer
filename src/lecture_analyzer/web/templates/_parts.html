@@ -1,0 +1,61 @@
+{# 各页都能用的小零件。用法：{% import "_parts.html" as part with context %}，再写 {{ part.icon("plus") }} #}
+{% macro csrf() -%}<input type="hidden" name="csrf" value="{{ csrf_token }}">{%- endmacro %}
+
+{% macro icon(name) -%}
+<svg class="i" viewBox="0 0 24 24" aria-hidden="true">{{ {
+  "back": '<path d="M15 5l-7 7 7 7"/>', "next": '<path d="M9 5l7 7-7 7"/>', "plus": '<path d="M12 5v14M5 12h14"/>',
+  "list": '<path d="M4 6h16M4 12h16M4 18h10"/>', "close": '<path d="M6 6l12 12M18 6L6 18"/>',
+  "look": '<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17a8.5 8.5 0 0 0 0-17z" fill="currentColor"/>',
+  "gear": '<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>',
+  "print": '<path d="M7 8V4h10v4M7 17H4V8h16v9h-3M7 14h10v6H7z"/>',
+}[name] | safe }}</svg>
+{%- endmacro %}
+
+{# 封面图案；外层要有 data-cover。一页里第一次用到哪种，图案本身就写在那里，后面的只引用：图案和书一起画出来，不用等另一个文件 #}
+{% macro art(cover) -%}<svg class="art" viewBox="0 0 500 500" preserveAspectRatio="xMidYMid slice" aria-hidden="true" focusable="false">{{ drawing(request, cover) }}<use href="#cover-{{ cover }}"/></svg>{%- endmacro %}
+
+{# 小封面：换一本、挑一门课 #}
+{% macro mini(name, cover) -%}<span class="mini" data-cover="{{ cover }}" aria-hidden="true">{{ art(cover) }}</span>{%- endmacro %}
+
+{# 正在做的事；hide 是首页上课的事已经写在书上了，先藏着；data-watch 是等着报结果的任务，shell.js 每几秒问一次 #}
+{% macro now(bar, hide=false) -%}
+<a class="now{{ ' stop' if bar.stop }}" id="now" href="{{ bar.href }}" data-watch="{{ bar.watch | join(' ') }}" title="看做到哪了"{% if hide or not bar.now %} hidden{% endif %}><i aria-hidden="true"></i><span>{{ bar.now }}</span></a>
+{%- endmacro %}
+
+{# 抽屉里能点的一行：做什么、小字说明、右边写现在是什么。href 是链接；没有就是按钮，attrs 写 data- 属性 #}
+{% macro row(label, small="", state="", href="", attrs="") -%}
+{% set tag = "a" if href else "button" %}
+<{{ tag }} class="do"{% if href %} href="{{ href }}"{% else %} type="button"{% endif %} {{ attrs | safe }}><span>{{ label }}</span>{% if small %}<small>{{ small }}</small>{% endif %}{% if state %}<span class="state">{{ state }}</span>{% endif %}</{{ tag }}>
+{%- endmacro %}
+
+{# 抽屉的头 #}
+{% macro flap_head(id, title) -%}
+<header><h2 id="{{ id }}-title">{{ title }}</h2><button type="button" class="btn plain" data-close>{{ icon("close") }}关上</button></header>
+{%- endmacro %}
+
+{# 可做可不做的一条（offers.Offer）；back 是当前这一页，点完「以后不用提醒」留在原处 #}
+{% macro offer(item) -%}
+<div class="offer" data-offer><b>{{ item.title }}</b><p>{{ item.text }}</p>
+  <div class="btns">
+    <form method="post" action="{{ item.action }}"{% if item.confirm %} data-confirm="{{ item.confirm }}"{% endif %}>{{ csrf() }}{% for name, value in item.fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}<button class="btn line">{{ item.button }}</button></form>
+    <form method="post" action="/ui/dismiss" data-dismiss>{{ csrf() }}{% for token in item.tokens %}<input type="hidden" name="token" value="{{ token }}">{% endfor %}{% if course %}<input type="hidden" name="course" value="{{ course.id }}">{% endif %}<button class="btn plain">以后不用提醒</button></form>
+  </div></div>
+{%- endmacro %}
+
+{# 填考试日期的小窗。课程页（back="course"）在后台存，页面不刷新（lesson.js）；首页存完重新排书 #}
+{% macro exam_dialog(course, exam, id="exam-day", back="") -%}
+<dialog class="card" id="{{ id }}" aria-labelledby="{{ id }}-title">
+  <form method="post" action="/courses/{{ course.id }}/exam-date">{{ csrf() }}{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}
+    <h2 id="{{ id }}-title">{{ course.name }}哪天考试？</h2><p class="note">填了以后，先考的会排到最前面。</p>
+    <label class="field"><span>考试日期</span><input type="date" name="exam_date" value="{{ exam.isoformat() if exam else '' }}" min="2000-01-01" max="2100-12-31" required></label>
+    <div class="btns"><button class="btn go">记下来</button>{% if exam or back %}<button class="btn plain" name="exam_date" value="" formnovalidate data-clear-date{% if not exam %} hidden{% endif %}>不考了，清掉</button>{% endif %}<button type="button" class="btn plain" data-close>{{ "不改了" if exam else "先不填" }}</button></div>
+  </form>
+</dialog>
+{%- endmacro %}
+
+{# 换封面：课程设置里用。点一下就换，在后台存（lesson.js），正在写的课名和要求不动 #}
+{% macro cover_picker(course, current) -%}
+<form method="post" action="/ui/cover" class="covers">{{ csrf() }}<input type="hidden" name="course" value="{{ course.id }}">
+  {% for cover, info in COVERS.items() %}<label title="{{ info.name }}"><input type="radio" name="cover" value="{{ cover }}"{{ " checked" if cover == current }} aria-label="{{ info.name }}">{{ mini(info.name, cover) }}</label>{% endfor %}
+</form>
+{%- endmacro %}

@@ -15,7 +15,7 @@ from ..exam_plans import ExamPlanStore, plan_block
 from ..library import Course, Library
 from ..llm import Usage
 from ..materials import MaterialStore
-from .extract import NO_SLIDES, build_system_prompt, part_starts, render_slides, render_transcript
+from .extract import build_system_prompt, fit_slides, part_starts, render_transcript
 
 EXTRACT_OUTPUT_RATIO = 0.2  # M0 / M3 实测：整理笔记的输出约为输入的五分之一（90 分钟约 50K / 10K）
 INTEGRATE_INPUT_RATIO = 0.5  # 整合课程记忆的输入约为整理笔记输入的一半（M2 / M3 实测 25K / 2.5K）
@@ -36,7 +36,7 @@ class RenotesEstimate:
         if self.cost_usd is not None:
             parts.append(f"费用约 ${self.cost_usd:.2f}")
         else:
-            parts.append("费用暂时无法估算（有模型档案没有填写单价）")
+            parts.append("花多少钱估不出来（用的 AI 没有填单价）")
         parts.append(f"耗时约 {self.minutes} 分钟")
         return "、".join(parts) + "（仅供参考）"
 
@@ -63,10 +63,9 @@ def estimate_renotes(cfg: AppConfig, library: Library, course: Course) -> Renote
         found = store.page_digests(refs)
         refs = [ref for ref in refs if ref in found]
         digests = [found[ref] for ref in refs]
-        slides = render_slides(digests, store.page_labels(refs)) if digests else NO_SLIDES
-        chars = len(system) + len(slides) + len(
-            render_transcript(segments, part_starts(segments, lecture.part_offsets()))
-        )
+        starts = part_starts(segments, lecture.part_offsets())
+        slides = fit_slides(extract, system, segments, starts, digests, store.page_labels(refs))
+        chars = len(system) + len(slides) + len(render_transcript(segments, starts))
         step_in = math.ceil(chars * extract.tokens_per_char)
         extract_in += step_in
         extract_out += math.ceil(step_in * EXTRACT_OUTPUT_RATIO)

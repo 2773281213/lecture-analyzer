@@ -146,6 +146,142 @@ def excluded(signals: Sequence[HistorySignal], hits: Sequence[MaterialHit]) -> b
     return strong and not include
 
 
+# ---------- 题型综合判断用的重要程度（满分 10，每一分都说得出来由） ----------
+
+STRONG_EMPHASIS = 3  # 强调的强度达到这个值算「着重强调」
+MATERIAL_STATEMENTS = {  # 资料里出现过，相当于老师说了什么
+    "past_exam": (5.0, "往年真题考过"), "mock_exam": (4.0, "模拟题里有"), "review_outline": (4.0, "复习提纲里有"),
+}
+
+
+@dataclass(frozen=True)
+class TeachingFacts:
+    """算重要程度要看的事实：可以是一个知识点，也可以是合成一道大题的几个知识点合在一起。"""
+
+    signals: tuple[HistorySignal, ...] = ()
+    hits: tuple[MaterialHit, ...] = ()
+    seqs: frozenset[int] = frozenset()  # 讲过或回头提到过的讲次
+    in_final_review: bool = False  # 总复习课又讲到
+    minutes: float = 0.0
+    pages: int = 0  # 课件页数，只在没有录音时用
+
+
+@dataclass(frozen=True)
+class TimeMarks:
+    """全课讲课时长的前四分之一、前一半的分界；没有录音的内容按课件页数看前一半。"""
+
+    top_quarter: float
+    top_half: float
+    top_half_pages: float
+
+
+@dataclass(frozen=True)
+class Importance:
+    parts: tuple[ScorePart, ...] = ()
+    excluded: bool = False  # 老师明说不考
+    conflict: bool = False  # 既说不考又着重强调：不去掉，标出来让用户自己看
+
+    @property
+    def total(self) -> float:
+        return round(min(10.0, sum(part.points for part in self.parts)), 2)
+
+    @property
+    def brief(self) -> str:
+        """给用户看的依据，如「老师说必考，总复习又讲了一遍」。"""
+        return "，".join(part.label for part in self.parts)
+
+
+def scope_conflict(signals: Sequence[HistorySignal], hits: Sequence[MaterialHit] = ()) -> bool:
+    """同一个知识点既明确说不考，又说要考或着重强调。"""
+    strong = any(s.type == "scope_exclude" and s.strength >= STRONG_EXCLUDE for s in signals) or any(
+        h.material.kind == "notice" and h.item.item_type == "scope_exclude" for h in hits)
+    return strong and (not excluded(signals, hits) or any(
+        s.type == "emphasis" and s.strength >= STRONG_EMPHASIS for s in signals))
+
+
+def _share_mark(values: Sequence[float], share: float) -> float:
+    """排在前 share 的最小值；没有数据时为无穷大（谁都不算）。"""
+    ordered = sorted((v for v in values if v > 0), reverse=True)
+    count = int(len(values) * share)
+    return ordered[min(count, len(ordered)) - 1] if ordered and count else float("inf")
+
+
+def time_marks(facts: Sequence[TeachingFacts]) -> TimeMarks:
+    recorded = [f.minutes for f in facts if f.minutes > 0]
+    return TimeMarks(_share_mark(recorded, 0.25), _share_mark(recorded, 0.5),
+                     _share_mark([f.pages for f in facts if f.pages > 0], 0.5))
+
+
+def statement_part(signals: Sequence[HistorySignal], hits: Sequence[MaterialHit] = ()) -> ScorePart | None:
+    """老师说了什么：只取最强的一句，不累加。"""
+    found: list[ScorePart] = []
+    for signal in signals:
+        strong = signal.strength >= 3
+        if signal.type == "exam_hint":
+            found.append(ScorePart("老师说必考", 5) if strong else ScorePart("老师说会考", 4))
+        elif signal.type == "scope_include":
+            found.append(ScorePart("老师说一定要考", 5) if strong else ScorePart("老师说在考试范围里", 4))
+        elif signal.type == "homework" and (strong or "整理" in signal.quote + signal.meaning):
+            found.append(ScorePart("老师让大家整理", 5))
+        elif signal.type == "emphasis" and signal.strength >= STRONG_EMPHASIS:
+            found.append(ScorePart("老师着重强调", 3))
+        elif signal.type in {"emphasis", "common_mistake", "worked_example", "derivation", "homework"}:
+            found.append(ScorePart("老师强调过", 2))
+    for hit in hits:
+        if hit.item.item_type == "scope_exclude":
+            continue
+        if hit.material.kind in MATERIAL_STATEMENTS:
+            points, label = MATERIAL_STATEMENTS[hit.material.kind]
+            found.append(ScorePart(label, points))
+        elif hit.material.kind == "notice" and hit.item.item_type in INCLUDE_TYPES:
+            found.append(ScorePart("考试通知里点到", 4))
+    return max(found, key=lambda part: part.points, default=None)
+
+
+def _time_part(facts: TeachingFacts, marks: TimeMarks) -> ScorePart | None:
+    if facts.minutes > 0:
+        if facts.minutes >= marks.top_quarter:
+            return ScorePart("讲得很细", 1.5)
+        return ScorePart("讲得较细", 0.8) if facts.minutes >= marks.top_half else None
+    return ScorePart("课件篇幅较多", 0.5) if facts.pages and facts.pages >= marks.top_half_pages else None
+
+
+def shared_statement(
+    items: Sequence[tuple[str, float, Sequence[HistorySignal], Sequence[MaterialHit]]],
+) -> ScorePart | None:
+    """合成的大题里老师说了什么；items 是每个知识点的 (名称, 讲课分钟数, 原话, 资料题)。
+
+    老师那句话往往只说其中一条，按这一条占的讲课时长折算：一个小点被强调，不等于整道大题必考。
+    """
+    found = [(name, minutes, statement_part(signals, hits)) for name, minutes, signals, hits in items]
+    said = [(name, part) for name, _, part in found if part is not None]
+    if not said:
+        return None
+    weights = [minutes for _, minutes, _ in found]
+    if sum(weights) <= 0:
+        weights = [1.0] * len(found)
+    points = sum(weight * part.points for weight, (_, _, part) in zip(weights, found) if part) / sum(weights)
+    name, strongest = max(said, key=lambda item: item[1].points)
+    everywhere = len(said) == len(found) and all(part.points == strongest.points for _, part in said)
+    return ScorePart(strongest.label if everywhere else f"{strongest.label}其中的「{name}」", round(points, 2))
+
+
+def importance(facts: TeachingFacts, marks: TimeMarks, statement: ScorePart | None = None) -> Importance:
+    """重要程度，满分 10：老师说了什么 5、总复习又讲到 2、几讲里反复出现 1.5、讲课时长 1.5。
+
+    statement 是合成的大题折算好的「老师说了什么」（见 shared_statement）；单个知识点不用给。
+    """
+    parts = [statement or statement_part(facts.signals, facts.hits)]
+    if facts.in_final_review:
+        parts.append(ScorePart("总复习又讲了一遍", 2))
+    if len(facts.seqs) >= 2:
+        parts.append(ScorePart(f"{len(facts.seqs)} 讲里都讲到", 1.5 if len(facts.seqs) >= 3 else 0.8))
+    parts.append(_time_part(facts, marks))
+    conflict = scope_conflict(facts.signals, facts.hits)
+    return Importance(tuple(part for part in parts if part is not None),
+                      excluded=excluded(facts.signals, facts.hits) and not conflict, conflict=conflict)
+
+
 def score_parts(item: KPScore, cfg: ScoringConfig, kinds: dict[int, str], factors: dict[int, float]) -> list[ScorePart]:
     signal_weights = {**DEFAULT_SIGNAL_WEIGHTS, **cfg.signals}
     material_weights = {**DEFAULT_MATERIAL_WEIGHTS, **cfg.materials}

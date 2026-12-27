@@ -1,10 +1,15 @@
+import re
+
 from fastapi.testclient import TestClient
 
+from lecture_analyzer.web import review_page
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline.run import LectureRunner
 from lecture_analyzer.web import create_app
 from lecture_analyzer.web.app import render_markdown
+
+from .conftest import dialog, notice
 
 BASE = "http://127.0.0.1"
 
@@ -23,17 +28,20 @@ def _post(client: TestClient, url: str, **fields):
 def test_shelf_shows_course_books(m1_env):
     page = _processed_client(m1_env).get("/")
     assert page.status_code == 200
-    assert "药理学" in page.text and "1 讲" in page.text and "已上架 1" in page.text
-    assert f'href="/courses/{m1_env.course_id}"' in page.text and "复习 0/1 个知识点" in page.text
+    assert "药理学" in page.text and "1 讲" in page.text and "从这个开始，一共 1 个重点" in page.text
+    assert f'href="/courses/{m1_env.course_id}/review?mode=points&amp;keep=1#k-1"' in page.text
 
 
-def test_course_page_lists_lectures_and_knowledge_points(m1_env):
-    page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}")
+def test_course_page_lists_lectures_and_review_page_lists_knowledge_points(m1_env):
+    """讲次在课程页，知识点挪到复习页：每个知识点带出处，点了从那一句开始听。"""
+    client = _processed_client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}")
     assert page.status_code == 200
     assert "第 3 讲" in page.text and "量效关系" in page.text
-    assert "药理学总论" in page.text and "阿司匹林的剂量分段" in page.text
-    assert f'href="/lectures/{m1_env.lecture_id}?t=2000"' in page.text  # 知识点出处第 3 句从 2 秒开始
     assert f'href="/courses/{m1_env.course_id}/review"' in page.text
+    review = client.get(f"/courses/{m1_env.course_id}/review").text
+    assert "药理学总论" in review and "阿司匹林的剂量分段" in review
+    assert f'href="/lectures/{m1_env.lecture_id}?t=2000"' in review  # 知识点出处第 3 句从 2 秒开始
 
 
 def test_lecture_page_has_notes_memory_player_and_forms(m1_env):
@@ -42,25 +50,27 @@ def test_lecture_page_has_notes_memory_player_and_forms(m1_env):
     assert page.status_code == 200
     assert "阿司匹林的剂量分段" in page.text and 'data-t="2000"' in page.text
     assert f'src="/media/{m1_env.lecture_id}/1"' in page.text and 'id="parts-data"' in page.text
-    assert "首次讲" in page.text and "K1 阿司匹林的剂量分段" in page.text
-    assert "未找到原话" in page.text and "通过" in page.text
+    assert page.text.count("这句没和录音核对上") == 1  # 两句原话，编造的那一句标出来
     assert client.app.state.csrf_token in page.text  # 表单带着令牌
 
 
 def test_multi_part_lecture_plays_as_one(m1_env):
     # M4 验收：多节的讲像被分成了几段——原生控件只显示当前这一节，转写里插着「第 N 节」
     client = _processed_client(m1_env)
-    assert 'id="player-controls"' not in client.get(f"/lectures/{m1_env.lecture_id}").text  # 一节：原生控件就是整讲
+    assert 'id="timeline"' in client.get(f"/lectures/{m1_env.lecture_id}").text  # 一节也用同一条时间轴
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
+        spoken = library.segments(m1_env.lecture_id)
+        library.replace_segments(m1_env.lecture_id, [])  # 刚添加、还没听写
         library.set_part_duration(m1_env.lecture_id, 1, 2_688_512)
         library.add_part(m1_env.lecture_id, m1_env.media)
         unknown = client.get(f"/lectures/{m1_env.lecture_id}").text
         library.set_part_duration(m1_env.lecture_id, 2, 2_678_720)
-    assert 'id="player-controls"' not in unknown  # 还有节的时长未知（抽音频之前）：保留原生控件逐节播放
+        library.replace_segments(m1_env.lecture_id, spoken)
+    assert 'id="timeline"' not in unknown and " controls></audio>" in unknown  # 还有节的时长未知：用浏览器自带的播放条逐节放
     page = client.get(f"/lectures/{m1_env.lecture_id}").text
-    assert 'id="player-controls"' in page and 'max="5367232"' in page and "/ 1:29:27" in page  # 整讲一条进度条
+    assert " controls></audio>" not in page and 'aria-valuemax="5367232"' in page and "/ 1:29:27" in page  # 整讲一条时间轴
     assert '"offset": 2688512' in page and "第 2 节" not in page  # 第 2 节接在整讲时间轴上，转写不插分节线
-    assert 'class="pc-full"' not in page  # 音频没有全屏
+    assert 'id="full-screen"' not in page and "看画面" not in page  # 音频没有画面
 
 
 def test_old_book_link_redirects(m1_env):
@@ -121,7 +131,7 @@ def test_json_api(m1_env):
 
 def test_api_errors_are_json(m1_env):
     client = TestClient(create_app(m1_env.cfg), base_url=BASE)
-    for url, message in (("/api/jobs/999999", "没有这个任务"),
+    for url, message in (("/api/jobs/999999", "没有这件事"),
                          ("/api/courses/999999", "没有这门课"),
                          ("/api/lectures/999999", "没有这一讲")):
         response = client.get(url)
@@ -158,7 +168,7 @@ def test_tags_can_be_added_and_removed(m1_env):
     assert added.status_code == 303 and added.headers["location"] == f"/lectures/{m1_env.lecture_id}#organize"
     course_page = client.get(f"/courses/{m1_env.course_id}?tag=期末重点")
     assert "量效关系" in course_page.text
-    assert "没有带这个标签的讲" in client.get(f"/courses/{m1_env.course_id}?tag=已复习").text
+    assert "没有带「已复习」标签的讲" in client.get(f"/courses/{m1_env.course_id}?tag=已复习").text
     bad = _post(client, f"/lectures/{m1_env.lecture_id}/tags", tag="x" * 30)
     assert bad.status_code == 400 and "标签" in bad.text
     _post(client, f"/lectures/{m1_env.lecture_id}/tags/remove", tag="期末重点")
@@ -171,9 +181,9 @@ def test_review_progress_toggle(m1_env):
     url = f"/courses/{m1_env.course_id}/reviewed"
     response = _post(client, url, name="阿司匹林的剂量分段", key="1", reviewed="1")
     assert response.status_code == 303 and response.headers["location"] == f"/courses/{m1_env.course_id}#k-1"
-    assert "复习 1/1 个知识点" in client.get("/").text
+    assert "1 个重点都看过了" in client.get("/").text
     _post(client, url, name="阿司匹林的剂量分段", key="1", reviewed="0", back="review")
-    assert "复习 0/1 个知识点" in client.get("/").text
+    assert "从这个开始，一共 1 个重点" in client.get("/").text
     assert _post(client, url, name="", key="1", reviewed="1").status_code == 400
 
 
@@ -182,8 +192,8 @@ def test_course_order_and_lecture_move(m1_env):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         other = library.add_course("病毒学", CourseSettings(subject="药理学"))
     assert _post(client, f"/courses/{other.id}/position", direction="up").status_code == 303
-    page = client.get("/").text
-    assert page.index(f'href="/courses/{other.id}"') < page.index(f'href="/courses/{m1_env.course_id}"')
+    swap = client.get(f"/courses/{other.id}").text.split('id="flap-swap"', 1)[1]
+    assert swap.index(f'href="/courses/{other.id}/review"') < swap.index(f'href="/courses/{m1_env.course_id}/review"')
     assert _post(client, f"/courses/{other.id}/position", direction="sideways").status_code == 400
 
     moved = _post(client, f"/lectures/{m1_env.lecture_id}/move", course_id=str(other.id), seq="")
@@ -211,7 +221,7 @@ def test_html_csp_and_pdf_attachment_without_csp(m1_env):
     pdf = client.get(f"/courses/{m1_env.course_id}/qa/attachments/{attachment.id}")
     assert pdf.status_code == 200 and pdf.headers["content-type"].startswith("application/pdf")
     assert "content-security-policy" not in pdf.headers
-    static = client.get("/static/app.js")
+    static = client.get("/static/ui.js")
     assert static.status_code == 200
 
 
@@ -304,127 +314,133 @@ def test_empty_library_shows_help(example_config):
     from lecture_analyzer.config import load_config
 
     page = TestClient(create_app(load_config(example_config)), base_url=BASE).get("/")
-    assert page.status_code == 200 and "书架还是空的" in page.text
+    assert page.status_code == 200 and "书架还是空的" in page.text and 'href="/courses/new"' in page.text
 
 
-def test_review_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
-    """总复习每章只展开 ★★★ 必考知识点，其余折叠在章末；目录里非必考的条目淡化显示。"""
+def test_review_starts_at_stressed_and_folds_the_rest(m1_env, monkeypatch):
+    """按章节打开时只看重点和强调过的（★★ 及以上）；讲过一次的也在页面里，选「全部」或带 #k-编号来都看得到。"""
     from dataclasses import replace
 
-    from lecture_analyzer.web import views
-
-    real = views.review_book_with_plan
+    real = review_page.review_book_with_plan
 
     def with_minor_point(library, course):
         chapters, planned, system = real(library, course)
         first = chapters[0]
-        second = replace(first.entries[0], key=98, name="次重点概念", priority=2)
-        minor = replace(first.entries[0], key=99, name="肝药酶诱导", priority=1)
+        second = replace(first.entries[0], key=98, name="次重点概念", priority=2, quotes=[])
+        minor = replace(first.entries[0], key=99, name="肝药酶诱导", priority=1, quotes=[])
         return [replace(first, entries=[*first.entries, second, minor]), *chapters[1:]], planned, system
 
-    monkeypatch.setattr(views, "review_book_with_plan", with_minor_point)
-    page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review").text
-    folded = page.index('<details class="rest-points">')
-    assert page.index('id="k-1"') < folded and page.index('id="k-98"') < folded  # 默认展开 ★★ 及以上
-    assert folded < page.index('id="k-99"')
-    assert "其余 1 个一般知识点（★" in page and 'class="toc-rest"><a href="#k-99"' in page
-    focus = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review?focus=1").text
-    assert "次重点概念" in focus and "肝药酶诱导" not in focus and "rest-points" not in focus  # 只看重点保留 ★★
+    monkeypatch.setattr(review_page, "review_book_with_plan", with_minor_point)
+    for query in ("", "?focus=1"):
+        page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}/review{query}").text
+        assert 'data-scope="key" data-start="k-1"' in page
+        assert "重点和强调过的 <span data-n>2</span>" in page and "全部 <span data-n>3</span>" in page
+        levels = dict(re.findall(r'<article class="leaves[^"]*" id="(k-\d+)"[^>]*data-level="(\d)"', page))
+        assert levels == {"k-1": "4", "k-98": "2", "k-99": "1"}
+        assert '<li data-for="k-99"><a href="#k-99">' in page  # 目录里也有它
 
 
-def test_course_knowledge_shows_must_points_and_folds_the_rest(m1_env, monkeypatch):
-    """课程页的知识点体系每章只展开 ★★★ 必考知识点，其余折叠；整章没有必考知识点时也只显示折叠区。"""
+def test_course_page_counts_seen_points_and_leaves_the_list_to_review(m1_env, monkeypatch):
+    """每讲那一行写看过几个、共几个；考点本身不列在每节课里，旧锚点转到看重点。"""
     from dataclasses import replace
 
-    from lecture_analyzer.web import views
+    from lecture_analyzer.web import course_page
 
-    real = views._kp_chapters
+    real = course_page.kp_states
 
     def with_minor_points(library, course):
-        chapters = real(library, course)
-        name, rows = chapters[0]
-        first = rows[0]
-        minor = replace(first, kp=replace(first.kp, key=99, name="肝药酶诱导"), priority=1)
-        other = replace(first, kp=replace(first.kp, key=98, name="药物相互作用概述"), priority=2)
-        return [(name, [*rows, minor]), ("附：其他", [other]), *chapters[1:]]
+        states = real(library, course)
+        kp, stats, state = states[0]
+        minor = (replace(kp, key=99, name="肝药酶诱导"), stats, replace(state, priority=1, reviewed=True))
+        other = (replace(kp, key=98, name="药物相互作用概述"), stats, replace(state, priority=2))
+        return [*states, minor, other]
 
-    monkeypatch.setattr(views, "_kp_chapters", with_minor_points)
-    page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}").text
-    folded = page.index('<details class="rest-points">')
-    assert page.index('id="k-1"') < folded < page.index('id="k-99"')
-    assert "本章其余 1 个知识点（★★ 及以下）" in page
-    assert "本章没有必考知识点：1 个知识点（★★ 及以下）" in page
-    assert page.rindex('<details class="rest-points">') < page.index('id="k-98"')
+    monkeypatch.setattr(course_page, "kp_states", with_minor_points)
+    client = _processed_client(m1_env)
+    page = client.get(f"/courses/{m1_env.course_id}").text
+    assert "看过 1 个，共 3 个</span>" in page
+    assert 'id="k-1"' not in page and "肝药酶诱导" not in page
+    assert r"if (/^k-\d+$/.test(hash)) location.replace(url" in page and f'url = "/courses/{m1_env.course_id}"' in page
+    assert 'id="k-1"' in client.get(f"/courses/{m1_env.course_id}/review").text  # 转过去以后确实有这个位置
 
 
 def test_knowledge_point_names_link_to_their_content(m1_env):
-    """课程页、讲的页面上的知识点名称都链接到总复习里这个知识点的条目（要点、原话、例题、资料）。"""
+    """课程页的考试那一页、讲的页面上的知识点名称都链接到总复习里这个知识点的条目（要点、原话、例题、资料）。"""
     client = _processed_client(m1_env)
     target = f'href="/courses/{m1_env.course_id}/review#k-1"'
     course = client.get(f"/courses/{m1_env.course_id}").text
-    assert f'<a class="kp-name" {target}>阿司匹林的剂量分段</a>' in course
+    assert f'<a class="link" {target}>阿司匹林的剂量分段</a>' in course  # 「老师说到考试的话」后面跟着讲的是哪个知识点
     lecture = client.get(f"/lectures/{m1_env.lecture_id}").text
-    assert f'<a class="kp-link" {target}>阿司匹林的剂量分段</a>' in lecture  # 讲内笔记的标题
-    assert f'<a {target}>K1 阿司匹林的剂量分段</a>' in lecture
+    note = lecture.split('id="kp-1"', 1)[1].split("</article>", 1)[0]
+    assert "<h2>阿司匹林的剂量分段</h2>" in note and f'<a class="link" {target}>在看重点里看</a>' in note  # 每个知识点下面
     assert f"/courses/{m1_env.course_id}#k-" not in course + lecture  # 不再指向只有名称的课程页条目
     review = client.get(f"/courses/{m1_env.course_id}/review").text
     assert 'id="k-1"' in review and "先背三段剂量" not in course  # 链接目标确实有内容
 
 
-def test_course_page_shows_dual_review_mode_status(m1_env, monkeypatch):
-    """课程页展示两种总复习的已生成状态与入口，且只读轻量键集合，不调用重型讲义构建。"""
+def test_review_pages_show_what_is_generated_and_course_page_stays_light(m1_env, monkeypatch):
+    """两种总复习生成到哪了都在复习页看；课程页不为此构建讲义（重型函数一次都不调用）。"""
     from lecture_analyzer.knowledge import CourseMemory
-    from lecture_analyzer.web import views
+    from lecture_analyzer.pipeline.review import StoredChapter
+    from lecture_analyzer.pipeline.review_types import StoredTypeGroup
+    from lecture_analyzer.pipeline import review as review_module, review_types as types_module
 
     client = _processed_client(m1_env)
-    monkeypatch.setattr(views, "review_book_with_plan",
-                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 review_book_with_plan")))
-    monkeypatch.setattr(views, "type_review_book_with_plan",
-                        lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应调用 type_review_book_with_plan")))
 
-    empty_page = client.get(f"/courses/{m1_env.course_id}").text
-    assert 'id="review-modes"' in empty_page
-    assert "重点知识点：已生成 0/1 章" in empty_page
-    assert "按题型复习：未生成" in empty_page
-    assert f'href="/courses/{m1_env.course_id}/review"' in empty_page and "打开重点知识点" in empty_page
-    assert f'href="/courses/{m1_env.course_id}/review?mode=types"' in empty_page and "打开按题型复习" in empty_page
-    assert "进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。" in empty_page
-    assert f'action="/courses/{m1_env.course_id}/review/generate"' not in empty_page
+    def course_page_without_heavy_work() -> str:
+        with monkeypatch.context() as patch:
+            for module, name in ((review_module, "review_book_with_plan"), (review_page, "review_book_with_plan"),
+                                 (types_module, "type_review_book_with_plan"), (review_page, "type_review_book_with_plan")):
+                patch.setattr(module, name, lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("不应构建讲义")))
+            return client.get(f"/courses/{m1_env.course_id}").text
+
+    review_url = f"/courses/{m1_env.course_id}/review"
+    course = course_page_without_heavy_work()
+    assert f'href="{review_url}"' in course and f'action="{review_url}/generate"' not in course
+    points, types = client.get(f"{review_url}?mode=points").text, client.get(f"{review_url}?mode=types").text
+    assert "<td>还没写</td>" in dialog(points, "handout") and ">写这一章</button>" in dialog(points, "handout")
+    assert "review/delete" not in points and "review/delete" not in types
+    assert "考点还没分到题型里" in types and 'form="write-all">分好题型并写答案</button>' in types
+    assert 'id="write-all"' in dialog(types, "handout")
 
     profile = m1_env.cfg.profile_for_step("review")
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         memory = CourseMemory(library)
-        memory.save_review(m1_env.course_id, "药理学总论", "fp-1", '{"entries": []}', profile)
-        memory.save_review(m1_env.course_id, "已删除旧章", "fp-old", '{"entries": []}', profile)
-        memory.save_type_review(m1_env.course_id, "名词解释", "term", "fp-t1", '{"entries": []}', profile)
-        memory.save_type_review(m1_env.course_id, "简答题", "short", "fp-t2", '{"entries": []}', profile)
+        chapter = StoredChapter(overview_md="", entries=[]).model_dump_json()
+        memory.save_review(m1_env.course_id, "药理学总论", "fp-1", chapter, profile)
+        memory.save_review(m1_env.course_id, "已删除旧章", "fp-old", chapter, profile)
+        memory.save_type_review(m1_env.course_id, "名词解释", "term", "fp-t1",
+                                StoredTypeGroup(strategy_md="", entries=[]).model_dump_json(), profile)
 
-    ready_page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "重点知识点：已生成 1/1 章" in ready_page
-    assert "按题型复习：已生成 2 种题型" in ready_page
-    assert "按题型复习：未生成" not in ready_page
+    course = course_page_without_heavy_work()
+    assert "删除残留的讲义" not in course  # 有知识点的课，讲义在复习页里管
+    points, types = client.get(f"{review_url}?mode=points").text, client.get(f"{review_url}?mode=types").text
+    assert "<td>还没写</td>" not in points and ">更新这一章</button>" in dialog(points, "handout")
+    assert "章讲义写好以后，笔记又更新过" in notice(points) and "更新这 1 章" in notice(points)
+    assert "删掉全部按题型的答案" in dialog(types, "handout")
 
 
-def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(m1_env):
-    """11/R12：入口标记按章节/主项题型/待归类汇总，区分待更新/可升级；从未生成的 missing 不显示红标。"""
+def test_review_page_chapter_and_type_states_do_not_mix_with_plan_and_note_hints(m1_env):
+    """11/R12：章节和题型的状态各算各的：还没写、旧了、旧格式、最新；方案改动和旧笔记另外提示，不混进来。"""
     import json
-    import re
     from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore
     from lecture_analyzer.knowledge import CourseMemory
     from lecture_analyzer.pipeline.review import CourseMaterial, CURRENT_REVIEW_FORMAT_VERSION, plan_review
     from lecture_analyzer.pipeline.review_types import (
         StoredTypeAssignments, StoredTypeGroup, build_assignment_plan, plan_type_review_with_allocation,
     )
-    from lecture_analyzer.web.views import review_status_summary
 
     client = _processed_client(m1_env)
-    page = client.get(f"/courses/{m1_env.course_id}").text
 
-    def badge(text: str) -> str:
-        match = re.search(r"</svg>总复习(?: <span class=\"chip state-stale\">([^<]+)</span>)?</a>", text)
-        return match.group(1) if match and match.group(1) else ""
+    def marks() -> tuple[str, str]:
+        """「讲义」表格里这一章、第一种题型的状态。"""
+        url = f"/courses/{m1_env.course_id}/review?mode=points"
+        found = [re.search(r"<tbody>.*?</td><td>([^<]*)</td>", dialog(client.get(address).text, "handout"), re.S)
+                 for address in (url, url.replace("points", "types"))]
+        return tuple(match.group(1) if match else "" for match in found)
 
-    assert badge(page) == ""  # 从未生成（missing）不算待更新/待生成，不挂红标
+    missing, stale, ready = "还没写", "旧了，笔记更新过", "最新"
+    assert marks()[0] == missing
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
         store = ExamPlanStore(library)
@@ -451,38 +467,30 @@ def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(
             memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
                                     primary.fingerprint, type_json, profile)
 
-        # R12：只用按章节模式并已全部生成，另一模式从未生成（missing）时不显示红标
+        # R12：只写了按章节的，按题型从没写过：各说各的
         save_chapter_ready()
-        summary = review_status_summary(library, course)
-        assert summary.chapter["ready"] == 1 and summary.types["missing"] > 0
-        assert summary.label == ""
+        assert marks() == (ready, missing)
         save_ready()
-        assert review_status_summary(library, course).label == ""
-    page = client.get(f"/courses/{m1_env.course_id}").text
-    assert badge(page) == ""
+    assert marks() == (ready, ready)
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
         memory = CourseMemory(library)
         profile = m1_env.cfg.profile_for_step("review")
-        # 仅主项题型 stale：入口应报待更新
+        # 只是某个题型旧了，不赖到章节头上
         memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
                                 "old-fp", type_json, profile)
-        assert review_status_summary(library, course).label == "待更新"
-    page = client.get(f"/courses/{m1_env.course_id}").text
-    assert badge(page) == "待更新"
+    assert marks() == (ready, stale)
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
         memory = CourseMemory(library)
         profile = m1_env.cfg.profile_for_step("review")
-        # 题型恢复 ready，仅章节 stale：入口仍报待更新
+        # 题型恢复最新，只有章节旧了
         memory.save_type_review(course.id, primary.input.target.name, primary.input.target.key,
                                 primary.fingerprint, type_json, profile)
         memory.save_review(course.id, chapters[0].input.chapter, "old-fp", chapter_json, profile)
-        assert review_status_summary(library, course).label == "待更新"
-    page = client.get(f"/courses/{m1_env.course_id}").text
-    assert badge(page) == "待更新"
+    assert marks() == (stale, ready)
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
@@ -491,9 +499,8 @@ def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(
         # 章节只是旧格式：可升级，不算待更新/待生成
         old_format = json.dumps({"overview_md": "", "entries": [], "format_version": 1}, ensure_ascii=False)
         memory.save_review(course.id, chapters[0].input.chapter, chapter_fp, old_format, profile)
-        assert review_status_summary(library, course).label == "可升级"
-    page = client.get(f"/courses/{m1_env.course_id}").text
-    assert badge(page) == "可升级"
+    assert marks() == ("最新（以前的格式，可以重写）", ready)
+    assert not notice(client.get(f"/courses/{m1_env.course_id}/review?mode=points").text)  # 只是格式旧：不劝更新
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
@@ -504,9 +511,7 @@ def test_course_page_review_badge_shared_status_and_independent_plan_note_hints(
         store = ExamPlanStore(library)
         store.save_edit(course, ExamPlan(exam_form="闭卷", single_type_per_kp=True))
         library.set_step_extra(m1_env.lecture_id, "extract", plan_fp="old-note-plan")
-        assert review_status_summary(library, course).label == ""
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert badge(page) == ""
-    assert "当前有未确认的修改" in page and "的笔记按旧版考试方案整理" in page
+    assert "改过以后还没存好" in page and "考试分值改过，这一讲还是按旧分值写的" in page
 
 

@@ -72,9 +72,9 @@ def test_upload_and_ask_with_attachment_from_web(m1_env, monkeypatch):
     asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="附件里的题目怎么做？",
                   lecture="", attachment=attachment["id"])
     page = client.get(asked.headers["location"]).text
-    assert "题目.txt" in page and "附件" in page and "F1" in page
+    assert "题目.txt" in page and "你加的文件" in page and ">你带的文件</a>" in page
     assert f'href="{url}/{attachment["id"]}"' in page
-    assert "data-attach-drop" in page and "把文件拖到这里" in page and "只用于这一次提问" in page
+    assert "加图片或文件" in page and "可以直接拖进来，截图能粘贴" in page and "只用于这一问" in page
 
     _post(client, f"/courses/{m1_env.course_id}/qa/1/delete")
     assert client.get(f"{url}/{attachment['id']}").status_code == 404

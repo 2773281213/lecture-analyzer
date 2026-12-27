@@ -1,0 +1,85 @@
+<!doctype html>
+{# 每一页的底座。课内（页面数据里有 course）：左边书脊、右边书页；课外：上面一条「书架」、下面正文；首页自己排。
+   页面在最前面 set 这几样：
+     nav   在哪一页：shelf 首页 / review 看重点 / course 每节课 / lecture 一节课 / qa 问问题 / exam、materials、report、
+           course-settings 从「更多」进去的 / settings、jobs、add、error 课外
+     css   用哪个样式文件：shelf.css、review.css、lesson.css、pages.css
+   正文写在 block main 里，自己给出 <main class="page flow" id="main" tabindex="-1">。
+   往「更多」里加东西用 block more_reading、more_course、more_offers、more_rest，见下面「更多」那一段。 #}
+{% import "_head.html" as head with context %}
+{% import "_parts.html" as ui_part with context %}
+{% set ui = ui_prefs(request) %}
+{% set looks = looks_of(request) %}
+{% set toast_flash = take_flash(request) %}
+{% set in_course = course is defined and course %}
+{% set bar = spine(course if in_course else none) %}
+<html class="ui" {{ head.html_attrs(ui, looks) }}>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}课程书架{% endblock %}</title>
+  {{ head.early_script() }}
+  <link rel="icon" href="/static/app.ico?v={{ static_version }}">
+  {% for file in ["vendor/fonts/fonts.css", "covers.css", "shell.css", css] | select %}<link rel="stylesheet" href="/static/{{ file }}?v={{ static_version }}">
+  {% endfor %}
+  <script defer src="/static/shell.js?v={{ static_version }}"></script>
+  <script defer src="/static/ui.js?v={{ static_version }}"></script>
+  {% block head %}{% endblock %}
+</head>
+<body{% if in_course %} data-cover="{{ bar.cover }}" data-course="{{ course.id }}"{% elif nav == "shelf" %} class="home"{% endif %} data-csrf="{{ csrf_token }}">
+<a class="skip" href="#main">跳到正文</a>
+{% if nav == "shelf" %}
+{% block shelf %}{% endblock %}
+{% else %}
+<div class="{{ 'app' if in_course else 'bare' }}">
+  {% if in_course %}{% include "_spine.html" %}{% else %}
+  <header class="bare-top"><a class="back" href="/">{{ ui_part.icon("back") }}书架</a>{{ ui_part.now(bar) }}</header>
+  {% endif %}
+  {% block main %}{% endblock %}
+</div>
+{% endif %}
+{% if in_course %}
+{# 「更多」：课内每一页都是它，从书脊翻出来。各页往里加：
+   block more_reading  「看的时候」那一组，只有看重点有；连标题一起写
+   block more_course   「这门课」那一组最上面，比如一节课的「管理这一讲」
+   block more_offers   「可做可不做」里再加一条，用 part.offer(一条)；别的几条来自 offers.py
+   block more_rest     排在它们后面、不用提醒的一行，用 part.row(…) #}
+{% set url = "/courses/%d" % course.id %}
+<dialog class="flap" tabindex="-1" id="flap-more" aria-labelledby="flap-more-title">
+  {{ ui_part.flap_head("flap-more", "更多") }}
+  {% block more_reading %}{% endblock %}
+  <h3>这门课</h3>
+  {% block more_course %}{% endblock %}
+  {{ ui_part.row("考试日期和题型", "老师说到考试的话、考前报告也在里面", bar.menu.exam, url ~ "#exam-plan") }}
+  {{ ui_part.row("课件", "", "%d 份" % bar.menu.slides if bar.menu.slides else "还没有", url ~ "#materials") }}
+  {{ ui_part.row("加这门课的录音", "", "", "/add?course=%d" % course.id) }}
+  {{ ui_part.row("接着改 AI 整理好的资料" if bar.menu.has_ai else "让 AI 整理一份", "" if bar.menu.has_ai else "读完全部录音和课件，按考试题型写一份", "", url ~ "/review?mode=ai#change") }}
+  {{ ui_part.row("这门课的设置", "改名、换封面、写给 AI 的要求、花了多少、删除", "", url ~ "/settings") }}
+  <h3>软件</h3>
+  {{ ui_part.row("设置", "", "", "/settings") }}
+  {{ ui_part.row("处理记录", "", "", "/jobs") }}
+  <div data-offers>
+  {# 只露第一条，其余折着：窗口 860 高时整层不用滚 #}
+  {% set extra %}{% block more_offers %}{% endblock %}{% endset %}{% set tail %}{% block more_rest %}{% endblock %}{% endset %}
+  {% set optional = [] %}{% for item in bar.menu.offers %}{% set _ = optional.append(ui_part.offer(item)) %}{% endfor %}
+  {% for piece in [extra, tail] if piece | trim %}{% set _ = optional.append(piece) %}{% endfor %}
+  {% if optional %}
+  <h3>可做可不做</h3>
+  {{ optional[0] }}
+  {% if optional | length > 1 %}<details class="fold" data-more-offers><summary>还有 {{ optional | length - 1 }} 件可做可不做</summary>{{ optional[1:] | join }}</details>{% endif %}
+  {% endif %}
+  </div>
+</dialog>
+{% if bar.courses | length > 1 %}{% include "_swap.html" %}{% endif %}
+{% endif %}
+{% include "_looks.html" %}
+<div class="toast" id="toast" role="status"{% if toast_flash %} data-kind="{{ toast_flash.kind }}"{% else %} hidden{% endif %}><span data-toast-text>{% if toast_flash %}{{ toast_flash.message }}{% if toast_flash.link %} <a href="{{ toast_flash.link.href }}">{{ toast_flash.link.label }}</a>{% endif %}{% endif %}</span>{% if toast_flash and toast_flash.undo %}<form method="post" action="{{ toast_flash.undo[0] }}"><input type="hidden" name="csrf" value="{{ csrf_token }}">{% for name, value in toast_flash.undo[1] %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}<button class="link">撤销</button></form>{% endif %}<button type="button" class="x" data-toast-close aria-label="关上提示">{{ ui_part.icon("close") }}</button></div>
+<div class="dock" id="dock" role="dialog" aria-label="前后几句" hidden>
+  <header><button type="button" class="play" data-dock-play aria-label="播放"></button><b data-dock-title></b><button type="button" class="x" data-dock-close aria-label="关上">{{ ui_part.icon("close") }}</button></header>
+  <p class="note" data-dock-none hidden>录音不在这台电脑上，放回原来的文件夹就能听。</p>
+  <div class="lines-box" data-dock-lines></div>
+  <footer><a class="link" data-dock-open href="/">打开这一讲</a></footer>
+  <audio data-dock-audio preload="none"></audio>
+</div>
+</body>
+</html>

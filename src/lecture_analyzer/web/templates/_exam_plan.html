@@ -1,15 +1,16 @@
-{# 课程页的考试方案卡片（需要 course、all_lectures 和 exam_plan_page.plan_context 的数据） #}
-{% from "_forms.html" import csrf_field %}
-
+{# 一门课的「考试」：日期、怎么考、老师说到考试的话、考前报告、老师说不用细看的（数据见 course_page.course_view 和 exam_plan_page.plan_context）。
+   从录音里找到了考试说明、等用户确认时，这一页就是一件事：对不对。 #}
+{% import "_parts.html" as part with context %}
+{% from "_fields.html" import csrf, hear with context %}
 {% macro evidence_line(ev) -%}
 {% if ev.source == "lecture" %}
-<span class="plan-source{{ ' is-unverified' if not ev.verified }}">课堂{% if ev.seq %} 第{{ ev.seq }}讲{% endif %}{% if ev.lecture_id and ev.t is not none %} <a class="appear" href="/lectures/{{ ev.lecture_id }}?t={{ ev.t }}">{{ ev.t | ts }}</a>{% endif %}：{% if ev.quote %}「{{ ev.quote }}」{% endif %}{% if not ev.verified %}（原话未核对上，请确认）{% endif %}</span>
+<span class="plan-source">{% if ev.quote %}<span class="said">「{{ ev.quote }}」</span>{% endif %}{% if ev.lecture_id and ev.seq %} {{ hear(ev.lecture_id, ev.seq, ev.t) }}{% endif %}{% if not ev.verified %}<b class="bad">录音里没找到这句原话，你看看对不对</b>{% endif %}</span>
 {% elif ev.source == "material" %}
-<span class="plan-source">资料{% if ev.quote %}：「{{ ev.quote }}」{% endif %}</span>
+<span class="plan-source">课件或资料里{% if ev.quote %}：「{{ ev.quote }}」{% endif %}</span>
 {% elif ev.quote %}
-<span class="plan-source">考试说明：「{{ ev.quote }}」</span>
+<span class="plan-source">考试通知：「{{ ev.quote }}」</span>
 {% else %}
-<span class="plan-source">用户填写</span>
+
 {% endif %}
 {%- endmacro %}
 
@@ -17,513 +18,266 @@
 {% for key, label in QUESTION_TYPES.items() %}<option value="{{ key }}"{{ " selected" if key == selected }}>{{ label }}</option>{% endfor %}
 {%- endmacro %}
 
-{% macro analyze_form(label) -%}
-<form method="post" action="/courses/{{ course.id }}/exam-plan/analyze" class="form-card plan-analyze">
-  {{ csrf_field() }}
-  <label class="field"><span class="field-label">从哪一讲分析（开课第一讲通常会交代怎么考）</span>
-    <select name="lecture">
-      {% for lecture in all_lectures %}
-      <option value="{{ lecture.id }}"{{ " selected" if lecture.id == exam_plan_source }}>第 {{ lecture.seq }} 讲{% if lecture.title %} {{ lecture.title }}{% endif %}{% if lecture.step_state("transcribe") != "done" %}（还没转写）{% endif %}</option>
-      {% else %}<option value="">（还没有讲）</option>{% endfor %}
-    </select>
-  </label>
-  <label class="field"><span class="field-label">老师的考试说明（可选，最优先采用：例如「闭卷，选择 40 分、名词解释 5×4 分、简答 4×5 分、病例分析 20 分；简答写机制和临床应用」）</span>
-    <textarea name="user_text" rows="4" maxlength="6000">{{ exam_plan_stored.user_text if exam_plan_stored else "" }}</textarea>
-  </label>
-  <p class="form-actions">
-    <button class="button">{{ label }}</button>
-    <span class="muted small">也会参考已导入的考试通知、复习提纲和往年试题的题型；只调用一次模型</span>
-  </p>
-</form>
+{# 一句老师的话：说到考试的涂黄；第几讲那里点开能看前后几句 #}
+{% macro told(text, h, t, mark=false) -%}
+<li><p class="said">{% if mark %}<span class="hl">{{ text }}</span>{% else %}{{ text }}{% endif %}</p><p class="under">{{ hear(h.lecture_id, h.seq, t) }}{% if h.name %}<a class="link" href="{{ url }}/review#k-{{ h.key }}">{{ h.name }}</a>{% endif %}</p></li>
 {%- endmacro %}
 
-<section class="block plan-card" id="exam-plan">
-  <h2>考试方案 <span class="chip state-{{ {'confirmed': 'done', 'draft': 'failed', 'skipped': 'skipped'}.get(course.exam_plan, 'running') }}">{{ EXAM_PLAN_LABELS[course.exam_plan] }}</span></h2>
-  {% if course.exam_plan == "draft" %}
-  <p class="notice">考试方案已分析好，请核对、修改后点「保存并确认」：确认后才会接着整理笔记，之后的知识点分析、总复习和考前报告都以它为依据。</p>
-  {% elif course.exam_plan == "unset" %}
-  <p class="muted">先弄清这门课怎么考（考核方式、题型分值、老师规定的答题要求），再按它分析知识点。处理到第一讲整理笔记之前会自动分析并停下等你确认；也可以现在就分析，或直接在下面填写。</p>
-  {% elif course.exam_plan == "skipped" %}
-  <p class="muted">已跳过考试方案：后续分析不使用考试方案。可以随时分析或填写，确认后按方案重新整理。</p>
-  {% endif %}
+{% set plan = exam_plan_form or exam_plan %}
+{% set asking = course.exam_plan == "draft" %}
+{% set edit_open = exam_plan_fill_rules or (exam_plan and exam_plan_unconfirmed and not asking) %}
+{% set types = exam_plan.question_types | selectattr("name") | list if exam_plan else [] %}
+{% set best = types | sum(attribute="total_points") if types else 0 %}
 
-  {% if course.exam_plan == "confirmed" and exam_plan_unconfirmed %}
-  <p class="notice small">当前有未确认的修改，点「保存并确认」后才生效</p>
-  {% endif %}
+{# ---- 「其余的，不填也行」里的一行，填过的和空的是同一个样子 ---- #}
+{% macro drop_row(item=none) %}<button type="button" class="x plan-row-remove" aria-label="删掉这一行">{{ part.icon("close") }}</button>{% if item %}<div class="plan-item-evidence">{{ evidence_line(item.evidence) }}</div>{% endif %}{% endmacro %}
+{% macro more_rows(kind, words) %}<div class="plan-row-bar"><button type="button" class="btn plain" data-plan-add="{{ kind }}">{{ part.icon("plus") }}{{ words }}</button><span class="note" data-plan-limit="{{ kind }}" hidden>最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行</span></div>{% endmacro %}
+{% macro rule_row(r=none, ref="") %}{% set kind = r.question_type if r else "" %}
+<li><input type="hidden" name="rule_ref" value="{{ ref }}">
+  <select name="rule_type" aria-label="哪种题"><option value="">所有题</option>{% for name in plan.question_types | map(attribute="name") | select | unique if plan %}<option value="{{ name }}"{{ " selected" if name == kind }}>{{ name }}</option>{% endfor %}{% if kind and kind not in (plan.question_types | map(attribute="name") | list) %}<option value="{{ kind }}" selected>{{ kind }}</option>{% endif %}</select>
+  <input name="rule_text" maxlength="300" value="{{ r.text if r }}" placeholder="比如：要写出作用机制和临床应用" aria-label="答题要求">{{ drop_row(r) }}</li>
+{% endmacro %}
+{% macro scope_row(x=none, ref="") %}
+<li><input type="hidden" name="scope_ref" value="{{ ref }}">
+  <select name="scope_kind" aria-label="考不考">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}"{{ " selected" if x and key == x.kind }}>{{ label }}</option>{% endfor %}</select>
+  <input name="scope_text" maxlength="300" value="{{ x.text if x }}" placeholder="比如：第十四章" aria-label="考试范围">{{ drop_row(x) }}</li>
+{% endmacro %}
+{% macro comp_row(c=none, ref="") %}
+<li class="share"><input type="hidden" name="comp_ref" value="{{ ref }}">
+  <input name="comp_name" maxlength="40" value="{{ c.name if c }}" placeholder="比如：期末考试" aria-label="哪一部分">
+  <label class="how-much">占 <input name="comp_percent" inputmode="decimal" value="{{ '%g' | format(c.percent) if c and c.percent }}" aria-label="占百分之几"> %</label>{{ drop_row(c) }}</li>
+{% endmacro %}
 
-  {% if exam_plan_suggestions %}
-  <p class="notice small" id="plan-rule-suggestions">
-    发现 {{ exam_plan_suggestions | length }} 条可以转成程序规则的重点：{{ exam_plan_suggestion_text }}
-    <a class="button button-quiet small" href="/courses/{{ course.id }}?fill_rules=1#exam-plan">填入规则</a>
-  </p>
-  {% endif %}
+{# 各章占多少分的一段：从哪一章到哪一章，占多少。交上去的名字、范围、百分之几由 lesson.js 算，没动过的原样交回去。
+   以前绑的几章不连着时先写成字，点「重新选」才换成下拉 #}
+{% macro chapter_options(chosen) %}<option value="">选一章</option>{% for c in exam_plan_chapters %}<option value="{{ c.index }}"{{ " selected" if c.index == chosen }}>{{ c.name if c.name[:1] == "第" and "章" in c.name[:6] else "第 %d 章 %s" % (c.index, c.name) }}</option>{% endfor %}{% endmacro %}
+{% macro cw_fields(id, ref, w) %}{% for name, value in [("id", id), ("ref", ref), ("name", w.label if w else ""), ("range", w.chapter_range if w else ""), ("percent", "%g" | format(w.percent) if w and w.percent else "")] %}<input type="hidden" name="cw_{{ name }}" value="{{ value }}">{% endfor %}{% endmacro %}
+{% macro span_row(w=none, ref="") %}
+{% set mine = exam_plan_chapters | selectattr("group", "equalto", w.label) | map(attribute="index") | list if w else [] %}
+{% set odd = mine and mine[-1] - mine[0] + 1 != mine | length %}
+<li class="share" data-span data-chapters="{{ mine | join(" ") }}">{{ cw_fields("r%d" % ref if w else "", ref, w) }}
+  {% if exam_plan_chapters %}<span class="span-pick"{{ " hidden" if odd }}><label>从 <select data-from aria-label="从哪一章">{{ chapter_options(mine[0] if mine) }}</select></label><label>到 <select data-to aria-label="到哪一章">{{ chapter_options(mine[-1] if mine) }}</select></label></span>
+  {% if odd %}<span class="span-odd"><span>第 {{ mine | join("、") }} 章</span><button type="button" class="link" data-repick>重新选</button></span>{% endif %}
+  {% else %}<b>{{ w.label if w }}</b>{% endif %}
+  <label class="how-much">占 <input data-share inputmode="decimal" value="{{ "%g" | format(w.percent) if w and w.percent }}" aria-label="占多少"> <span data-unit-name>%</span></label>{{ drop_row(w) }}{% if exam_plan_chapters %}<p class="note plan-item-evidence" data-span-points></p>{% endif %}</li>
+{% endmacro %}
+{# 最后一行：没选到的章。占多少是剩下的，不用填 #}
+{% macro rest_row(w=none, ref="") %}
+<li class="share rest-span" data-rest{{ " hidden" if not w }}>{{ cw_fields("r%d" % ref if w else "n0", ref, w) }}
+  <span><b>其余各章</b><span class="note" data-rest-chapters></span></span><span class="how-much" data-rest-share>{% if w and w.percent %}占 {{ "%g" | format(w.percent) }}%{% endif %}</span><button type="button" class="x" data-rest-clear aria-label="删掉这一行" hidden>{{ part.icon("close") }}</button>{% if w %}<div class="plan-item-evidence">{{ evidence_line(w.evidence) }}</div>{% endif %}</li>
+{% endmacro %}
 
-  {% if course.exam_plan == "confirmed" and exam_plan and (exam_plan.chapter_weights or exam_plan.single_type_per_kp or exam_plan.min_per_chapter) %}
-  <div class="plan-rules-readonly" id="exam-plan-rules">
-    {% if exam_plan.chapter_weights %}
-    <p class="small"><strong>章节分值分布</strong>（{{ exam_plan_distribution_state }}）</p>
-    <ul class="plan-list small">
-      {% for g in exam_plan_display_groups %}
-      <li>{{ g.label }} {{ '%g' | format(g.percent) }}%{% if not g.rest %}：{{ g.chapters | join('、') if g.chapters else '待绑定章节' }}{% elif g.chapters %}（{{ g.chapters | join('、') }}）{% endif %}</li>
-      {% endfor %}
-    </ul>
-    {% endif %}
-    {% if exam_plan.single_type_per_kp or exam_plan.min_per_chapter >= 1 %}
-    <p class="small"><strong>出题约束</strong>（{{ exam_plan_constraints_state }}）：{% if exam_plan.single_type_per_kp %}同一知识点只出一种题型{% if exam_plan.min_per_chapter >= 1 %}；{% endif %}{% endif %}{% if exam_plan.min_per_chapter >= 1 %}每章至少 1 个考点{% endif %}</p>
-    {% endif %}
-  </div>
-  {% endif %}
+{# 一种题型一行：叫什么、几题、每题几分，右边是这一种多少分。题数和每题几分都有时由脚本算（lesson.js）；
+   不知道几题的，直接在右边写这一种多少分。归类和说明在下面折着的 type_more 里，两处一行对一行。 #}
+{% macro type_row(t=none, ref="") %}{% set auto = t and t.count and t.points_each %}
+<li class="kind{{ " auto" if auto }}"><input type="hidden" name="qt_ref" value="{{ ref }}">
+  <input class="name" name="qt_name" maxlength="40" value="{{ t.name if t else "" }}" placeholder="比如 名词解释" aria-label="题型叫什么">
+  <span class="each"><input name="qt_count" inputmode="numeric" value="{{ t.count or "" if t else "" }}" aria-label="几题"> 题，每题 <input name="qt_points" inputmode="decimal" value="{{ "%g" | format(t.points_each) if t and t.points_each else "" }}" aria-label="每题几分"> 分</span>
+  <span class="sum"><input name="qt_total" inputmode="decimal" value="{{ "%g" | format(t.total_points) if t and t.total_points else "" }}" aria-label="这一种一共几分"{{ " readonly" if auto }}> 分</span>
+  <button type="button" class="x plan-row-remove" aria-label="删掉这一种">{{ part.icon("close") }}</button></li>
+{%- endmacro %}
+{% macro type_more(t=none) %}
+<li><b data-plan-name>{{ t.name if t else "新加的题型" }}</b><select name="qt_key" aria-label="算哪一类">{{ type_options(t.key if t else "other") }}</select>
+  <input name="qt_note" maxlength="300" value="{{ t.note if t else "" }}" placeholder="说明，如 从前六章出" aria-label="说明">
+  {% if t %}<div class="plan-item-evidence">{{ evidence_line(t.evidence) }}</div>{% endif %}</li>
+{%- endmacro %}
 
-  {% if not exam_plan %}
-  {{ analyze_form("分析考试方案") }}
-  {% endif %}
+{# 一眼看完的「怎么考」：闭卷、多久、多少分，再是每种题几题几分 #}
+{% macro glance() %}
+  {% set facts = [exam_plan.exam_form if exam_plan.exam_form, "%d 分钟" % exam_plan.duration_minutes if exam_plan.duration_minutes, "总分 %g 分" % exam_plan.total_points if exam_plan.total_points] | select | list %}
+  {% if facts %}<p class="facts">{{ facts | join("，") }}</p>{% endif %}
+  {% if types and types | length > exam_plan_phantom_other_count %}
+  <ul class="kinds">{% for q in types if q.count or q.total_points or q.name != "其他" %}<li><a href="{{ url }}/review?mode=types&type={{ q.name | urlencode }}" title="看按这种题写的考点"><b>{{ q.name }}</b><span class="how">{% if q.count %}{{ q.count }} 题{% endif %}{% if q.count and q.points_each %}，每题 {{ "%g" | format(q.points_each) }} 分{% endif %}</span><span class="points">{% if q.total_points %}{{ "%g" | format(q.total_points) }} 分{% endif %}</span>{% if best %}<span class="bar" aria-hidden="true"><i style="width: {{ (100 * (q.total_points or 0) / best) | round(1) }}%"></i></span>{% endif %}</a>
+    {% if asking and q.evidence %}<div class="from">{{ evidence_line(q.evidence) }}</div>{% endif %}</li>{% endfor %}</ul>
+  {% if not best %}<p class="note">还没有填分值。</p>{% endif %}
+  {% if best and exam_plan.types_total and exam_plan.total_points and exam_plan.types_total != exam_plan.total_points %}<p class="note bad">各题型加起来 {{ "%g" | format(exam_plan.types_total) }} 分，和总分 {{ "%g" | format(exam_plan.total_points) }} 分对不上。</p>{% endif %}
+  {% elif exam_plan %}<p class="note">题型还没填好。</p>{% endif %}
+  {% if exam_plan.answer_rules or exam_plan.scope or exam_plan.components or exam_plan.chapter_weights or exam_plan.single_type_per_kp or exam_plan.min_per_chapter %}
+  <details class="fold rules" id="exam-plan-rules"{{ " open" if asking }}><summary>答题要求、考试范围{% if exam_plan.chapter_weights %}、各章占多少分{% endif %}</summary><dl>
+    {% if exam_plan.answer_rules %}<div><dt>答题要求</dt>{% for r in exam_plan.answer_rules %}<dd>{% if r.question_type %}{{ r.question_type }}：{% endif %}{{ r.text }}{% if asking %}{{ evidence_line(r.evidence) }}{% endif %}</dd>{% endfor %}</div>{% endif %}
+    {% if exam_plan.scope %}<div><dt>考试范围</dt>{% for s in exam_plan.scope %}<dd>{{ SCOPE_LABELS.get(s.kind, s.kind) }}：{{ s.text }}{% if asking %}{{ evidence_line(s.evidence) }}{% endif %}</dd>{% endfor %}</div>{% endif %}
+    {% if exam_plan.chapter_weights %}<div><dt>各章占多少分（{{ exam_plan_distribution_state }}）</dt>{% for g in exam_plan_display_groups %}<dd>{{ g.label }} {{ '%g' | format(g.percent) }}%{% if not g.rest %}：{{ g.chapters | join('、') if g.chapters else '还没选是哪几章' }}{% elif g.chapters %}（{{ g.chapters | join('、') }}）{% endif %}</dd>{% endfor %}</div>{% endif %}
+    {% if exam_plan.single_type_per_kp or exam_plan.min_per_chapter >= 1 %}<div><dt>出题规则（{{ exam_plan_constraints_state }}）</dt><dd>{{ ["同一个考点只出一种题" if exam_plan.single_type_per_kp, "每章至少考一个" if exam_plan.min_per_chapter >= 1] | select | join("；") }}</dd></div>{% endif %}
+    {% if exam_plan.components %}<div><dt>平时和期末</dt><dd>{% for c in exam_plan.components %}{{ c.name }}{% if c.percent %} {{ "%g" | format(c.percent) }}%{% endif %}{% if not loop.last %}，{% endif %}{% endfor %}</dd></div>{% endif %}
+  </dl></details>{% endif %}
+{% endmacro %}
 
-  {% if exam_plan or course.exam_plan != "skipped" %}
-  <details class="plan-edit"{{ " open" if exam_plan }}>
-    <summary>{{ "核对和修改" if exam_plan else "不分析，直接填写" }}</summary>
-    {% set plan = exam_plan_form if exam_plan_form is defined and exam_plan_form else exam_plan %}
-    <form method="post" action="/courses/{{ course.id }}/exam-plan/save" class="form-card plan-form" data-memory-incomplete="{{ '1' if exam_plan_memory_incomplete else '' }}">
-      {{ csrf_field() }}
-      <div class="field-row">
-        <label class="field"><span class="field-label">考核方式</span>
-          <input name="exam_form" maxlength="60" value="{{ plan.exam_form if plan else '' }}" placeholder="如 闭卷笔试"></label>
-        <label class="field"><span class="field-label">考试时长（分钟）</span>
-          <input name="duration_minutes" inputmode="numeric" value="{{ plan.duration_minutes if plan and plan.duration_minutes else '' }}"></label>
-        <label class="field"><span class="field-label">卷面总分</span>
+{# 「改一改」展开的表格，和「从录音里找」 #}
+{% macro editing() %}
+  {% if all_lectures %}<section class="sheet-box" id="plan-find" hidden><h3>从录音里找老师说的考试安排</h3>
+    <form method="post" action="{{ url }}/exam-plan/analyze">{{ csrf() }}
+      <label class="field"><span>从哪一讲找，第一讲通常会说怎么考</span><select name="lecture">{% for lecture in all_lectures %}<option value="{{ lecture.id }}"{{ " selected" if lecture.id == exam_plan_source }}>第 {{ lecture.seq }} 讲{% if lecture.title %} {{ lecture.title }}{% endif %}{% if lecture.step_state("transcribe") != "done" %}（还没转成文字）{% endif %}</option>{% endfor %}</select></label>
+      <label class="field"><span>老师发的考试通知，有就粘贴进来，以它为准</span><textarea name="user_text" rows="4" maxlength="6000" placeholder="比如：闭卷，选择 40 分、名词解释 5×4 分、简答 4×5 分、病例分析 20 分">{{ exam_plan_stored.user_text if exam_plan_stored else "" }}</textarea></label>
+      <p class="note">{{ "找到后先给你核对，会换掉现在填的。" if exam_plan else "找到后先给你核对。" }}</p>
+      <div class="btns"><button class="btn line">开始找</button><button type="button" class="btn plain" data-toggle="plan-find">先不找</button></div></form></section>{% endif %}
+
+  <section class="sheet-box" id="plan-edit"{{ "" if edit_open else " hidden" }}>
+    <form method="post" action="/courses/{{ course.id }}/exam-plan/save" class="plan-form" id="plan-form" data-memory-incomplete="{{ '1' if exam_plan_memory_incomplete else '' }}">
+      {{ csrf() }}
+      {% set rows = plan.question_types if plan else [] %}
+      <ul class="kind-rows" data-plan-list="qt" data-plan-max="{{ EXAM_PLAN_MAX_TYPES | default(12) }}">
+        {% for t in rows %}{{ type_row(t, loop.index0) }}{% else %}{{ type_row() }}{% endfor %}
+      </ul>
+      <div class="kind-foot">
+        <button type="button" class="btn plain" data-plan-add="qt">{{ part.icon("plus") }}加一种题型</button>
+        <p class="total" data-plan-total aria-live="polite">{% if plan and plan.types_total %}一共 <b>{{ "%g" | format(plan.types_total) }}</b> 分{% endif %}</p>
+      </div>
+      <p class="note" data-plan-limit="qt" hidden>最多 {{ EXAM_PLAN_MAX_TYPES | default(12) }} 种</p>
+      <p class="note">不知道有几题，就只在右边写这一种多少分。</p>
+
+      {% set more = plan and (plan.answer_rules or plan.scope or plan.chapter_weights or plan.components or plan.single_type_per_kp or plan.min_per_chapter) %}
+      <details class="fold more"{{ " open" if exam_plan_fill_rules or (exam_plan_memory_incomplete and more) }}><summary>其余的，不填也行</summary>
+      <div class="fields">
+        <label class="field"><span>总分</span>
           <input name="total_points" inputmode="decimal" value="{{ '%g' | format(plan.total_points) if plan and plan.total_points else '' }}"></label>
+        <label class="field"><span>考多久（分钟）</span>
+          <input name="duration_minutes" inputmode="numeric" value="{{ plan.duration_minutes if plan and plan.duration_minutes else '' }}"></label>
+        <label class="field"><span>闭卷还是开卷</span>
+          <input name="exam_form" maxlength="60" value="{{ plan.exam_form if plan else '' }}" placeholder="如 闭卷笔试"></label>
       </div>
-
-      <h3>题型与分值</h3>
-      {% if exam_plan_phantom_other_count %}
-      <p class="notice small" id="phantom-other">
-        检测到 {{ exam_plan_phantom_other_count }} 条旧版留下的空白「其他」题型行（没有题数、分值和说明）。
-        <button class="button button-quiet small" type="submit" form="clean-other-form">一键清理这 {{ exam_plan_phantom_other_count }} 条空白「其他」行</button>
-        <span class="muted">不会重新整理已有笔记、无模型费用。</span>
-      </p>
-      {% endif %}
-      <div class="table-wrap">
-        <table class="plan-table plan-qt-table">
-          <thead><tr><th>题型</th><th>归类</th><th>题数</th><th>每题分值</th><th>合计</th><th>占比</th><th>说明</th><th class="plan-row-actions"></th></tr></thead>
-          <tbody data-plan-list="qt" data-plan-max="{{ EXAM_PLAN_MAX_TYPES | default(12) }}">
-          {% for t in (plan.question_types if plan else []) %}
-          <tr>
-            <td><input type="hidden" name="qt_ref" value="{{ loop.index0 }}"><input name="qt_name" maxlength="40" value="{{ t.name }}" aria-label="题型"></td>
-            <td><select name="qt_key" aria-label="归类">{{ type_options(t.key) }}</select></td>
-            <td><input name="qt_count" inputmode="numeric" value="{{ t.count or '' }}" aria-label="题数"></td>
-            <td><input name="qt_points" inputmode="decimal" value="{{ '%g' | format(t.points_each) if t.points_each else '' }}" aria-label="每题分值"></td>
-            <td><input name="qt_total" inputmode="decimal" value="{{ '%g' | format(t.total_points) if t.total_points else '' }}" aria-label="合计分值" title="有题数和每题分值时自动计算"></td>
-            <td class="small">{{ '%.0f%%' | format(t.share * 100) if t.share else '—' }}</td>
-            <td><input name="qt_note" maxlength="300" value="{{ t.note }}" aria-label="说明"></td>
-            <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
-          </tr>
-          <tr class="plan-evidence"><td colspan="8">{{ evidence_line(t.evidence) }}</td></tr>
-          {% endfor %}
-          {% for _ in range(3) %}
-          <tr class="plan-blank">
-            <td><input type="hidden" name="qt_ref" value=""><input name="qt_name" maxlength="40" placeholder="新增题型" aria-label="题型"></td>
-            <td><select name="qt_key" aria-label="归类">{{ type_options("other") }}</select></td>
-            <td><input name="qt_count" inputmode="numeric" aria-label="题数"></td>
-            <td><input name="qt_points" inputmode="decimal" aria-label="每题分值"></td>
-            <td><input name="qt_total" inputmode="decimal" aria-label="合计分值"></td>
-            <td></td>
-            <td><input name="qt_note" maxlength="300" aria-label="说明"></td>
-            <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
-          </tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <div class="plan-row-bar">
-        <button type="button" class="button button-quiet small plan-add" data-plan-add="qt"><svg class="i"><use href="#i-plus"/></svg>新增题型</button>
-        <span class="muted small plan-limit-hint" data-plan-limit="qt" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_TYPES | default(12) }} 行）</span>
-      </div>
-      <p class="muted small">点「删除」或清空整行内容可删除这一行。有题数和每题分值时合计和占比自动计算{% if plan and plan.types_total %}；现在各题型合计 {{ '%g' | format(plan.types_total) }} 分{% endif %}。</p>
-
-      <h3>答题要求</h3>
+      <h3>每种题算哪一类</h3>
+      <p class="note">选「其他」的，存好时会看名字自动认。</p>
+      <ul class="plan-list kind-more" data-plan-side="qt">{% for t in rows %}{{ type_more(t) }}{% else %}{{ type_more() }}{% endfor %}</ul>
+      {# 下面几样都是一句话问一件事：有几条写几条，最后总留一行空的 #}
+      <h3>老师说过答题要怎么写吗？</h3>
       <ul class="plan-list" data-plan-list="rule" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
-        {% for r in (plan.answer_rules if plan else []) %}
-        <li><input type="hidden" name="rule_ref" value="{{ loop.index0 }}">
-          <input name="rule_type" maxlength="40" value="{{ r.question_type }}" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
-          <input name="rule_text" maxlength="300" value="{{ r.text }}" class="plan-long" aria-label="答题要求">
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
-          <div class="plan-item-evidence">{{ evidence_line(r.evidence) }}</div></li>
-        {% endfor %}
-        {% for _ in range(2) %}
-        <li><input type="hidden" name="rule_ref" value="">
-          <input name="rule_type" maxlength="40" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
-          <input name="rule_text" maxlength="300" placeholder="新增答题要求，如「简答题要写出作用机制和临床应用」" class="plan-long" aria-label="答题要求">
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-        {% endfor %}
+        {% for r in (plan.answer_rules if plan else []) %}{{ rule_row(r, loop.index0) }}{% endfor %}{{ rule_row() }}
       </ul>
-      <div class="plan-row-bar">
-        <button type="button" class="button button-quiet small plan-add" data-plan-add="rule"><svg class="i"><use href="#i-plus"/></svg>新增答题要求</button>
-        <span class="muted small plan-limit-hint" data-plan-limit="rule" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
-      </div>
+      {{ more_rows("rule", "再加一条") }}
 
-      <h3>考试范围</h3>
+      <h3>老师说过哪些考、哪些不考吗？</h3>
       <ul class="plan-list" data-plan-list="scope" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
-        {% for s in (plan.scope if plan else []) %}
-        <li><input type="hidden" name="scope_ref" value="{{ loop.index0 }}">
-          <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}"{{ " selected" if key == s.kind }}>{{ label }}</option>{% endfor %}</select>
-          <input name="scope_text" maxlength="300" value="{{ s.text }}" class="plan-long" aria-label="范围说明">
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
-          <div class="plan-item-evidence">{{ evidence_line(s.evidence) }}</div></li>
-        {% endfor %}
-        {% for _ in range(2) %}
-        <li><input type="hidden" name="scope_ref" value="">
-          <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
-          <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明">
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-        {% endfor %}
+        {% for x in (plan.scope if plan else []) %}{{ scope_row(x, loop.index0) }}{% endfor %}{{ scope_row() }}
       </ul>
-      <div class="plan-row-bar">
-        <button type="button" class="button button-quiet small plan-add" data-plan-add="scope"><svg class="i"><use href="#i-plus"/></svg>新增考试范围</button>
-        <span class="muted small plan-limit-hint" data-plan-limit="scope" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
-      </div>
+      {{ more_rows("scope", "再加一条") }}
 
-      <h3>章节分值分布与出题约束</h3>
-      <label class="check-label"><input type="checkbox" name="single_type_per_kp" value="1"{{ " checked" if plan and plan.single_type_per_kp }}> 同一知识点只出一种题型</label>
-      <label class="check-label"><input type="checkbox" name="min_per_chapter" value="1"{{ " checked" if plan and plan.min_per_chapter >= 1 }}> 每章至少 1 个考点</label>
-      <div class="table-wrap">
-        <table class="plan-table">
-          <thead><tr><th>名称</th><th>范围提示</th><th>占比 %</th><th class="plan-row-actions"></th></tr></thead>
-          <tbody data-plan-list="cw" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
-          {% for w in (plan.chapter_weights if plan else []) %}
-          <tr>
-            <td><input type="hidden" name="cw_id" value="r{{ loop.index0 }}"><input type="hidden" name="cw_ref" value="{{ loop.index0 }}"><input name="cw_name" maxlength="40" value="{{ w.label }}" aria-label="分组名称"></td>
-            <td><input name="cw_range" maxlength="10" value="{{ w.chapter_range }}" placeholder="如 1-6 / rest" aria-label="范围提示"></td>
-            <td><input name="cw_percent" inputmode="decimal" value="{{ '%g' | format(w.percent) if w.percent else '' }}" aria-label="占比"></td>
-            <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
-          </tr>
-          {% if exam_plan_group_summaries and w.label in exam_plan_group_summaries %}
-          {% set summary = exam_plan_group_summaries[w.label] %}
-          <tr class="plan-evidence"><td colspan="4">已选 {{ summary.count }} 章 · 共 {{ summary.kp_total }} 个知识点（可考 {{ summary.kp_studiable }}）</td></tr>
-          {% endif %}
-          <tr class="plan-evidence"><td colspan="4">{{ evidence_line(w.evidence) }}</td></tr>
-          {% endfor %}
-          {% for _ in range(2) %}
-          <tr class="plan-blank">
-            <td><input type="hidden" name="cw_id" value="n{{ loop.index0 }}"><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
-            <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
-            <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
-            <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
-          </tr>
-          {% endfor %}
-          </tbody>
-        </table>
+      <h3>各章占多少分？</h3>
+      {% set weights = plan.chapter_weights if plan else [] %}
+      <div class="weights" data-weights>
+        {% if exam_plan_chapters %}
+        <p class="note">老师说过「前六章占一半」这样的话才要填。没选到的章，都算进最后一行。</p>
+        {% elif weights %}<p class="note">考点还没有分章，先照原来的留着。分好以后在这里选哪几章。</p>
+        {% else %}<p class="note">录音整理好、分出章以后，在这里选哪几章占多少分。</p>{% endif %}
+        {% if exam_plan_chapter_warning %}<p class="note">{{ exam_plan_chapter_warning }}</p>{% endif %}
+        {% if exam_plan_memory_incomplete %}<p class="note bad">{{ exam_plan_memory_incomplete_message }}</p>{% endif %}
+        <div class="btns units" role="group" aria-label="按什么填" data-units hidden><button type="button" class="btn plain" data-unit="points" aria-pressed="false">按分数填</button><button type="button" class="btn plain" data-unit="percent" aria-pressed="true">按百分之几填</button></div>
+        <ul class="plan-list" data-plan-list="cw" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
+          {% for w in weights %}{{ rest_row(w, loop.index0) if w.chapter_range == "rest" else span_row(w, loop.index0) }}{% endfor %}
+          {% if not weights | selectattr("chapter_range", "equalto", "rest") | list %}{{ rest_row() }}{% endif %}
+        </ul>
+        <p class="note bad" data-weights-note role="status" hidden></p>
+        {# 每一章现在算在哪一段：由 lesson.js 跟着上面选的改 #}
+        {% for row in exam_plan_chapters %}{% set mine = namespace(id="") %}{% for w in weights %}{% if row.group and w.label == row.group %}{% set mine.id = "r%d" % loop.index0 %}{% endif %}{% endfor %}<input type="hidden" name="ch_name" value="{{ row.name }}"><input type="hidden" name="ch_group" value="{{ mine.id }}" data-points="{{ row.kp_total }}">{% endfor %}
       </div>
-      <div class="plan-row-bar">
-        <button type="button" class="button button-quiet small plan-add" data-plan-add="cw"><svg class="i"><use href="#i-plus"/></svg>新增分组</button>
-        <span class="muted small plan-limit-hint" data-plan-limit="cw" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
-      </div>
-      {% if exam_plan and exam_plan.chapter_weights and exam_plan_distribution_state %}
-      <p class="muted small">章节分布：{{ exam_plan_distribution_state }}</p>
-      {% endif %}
+      {% if exam_plan_chapters %}{{ more_rows("cw", "加几章") }}{% endif %}
+      {% if exam_plan and exam_plan.chapter_weights and exam_plan_distribution_state %}<p class="note">各章的分数{{ exam_plan_distribution_state }}</p>{% endif %}
 
-      {% if exam_plan_chapters %}
-      {% if exam_plan_chapter_warning %}<p class="notice small">{{ exam_plan_chapter_warning }}</p>{% endif %}
-      <h4>章节归组</h4>
-      {% if exam_plan_memory_incomplete %}<p class="notice small exam-plan-memory-warning">{{ exam_plan_memory_incomplete_message }}</p>{% endif %}
-      <div class="table-wrap">
-        <table class="plan-table chapter-group-table">
-          <thead><tr><th>序号</th><th>章名</th><th>讲次</th><th>知识点数（可考）</th><th>线索</th><th>所属组</th></tr></thead>
-          <tbody>
-          {% for row in exam_plan_chapters %}
-          <tr>
-            <td>{{ row.index }}</td>
-            <td>{{ row.name }}</td>
-            <td>{{ row.lectures }}</td>
-            <td>{{ row.kp_total }}（{{ row.kp_studiable }}）</td>
-            <td class="small">{{ row.clue }}</td>
-            <td>
-              <input type="hidden" name="ch_name" value="{{ row.name }}">
-              <select name="ch_group" aria-label="所属组">
-                <option value=""{{ " selected" if not row.group }}>请选择</option>
-                {% for w in (plan.chapter_weights if plan else []) %}
-                <option value="r{{ loop.index0 }}"{{ " selected" if row.group == w.label }}>{{ w.label }}</option>
-                {% endfor %}
-                {% for _ in range(2) %}
-                <option value="n{{ loop.index0 }}">（未命名新分组）</option>
-                {% endfor %}
-              </select>
-            </td>
-          </tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <p class="muted small">每组下方显示已选章数与知识点数；之后新增的章节会自动归入「其余章节」（rest）组。</p>
-      {% else %}
-      {% if exam_plan_memory_incomplete %}
-      <h4>章节归组</h4>
-      <p class="notice small exam-plan-memory-warning">{{ exam_plan_memory_incomplete_message }}</p>
-      {% endif %}
-      <p class="muted small">整理出课程章节后，可在这里为各组选择对应章节</p>
-      {% endif %}
+      <h3>写考前报告时怎么挑考点？</h3>
+      <label class="tick"><input type="checkbox" name="single_type_per_kp" value="1"{{ " checked" if plan and plan.single_type_per_kp }}> 同一个考点只出一种题</label>
+      <label class="tick"><input type="checkbox" name="min_per_chapter" value="1"{{ " checked" if plan and plan.min_per_chapter >= 1 }}> 每章至少考一个</label>
 
-      <h3>成绩构成</h3>
+      <h3>平时和期末各占多少？</h3>
       <ul class="plan-list" data-plan-list="comp" data-plan-max="{{ EXAM_PLAN_MAX_ITEMS | default(30) }}">
-        {% for c in (plan.components if plan else []) %}
-        <li><input type="hidden" name="comp_ref" value="{{ loop.index0 }}">
-          <input name="comp_name" maxlength="40" value="{{ c.name }}" class="plan-short" aria-label="组成部分">
-          <input name="comp_percent" inputmode="decimal" value="{{ '%g' | format(c.percent) if c.percent else '' }}" class="plan-num" aria-label="占比"> <span>%</span>
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button>
-          <div class="plan-item-evidence">{{ evidence_line(c.evidence) }}</div></li>
-        {% endfor %}
-        {% for _ in range(2) %}
-        <li><input type="hidden" name="comp_ref" value="">
-          <input name="comp_name" maxlength="40" placeholder="如 期末考试" class="plan-short" aria-label="组成部分">
-          <input name="comp_percent" inputmode="decimal" class="plan-num" aria-label="占比"> <span>%</span>
-          <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-        {% endfor %}
+        {% for c in (plan.components if plan else []) %}{{ comp_row(c, loop.index0) }}{% endfor %}{{ comp_row() }}
       </ul>
-      <div class="plan-row-bar">
-        <button type="button" class="button button-quiet small plan-add" data-plan-add="comp"><svg class="i"><use href="#i-plus"/></svg>新增成绩构成</button>
-        <span class="muted small plan-limit-hint" data-plan-limit="comp" hidden>已达上限（最多 {{ EXAM_PLAN_MAX_ITEMS | default(30) }} 行）</span>
-      </div>
+      {{ more_rows("comp", "再加一项") }}
 
-      {% if plan and plan.not_mentioned %}<p class="muted small">老师没有提到：{{ plan.not_mentioned | join("、") }}</p>{% endif %}
+      {% if plan and plan.not_mentioned %}<p class="note">老师没有提到：{{ plan.not_mentioned | join("、") }}</p>{% endif %}
 
+      </details>
       {% if exam_plan_choice %}
-      <fieldset class="plan-renotes">
-        <legend>确认后，已经整理好的 {{ exam_plan_noted }} 讲笔记怎么办？</legend>
-        <label class="plan-choice">
-          <input type="radio" name="renotes" value="keep" checked>
-          <span><strong>只更新打分与总复习</strong>（默认）：已有笔记保持不变，不产生整理笔记的费用；以后新处理的讲使用新方案。</span>
-        </label>
-        <label class="plan-choice">
-          <input type="radio" name="renotes" value="all">
-          <span><strong>按新方案重新整理全部讲的笔记</strong>{% if exam_plan_estimate %}：{{ exam_plan_estimate }}{% else %}：费用与耗时暂时无法估算（仅供参考）{% endif %}</span>
-        </label>
-      </fieldset>
+      <div class="plan-renotes">
+        <p><b>写好的 {{ exam_plan_noted }} 讲笔记不会变，照样能看。</b>以后新整理的，按新的写。</p>
+        <label class="tick"><input type="checkbox" name="renotes" value="all" data-ask="重写会换掉现在的笔记，有时会变少。确定吗？"> 写好的笔记也重写一遍</label>
+        <p class="note cost">重写会换掉现在的笔记，有时会变少。{{ exam_plan_estimate or "要花多少、多久暂时估不出来" }}</p>
+      </div>
       {% endif %}
 
-      <p class="form-actions">
-        <button class="button" name="action" value="confirm"{% if exam_plan_memory_incomplete %} disabled{% endif %}>保存并确认</button>
-        <button class="button button-quiet" name="action" value="save"{% if exam_plan_memory_incomplete %} disabled{% endif %}>只保存</button>
-      </p>
+      <div class="btns">
+        <button class="btn {{ "line" if asking else "go" }}" name="action" value="confirm"{% if exam_plan_memory_incomplete %} disabled{% endif %}>存好</button>
+        <button class="btn plain" name="action" value="save"{% if exam_plan_memory_incomplete %} disabled{% endif %}>先存着，暂时不用</button>
+      </div>
     </form>
-    <template data-plan-tpl="qt">
-      <tr class="plan-blank">
-        <td><input type="hidden" name="qt_ref" value=""><input name="qt_name" maxlength="40" placeholder="新增题型" aria-label="题型"></td>
-        <td><select name="qt_key" aria-label="归类">{{ type_options("other") }}</select></td>
-        <td><input name="qt_count" inputmode="numeric" aria-label="题数"></td>
-        <td><input name="qt_points" inputmode="decimal" aria-label="每题分值"></td>
-        <td><input name="qt_total" inputmode="decimal" aria-label="合计分值"></td>
-        <td></td>
-        <td><input name="qt_note" maxlength="300" aria-label="说明"></td>
-        <td class="plan-row-actions"><button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></td>
-      </tr>
-    </template>
-    <template data-plan-tpl="rule">
-      <li><input type="hidden" name="rule_ref" value="">
-        <input name="rule_type" maxlength="40" placeholder="适用题型（可空）" class="plan-short" aria-label="适用题型">
-        <input name="rule_text" maxlength="300" placeholder="新增答题要求，如「简答题要写出作用机制和临床应用」" class="plan-long" aria-label="答题要求">
-        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-    </template>
-    <template data-plan-tpl="scope">
-      <li><input type="hidden" name="scope_ref" value="">
-        <select name="scope_kind" class="plan-short" aria-label="类型">{% for key, label in SCOPE_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select>
-        <input name="scope_text" maxlength="300" placeholder="新增，如「第十四章不考」" class="plan-long" aria-label="范围说明">
-        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-    </template>
-    <template data-plan-tpl="cw">
-      <tr class="plan-blank">
-        <td><input type="hidden" name="cw_id" value=""><input type="hidden" name="cw_ref" value=""><input name="cw_name" maxlength="40" placeholder="新增分组，如 前六章" aria-label="分组名称"></td>
-        <td><input name="cw_range" maxlength="10" placeholder="1-6 / rest" aria-label="范围提示"></td>
-        <td><input name="cw_percent" inputmode="decimal" aria-label="占比"></td>
-        <td class="plan-row-actions"><button type="button" class="button button-quiet small cw-remove">删除</button></td>
-      </tr>
-    </template>
-    <template data-plan-tpl="comp">
-      <li><input type="hidden" name="comp_ref" value="">
-        <input name="comp_name" maxlength="40" placeholder="如 期末考试" class="plan-short" aria-label="组成部分">
-        <input name="comp_percent" inputmode="decimal" class="plan-num" aria-label="占比"> <span>%</span>
-        <button type="button" class="button button-quiet small plan-row-remove" aria-label="删除这一行">删除</button></li>
-    </template>
-    <script>
-    (function () {
-      var container = document.currentScript ? document.currentScript.parentElement : null;
-      var form = container ? container.querySelector("form.plan-form") : null;
-      if (!form) return;
-      var focusSelectors = {
-        qt: 'input[name="qt_name"]',
-        rule: 'input[name="rule_type"]',
-        scope: 'input[name="scope_text"]',
-        cw: 'input[name="cw_name"]',
-        comp: 'input[name="comp_name"]'
-      };
-      var nextCwIndex = 0;
-      form.querySelectorAll('input[name="cw_id"]').forEach(function (input) {
-        var match = /^n(\d+)$/.exec(input.value || "");
-        if (match) {
-          var idx = parseInt(match[1], 10);
-          if (idx >= nextCwIndex) nextCwIndex = idx + 1;
-        }
-      });
+    <template data-plan-tpl="qt">{{ type_row() }}{{ type_more() }}</template>
+    <template data-plan-tpl="rule">{{ rule_row() }}</template>
+    <template data-plan-tpl="scope">{{ scope_row() }}</template>
+    <template data-plan-tpl="cw">{{ span_row() }}</template>
+    <template data-plan-tpl="comp">{{ comp_row() }}</template>
+    {% if exam_plan and not asking %}<div class="btns other-ways">{% if all_lectures %}<button type="button" class="btn plain" data-toggle="plan-find" aria-controls="plan-find" aria-expanded="false"{{ " disabled" if exam_job }}>从录音里重新找</button>{% endif %}{{ no_plan() }}</div>{% endif %}
+  </section>
+{% endmacro %}
 
-      function rowCount(list) {
-        if (!list) return 0;
-        if (list.tagName === "TBODY") return list.querySelectorAll("tr:not(.plan-evidence)").length;
-        return list.children.length;
-      }
+{% macro forget_blank() %}{% if exam_plan_phantom_other_count and not asking %}<div class="note" id="phantom-other">有 {{ exam_plan_phantom_other_count }} 行只写着「其他」，没有题数和分值。<button class="link" form="clean-other-form">清掉这 {{ exam_plan_phantom_other_count }} 行</button>，不用重写笔记。</div>
+  <form id="clean-other-form" method="post" action="{{ url }}/exam-plan/clean-other" data-confirm="清掉以后，表格里还没存的改动会丢掉。继续吗？" hidden>{{ csrf() }}</form>{% endif %}
+  {% if exam_plan_suggestions %}<p class="note" id="plan-rule-suggestions">老师的话里有 {{ exam_plan_suggestions | length }} 条能直接用来分配题目：{{ exam_plan_suggestion_text }} <a class="link" href="{{ url }}?fill_rules=1#exam-plan">填进表格</a></p>{% endif %}{% endmacro %}
 
-      function refreshAddButtons() {
-        form.querySelectorAll("button[data-plan-add]").forEach(function (button) {
-          var kind = button.getAttribute("data-plan-add");
-          var list = form.querySelector('[data-plan-list="' + kind + '"]');
-          var max = parseInt(list && list.getAttribute("data-plan-max") || "0", 10);
-          var full = max > 0 && rowCount(list) >= max;
-          button.disabled = full;
-          var hint = form.querySelector('[data-plan-limit="' + kind + '"]');
-          if (hint) hint.hidden = !full;
-        });
-      }
+{% macro no_plan() %}{% if course.exam_plan != "skipped" %}<form method="post" action="{{ url }}/exam-plan/skip" data-confirm="这门课不设题型和分值？按题型看重点时会先按常见题型分，以后可以再填。">{{ csrf() }}<button class="btn plain">{{ "都不对，先不设" if asking else "这门课不设" }}</button></form>{% endif %}{% endmacro %}
 
-      // 记忆不完整时按钮默认禁用，但用户删光全部分组行（或清空全部组名）后应恢复可用：
-      // 服务端本就放行「整套删除分布」，前端据此解除两个保存按钮的禁用。
-      var saveButtons = Array.prototype.slice.call(form.querySelectorAll('button[name="action"]'));
-      function refreshSaveButtons() {
-        var incomplete = form.getAttribute("data-memory-incomplete") === "1";
-        var anyGroup = Array.prototype.some.call(
-          form.querySelectorAll('input[name="cw_name"]'),
-          function (input) { return (input.value || "").trim() !== ""; }
-        );
-        saveButtons.forEach(function (button) { button.disabled = incomplete && anyGroup; });
-      }
-
-      function syncOption(input) {
-        var row = input.closest("tr");
-        var idInput = row ? row.querySelector('input[name="cw_id"]') : null;
-        if (!idInput) return;
-        form.querySelectorAll('select[name="ch_group"] option').forEach(function (option) {
-          if (option.value === idInput.value) option.textContent = input.value || "（未命名新分组）";
-        });
-      }
-
-      function addRow(kind) {
-        var list = form.querySelector('[data-plan-list="' + kind + '"]');
-        var tpl = container.querySelector('template[data-plan-tpl="' + kind + '"]');
-        if (!list || !tpl || !tpl.content) return;
-        var max = parseInt(list.getAttribute("data-plan-max") || "0", 10);
-        if (max > 0 && rowCount(list) >= max) {
-          refreshAddButtons();
-          return;
-        }
-        var fragment = tpl.content.cloneNode(true);
-        var row = fragment.firstElementChild;
-        if (!row) return;
-        if (kind === "cw") {
-          var newId = "n" + nextCwIndex++;
-          var idInput = row.querySelector('input[name="cw_id"]');
-          if (idInput) idInput.value = newId;
-          form.querySelectorAll('select[name="ch_group"]').forEach(function (select) {
-            var opt = document.createElement("option");
-            opt.value = newId;
-            opt.textContent = "（未命名新分组）";
-            select.appendChild(opt);
-          });
-        }
-        list.appendChild(row);
-        form.dataset.dirty = "1";
-        refreshSaveButtons();
-        refreshAddButtons();
-        var focusTarget = focusSelectors[kind] ? row.querySelector(focusSelectors[kind]) : null;
-        if (focusTarget) focusTarget.focus();
-      }
-
-      form.addEventListener("input", function (event) {
-        if (event.target && event.target.matches('input[name="cw_name"]')) {
-          syncOption(event.target);
-          refreshSaveButtons();
-        }
-      });
-
-      form.addEventListener("click", function (event) {
-        var addBtn = event.target.closest("button[data-plan-add]");
-        if (addBtn) {
-          addRow(addBtn.getAttribute("data-plan-add"));
-          return;
-        }
-        var cwRemove = event.target.closest("button.cw-remove");
-        if (cwRemove) {
-          var cwRow = cwRemove.closest("tr");
-          var idInput = cwRow ? cwRow.querySelector('input[name="cw_id"]') : null;
-          if (!idInput) return;
-          var id = idInput.value;
-          form.querySelectorAll('select[name="ch_group"]').forEach(function (select) {
-            Array.prototype.forEach.call(select.options, function (option) {
-              if (option.value === id) option.remove();
-            });
-            if (select.value === id) select.value = "";
-          });
-          var cwSibling = cwRow.nextElementSibling;
-          while (cwSibling && cwSibling.tagName === "TR" && !cwSibling.querySelector('input[name="cw_id"]')) {
-            var cwNext = cwSibling.nextElementSibling;
-            cwSibling.remove();
-            cwSibling = cwNext;
-          }
-          cwRow.remove();
-          form.dataset.dirty = "1";
-          refreshSaveButtons();
-          refreshAddButtons();
-          return;
-        }
-        var removeBtn = event.target.closest("button.plan-row-remove");
-        if (removeBtn) {
-          var tr = removeBtn.closest("tr");
-          if (tr) {
-            var sibling = tr.nextElementSibling;
-            while (sibling && sibling.classList.contains("plan-evidence")) {
-              var next = sibling.nextElementSibling;
-              sibling.remove();
-              sibling = next;
-            }
-            tr.remove();
-          } else {
-            var li = removeBtn.closest("li");
-            if (li) li.remove();
-          }
-          form.dataset.dirty = "1";
-          refreshAddButtons();
-        }
-      });
-
-      form.querySelectorAll('input[name="cw_name"]').forEach(function (input) {
-        syncOption(input);
-      });
-      refreshSaveButtons();
-      refreshAddButtons();
-    })();
-    </script>
-    {% if exam_plan_phantom_other_count %}
-    {# 独立的小表单（按钮用 form 属性关联）：只提交 CSRF，不带上表格里还没保存的修改 #}
-    <form id="clean-other-form" method="post" action="/courses/{{ course.id }}/exam-plan/clean-other" data-confirm="清理后表格里尚未保存的修改会丢失，继续吗？" hidden>{{ csrf_field() }}</form>
-    {% endif %}
-  </details>
-  {% endif %}
-
-  {% if exam_plan_stale_notes %}
-  <div class="plan-stale">
-    <span class="muted small">{{ exam_plan_stale_label }}的笔记按旧版考试方案整理。</span>
-    <form method="post" action="/courses/{{ course.id }}/exam-plan/renotes" class="inline-form">
-      {{ csrf_field() }}
-      {% for lecture in exam_plan_stale_notes %}<input type="hidden" name="lecture" value="{{ lecture.id }}">{% endfor %}
-      <button class="button button-quiet small">按新方案重新整理</button>
-    </form>
-  </div>
-  {% endif %}
-
-  {% if exam_plan %}
-  <details class="plan-reanalyze">
-    <summary>重新分析</summary>
-    {{ analyze_form("重新分析（覆盖上面的内容）") }}
-  </details>
-  {% endif %}
-
-  {% if course.exam_plan != "skipped" %}
-  <form method="post" action="/courses/{{ course.id }}/exam-plan/skip" class="form-actions" data-confirm="跳过考试方案？后续分析不使用考试方案，可以随时回来分析或填写。">
-    {{ csrf_field() }}<button class="button button-quiet">跳过考试方案</button>
-  </form>
-  {% endif %}
+{# 日期、老师的话、考前报告、不用细看的 #}
+{% macro rest() %}
+<section class="told">
+  <h2 class="sec">老师说到考试的话{% if exam_lines %}<span class="many">{{ exam_lines | length }} 句</span>{% endif %}</h2>
+  {% set hot = exam_lines | sort(attribute="strong", reverse=true) %}
+  {% if hot %}<ul class="quotes">{% for h in hot[:6] %}{{ told(h.text, h, h.t, h.strong) }}{% endfor %}</ul>{% if hot | length > 6 %}<details class="fold"><summary>还有 {{ hot | length - 6 }} 句</summary><ul class="quotes">{% for h in hot[6:] %}{{ told(h.text, h, h.t, h.strong) }}{% endfor %}</ul></details>{% endif %}
+  {% else %}<p class="note">{{ "录音里没有找到。" if kp_total else "录音整理好以后会列在这里。" }}</p>{% endif %}
 </section>
+<section>
+  <h2 class="sec" id="report">考前报告</h2>
+  <div data-live="reports">
+  {% if report_job %}<p class="note">正在写，不用等它。写好会列在这里。</p>{% endif %}
+  {% if reports %}<ul class="past">{% for r in reports %}<li><a href="/reports/{{ r.id }}"><b>{{ r.title }}</b><span class="note">{{ r.day | cn_date }}写的{% if r.changes %}，之后{{ r.changes }}，内容旧了{% endif %}</span></a></li>{% endfor %}</ul>{% elif not report_job %}<p class="note">把考点按考到的可能性排个序，附上理由和老师的话。{{ "还没有写过。" if kp_total else "先整理好至少一讲才能写。" }}</p>{% endif %}
+  </div>
+  {% if kp_total and not report_job %}<div class="btns after"><button type="button" class="btn line" data-dialog="write-report">{{ "内容旧了，重新写一份" if reports and reports[0].changes else ("再写一份" if reports else "写一份考前报告") }}</button></div>{% endif %}
+</section>
+{% if skip_lines %}<details class="fold skipped"><summary>老师说不用细看的，{{ skip_lines | length }} 句</summary>
+  <p class="note">只说到其中一部分，整个考点不会因此从看重点里去掉。</p>
+  <ul class="quotes">{% for h in skip_lines %}{{ told(h.text, h, h.t) }}{% endfor %}</ul></details>{% endif %}
+{% endmacro %}
+
+{% macro day() %}
+<section class="exam-day"><div><h2 class="sec">哪天考</h2>
+  <p class="big"{% if not exam %} hidden{% endif %}>{% if exam %}{{ exam | cn_date }}<span>{{ exam_label }}</span>{% endif %}</p><p class="note"{% if exam %} hidden{% endif %}>还没填。填了以后，先考的会排到最前面。</p></div>
+  <button type="button" class="btn line" data-dialog="exam-day">{{ "改日期" if exam else "填考试日期" }}</button></section>
+{% if told_dates %}<details class="fold"><summary>老师说到考试时间的话，{{ told_dates[:6] | length }} 句</summary><ul class="quotes">{% for h in told_dates[:6] %}{{ told(h.text, {"lecture_id": h.lecture_id, "seq": h.seq}, h.start_ms) }}{% endfor %}</ul></details>
+{% elif kp_total %}<p class="note" data-no-day{% if exam %} hidden{% endif %}>录音里没有找到老师说几月几号考试。</p>{% endif %}
+{% endmacro %}
+
+{% if asking %}
+<header class="head"><div><h1>老师是这样说的，对吗？</h1><p>从录音里找到的考试安排。对了，笔记才会接着写。</p></div></header>
+<section class="plan" id="analysis">
+  {{ glance() }}
+  {{ forget_blank() }}
+  {% if exam_plan_memory_incomplete %}<p class="note bad">{{ exam_plan_memory_incomplete_message }}</p>{% endif %}
+  <div class="btns answer"><button class="btn go" form="plan-form" name="action" value="confirm"{{ " disabled" if exam_plan_memory_incomplete }}>就是这样</button>
+    <button type="button" class="btn line" data-toggle="plan-edit" aria-controls="plan-edit" aria-expanded="{{ 'true' if edit_open else 'false' }}">有不对的，改一改</button>{{ no_plan() }}
+    {% if all_lectures %}<button type="button" class="btn plain" data-toggle="plan-find" aria-controls="plan-find" aria-expanded="false"{{ " disabled" if exam_job }}>换一讲重新找</button>{% endif %}</div>
+  {{ editing() }}
+</section>
+<details class="fold later"><summary>考试日期、老师说到考试的话、考前报告</summary>{{ day() }}{{ rest() }}</details>
+{% else %}
+<header class="head"><div><h1>考试</h1></div></header>
+{{ day() }}
+<section class="plan" id="analysis">
+  <div class="with-button"><h2 class="sec">怎么考</h2>{% if exam_plan %}<button type="button" class="btn line" data-toggle="plan-edit" aria-controls="plan-edit" aria-expanded="{{ 'true' if edit_open else 'false' }}"><span class="shut">改一改</span><span class="opened">先不改</span></button>{% endif %}</div>
+  {% if exam_job %}<p class="note">正在从录音里找老师说的考试安排，不用等它。找到后给你核对。</p>
+  {% elif course.exam_plan == "unset" %}<p class="note">还没有填。整理录音时会自动从第一讲里找，找到后给你核对。也可以现在就找，或者自己填。</p>
+  {% elif course.exam_plan == "skipped" %}<p class="note">你选了这门课不设题型和分值。随时可以再填。</p>
+  {% elif exam_plan_unconfirmed %}<div class="strip-note"><div><b>改过以后还没存好</b><p>在下面点「存好」以后，讲义才会按新的分值来。</p></div></div>{% endif %}
+  {% if exam_plan %}<div class="glance">{{ glance() }}</div>{% endif %}
+  {{ forget_blank() }}
+  <div class="btns after">{% if not exam_plan %}{% if all_lectures %}<button type="button" class="btn line" data-toggle="plan-find" aria-controls="plan-find" aria-expanded="false"{{ " disabled" if exam_job }}>从录音里找</button>{% endif %}<button type="button" class="btn line" data-toggle="plan-edit" aria-controls="plan-edit" aria-expanded="{{ 'true' if edit_open else 'false' }}">自己填</button>{{ no_plan() }}{% endif %}</div>
+  {{ editing() }}
+</section>
+{{ rest() }}
+{% endif %}
+{{ part.exam_dialog(course, exam, back="course") }}
+{% if kp_total %}
+<dialog class="card" id="write-report" aria-labelledby="write-report-title"><h2 id="write-report-title">写一份考前报告</h2><p class="note">把考点按考到的可能性排个序。可以离开这一页。</p>
+  <form class="analysis" method="post" action="{{ url }}/report">{{ csrf() }}
+    <details class="fold"><summary>只看其中几讲{% if materials %}、几份课件{% endif %}</summary>
+      <fieldset><legend class="note">不勾就是全部</legend><div class="btns">{% for lecture in all_lectures %}<label class="tick"><input type="checkbox" name="lecture" value="{{ lecture.seq }}">第 {{ lecture.seq }} 讲</label>{% endfor %}</div></fieldset>
+      {% if all_tags %}<label class="field"><span>或者只看带这个标签的</span><select name="tag"><option value="">不限</option>{% for t in all_tags %}<option>{{ t }}</option>{% endfor %}</select></label>{% endif %}
+      {% if materials %}<div class="btns">{% for row in materials %}<label class="tick"><input type="checkbox" name="material" value="{{ row.material.id }}">{{ row.material.title }}</label>{% endfor %}</div>{% endif %}</details>
+    <fieldset><legend>让谁来写，勾几个就取一致的意见</legend><div class="btns">{% for name in models %}<label class="tick"><input type="checkbox" name="model" value="{{ name }}"{{ " checked" if name == default_model }}>{{ name }}</label>{% else %}<span class="note">还没有能用的 AI，先到<a class="link" href="/settings#models">设置</a>里填好。</span>{% endfor %}</div></fieldset>
+    <div class="btns"><button class="btn go"{{ " disabled" if not models }}>开始写</button><button type="button" class="btn plain" data-close>先不写</button></div></form></dialog>
+{% endif %}

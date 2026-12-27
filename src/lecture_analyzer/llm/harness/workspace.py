@@ -263,13 +263,16 @@ def render_lecture_markdown_safe(library: Library, memory: Any, course: Any, lec
     return render_lecture_markdown(library, memory, course, lecture)
 
 
-def _transcript_text(library: Library, lecture: Any) -> str:
+def transcript_line(number: int, segment: Any) -> str:
+    """一句转写的写法 `[S编号][时间] 原文`；问答工作区和交接包共用，编号从 1 开始。"""
     from ...timecode import format_ms
 
+    return f"[S{number}][{format_ms(segment.start_ms)}] {segment.text}"
+
+
+def _transcript_text(library: Library, lecture: Any) -> str:
     lines = [f"# 第 {lecture.seq} 讲转写（{lecture.title or '未命名'}）", ""]
-    for index, segment in enumerate(library.segments(lecture.id), start=1):
-        stamp = format_ms(segment.start_ms)
-        lines.append(f"[S{index}][{stamp}] {segment.text}")
+    lines += [transcript_line(index, segment) for index, segment in enumerate(library.segments(lecture.id), start=1)]
     return "\n".join(lines) + "\n"
 
 

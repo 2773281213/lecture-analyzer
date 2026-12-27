@@ -45,7 +45,7 @@ def test_f1_first_binding_stale_form_missing_chapter_rejected(tmp_path):
         before = snapshot()
         response = _post(client, url, action=action, **stale)
         assert response.status_code == 400, response.text
-        assert "课程章节已更新，请刷新页面后重新核对分组" in response.text
+        assert "考点重新分过章了，刷新以后再选一遍" in response.text
         assert snapshot() == before
     # 完整 6 章表单确认成功，首组绑定 6 章
     response = _post(client, url, action="confirm", **fields)
@@ -71,7 +71,7 @@ def test_f1_fill_rules_page_warns_and_disables_during_rebuild(tmp_path):
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     job = JobStore(library).add(course, "rebuild", {"from_seq": None})
     page = client.get(f"/courses/{course.id}?fill_rules=1").text
-    assert "课程记忆正在重建或尚未整合完，完成后再核对章节分组" in page
+    assert "考点正在重新分章，或者还没有分好，等分好了再选各章占多少" in page
     assert re.search(r'name="action" value="confirm"[^>]*disabled', page)
     assert re.search(r'name="action" value="save"[^>]*disabled', page)
     JobStore(library).cancel(job.id)

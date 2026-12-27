@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 from rich.console import Console
@@ -93,17 +94,17 @@ def test_b1_5_job_page_elapsed_and_safe_log_tail(m1_env):
     client = _client(m1_env)
     html = client.get(f"/jobs/{job.id}").text
     assert 'id="job-elapsed"' in html
-    assert "查看失败日志（仅显示末尾 64 KB）" in html
+    assert "看详细记录，只有最后一段" in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
     assert "<script>alert(1)</script>" not in html
 
     jobs_html = client.get("/jobs").text
-    assert "data-job-filter" in jobs_html
-    assert 'data-job-row="failed"' in jobs_html
+    assert 'id="job-' in jobs_html
+    assert 'data-log-row="stop"' in jobs_html and "没做成" in jobs_html
 
 
 def test_b1_5_course_cost_panel_and_cli_cost_total_row(m1_env, monkeypatch):
-    """B-4(部分)：课程页展示本课费用汇总卡片，lec cost 表格末尾展示合计行。"""
+    """B-4(部分)：课程设置里「花了多少」列出本课费用，lec cost 表格末尾展示合计行。"""
     _run(m1_env)
     db = m1_env.cfg.data_dir / "lecture.db"
     p_priced = make_profile(name="claude", model="claude-opus-5-5", price_in=4.0, price_out=20.0)
@@ -113,14 +114,15 @@ def test_b1_5_course_cost_panel_and_cli_cost_total_row(m1_env, monkeypatch):
         library.log_call(None, "review", p_priced, Usage(50_000, 10_000), course_id=course.id)
 
     client = _client(m1_env)
-    html = client.get(f"/courses/{m1_env.course_id}").text
-    start = html.index('id="course-costs"')
-    cost_panel = html[start : html.index("</details>", start)]
+    html = client.get(f"/courses/{m1_env.course_id}/settings").text
+    start = html.index('id="costs"')
+    cost_panel = html[start : html.index("</table>", start)]
     # _run(m1_env) 2 次调用（$0.00028）+ 新增 2 次调用（$1.2000）= 4 次调用、合计约 $1.20
-    assert "本课模型费用汇总（4 次调用 · 合计约 $1.20）" in cost_panel
-    assert "本课合计约 1.20 美元" in cost_panel
-    assert "<td>extract</td><td>claude-opus-5-5</td><td>1</td><td>100000</td><td>20000</td><td>0.80</td>" in cost_panel
-    assert "<td>review</td><td>claude-opus-5-5</td><td>1</td><td>50000</td><td>10000</td><td>0.40</td>" in cost_panel
+    assert "一共用了 AI 4 次，约 1.20 美元" in cost_panel
+    rows = [re.sub(r"<[^>]+>", "|", row) for row in re.findall(r"<tr>(.*?)</tr>", cost_panel)]
+    cells = [[cell for cell in row.split("|") if cell] for row in rows]
+    assert ["extract", "claude-opus-5-5", "1", "100,000", "20,000", "0.80 美元"] in cells
+    assert ["review", "claude-opus-5-5", "1", "50,000", "10,000", "0.40 美元"] in cells
 
     console = Console(width=200)
     for module in (cli, cli_common, cli_materials):

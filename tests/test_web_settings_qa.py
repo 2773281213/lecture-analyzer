@@ -44,7 +44,7 @@ def test_settings_page_edits_keep_comments_and_never_show_keys(m1_env, clean_env
     env_file = m1_env.cfg.root / ".env"
     env_file.write_text("# 我的设置\nGEMINI_API_KEY=old-secret-value\nGEMINI_BASE_URL=\n", encoding="utf-8")
     page = client.get("/settings?welcome=1").text
-    assert "第一次使用" in page and "GEMINI_API_KEY" in page and "移到 Windows 凭据管理器" in page
+    assert "第一次用" in page and "GEMINI_API_KEY" in page and "挪到 Windows 凭据管理器" in page
 
     _post(client, "/settings/models/gemini", model="gemini-3.8-flash", base_url="https://relay.example")
     text = env_file.read_text(encoding="utf-8")
@@ -122,21 +122,21 @@ def test_qa_page_asks_and_links_sources(m1_env, monkeypatch):
                         lambda profile: RoutingProvider(routes, profile.model_copy(update={"model": "fake"})))
     client = _client(m1_env)
     empty = client.get(f"/courses/{m1_env.course_id}/qa").text
-    assert "你的问题" in empty and "还没有对话" in empty
+    assert "你的问题" in empty and "这门课还没问过" in empty
     asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="阿司匹林的剂量怎么分？", lecture="")
     assert asked.headers["location"] == f"/courses/{m1_env.course_id}/qa?thread=1"
     page = client.get(asked.headers["location"]).text
     assert f'<a class="cite" href="/lectures/{m1_env.lecture_id}?t=2000"' in page  # 点出处跳到录音的时间点
-    assert "出处（2）" in page and "这个期末一定会考" in page and "接着问" in page
+    assert "出处 2 处" in page and "这个期末一定会考" in page and "接着问" in page
     _post(client, f"/courses/{m1_env.course_id}/qa", question="那大剂量呢？", thread="1",
           lecture=str(m1_env.lecture_id))
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         turns = QAStore(library).thread(library.course_by_id(m1_env.course_id), 1)
     assert [t.lecture_id for t in turns] == [None, m1_env.lecture_id]
-    assert "限第 3 讲" in client.get(asked.headers["location"]).text
+    assert "只看第 3 讲" in client.get(asked.headers["location"]).text
     assert _post(client, f"/courses/{m1_env.course_id}/qa", question=" ").status_code == 400
     _post(client, f"/courses/{m1_env.course_id}/qa/1/delete")
-    assert "还没有对话" in client.get(f"/courses/{m1_env.course_id}/qa").text
+    assert "这门课还没问过" in client.get(f"/courses/{m1_env.course_id}/qa").text
 
 
 def test_qa_page_warns_when_answer_has_no_citations(m1_env, monkeypatch):
@@ -150,7 +150,7 @@ def test_qa_page_warns_when_answer_has_no_citations(m1_env, monkeypatch):
     client = _client(m1_env)
     asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="阿司匹林的剂量怎么分？", lecture="")
     page = client.get(asked.headers["location"]).text
-    assert "这条回答没有引用任何课程证据" in page and "出处（" not in page
+    assert "这个回答没写出自课里哪儿" in page and "出处（" not in page
 
 
 def test_qa_not_found_shows_next_steps(m1_env, monkeypatch):
@@ -164,8 +164,8 @@ def test_qa_not_found_shows_next_steps(m1_env, monkeypatch):
     client = _client(m1_env)
     asked = _post(client, f"/courses/{m1_env.course_id}/qa", question="期中考试在哪天？", lecture="")
     page = client.get(asked.headers["location"]).text
-    assert "换一种问法再问一次" in page and "把课件、题目或笔记作为附件" in page
-    assert 'id="qa-ask"' in page and "课程内容里没有找到答案" in page
+    assert "换一种问法" in page and "把题目或课件一起带上" in page
+    assert 'id="qa-ask"' in page and "课里没有找到答案" in page
 
 
 def test_qa_not_found_without_memory_has_no_dead_form_link(m1_env):
@@ -177,7 +177,7 @@ def test_qa_not_found_without_memory_has_no_dead_form_link(m1_env):
         course = library.course_by_id(m1_env.course_id)
         QAStore(library).add(course, None, 1, "期中考试在哪天？", result, ["fake"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert "还没有可用的课程记忆" in page
+    assert "现在还没有内容可以查" in page and "去看每节课" in page
     assert 'href="#qa-ask"' not in page
 
 
@@ -185,7 +185,7 @@ def test_failed_question_stays_in_thread_and_can_be_asked_again(m1_env, monkeypa
     # M4 验收实测：问答任务失败（中转站容量不足）后，问题在对话页上直接消失
     _run(m1_env)
     answer = json.dumps({"found": True, "answer_md": "小于 75 mg 抗血凝 [N1]", "supplement_md": ""}, ensure_ascii=False)
-    routes = {"QARetrieval": [LLMError("模型档案「gemini」暂时不可用（连接中断或服务端繁忙）"),
+    routes = {"QARetrieval": [LLMError("「gemini」暂时不可用（连接中断或服务端繁忙）"),
                               json.dumps({"knowledge_points": ["K1"], "lectures": []})],
               "QAAnswer": [answer]}
     monkeypatch.setattr(qa_module, "create_provider",
@@ -195,7 +195,7 @@ def test_failed_question_stays_in_thread_and_can_be_asked_again(m1_env, monkeypa
     failed_question = "考试安排是什么？"  # 不含知识点名称，检索失败时不会走词法兜底
     asked = _post(client, course_qa, question=failed_question, lecture=str(m1_env.lecture_id))
     page = client.get(asked.headers["location"]).text
-    assert "没有答成" in page and "暂时不可用" in page and "重新提问" in page and "接着问" in page
+    assert "没有答成" in page and "连不上 AI" in page and "看细节" in page and "再问一次" in page and "接着问" in page
     assert f'name="question" value="{failed_question}"' in page and f'name="lecture" value="{m1_env.lecture_id}"' in page
 
     other = _post(client, course_qa, question="另一个问题")
@@ -217,10 +217,10 @@ def test_qa_scope_only_offers_integrated_lectures(m1_env, tmp_path):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         later = library.add_lecture(library.course_by_id(m1_env.course_id), 4, [media])
     page = client.get(f"{course_qa}?lecture={later.id}").text
-    assert f'<option value="{later.id}" disabled>第 4 讲（还没处理）</option>' in page
+    assert f'<option value="{later.id}" disabled>第 4 讲（还没整理）</option>' in page
     assert f'<option value="{later.id}" selected' not in page  # 不预先选中还没处理的讲
-    assert "就这一讲提问" not in client.get(f"/lectures/{later.id}").text
-    assert "就这一讲提问" in client.get(f"/lectures/{m1_env.lecture_id}").text
+    assert "就这一讲问一个问题" not in client.get(f"/lectures/{later.id}").text
+    assert "就这一讲问一个问题" in client.get(f"/lectures/{m1_env.lecture_id}").text
     # 中文标题按字截断（M4 验收：「第1章 病毒绪论：……」被截成「第1章...」）
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         library.update_lecture(m1_env.lecture_id, title="第3章 药效学：量效关系、受体学说、影响药效的因素与不良反应")

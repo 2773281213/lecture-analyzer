@@ -39,10 +39,10 @@ def test_report_point_card_has_review_toggle_and_progress_follows_it(m1_env):
     ])
     client = _client(m1_env)
     page = client.get(f"/reports/{report_id}").text
-    assert page.count('class="review-toggle no-print"') == 1
+    assert page.count('class="review-toggle"') == 1
     assert 'name="back" value="report"' in page and f'name="report_id" value="{report_id}"' in page
     assert 'name="anchor" value="p-1"' in page
-    assert "复习进度：已复习 0/1 个考点" in page and "data-report-progress" in page
+    assert "一共 1 个考点</p>" in page and "data-report-progress" in page
 
     # 无脚本提交：回到这份报告的对应考点（不是课程页）
     csrf = _csrf(client, f"/reports/{report_id}")
@@ -54,7 +54,7 @@ def test_report_point_card_has_review_toggle_and_progress_follows_it(m1_env):
     assert toggled.status_code == 303
     assert toggled.headers["location"] == f"/reports/{report_id}#p-1"
     after = client.get(f"/reports/{report_id}").text
-    assert "复习进度：已复习 1/1 个考点" in after
+    assert "一共 1 个考点，看过 1 个</p>" in after
     assert 'aria-pressed="true"' in after and 'data-stale="0"' in after
 
     # 无刷新勾选走的就是这个 JSON 接口：返回全课进度，脚本据此更新计数

@@ -1,4 +1,4 @@
-"""网页里管理讲：添加一讲（可附一份固定对应的课件、添加后立即处理）、修改标题日期和类型、追加一节、
+"""网页里管理一讲：加一讲（可附一份固定对应的课件、添加后立即处理）、修改标题日期和类型、追加一节、
 处理或从某一步重做、手动指定课件页、删除一讲。耗时的操作都提交成后台任务。
 后台任务在处理别的讲时，这一讲照样可以追加节、删除（只有正在处理这一讲时不行，见 locks.py）。"""
 
@@ -18,9 +18,11 @@ from ..locks import UI_WAIT, hold, lecture_lock, memory_lock
 from ..materials import MaterialStore
 from ..pipeline.organize import delete_lecture, next_free_seq
 from ..pipeline.slides import parse_page_spec
+from ..recordings import RecordingMissing, check_earlier_parts
+from .course_page import seq_words
 from .forms import (
     LONG_FORM_BYTES, Form, enqueue, flash, gate_url, int_field, library_of, path_list, read_form, redirect,
-    run_params, submit_job, text_field,
+    keep_lectures, run_params, submit_run, text_field,
 )
 
 router = APIRouter()
@@ -40,13 +42,17 @@ def _lecture_fields(form: Form) -> dict[str, Any]:
 
 @router.post("/courses/{course_id}/lectures")
 async def add_lecture(request: Request, course_id: int) -> RedirectResponse:
-    form = await read_form(request, LONG_FORM_BYTES)
+    return add_from_form(request, await read_form(request, LONG_FORM_BYTES), course_id)
+
+
+def add_from_form(request: Request, form: Form, course_id: int) -> RedirectResponse:
+    """把选好的录音接成一讲；「加录音」里新开一门课时也走这里。"""
     media = path_list(form.get("paths", ""), "录音或录像文件", files_only=True)
     slides = path_list(form["slides"], "课件", files_only=True) if form.get("slides", "").strip() else []
     fields = _lecture_fields(form)
     with library_of(request) as library:
         course = library.course_by_id(course_id)
-        seq = int_field(form, "seq", "讲次", required=False) or next_free_seq(library, course)
+        seq = int_field(form, "seq", "第几讲", required=False) or next_free_seq(library, course)
         lecture = library.add_lecture(course, seq, media, **fields)
         if slides:  # 导入后固定对应到这一讲（后台任务，导入完才开始处理）
             enqueue(request, library, course, "import_material",
@@ -55,15 +61,19 @@ async def add_lecture(request: Request, course_id: int) -> RedirectResponse:
         if form.get("run") == "1":
             params = {"lectures": [lecture.id], "force": []}
             if course.slides == "unset" and not slides:
-                return redirect(gate_url(f"/lectures/{lecture.id}", params))
+                return redirect(gate_url(f"/courses/{course_id}", params))
             enqueue(request, library, course, "run", params)
-    return redirect(f"/lectures/{lecture.id}")
+    flash(request, f"加好了第 {lecture.seq} 讲" + ("，开始整理了" if form.get("run") == "1" else ""))
+    return redirect(f"/courses/{course_id}#chapters")
 
 
 @router.post("/courses/{course_id}/lectures/batch/preview", response_class=HTMLResponse)
 async def preview_batch_lectures(request: Request, course_id: int) -> HTMLResponse:
-    """批量添加多讲：先把文件按命名归组，显示预览表，用户确认后再真正创建。"""
-    form = await read_form(request, LONG_FORM_BYTES)
+    return preview_from_form(request, await read_form(request, LONG_FORM_BYTES), course_id)
+
+
+def preview_from_form(request: Request, form: Form, course_id: int) -> HTMLResponse:
+    """一次加好几讲：先把文件按名字归组，列成一张表给人核对，点了「加进去」才真的加。"""
     media = path_list(form.get("paths", ""), "录音或录像文件", files_only=True)
     fields = _lecture_fields(form)
     with library_of(request) as library:
@@ -79,43 +89,44 @@ async def preview_batch_lectures(request: Request, course_id: int) -> HTMLRespon
 
 @router.post("/courses/{course_id}/lectures/batch")
 async def add_batch_lectures(request: Request, course_id: int) -> RedirectResponse:
-    """确认批量添加：逐行创建讲；任何讲次冲突都在创建前拒绝，不会静默覆盖。"""
+    """确认批量添加：讲次相同的几行合成一讲；和已有的讲冲突时在创建前拒绝，不会静默覆盖。"""
     form = await read_form(request, LONG_FORM_BYTES, max_fields=2000)
     row_count = int_field(form, "row_count", "预览行数") or 0
     if row_count > 200:
         raise HTTPException(400, "一次最多添加 200 讲")
     fields = _lecture_fields(form)
-    rows: list[tuple[int, str, list[Path]]] = []
+    rows: dict[int, tuple[list[str], list[Path]]] = {}  # 讲次 → 填过的标题、按表里顺序接起来的文件
     for index in range(row_count):
         if form.get(f"include{index}") != "1":
             continue
-        seq = int_field(form, f"seq{index}", f"第 {index + 1} 行的讲次")
+        seq = int_field(form, f"seq{index}", f"第 {index + 1} 行的「第几讲」")
         if seq > 9999:
-            raise HTTPException(400, "讲次不能超过 9999")
+            raise HTTPException(400, "第几讲不能超过 9999")
         title = text_field(form, f"title{index}", "标题")
         files = path_list("\n".join(form.getlist(f"files{index}")), "录音或录像文件", files_only=True)
-        rows.append((seq, title, files))
+        titles, merged = rows.setdefault(seq, ([], []))
+        merged.extend(files)
+        if title and title not in titles:
+            titles.append(title)
     if not rows:
         raise HTTPException(400, "请至少保留一行要添加的讲")
-    seqs = [seq for seq, _, _ in rows]
-    if len(set(seqs)) != len(seqs):
-        raise HTTPException(400, "预览表里有重复的讲次，请修改后再提交")
     with library_of(request) as library:
         course = library.course_by_id(course_id)
         existing = {lecture.seq for lecture in library.lectures(course)}
-        conflicts = sorted(set(seqs) & existing)
+        conflicts = sorted(rows.keys() & existing)
         if conflicts:
-            raise HTTPException(400, f"课程已有第 {'、'.join(str(seq) for seq in conflicts)} 讲，请修改讲次后再提交")
+            raise HTTPException(400, f"这门课已有第 {'、'.join(str(seq) for seq in conflicts)} 讲，回去改一下是第几讲")
         created = library.add_lectures(course, [
-            (seq, files, title, fields["date"], fields["kind"]) for seq, title, files in rows
+            (seq, files, "、".join(titles)[:200], fields["date"], fields["kind"])
+            for seq, (titles, files) in rows.items()
         ])
         if form.get("run") == "1":
             if course.slides == "unset":
-                flash(request, f"已添加 {len(created)} 讲；请先选择这门课是否提供课件，再处理")
+                flash(request, f"加好了 {len(created)} 讲。先选这门课有没有课件，才会开始整理")
                 return redirect(f"/courses/{course_id}#chapters")
             enqueue(request, library, course, "run", {"lectures": [lecture.id for lecture in created], "force": []})
     parts = sum(len(lecture.parts) for lecture in created)
-    flash(request, f"已添加 {len(created)} 讲（共 {parts} 节）" + ("，已提交后台处理" if form.get("run") == "1" else ""))
+    flash(request, f"加好了 {len(created)} 讲" + (f"，共 {parts} 段录音" if parts > len(created) else "") + ("，开始整理了" if form.get("run") == "1" else ""))
     return redirect(f"/courses/{course_id}#chapters")
 
 
@@ -127,13 +138,14 @@ async def edit_lecture(request: Request, lecture_id: int) -> RedirectResponse:
     with library_of(request) as library:
         lecture = library.lecture_by_id(lecture_id)
         library.update_lecture(lecture_id, **fields)
+        flash(request, "存好了")
         if lecture.step_state("book") == "done":  # 已上架的讲重新导出，标题等跟着更新
             course = library.course_by_id(lecture.course_id)
             try:
                 with hold(memory_lock(data_dir, course.id), wait=UI_WAIT):
                     export_course(library, data_dir, course)
             except LibraryError:  # 后台任务正在整合课程记忆或导出：它导出时会带上新的标题
-                flash(request, "已保存。后台任务正在导出这门课，导出的文件会在它导出时一起更新")
+                flash(request, "存好了。正在导出这门课，导出的文件会一起更新")
     return redirect(f"/lectures/{lecture_id}#manage")
 
 
@@ -143,12 +155,17 @@ async def add_parts(request: Request, lecture_id: int) -> RedirectResponse:
     media = path_list(form.get("paths", ""), "录音或录像文件", files_only=True)
     with library_of(request) as library:
         lecture = library.lecture_by_id(lecture_id)
-        busy = f"第 {lecture.seq} 讲正在后台处理，请等这一讲处理完，或在「后台任务」里暂停后再追加节"
+        busy = f"第 {lecture.seq} 讲正在整理，等它做完，或者在「处理记录」里停一下，再接录音"
         with hold(lecture_lock(request.app.state.cfg.data_dir, lecture_id), wait=0, busy=busy):
+            try:
+                check_earlier_parts(request.app.state.cfg.data_dir, lecture)
+            except RecordingMissing as exc:
+                flash(request, str(exc), "error")
+                return redirect(f"/lectures/{lecture_id}")
             for path in media:
                 lecture = library.add_part(lecture_id, path)
-    flash(request, f"已追加 {len(media)} 节，现在共 {len(lecture.parts)} 节。点「处理」重新处理这一讲（已转写的节不会重新转写）")
-    return redirect(f"/lectures/{lecture_id}#manage")
+    flash(request, f"已接上 {len(media)} 段录音，现在共 {len(lecture.parts)} 段。按页顶的按钮整理新的部分，转过文字的不会重来")
+    return redirect(f"/lectures/{lecture_id}")
 
 
 @router.post("/lectures/{lecture_id}/run")
@@ -161,7 +178,16 @@ async def run_lecture(request: Request, lecture_id: int) -> RedirectResponse:
         params = {**run_params(form, library, course), "lectures": [lecture_id]}
         if course.slides == "unset":
             return redirect(gate_url(f"/lectures/{lecture_id}", params))
-        return submit_job(request, library, course, "run", params)
+        return submit_run(request, library, course, params, f"/lectures/{lecture_id}")
+
+
+@router.post("/lectures/{lecture_id}/keep")
+async def keep_lecture(request: Request, lecture_id: int) -> RedirectResponse:
+    """重做停在了读录音或听写：不重做了，恢复成做好的样子。"""
+    await read_form(request)
+    with library_of(request) as library:
+        keep_lectures(request, library, [library.lecture_by_id(lecture_id)])
+    return redirect(f"/lectures/{lecture_id}")
 
 
 @router.post("/lectures/{lecture_id}/pages")
@@ -183,12 +209,12 @@ async def set_pages(request: Request, lecture_id: int) -> RedirectResponse:
                 refs = parse_page_spec(f"{material_id}:{pages}" if pages else str(material_id), materials)
             except ValueError as exc:
                 raise HTTPException(400, str(exc)) from None
-        busy = f"第 {lecture.seq} 讲正在后台处理，请等这一讲处理完，或在「后台任务」里暂停后再修改课件页"
+        busy = f"第 {lecture.seq} 讲正在整理，等它做完，或者在「处理记录」里停一下，再改课件页"
         with hold(lecture_lock(request.app.state.cfg.data_dir, lecture_id), wait=0, busy=busy):
             store.set_lecture_pages(lecture_id, refs, "auto" if auto else "manual")
             library.reset_steps(lecture_id, ["slides"])
-    flash(request, "已修改对应的课件页：点「处理」按新的课件页重新整理笔记（课件页没变时不会重新整理）")
-    return redirect(f"/lectures/{lecture_id}#manage")
+    flash(request, ("已恢复自动匹配" if auto else "已改用你指定的课件页") + "。按页顶的按钮更新这一讲的笔记")
+    return redirect(f"/lectures/{lecture_id}")
 
 
 @router.post("/lectures/{lecture_id}/delete")
@@ -199,9 +225,8 @@ async def remove_lecture(request: Request, lecture_id: int) -> RedirectResponse:
     with library_of(request) as library:
         lecture = library.lecture_by_id(lecture_id)
         result = delete_lecture(library, request.app.state.cfg.data_dir, lecture)
-    note = ("；这些讲的课程记忆待更新：" + "、".join(f"第 {x.seq} 讲" for x in result.stale)
-            + "（在课程页点「重建课程记忆」）" if result.stale else "")
+    note = f"；{seq_words(result.stale)}的考点要重新分章" if result.stale else ""
     if result.cancelled:
-        note += "；只处理这一讲的后台任务已取消：" + "、".join(f"#{job.id}" for job in result.cancelled)
-    flash(request, f"已删除第 {lecture.seq} 讲（原始音视频没有删除）{note}")
+        note += f"；只整理这一讲的 {len(result.cancelled)} 件事也不做了"
+    flash(request, f"删掉了第 {lecture.seq} 讲，原来的录音没有动{note}")
     return redirect(f"/courses/{lecture.course_id}")

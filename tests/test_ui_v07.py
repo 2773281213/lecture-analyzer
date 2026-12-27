@@ -18,12 +18,11 @@ from lecture_analyzer.reports import ReportStore
 from lecture_analyzer.web import create_app
 from lecture_analyzer.web.themes import ui_prefs
 
-from .conftest import REPO_ROOT
+from .conftest import REPO_ROOT, dialog
 from .test_pipeline_run import _run
 
 BASE = "http://127.0.0.1"
-STYLE_CSS = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "style.css").read_text(encoding="utf-8")
-APP_JS = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+PAGES_CSS = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "pages.css").read_text(encoding="utf-8")
 
 QUOTE = "这个期末一定会考"
 KP_NAME = "阿司匹林的剂量分段"
@@ -93,27 +92,32 @@ def test_ui_prefs_reads_report_view_cookie():
     assert ui_prefs(_request(lec_report_view="bad"))["report_view"] == "full"
 
 
-def test_three_pages_toggle_evidence_and_share_toolbar(m1_env):
-    """三页都有「显示依据」按钮、粘性顶栏与导出菜单；<html> 上的 data-show-evidence 跟着 Cookie 走。"""
+def test_report_and_qa_toggle_evidence_and_export(m1_env):
+    """报告和问答有「显示出处」按钮与导出菜单；<html> 上的 data-show-evidence 跟着 Cookie 走。
+    复习页没有这个开关：老师原话一直显示，不受 Cookie 影响。"""
     _run(m1_env)
     report_id = _seed_report(m1_env)
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
-    urls = [f"/courses/{m1_env.course_id}/review", f"/reports/{report_id}", f"/courses/{m1_env.course_id}/qa?thread=1"]
+    review = f"/courses/{m1_env.course_id}/review"
+    urls = [f"/reports/{report_id}", f"/courses/{m1_env.course_id}/qa?thread=1"]
 
     for url in urls:
         page = client.get(url).text
         assert "data-evidence-toggle" in page, url
-        assert 'class="page-toolbar"' in page, url
-        assert 'class="export-menu no-print"' in page, url
+        assert "<span>看出处</span><span>收起出处</span></button>" in page and "显示依据" not in page, url
+        assert 'data-dialog="export"' in page and "打印</button>" in page, url
         assert "data-show-evidence" not in _html_tag(page), url
         assert 'aria-pressed="false"' in page, url
+    before = client.get(review).text
+    assert QUOTE in before and "data-evidence" not in before
 
     client.cookies.set("lec_evidence", "1")
     for url in urls:
         page = client.get(url).text
         assert "data-show-evidence" in _html_tag(page), url
         assert 'aria-pressed="true"' in page, url
+    assert QUOTE in client.get(review).text
 
 
 def test_export_menu_keeps_print_and_download_entries(m1_env):
@@ -122,22 +126,26 @@ def test_export_menu_keeps_print_and_download_entries(m1_env):
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
     review = client.get(f"/courses/{m1_env.course_id}/review").text
-    assert "打印 / 另存为 PDF" in review and "全部知识点" in review
-    assert f"/courses/{m1_env.course_id}/review/docx?mode=points" in review
+    assert "data-print>直接打印</button>" in review and "印哪些" in review
+    assert f'action="/courses/{m1_env.course_id}/review/docx"' in review
     assert f"/courses/{m1_env.course_id}/review/markdown?mode=points" in review
     qa = client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert "打印 / 另存为 PDF" in qa and "下载 Markdown" in qa and "下载 Word" in qa
+    card = dialog(qa, "export")  # 和看重点是同一个小窗
+    assert f'action="/courses/{m1_env.course_id}/qa/1/export.docx"' in card and f'formaction="/courses/{m1_env.course_id}/qa/1/export.md">Markdown</button>' in card
+    assert "存成 Word</button>" in card and "data-print>直接打印</button>" in card and "印上老师的原话" not in card
     assert "clean=" not in qa
 
 
 # ---------- 总复习 ----------
 
 
-def test_review_page_marks_teacher_quotes_as_evidence(m1_env):
-    """总复习卡片里的老师原话列表属于依据：带 data-evidence，默认不显示。"""
+def test_review_page_always_shows_teacher_quotes_with_a_way_to_listen(m1_env):
+    """老师的话就在考点旁边，不用开开关；点「看原话」有课堂原话，再点能看前后几句。"""
     _run(m1_env)
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/review").text
-    assert '<ul class="quotes" data-evidence>' in page and QUOTE in page
+    side = page[page.index('<div class="quotes"'):]
+    side = side[:side.index("</header>")]
+    assert QUOTE in side and f'data-hear="{m1_env.lecture_id}"' in side
 
 
 # ---------- 提问 ----------
@@ -150,28 +158,32 @@ def test_qa_page_drops_k_numbers_and_folds_sources(m1_env):
     _seed_qa_turn(m1_env)
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
     assert "K1 " not in page and KP_NAME in page
-    assert page.count("相关知识点") == 1
+    assert page.count("有关的考点") == 1
     assert '<span class="cite-group" data-evidence> <a class="cite" href="/lectures/' in page
-    assert '<details class="qa-sources" data-evidence>' in page
-    assert '<details class="qa-sources" data-evidence open>' not in page
-    assert "出处（1）：笔记 1" in page
+    assert '<details class="fold qa-sources" data-evidence>' in page
+    assert '<details class="fold qa-sources" data-evidence open>' not in page
+    assert "出处 1 处：笔记 1" in page
 
 
 # ---------- 考前报告 ----------
 
 
 def test_report_page_defaults_to_full_view_with_three_export_modes(m1_env):
-    """带速记的新报告默认看详细要点：「详细」高亮，导出菜单给三种内容各一个下载。"""
+    """带速记的新报告默认看详细要点：「详细」高亮，打印小窗里三种内容各有一个下载。"""
     _run(m1_env)
     report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
     page = _client(m1_env).get(f"/reports/{report_id}").text
     assert "完整要点内容" in page and "速记：小剂量抗血凝" not in page
-    assert f'class="is-active" href="/reports/{report_id}?view=full">详细' in page
+    assert f'href="/reports/{report_id}?view=full" aria-current="true">详细' in page
     assert f'href="/reports/{report_id}?view=brief">速记' in page
-    for content, label in (("full", "详细版"), ("brief", "速记版"), ("both", "速记 + 详细")):
-        assert f'<span class="menu-label">{label}</span>' in page
-        assert f'href="/reports/{report_id}/docx?content={content}">Word' in page
-        assert f'href="/reports/{report_id}/markdown?content={content}">MD' in page
+    card = dialog(page, "export")
+    assert f'action="/reports/{report_id}/docx"' in card and '<button class="btn go" data-word>存成 Word</button>' in card  # 存的就是正看着的这一种
+    assert 'name="content" value="full"' not in card
+    for content, label in (("full", "详细版"), ("brief", "速记版"), ("both", "速记加详细")):
+        assert content == "full" or f'name="content" value="{content}">{label}的 Word</button>' in card
+        assert f'href="/reports/{report_id}/markdown?content={content}">{label}的 Markdown' in card
+    brief = dialog(_client(m1_env).get(f"/reports/{report_id}?view=brief").text, "export")
+    assert '<button class="btn go" data-word name="content" value="brief">存成 Word</button>' in brief and 'value="full">详细版的 Word' in brief
     assert "展开完整要点" not in page and "report-full-summary" not in page
 
 
@@ -181,7 +193,7 @@ def test_report_view_brief_shows_brief_and_sets_cookie(m1_env):
     report_id = _seed_report(m1_env, brief_md="- 速记：小剂量抗血凝")
     response = _client(m1_env).get(f"/reports/{report_id}?view=brief")
     assert "速记：小剂量抗血凝" in response.text and "完整要点内容" not in response.text
-    assert f'class="is-active" href="/reports/{report_id}?view=brief">速记' in response.text
+    assert f'href="/reports/{report_id}?view=brief" aria-current="true">速记' in response.text
     assert "lec_report_view=brief" in response.headers.get("set-cookie", "")
 
 
@@ -231,11 +243,11 @@ def test_legacy_report_without_briefs_ignores_view_and_cookie(m1_env):
     for url in (f"/reports/{report_id}", f"/reports/{report_id}?view=brief"):
         page = client.get(url).text
         assert "完整要点内容" in page
-        assert 'aria-label="显示内容"' not in page and f"href=\"/reports/{report_id}?view=" not in page
-        assert f'href="/reports/{report_id}/markdown">MD' in page
-        assert f'href="/reports/{report_id}/docx">Word' in page
+        assert 'aria-label="看哪一种"' not in page and f"href=\"/reports/{report_id}?view=" not in page
+        assert f'href="/reports/{report_id}/markdown">Markdown' in page
+        assert f'action="/reports/{report_id}/docx"' in page and 'name="content"' not in page
         assert f'href="/reports/{report_id}/markdown?content=brief"' not in page
-        assert "这版报告没有考前速记，去课程页" in page and "后可在顶部切换「详细｜速记」" in page
+        assert "这份没有速记" in page and "换着看「详细」和「速记」" in page
 
 
 def test_report_point_evidence_is_read_from_library_and_marked(m1_env):
@@ -262,49 +274,52 @@ def test_report_all_empty_plan_table_has_no_untold_cells(m1_env):
         groups=[{"type": "简答题", "ranks": [1]}],
     )
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "题型与分值（考试方案）" in page
+    assert ">怎么考" in page
     assert "未提及" not in page
-    assert "（分值未公布）" in page and 'class="plan-strip"' in page
+    assert "分值还没公布" in page and 'class="plan-strip"' in page
 
 
 # ---------- 样式表与脚本 ----------
 
 
 def test_style_css_hides_evidence_and_prints_clean():
-    """依据默认隐藏、自测联动、打印隐藏；已复习卡片不再整块压暗；有 ≤768px 断点。"""
-    assert "html:not([data-show-evidence]) [data-evidence] { display: none !important; }" in STYLE_CSS
-    assert "html.recall-pending [data-recall] ~ [data-evidence]" in STYLE_CSS
-    assert "[data-recall].is-recall-hidden ~ [data-evidence]" in STYLE_CSS
-    assert "[data-evidence] { display: none !important; }" in STYLE_CSS
-    assert "@media print" in STYLE_CSS and "@media (max-width: 768px)" in STYLE_CSS
-    assert "opacity: .72" not in STYLE_CSS
-    assert "var(--card)" not in STYLE_CSS
+    """依据默认隐藏、自测联动、打印隐藏；已复习卡片不再整块压暗；窗口窄了有自己的排法。"""
+    assert "html:not([data-show-evidence]) [data-evidence] { display: none !important; }" in PAGES_CSS
+    assert ".recalling .report-point:not(.peek) :is([data-recall], .point-evidence) { display: none; }" in PAGES_CSS  # 遮着答案时出处也遮着
+    assert "@media print" in PAGES_CSS and "@container page (max-width: 40rem)" in PAGES_CSS
+    for path in (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static").glob("*.css"):
+        assert not re.search(r"\.(?:is-reviewed|seen)[^{},]*\{[^}]*opacity", path.read_text(encoding="utf-8")), path.name
 
 
 def test_print_polish_is_scoped_to_three_pages(m1_env):
-    """打印字号只作用于三页；@page 写在模板 head；问答打印不印重复大标题与「查看题目」摘要。"""
+    """打印字号只作用于报告和问答，@page 写在模板 head；复习页的打印样式在 review.css，页边距在 shell.css；问答打印不印重复大标题与「查看题目」摘要。"""
     _run(m1_env)
     report_id = _seed_report(m1_env)
     _seed_qa_turn(m1_env)
     client = _client(m1_env)
-    pages = [client.get(f"/courses/{m1_env.course_id}/review").text,
-             client.get(f"/reports/{report_id}").text,
+    pages = [client.get(f"/reports/{report_id}").text,
              client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text]
     for page in pages:
         assert "@page { margin: 15mm 14mm; }" in page
-    qa_page = pages[2]
-    assert '<h1 class="no-print">' in qa_page
-    assert ":is(.review-main, .report, .qa-main) .prose { font-size: 10.5pt; line-height: 1.6; }" in STYLE_CSS
-    assert ".qa-item-question > summary { display: none !important; }" in STYLE_CSS
-    # 已复习的绿色左边框与灰标题同属界面状态：总复习与考前报告两类卡片在纸上都要还原
-    assert ".review-entry.is-reviewed .card-head h3," in STYLE_CSS
-    assert ".report-point.is-reviewed .card-head h3 { color: inherit; }" in STYLE_CSS
-    assert "border-bottom: 1px solid #ccc" in STYLE_CSS
+    qa_page = pages[1]
+    review_css = (REPO_ROOT / "src/lecture_analyzer/web/static/review.css").read_text(encoding="utf-8")
+    shell_css = (REPO_ROOT / "src/lecture_analyzer/web/static/shell.css").read_text(encoding="utf-8")
+    assert "@page { margin: 13mm 12mm 14mm; }" in shell_css and "font-size: var(--print-size, 1rem)" in review_css.split("@media print")[-1]
+    assert '<header class="qa-head no-print">' in qa_page  # 屏幕上的标题不印，印的是完整的问题
+    printed = PAGES_CSS.split("@media print {")[-1]
+    assert ".qa-turn .prose, .report .prose { font-size: var(--print-size, calc(10.5pt * var(--zoom))); line-height: 1.6; }" in printed
+    assert ".qa-item-question > summary { display: none; }" in printed
+    # 勾过「已复习」的在屏幕上变灰，在纸上要还原
+    assert ".is-reviewed" not in PAGES_CSS  # 看过的考点不变灰，印出来自然也不灰
 
 
-def test_app_js_toggles_evidence_cookie_and_closes_export_menu():
-    """开关按钮同步 aria-pressed 并写 Cookie lec_evidence；导出菜单点外面或按 Esc 关闭。"""
-    assert "data-evidence-toggle" in APP_JS and "lec_evidence" in APP_JS
-    assert 'toggleAttribute("data-show-evidence"' in APP_JS
-    assert "details.export-menu[open]" in APP_JS
-    assert re.search(r'event\.key === "Escape"', APP_JS) is not None
+def test_evidence_toggle_writes_cookie_and_export_menu_closes(m1_env):
+    """开关按钮同步 aria-pressed 并写 Cookie lec_evidence（ui.js）；导出菜单是 data-pop，点外面或按 Esc 关闭（shell.js）。"""
+    static = REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static"
+    ui_js, shell_js = ((static / name).read_text(encoding="utf-8") for name in ("ui.js", "shell.js"))
+    assert "data-evidence-toggle" in ui_js and "lec_evidence" in ui_js
+    assert 'toggleAttribute("data-show-evidence"' in ui_js
+    assert "details[data-pop][open]" in shell_js and '"Escape"' in shell_js
+    _run(m1_env)
+    page = _client(m1_env).get(f"/reports/{_seed_report(m1_env)}").text
+    assert 'data-dialog="export"' in page and "data-print>直接打印</button>" in page

@@ -6,8 +6,9 @@ token 按"字数 × 档案的 tokens_per_char"估算（M0 实测的换算比例�
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Any, Sequence
 
 from ..llm import HarnessChannel, ModelProfile
 from ..schemas import KnowledgePointNote, LectureNotes
@@ -16,6 +17,7 @@ from ..textnorm import normalize_zh
 OUTPUT_RATIO = 0.35  # 笔记输出约为转写输入的 0.3 倍（药理学、病毒学实测），留些余量
 OUTPUT_BASE = 1500  # 笔记里与长度无关的部分（标题、大纲等）
 SAFETY_TOKENS = 4000  # 估算误差与格式说明的余量
+PROMPT_RESERVE_BYTES = 20_000  # 单条消息里留给规则、schema 说明和提问的字节数
 # 被裁剪的部分没写 trim_note 时的默认说明（{count} 替换为裁掉的条数）；只有真的裁过才出现
 DEFAULT_TRIM_NOTE = "（本部分另有 {count} 条因篇幅被精简或省略）"
 
@@ -32,6 +34,12 @@ def input_budget(profile: ModelProfile | HarnessChannel, cap: int | None = None)
     """可用于输入的 token：上下文上限减去输出上限和余量；cap 为配置里的预算上限。"""
     budget = profile.max_context - profile.max_output - SAFETY_TOKENS
     return min(budget, cap) if cap else budget
+
+
+def prompt_byte_budget(profile: ModelProfile | HarnessChannel) -> int:
+    """可用于资料正文的单条消息字节预算；0 表示模型没有登记上限。"""
+    limit = getattr(profile, "prompt_byte_limit", 0)
+    return limit - PROMPT_RESERVE_BYTES if limit else 0
 
 
 def max_transcript_tokens(
@@ -60,7 +68,8 @@ class Window:
 
 
 def plan_windows(
-    line_lengths: Sequence[int], part_starts: Sequence[int], fixed_chars: int, profile: ModelProfile
+    line_lengths: Sequence[int], part_starts: Sequence[int], fixed_chars: int, profile: ModelProfile,
+    *, line_bytes: Sequence[int] | None = None, fixed_bytes: int = 0,
 ) -> list[Window]:
     """把一讲的转写分成能放进模型的若干段。
 
@@ -71,11 +80,23 @@ def plan_windows(
     prefix = [0]
     for length in line_lengths:
         prefix.append(prefix[-1] + length)
+    byte_prefix: list[int] | None = None
+    if line_bytes is not None:
+        byte_prefix = [0]
+        for length in line_bytes:
+            byte_prefix.append(byte_prefix[-1] + length)
     fixed = math.ceil(fixed_chars * profile.tokens_per_char)
+    byte_limit = prompt_byte_budget(profile)
 
     def fits(window: Window) -> bool:
         transcript = math.ceil((prefix[window.end] - prefix[window.start]) * profile.tokens_per_char)
-        return transcript <= max_transcript_tokens(profile, fixed)
+        if transcript > max_transcript_tokens(profile, fixed):
+            return False
+        if byte_limit and byte_prefix is not None:
+            window_bytes = byte_prefix[window.end] - byte_prefix[window.start]
+            if fixed_bytes + window_bytes > byte_limit:
+                return False
+        return True
 
     whole = Window(0, len(line_lengths))
     if fits(whole):
@@ -112,13 +133,25 @@ def merge_notes(parts: Sequence[LectureNotes]) -> LectureNotes:
     if len(parts) == 1:
         return parts[0]
     titles = list(dict.fromkeys(p.title.strip() for p in parts if p.title.strip()))
+    signals = []
+    seen_signals: set[tuple[Any, ...]] = set()
+    for part in parts:
+        for signal in part.signals:
+            quote = normalize_zh(signal.quote)
+            if quote:
+                key: tuple[Any, ...] = (signal.type, quote)
+            else:
+                key = (signal.type, signal.knowledge_point, tuple(signal.slide_pages))
+            if key not in seen_signals:
+                seen_signals.add(key)
+                signals.append(signal)
     return LectureNotes(
         title="；".join(titles[:3]),
         outline=[item for p in parts for item in p.outline],
         knowledge_points=_merge_points([kp for p in parts for kp in p.knowledge_points]),
         examples=[ex for p in parts for ex in p.examples],
         homework=list(dict.fromkeys(item for p in parts for item in p.homework)),
-        signals=[s for p in parts for s in p.signals],
+        signals=signals,
     )
 
 
@@ -182,7 +215,7 @@ def _trim_summary(trimmed: dict[str, int]) -> str:
     return f"（以上资料因篇幅有删节：{detail}。被省略的内容不代表课程里没有。）"
 
 
-def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fixed_chars: int = 0) -> Assembled:
+def _assemble_tokens(sections: Sequence[Section], budget: int, profile: ModelProfile, fixed_chars: int = 0) -> Assembled:
     """按预算拼出输入文本。超出预算时按 (trim_rank, keep) 从小到大逐条裁剪；全部裁完仍超出就报错。"""
     fixed = math.ceil(fixed_chars * profile.tokens_per_char)
     current = [[item.full for item in section.items] for section in sections]
@@ -246,6 +279,39 @@ def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fi
     return Assembled(text, tokens, trimmed, kept)
 
 
+def assemble(sections: Sequence[Section], budget: int, profile: ModelProfile, fixed_chars: int = 0) -> Assembled:
+    """按 token 预算拼出输入；模型有单条消息字节上限时再二分缩小 token 预算。"""
+    result = _assemble_tokens(sections, budget, profile, fixed_chars)
+    byte_limit = prompt_byte_budget(profile)
+    if not byte_limit:
+        return result
+    fixed_bytes = fixed_chars * 3
+    if fixed_bytes + len(result.text.encode("utf-8")) <= byte_limit:
+        return result
+
+    upper = min(budget, result.tokens)
+    low, high = 0, upper
+    best: Assembled | None = None
+    while low <= high:
+        middle = (low + high) // 2
+        try:
+            candidate = _assemble_tokens(sections, middle, profile, fixed_chars)
+        except BudgetError:
+            low = middle + 1
+            continue
+        if fixed_bytes + len(candidate.text.encode("utf-8")) <= byte_limit:
+            best = candidate
+            low = middle + 1
+        else:
+            high = middle - 1
+    if best is not None:
+        return best
+    raise BudgetError(
+        f"超出单条消息上限：上限 {byte_limit / 1024:.1f} KB，"
+        "请减少资料或换用没有这个限制的模型"
+    )
+
+
 def _render(section: Section, texts: Sequence[str], trim_count: int = 0) -> str:
     lines = [text for text in texts if text]
     body = "\n".join(lines) if lines else section.empty_text
@@ -255,11 +321,15 @@ def _render(section: Section, texts: Sequence[str], trim_count: int = 0) -> str:
     return f"## {section.heading}\n{body}"
 
 
+TOO_LONG = "内容太多，这些只看了一部分或没有看："
+
+
 def trimmed_note(trimmed: dict[str, int]) -> str:
-    """处理记录里的裁剪说明。"""
+    """处理记录和回答下面的裁剪说明；材料的名字去掉写给模型看的括号，和界面一样叫「老师的话」。"""
     if not trimmed:
         return ""
-    return "；输入超出预算，已精简：" + "、".join(f"{name} {count} 条" for name, count in trimmed.items())
+    names = {name: re.sub(r"（.*?）", "", name).replace("转写片段", "老师的话") for name in trimmed}
+    return f"；{TOO_LONG}" + "、".join(f"{names[name]} {count} 条" for name, count in trimmed.items())
 
 
 def snippet(text: str, limit: int) -> str:

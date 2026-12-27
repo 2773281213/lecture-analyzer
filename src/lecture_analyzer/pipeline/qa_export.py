@@ -15,7 +15,7 @@ from typing import Any
 from xml.etree import ElementTree as ET
 
 from ..conversations import QATurn
-from ..docx_render import add_markdown_blocks, add_paragraph, add_table, new_document, pack_docx
+from ..docx_render import DocxStyle, add_markdown_blocks, add_paragraph, add_table, new_document, pack_docx
 from ..textnorm import demote_headings, strip_text_sources
 from .qa import clean_citations, has_choice_prefix
 from .qa_questions import topic_title
@@ -491,7 +491,7 @@ def _docx_evidence(body: ET.Element, evidence: dict[str, Any]) -> None:
     add_paragraph(body, "参考出处", style="Heading2")
     for eid, view in evidence.items():
         if isinstance(view, dict):
-            add_paragraph(body, evidence_text(view), bold_prefix=f"[{eid}] ")
+            add_paragraph(body, evidence_text(view), bold_prefix=f"[{eid}] ", said=str(eid).startswith("Q"))
 
 
 def _docx_thread(
@@ -518,7 +518,8 @@ def _docx_thread(
         _docx_evidence(body, evidence)
 
 
-def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True) -> bytes:
+def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True,
+                   style: DocxStyle = DocxStyle()) -> bytes:
     """把问答结果导出为标准 OOXML Word 文档（.docx 字节流），不依赖第三方库；默认纯净版。"""
     document, body = new_document()
     evidence = data.get("evidence") or {}
@@ -572,4 +573,4 @@ def render_qa_docx(course_name: str, data: dict[str, Any], *, clean: bool = True
                 add_paragraph(body, f"相关知识点：{kp_names}")
     if not clean and evidence:
         _docx_evidence(body, evidence)
-    return pack_docx(document)
+    return pack_docx(document, style=style)

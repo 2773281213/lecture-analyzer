@@ -31,6 +31,7 @@ from . import (
 from .acp import (
     AcpSpec,
     _AcpClient,
+    _check_prompt_size,
     _check_rpc_error,
     _clamp_effort,
     _cleanup_native,
@@ -325,6 +326,7 @@ class AcpPersistentSession:
                     full_prefix=not self.ready, guard_ref=guard_ref, cwd=Path(self._cwd()),
                     workspace_dir=self.workspace_dir if self._has_workspace() else None,
                 ) as prompt_blocks:
+                    _check_prompt_size(self._spec, prompt_blocks)
                     prompt_resp, raw_chunks = self._client.call(
                         "session/prompt",
                         {"sessionId": self.session_id, "prompt": prompt_blocks},

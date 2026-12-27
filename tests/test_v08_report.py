@@ -188,8 +188,8 @@ def test_report_page_drops_scope_line_and_keeps_progress_honest(m1_env):
     page = _client(m1_env).get(f"/reports/{report_id}").text
 
     assert "范围：" not in page
-    assert "0/1 个考点" not in page
-    assert "共 5 个考点" in page and "去总复习" in page
+    assert "0/1" not in page
+    assert "一共 5 个考点" in page
 
 
 def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
@@ -206,13 +206,12 @@ def test_ungrouped_report_has_sidebar_toc_and_light_hints(m1_env):
         assert f'href="#p-{point["key"]}"' in page
     # 侧栏顺序与正文一致：先 ★★★ 再其余，折叠区的考点用 toc-rest 弱化
     assert page.index('href="#p-1"') < page.index('href="#p-8"')
-    assert '<li class="toc-rest"><a href="#p-8"' in page
-    assert '<summary>排列说明</summary>' in page
-    assert page.index('<div class="meta-bar no-print">') < page.index('<summary>排列说明</summary>')
+    assert '<li class="toc-rest"><a class="do" href="#p-8"' in page
+    assert '<summary>这份报告怎么来的</summary>' in page  # 怎么排的、哪天写的折在最下面
+    assert page.index('id="p-8"') < page.index('<summary>这份报告怎么来的</summary>')
     # 这版报告没有速记：顶部只有一行「这版报告没有考前速记…」的轻提示（带 no-print），没有别的复习提示
-    assert page.count('class="meta hint no-print"') == 1
-    assert "这版报告没有考前速记" in page
-    assert ('<summary>其余 4 个考点（★★ 及以下）<span class="no-print">，点开查看</span></summary>' in page)
+    assert page.count("这份没有速记") == 1
+    assert ('<summary>还有 4 个考点</summary>' in page)
 
 
 # ---------- P3：考前速记的提示词与输出结构 ----------
@@ -302,7 +301,7 @@ def test_grouped_report_page_also_drops_other_in_other_possible_types(m1_env):
         point["group"] = "简答题"
     report_id = _seed_report(m1_env, result)
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "另可能考：名词解释" in page  # 与组名不同的题型照常写
-    assert "另可能考：其他、名词解释" not in page and "另可能考：其他" not in page
+    assert "也可能考名词解释" in page  # 与组名不同的题型照常写
+    assert "也可能考其他" not in page
     # 导出（Markdown 与 Word 同源）本来就是这么写的：两边一致
     assert "另可能考：其他" not in render_report_markdown("考前报告", result)

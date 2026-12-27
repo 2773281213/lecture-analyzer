@@ -1,0 +1,26 @@
+{# 打印小窗，看重点、一节课、问问题、考前报告共用：先是两个大选择，存成 Word 或者直接打印；「只印一部分」临时套到页面上，
+   印完恢复（ui.js 的 lec.printing）。
+   word 是下载 Word 的地址，没有就只能直接打印；parts 是 [(页面上那一节的编号, 名字, 交上去的值)]，第三个不写就用编号；
+   part_name、whole 是交上去的名字和「全部」的值；which 是 [(编号, 写什么)]，第一个是全部；said=false 是本来就不印老师的话；
+   Word 里存不了选的这一部分时，实心按钮换成「直接打印」，另一个写成「存整份 Word」，免得存错（ui.js）；
+   pick 是 (名字, 值)，跟着「存成 Word」一起交。包进来的内容放在「别的格式」里 #}
+{% macro print_card(word, note, parts=[], which=[], part_name="part", part_label="哪一节", whole="", fields={}, said=true, pick=none) %}
+<dialog class="card" id="export" aria-labelledby="export-h">
+  <form method="get" action="{{ word }}" data-print-form data-download>
+    <h2 id="export-h">打印</h2><p class="note">{{ note }}</p>
+    {% for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+    <div class="both">{% if word %}<button class="btn go" data-word{% if pick %} name="{{ pick[0] }}" value="{{ pick[1] }}"{% endif %}>存成 Word</button>{% endif %}<button type="button" class="btn {{ 'line' if word else 'go' }}" data-print>直接打印</button></div>
+    <p class="note" data-word-note hidden>Word 里存的是整份，只印一部分请用「直接打印」。</p>
+    <p class="note" data-empty-note role="status" hidden>这一部分里一个考点都没有，换一个试试。</p>
+    <details class="fold"><summary>{{ "只印一部分" if parts or which | length > 1 else "改字的大小" }}</summary>
+      {% if parts %}<label class="field"><span>{{ part_label }}</span><select name="{{ part_name }}" data-print-parts><option value="{{ whole }}">全部</option>{% for p in parts %}<option value="{{ p[2] if p | length > 2 else p[0] }}" data-part="{{ p[0] }}">{{ p[1] }}</option>{% endfor %}</select></label>{% endif %}
+      {% if which | length > 1 %}<fieldset><legend>印哪些</legend>
+        {% for key, label in which %}<label class="tick"><input type="radio" name="which" value="{{ key }}"{{ " checked" if loop.first }}>{{ label }}</label>{% endfor %}</fieldset>{% endif %}
+      {% if said %}<label class="tick"><input type="hidden" name="said" value="0"><input type="checkbox" name="said" value="1" checked>印上老师的原话</label>{% endif %}
+      <label class="field"><span>正文的字多大</span><select name="size"><option value="">和「外观」里一样</option>{% for value, label in WORD_SIZES.items() %}<option value="{{ value }}">{{ label }}（{{ value }} 磅）</option>{% endfor %}</select></label>
+    </details>
+    {% if word %}<details class="fold" data-others><summary>别的格式</summary><div class="btns">{{ caller() }}</div></details>{% endif %}
+    <div class="btns"><button type="button" class="btn plain" data-close>先不印</button></div>
+  </form>
+</dialog>
+{% endmacro %}

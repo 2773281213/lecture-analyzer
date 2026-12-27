@@ -1,7 +1,7 @@
 """发布前最后一版：四项发布前的轻量改进。
 
 覆盖：
-- 总复习 / 考前报告卡片上的「提问」入口：链接带知识点编号、no-print、不开新标签；提问页 ?kp= 只在
+- 总复习 / 考前报告卡片上的「提问」入口：链接带考点编号、no-print、不开新标签；提问页 ?kp= 只在
   「有课程记忆 + 查得到本课这个知识点 + 新对话」时预填并聚焦，不自动提交；报告里只有对得上知识点的考点才有；
 - 提问页侧栏作业命名（首轮带附件且问题是默认文案 / 泛指令时前置附件文件名）与单题、非选择题卡片的
   一键纯净复制（克隆正文、去掉 [data-evidence] 后取文本）；
@@ -36,21 +36,27 @@ def _seed_report(env, points: list[dict], version: int = 2) -> int:
 
 
 def _ask_link(course_id: int, key: int) -> str:
-    return f'<a class="appear no-print" href="/courses/{course_id}/qa?kp={key}">提问</a>'
+    """考前报告卡片上的链接。"""
+    return f'<a class="btn plain" href="/courses/{course_id}/qa?kp={key}">问一问</a>'
 
 
 def _question_box(page: str) -> str:
-    start = page.index('<textarea name="question"')
+    start = page.index('<textarea id="qa-question" name="question"')
     return page[start:page.index("</textarea>", start)]
 
 
 def test_review_card_ask_link_prefills_new_conversation_only(m1_env):
-    """总复习卡片上有「提问」，?kp= 预填知识点名并聚焦；不自动提交；查不到知识点或不是新对话时不预填。"""
+    """「更多」里有「拿这个问一个问题」，?kp= 预填知识点名并聚焦；不自动提交；查不到知识点或不是新对话时不预填。"""
     _run(m1_env)
     client = _client(m1_env)
     review = client.get(f"/courses/{m1_env.course_id}/review").text
-    # 链接的确切形态就说明了它不带 target="_blank"（桌面版只有一个窗口）
-    assert _ask_link(m1_env.course_id, 1) in review
+    more = review.split('id="flap-more"', 1)[1].split("</dialog>", 1)[0]
+    link = re.search(r"<a [^>]*data-ask[^>]*>", more).group(0)
+    assert f'href="/courses/{m1_env.course_id}/qa"' in link and "_blank" not in link  # 桌面版只有一个窗口
+    script = (Path(__file__).resolve().parents[1] / "src/lecture_analyzer/web/static/review.js").read_text(encoding="utf-8")
+    assert '"?kp=" + now.box.dataset.key' in script  # 点的时候带上正在看的那一个
+    named = client.get(f"/courses/{m1_env.course_id}/qa", params={"about": "阿司匹林"}).text  # AI 整理好的没有编号，带名字
+    assert "关于「阿司匹林」：" in _question_box(named)
 
     asked = client.get(f"/courses/{m1_env.course_id}/qa?kp=1")
     assert asked.status_code == 200
@@ -65,7 +71,7 @@ def test_review_card_ask_link_prefills_new_conversation_only(m1_env):
 
 
 def test_qa_kp_prefill_skipped_for_unknown_key_and_existing_thread(m1_env):
-    """查不到的知识点编号、已经在聊的对话都不预填：提问框保持空、不抢焦点。"""
+    """查不到的考点编号、已经在聊的对话都不预填：提问框保持空、不抢焦点。"""
     _run(m1_env)
     client = _client(m1_env)
     unknown = _question_box(client.get(f"/courses/{m1_env.course_id}/qa?kp=999").text)
@@ -93,7 +99,7 @@ def test_report_ask_link_only_for_points_matched_to_knowledge_point(m1_env):
 
 # ---------- 第 2 项：提问页侧栏作业命名 + 一键纯净复制 ----------
 
-COPY_BTN = '<button type="button" class="pill small" data-qa-copy'
+COPY_BTN = '<button type="button" class="link" data-qa-copy'
 
 
 def _attachment(name: str) -> dict:
@@ -131,25 +137,27 @@ def test_sidebar_title_prefixes_first_attachment_for_generic_questions(m1_env):
     assert titles[4] == "阿司匹林的剂量怎么分？"  # 已经有信息量的具体问题不前置文件名
 
 
-def test_sidebar_lists_attachment_name_and_single_answer_has_plain_copy(m1_env):
-    """侧栏显示带文件名的标题；单题回答带 no-print 的「复制」，正文与它要复制的范围都标在 DOM 上。"""
+def test_past_list_names_attachment_and_single_answer_has_plain_copy(m1_env):
+    """「之前问过的」显示带文件名的标题；单题回答带 no-print 的「复制」，正文与它要复制的范围都标在 DOM 上。"""
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         course = library.course_by_id(m1_env.course_id)
         QAStore(library).add(course, None, 1, "严格用老师讲的知识回答以下问题",
                              {**_answer("按小剂量开始，逐步加量 [N1]。", [_attachment("第三章作业.docx")]),
                               "evidence": _note_evidence()}, ["fake"])
+    listed = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa").text
+    # 「问过的」先写问的话，带了哪份文件写在小字里，不同的作业分得开；没有空格的长文件名也不会把版面撑出去
+    row = listed.split('<ul class="past">', 1)[1].split("</li>", 1)[0]
+    assert "<b>严格用老师讲的知识回答以下问题</b>" in row and "带了 第三章作业.docx" in row
+    css = (WEB / "static" / "pages.css").read_text(encoding="utf-8")
+    assert re.search(r"\.past b \{[^}]*overflow-wrap: anywhere;", css)
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert "第三章作业.docx · 严格用老师讲的知识回答以下问题" in page
-    # 侧栏标题截断后全名仍能悬停看全；长文件名没有空格也不会把侧栏撑出去（overflow-wrap: anywhere）
-    assert 'title="第三章作业.docx · 严格用老师讲的知识回答以下问题"' in page
-    css = (WEB / "static" / "style.css").read_text(encoding="utf-8")
-    assert re.search(r"\.side-threads li a \{[^}]*overflow-wrap: anywhere;", css)
-    # 单题回答：复制按钮带 no-print，正文本身标了 data-qa-copy-body（app.js 从这个节点克隆）
-    assert '<p class="qa-copy-row no-print">' + COPY_BTN in page
+    assert "<h1>严格用老师讲的知识回答以下问题</h1>" in page and "第三章作业.docx" in page
+    # 单题回答：复制按钮带 no-print，正文本身标了 data-qa-copy-body（qa.js 从这个节点克隆）
+    assert COPY_BTN in page
     assert '<div class="prose" data-qa-copy-body>' in page and "按小剂量开始，逐步加量" in page
     # 出处编号包在 data-evidence 里：克隆后整块删掉，剪贴板里不会有 N1 上标与出处文字
-    assert '<span class="cite-group" data-evidence>' in page and ">N1</a>" in page
-    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    assert '<span class="cite-group" data-evidence>' in page and ">N1</a>" not in page
+    app_js = (WEB / "static" / "qa.js").read_text(encoding="utf-8")
     assert 'clone.querySelectorAll("[data-evidence]")' in app_js
     assert "copyPlainText(bodyPlainText(body))" in app_js
 
@@ -172,7 +180,7 @@ def test_multi_card_gives_copy_button_to_non_choice_questions_only(m1_env):
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
     choice_card, answer_card = page.split('<article class="qa-item-card')[1:]
     assert COPY_BTN not in choice_card
-    assert '<p class="qa-copy-row no-print">' + COPY_BTN in answer_card
+    assert COPY_BTN in answer_card.split('<div class="turn-acts no-print">', 1)[1]
     assert '<div class="prose" data-qa-copy-body>' in answer_card and "简答要点一" in answer_card
 
 
@@ -191,28 +199,26 @@ def test_report_filter_offers_all_and_unreviewed_for_checkable_points(m1_env):
     assert 'data-review-scope="all"' in page and 'data-review-scope="unreviewed"' in page
     assert 'data-review-scope="focus"' not in page  # 报告页只放两项
     assert "data-review-search" not in page  # 不加搜索框，720 宽的顶栏才不挤
-    meta_bar = page.split('<div class="meta-bar no-print">', 1)[1].split("</header>", 1)[0]
-    assert "data-review-filter" in meta_bar
+    assert "data-review-filter" in page.split('<div class="btns report-views no-print">', 1)[1].split("</header>", 1)[0]
     assert "data-report-point" in page  # 只有能勾选的考点参与筛选
-    # 全部可勾考点都复习完之后切「未复习」，由 app.js 显示这句空状态提示
-    assert ('<p class="notice no-print" data-review-empty hidden>这份报告里的考点都已经复习完了。</p>' in page)
+    # 全部可勾考点都复习完之后切「未复习」，由 report.js 显示这句空状态提示
+    assert ('<p class="lead no-print" data-review-empty hidden>这份报告里的考点都看过了。</p>' in page)
     # 无分组报告的必考组包进 .block：整组被筛空时连标题一起隐藏，不留孤立的 <h2>
     start = page.index('<section class="block">')
-    assert re.search(r'<section class="block">\s*<h2 class="report-section">必考', page)
+    assert re.search(r'<section class="block">\s*<h2 class="sec">最可能考的', page)
     assert start < page.index('id="p-1"') < page.index("</section>", start)
 
-    # 与总复习同一套前端过滤：报告卡片也被 applyReviewFilter 收进来（折叠区自动展开、筛空的组隐藏同一套逻辑）
-    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
-    assert ".review-entry, .report-point[data-report-point]" in app_js
-    assert "dataset.filterOpened" in app_js and "box.hidden = !hasMatch" in app_js
-    assert "block.hidden = !block.querySelector(" in app_js  # 块里还有看得见的卡片就不藏
-    assert '".report-point:not([hidden])"' in app_js  # 空状态按页面上所有看得见的考点判断
+    # 筛选在 report.js：折叠区自动展开、看回全部时收回，筛空的组隐藏
+    script = (WEB / "static" / "report.js").read_text(encoding="utf-8")
+    assert "[data-report-point]" in script and "dataset.filterOpened" in script
+    assert "box.hidden = !anyShown(box)" in script  # 块里还有看得见的考点就不藏
+    assert '".report-point:not([hidden])"' in script  # 空状态按页面上所有看得见的考点判断
 
     # 勾成已复习后卡片带 is-reviewed、控件 aria-pressed=true：「未复习」就是按这个状态把已复习的卡片藏起来
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         library.set_reviewed(m1_env.course_id, normalize_zh("阿司匹林的剂量分段"), True)
     reviewed = client.get(f"/reports/{report_id}").text
-    assert 'class="card report-point is-reviewed"' in reviewed and 'aria-pressed="true"' in reviewed
+    assert 'class="report-point is-reviewed"' in reviewed and 'aria-pressed="true"' in reviewed
 
 
 def test_report_without_checkable_points_has_no_filter_control(m1_env):
@@ -237,7 +243,7 @@ def test_report_without_checkable_points_has_no_filter_control(m1_env):
 
 # ---------- 第 4 项：没有速记的报告补一行温和提示 ----------
 
-NO_BRIEF_HINT = "这版报告没有考前速记，去课程页"
+NO_BRIEF_HINT = "这份没有速记"
 
 
 def test_report_without_briefs_shows_a_gentle_hint(m1_env):
@@ -248,11 +254,8 @@ def test_report_without_briefs_shows_a_gentle_hint(m1_env):
         {"rank": 1, "key": 1, "name": "阿司匹林的剂量分段", "priority": 3, "types": [], "summary_md": "先背三段剂量"},
     ])
     plain = client.get(f"/reports/{plain_id}").text
-    hint = (f'<p class="meta hint no-print">{NO_BRIEF_HINT}'
-            f'<a href="/courses/{m1_env.course_id}#analysis">重新生成</a>后可在顶部切换「详细｜速记」。</p>')
-    assert hint in plain
-    start = plain.index('class="meta hint no-print"')
-    assert plain[start:plain.index("</p>", start)].count("重新生成") == 1  # 一句话里只说一次，不重复
+    assert plain.count(NO_BRIEF_HINT) == 1  # 折在「这份报告怎么来的」里，只说一次，说清去哪补
+    assert f'<a href="/courses/{m1_env.course_id}#analysis">重写一份</a>' in plain
     assert 'href="/reports/' + str(plain_id) + '?view=brief"' not in plain  # 没有速记就没有切换
 
     brief_id = _seed_report(m1_env, [
@@ -264,12 +267,12 @@ def test_report_without_briefs_shows_a_gentle_hint(m1_env):
     assert f'href="/reports/{brief_id}?view=brief"' in brief  # 有速记时顶栏有切换
 
 
-# ---------- 验收收口：app.js 里只能靠源码断言的三处细节 ----------
+# ---------- 验收收口：qa.js 里只能靠源码断言的三处细节 ----------
 
 
-def test_app_js_moves_caret_flashes_once_and_flattens_katex():
+def test_qa_js_moves_caret_flashes_once_and_flattens_katex():
     """① 预填后光标移到末尾；③ 连点不卡在「已复制」；④ 公式只留可见那一份（KaTeX 的 mathml 副本先删掉）。"""
-    app_js = (WEB / "static" / "app.js").read_text(encoding="utf-8")
+    app_js = (WEB / "static" / "qa.js").read_text(encoding="utf-8")
     # ① 带初始值的 autofocus 会把光标放在最开头：初始化时挪到末尾
     assert 'textarea[name="question"][autofocus]' in app_js
     assert "box.setSelectionRange(box.value.length, box.value.length)" in app_js

@@ -9,6 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.config import load_config
+from lecture_analyzer.conversations import QAStore
 from lecture_analyzer import config_edit
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.library import Library
@@ -73,12 +74,12 @@ harness = "deepseek-harness"
 model = "deepseek-flash"
 """)
     page = _client_for(example_config).get("/settings").text
-    assert "API / 中转站模型" in page and "本机 Harness 工具" in page
+    assert "账号和工具" in page and "用自己的密钥" in page and "电脑上装好的工具" in page
     assert 'id="model-claude"' in page and 'id="harness-dsh_test"' in page
     assert 'id="model-dsh_test"' not in page  # Harness 渠道不出现在 API 区块
-    harness_section = page.split('id="harnesses"', 1)[1].split('id="steps"', 1)[0]
+    harness_section = page.split('id="harnesses"', 1)[1].split('id="models"', 1)[0]
     assert 'name="base_url"' not in harness_section and 'name="key"' not in harness_section
-    assert "本机 Harness（复用本地登录）" in harness_section
+    assert "用订阅额度" in harness_section
 
 
 def test_settings_detected_harnesses_include_dsh_and_codex(example_config: Path, monkeypatch):
@@ -87,7 +88,7 @@ def test_settings_detected_harnesses_include_dsh_and_codex(example_config: Path,
     assert 'id="add-harness-form"' in page
     assert "DeepSeek Harness" in page and "dsh.exe" in page
     assert "Codex" in page and "codex.exe" in page
-    assert 'id="add-custom-acp-form"' in page and "添加自定义 ACP 工具" in page
+    assert 'id="add-custom-acp-form"' in page and "自定义命令" in page
 
 
 def test_add_custom_acp_validates_command_and_args(example_config: Path):
@@ -120,7 +121,7 @@ audio = true
 """)
     client = _client_for(example_config)
     page = client.get("/settings").text
-    assert "工作区风险：高 — 文件工具不经权限确认、不受工作区目录限制" in page
+    assert "翻看课程文件的风险：高，文件工具不经权限确认、不受工作区目录限制" in page
     assert "安全提示：仅 Claude Code 具备 --restricted 工具沙箱" not in page
     res = _post(client, "/settings/harnesses/agy_test", model="gemini-4-carbon", fallback="claude",
                 session_mode="stateless", workspace_access_present="1", workspace_access="1",
@@ -171,7 +172,7 @@ cleanup_conversation = true
 """)
     client = _client_for(example_config)
     page = client.get("/settings").text
-    assert "检测到旧版配置格式的本机 Harness 档案" in page and "一键迁移到新配置格式" in page
+    assert "这几个工具还是旧写法" in page and "改成新写法" in page
     assert client.post("/settings/harnesses/migrate", data={}).status_code == 403
     res = _post(client, "/settings/harnesses/migrate")
     assert res.status_code == 303
@@ -209,8 +210,8 @@ fallback = "victim"
     res = _post(client, "/settings/models/victim/delete")
     assert res.status_code == 303 and res.headers["location"] == "/settings#model-victim"
     page = client.get(res.headers["location"]).text
-    assert "步骤「整理笔记」" in page and "全局大模型转写 [asr].llm_profile" in page
-    assert "课程「药理学」的转写方案" in page and "档案「other」的 fallback" in page
+    assert "写笔记" in page and "录音转文字" in page
+    assert "《药理学》的录音转文字" in page and "「other」的备用" in page
     assert "victim" in load_config(example_config).models  # 被引用且无替代者时保留原条目
 
 
@@ -243,7 +244,7 @@ audio = true
         course = library.add_course("药理学", CourseSettings(subject="药理学"))
         library.update_course(course.id, asr="llm:agy_victim")
     client = _client_for(example_config)
-    # 不兼容替代者（不支持听音频）被拒
+    # 不兼容替代者（不支持听录音）被拒
     res = _post(client, "/settings/harnesses/agy_victim/delete", replacement="replacement_noaudio")
     assert "不支持音频输入" in client.get(res.headers["location"]).text
     assert "agy_victim" in load_config(example_config).harnesses
@@ -280,7 +281,7 @@ api_key_env = "VICTIM_API_KEY"
     assert memory_keyring.store[("lecture-analyzer", "VICTIM_API_KEY")] == "secret-value"
     assert "victim_api" not in load_config(example_config).models
     page = client.get(res.headers["location"]).text
-    assert "密钥未自动删除" in page
+    assert "密钥还留在 Windows 凭据管理器里" in page
 
 
 def test_all_new_post_routes_require_csrf(example_config: Path):
@@ -333,6 +334,11 @@ session_mode = "persistent"
         lambda data_dir, course_id, purpose: {"turn_count": 2, "last_context_tokens": 100},
     )
     client = _client_for(example_config)
+    assert "data-harness-context" not in client.get(f"/courses/{course_id}/qa?thread=1").text  # 没处理过讲：没有提问框
+    monkeypatch.setattr("lecture_analyzer.web.qa_page._ready_lectures", lambda library, course: {1})
+    with Library(cfg.data_dir / "lecture.db") as library:
+        QAStore(library).add(library.course_by_id(course_id), None, 1, "问", {
+            "question": "问", "answer_md": "答", "found": True, "kps": [], "evidence": {}, "models": {}}, ["fake"])
     page = client.get(f"/courses/{course_id}/qa?thread=1").text
     assert 'data-harness-context' in page and "2 轮" in page
 
@@ -366,7 +372,7 @@ def test_settings_selects_render_optgroups_and_canonical_selection(example_confi
     _append(example_config, _legacy_agy_block())
     client = _client_for(example_config)
     page = client.get("/settings").text
-    assert '<optgroup label="API / 中转站">' in page and '<optgroup label="本机 Harness">' in page
+    assert '<optgroup label="自己的密钥">' in page and '<optgroup label="电脑上的工具">' in page
     # 旧配置裸名 legacy_agy 能规范成 harness:legacy_agy 选中（#steps 与 #asr 各一处）
     assert page.count('value="harness:legacy_agy" selected') >= 2
     # 保存 #steps 后落盘为 harness:<name>
@@ -385,9 +391,9 @@ def test_course_form_renders_asr_optgroups_and_legacy_course_asr(example_config:
     client = _client_for(example_config)
     # 新建课程页包含大模型转写分组；编辑旧课程时 llm:legacy_agy 规范成 llm:harness:legacy_agy 回显
     new_page = client.get("/courses/new").text
-    assert '<optgroup label="大模型转写 · API / 中转站">' in new_page
-    assert '<optgroup label="大模型转写 · 本机 Harness">' in new_page
-    assert '<optgroup label="本地语音识别">' in new_page
+    assert '<optgroup label="交给 AI，用密钥">' in new_page
+    assert '<optgroup label="交给电脑上装的工具">' in new_page
+    assert '<optgroup label="在这台电脑上转">' in new_page
     edit_page = client.get(f"/courses/{course_id}/settings").text
     assert 'value="llm:harness:legacy_agy" selected' in edit_page
     # 只打开不保存，旧课程记录不被改写
@@ -464,7 +470,7 @@ max_output = 16000
     with Library(cfg.data_dir / "lecture.db") as library:
         library.update_course(course_id, asr="llm:zero")
     edit_page = client.get(f"/courses/{course_id}/settings").text
-    assert 'value="llm:zero" selected' in edit_page and "不可用" in edit_page
+    assert 'value="llm:zero" selected' in edit_page and "用不了" in edit_page
     preserved = _post(client, f"/courses/{course_id}/settings", subject="药理学", teaching=["zh"],
                       interpreted_to="", asr="llm:zero", instructions="")
     assert preserved.status_code == 303
@@ -567,14 +573,14 @@ model = "gemini-4-neon"
 """)
     cfg = load_config(example_config)
     client = _client_for(example_config)
-    dataflow_section = client.get("/settings").text.split('id="dataflow"', 1)[1].split('id="models"', 1)[0]
+    dataflow_section = client.get("/settings").text.split('id="dataflow"', 1)[1].split('id="listen"', 1)[0]
     assert "deepseek.com（本机 DeepSeek Harness 直连）" in dataflow_section
     assert "自定义 ACP 服务" in dataflow_section
-    assert "dsh_local（本机 Harness）" in dataflow_section and "custom_local（本机 Harness）" in dataflow_section
+    assert "DeepSeek（本机）" in dataflow_section and "custom_local（本机）" in dataflow_section
     # Harness 官方直连不标为第三方中转
-    for row_text in ("dsh_local（本机 Harness）", "custom_local（本机 Harness）"):
+    for row_text in ("DeepSeek（本机）", "custom_local（本机）"):
         cell = dataflow_section.split(row_text, 1)[1].split("</tr>", 1)[0]
-        assert "第三方中转" not in cell
+        assert "中转站" not in cell
 
 
 def test_delete_target_keeps_comment_attribution(tmp_path: Path):
@@ -647,7 +653,7 @@ api_key_env = ""
     page = card(client.get("/settings").text, "relay_nokey")
     assert 'name="api_key_env"' in page and 'value="RELAY_NOKEY_API_KEY"' in page
     assert 'name="key"' in page
-    assert "缺少密钥" in page
+    assert "还没填密钥" in page
 
     # 变量名不合法：先校验后写盘，config.toml 一个字都不能变
     before = example_config.read_text(encoding="utf-8")
@@ -665,7 +671,7 @@ api_key_env = ""
     assert saved.profile("relay_nokey").api_key_env == "RELAY_NOKEY_API_KEY"
     assert memory_keyring.store[("lecture-analyzer", "RELAY_NOKEY_API_KEY")] == "sk-x"
     page = card(client.get("/settings").text, "relay_nokey")
-    assert "已填密钥·未验证" in page and "缺少密钥" not in page
+    assert "填了密钥，没测过" in page and "缺少密钥" not in page
     assert "RELAY_NOKEY_API_KEY" in page and "已设置（凭据管理器）" in page
 
 
@@ -749,14 +755,14 @@ def test_harness_status_refresh_updates_discovery_without_probing(example_config
 
         page = client.get("/settings").text
         status = status_line(page)
-        assert "Claude Code 未检测到" in status and "Antigravity 未检测到" in status
-        assert "DeepSeek Harness 未检测到" in status and "Codex" in status and "未检测到" in status
-        assert "刷新本机 CLI 检测" in page
+        assert "Claude Code 没找到" in status and "Antigravity 没找到" in status
+        assert "DeepSeek Harness 没找到" in status and "Codex" in status and "没找到" in status
+        assert "重新找一遍电脑上的工具" in page
 
         # 不点刷新，重新渲染页面就能看到新装的 CLI（未找到没有进缓存）
         state["path"] = "C:/tools/old-dsh.exe"
         page = client.get("/settings").text
-        assert "DeepSeek Harness 检测到" in status_line(page)
+        assert "DeepSeek Harness 找到了" in status_line(page)
         assert "old-dsh.exe" in page and 'id="add-harness-form"' in page
 
         # 已找到结果被缓存：路径变了也要点刷新才更新
@@ -766,7 +772,7 @@ def test_harness_status_refresh_updates_discovery_without_probing(example_config
         res = _post(client, "/settings/harnesses/refresh")
         assert res.status_code == 303 and res.headers["location"] == "/settings#harnesses"
         page = client.get(res.headers["location"]).text
-        assert "已刷新本机 CLI 检测" in page
+        assert "已重新找过一遍电脑上的工具" in page
         assert "new-dsh.exe" in page and "old-dsh.exe" not in page
     finally:
         discovery.clear_discovery_cache()
@@ -795,11 +801,11 @@ model = "m"
     assert res.status_code == 303 and res.headers["location"] == "/settings#harnesses"
     assert len(clear_calls) == 1
     assert load_config(example_config).channel("refresh").model == "m"  # 没被当成保存渠道的表单
-    assert "已刷新本机 CLI 检测" in client.get(res.headers["location"]).text
+    assert "已重新找过一遍电脑上的工具" in client.get(res.headers["location"]).text
 
 
 def test_harness_reset_sessions_route_calls_cleanup(example_config: Path, monkeypatch):
-    """U-9：卡片有带确认的「重置会话」按钮，路由调用统一清理函数并 flash 清理数量。"""
+    """U-9：卡片有带确认的「清空对话」按钮，路由调用统一清理函数并 flash 清理数量。"""
     _append(example_config, """
 [harnesses.agy_reset]
 harness = "antigravity"
@@ -815,20 +821,20 @@ model = "gemini-4-neon"
     card = page[page.index('id="harness-agy_reset"'):]
     card = card[:card.index("</article>")]
     assert 'action="/settings/harnesses/agy_reset/reset"' in card
-    assert 'data-confirm="会中断这个渠道正在进行的问答或整理' in card
-    assert "重置会话" in card
+    assert 'data-confirm="正在用它做的事会中断' in card
+    assert "清空对话" in card
     res = _post(client, "/settings/harnesses/agy_reset/reset")
     assert res.status_code == 303
     data_dir = load_config(example_config).data_dir
     assert calls == [(data_dir, "agy_reset")]
-    assert "已重置 4 个关联会话" in client.get(res.headers["location"]).text
+    assert "已清空 4 段对话" in client.get(res.headers["location"]).text
 
 
 @pytest.mark.parametrize(
     ("result", "expected"),
     [
-        (ResetResult(2, 1), "已重置 2 个；1 个会话正忙，稍后再试"),
-        (ResetResult(0, 0, unconfirmed=True), "重置请求已提交，未确认"),
+        (ResetResult(2, 1), "清空了 2 段对话；还有 1 段正在用，等一会儿再试"),
+        (ResetResult(0, 0, unconfirmed=True), "正在清空"),
     ],
 )
 def test_harness_reset_sessions_route_reports_busy_and_unconfirmed(
@@ -914,18 +920,18 @@ model = "m"
     card_on = _harness_card(page, "codex_on")
     assert 'name="isolate_user_config_present"' in card_on
     assert 'name="isolate_user_config"' in card_on
-    assert "隔离本机 Codex 配置" in card_on
-    assert "隔离本机 Codex 配置（推荐）" not in card_on
-    assert "隔离状态：已隔离（独立 CODEX_HOME）" in card_on
-    assert "隔离未生效" not in card_on
+    assert "不受你自己 Codex 设置的影响" in card_on
+    assert "不受你自己 Codex 设置的影响（推荐）" not in card_on
+    assert "会不会读到你自己的设置：已隔离（独立 CODEX_HOME）" in card_on
+    assert "没能隔开你自己的设置" not in card_on
 
     card_off = _harness_card(page, "codex_off")
-    assert "隔离状态：会读取你的 ~/.codex 配置和 AGENTS.md" in card_off
+    assert "会不会读到你自己的设置：会读取你的 ~/.codex 配置和 AGENTS.md" in card_off
 
-    assert "隔离状态：已隔离（--safe-mode、--strict-mcp-config）" in _harness_card(page, "cc")
-    assert "隔离状态：部分隔离（--include-default-customizations=false，作用域待实测）" in _harness_card(page, "ag")
-    assert "隔离状态：取决于 CLI" in _harness_card(page, "ds")
-    assert "隔离状态：取决于 CLI" in _harness_card(page, "cu")
+    assert "会不会读到你自己的设置：已隔离（--safe-mode、--strict-mcp-config）" in _harness_card(page, "cc")
+    assert "会不会读到你自己的设置：部分隔离（--include-default-customizations=false，作用域待实测）" in _harness_card(page, "ag")
+    assert "会不会读到你自己的设置：取决于工具本身" in _harness_card(page, "ds")
+    assert "会不会读到你自己的设置：取决于工具本身" in _harness_card(page, "cu")
     assert 'name="isolate_user_config"' not in _harness_card(page, "ag")
 
     # 取消勾选保存：isolate=false，ignore_user_config 保持不变，页面显示风险提示
@@ -954,7 +960,7 @@ model = "m"
 def test_codex_isolation_preflight_failure_shows_not_effective_on_card(
     example_config: Path, tmp_path: Path, monkeypatch
 ):
-    """U-11：开启隔离但源目录没有 auth.json，卡片显示「隔离未生效」，不能显示「已隔离」。"""
+    """U-11：开启隔离但源目录没有 auth.json，卡片显示「没能隔开你自己的设置」，不能显示「已隔离」。"""
     empty = tmp_path / "codex_empty"
     empty.mkdir()
     monkeypatch.setenv("CODEX_HOME", str(empty))
@@ -965,7 +971,7 @@ model = "gpt-5"
 isolate_user_config = true
 """])
     card = _harness_card(client.get("/settings").text, "codex_bad")
-    assert "隔离未生效" in card
+    assert "没能隔开你自己的设置" in card
     assert "codex login" in card
     assert "已隔离（独立 CODEX_HOME）" not in card
 
@@ -973,7 +979,7 @@ isolate_user_config = true
 def test_codex_isolation_bad_source_config_shows_not_effective_on_card(
     example_config: Path, tmp_path: Path, monkeypatch
 ):
-    """U-11/H-2：源 config.toml 损坏时预检返回原因，卡片显示「隔离未生效」。"""
+    """U-11/H-2：源 config.toml 损坏时预检返回原因，卡片显示「没能隔开你自己的设置」。"""
     source = tmp_path / "codex_bad_toml"
     source.mkdir()
     (source / "auth.json").write_text("{}", encoding="utf-8")
@@ -986,8 +992,8 @@ model = "gpt-5"
 isolate_user_config = true
 """])
     card = _harness_card(client.get("/settings").text, "codex_bad_toml")
-    assert "隔离未生效" in card
-    assert "请修复 config.toml" in card and "隔离本机 Codex 配置" in card
+    assert "没能隔开你自己的设置" in card
+    assert "请修复 config.toml" in card and "不受你自己 Codex 设置的影响" in card
     assert "已隔离（独立 CODEX_HOME）" not in card
 
 
@@ -1008,8 +1014,8 @@ isolate_user_config = true
 ignore_user_config = true
 """])
     card = _harness_card(client.get("/settings").text, "codex_ignore_bad")
-    assert "隔离未生效" not in card
-    assert "隔离状态：已隔离（独立 CODEX_HOME）" in card
+    assert "没能隔开你自己的设置" not in card
+    assert "会不会读到你自己的设置：已隔离（独立 CODEX_HOME）" in card
 
 
 def test_quick_steps_rejects_only_unknown_steps(example_config: Path, monkeypatch):
@@ -1023,7 +1029,7 @@ def test_quick_steps_rejects_only_unknown_steps(example_config: Path, monkeypatc
     )
     assert res.status_code == 303
     page = client.get(res.headers["location"]).text
-    assert "flash flash-error" in page and "请至少勾选一个步骤" in page
+    assert 'data-kind="error"' in page and "先勾选至少一件事" in page
     assert example_config.read_text(encoding="utf-8") == before
 
 
@@ -1071,12 +1077,12 @@ workspace_access = true
     ]
     client = _isolated_env_note(example_config, tmp_path, monkeypatch, blocks)
     page = client.get("/settings").text
-    assert "工作区风险：低 — --restricted 只读沙箱，只能用 Read / Glob / Grep" in _harness_card(page, "cc")
+    assert "翻看课程文件的风险：低，--restricted 只读沙箱，只能用 Read / Glob / Grep" in _harness_card(page, "cc")
     ag = _harness_card(page, "ag")
-    assert "工作区风险：高 — 文件工具不经权限确认、不受工作区目录限制" in ag
+    assert "翻看课程文件的风险：高，文件工具不经权限确认、不受工作区目录限制" in ag
     for name in ("ds", "cu"):
-        assert "工作区风险：未验证 — 客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现" in _harness_card(page, name)
-    assert "工作区风险：" not in _harness_card(page, "cx")
+        assert "翻看课程文件的风险：未验证，客户端会拒绝全部权限请求，但能否限制目录取决于工具本身" in _harness_card(page, name)
+    assert "翻看课程文件的风险：" not in _harness_card(page, "cx")
 
     # 高风险 agy：复选框带切换标记与确认文案；保存表单本身不写死 data-confirm
     assert "data-workspace-toggle" in ag
@@ -1086,13 +1092,13 @@ workspace_access = true
 
     # stateless：提示可见，复选框和 present 隐藏域都由服务端禁用（不提交）
     stateless = _harness_card(page, "ds_stateless")
-    assert re.search(r'<span[^>]*data-workspace-stateless-note>当前为无状态模式，工作区不会生效</span>', stateless)
+    assert re.search(r'<span[^>]*data-workspace-stateless-note>选了每次都是新对话，这一项不起作用</span>', stateless)
     assert re.search(r'<input type="hidden" name="workspace_access_present" value="1" disabled>', stateless)
     assert re.search(
         r'<input type="checkbox" name="workspace_access" value="1" checked disabled[^>]*>', stateless
     )
     persistent = _harness_card(page, "ds")
-    assert re.search(r'<span[^>]*data-workspace-stateless-note hidden>当前为无状态模式，工作区不会生效</span>', persistent)
+    assert re.search(r'<span[^>]*data-workspace-stateless-note hidden>选了每次都是新对话，这一项不起作用</span>', persistent)
 
     # 模拟 stateless 模式下复选框和 present 都没提交的保存请求：原 workspace_access=true 保持不变
     res = _post(
@@ -1139,7 +1145,7 @@ def test_add_harness_steps_checklist_writes_selected_and_skips_incompatible(
     )
     assert res2.status_code == 303
     flash_text = client.get(res2.headers["location"]).text
-    assert "因模型能力不满足跳过" in flash_text and "课件和资料逐页识别" in flash_text
+    assert "这几件它做不了，没有交给它" in flash_text and "识别课件和资料" in flash_text
     cfg2 = load_config(example_config)
     assert cfg2.channel("dsh_deepseek_2").model == "deepseek-flash"
     assert cfg2.steps["page_digest"] != "harness:dsh_deepseek_2"
@@ -1164,8 +1170,8 @@ def test_add_harness_steps_checklist_writes_selected_and_skips_incompatible(
     )
     assert res4.status_code == 303
     page4 = client.get(res4.headers["location"]).text
-    assert "已添加本机 Harness 档案「dsh_deepseek_4」" in page4
-    assert "flash-error" not in page4
+    assert "已加上「dsh_deepseek_4」" in page4
+    assert 'data-kind="error"' not in page4
     cfg4 = load_config(example_config)
     assert "dsh_deepseek_4" in cfg4.harnesses and cfg4.steps == before_steps
 
@@ -1184,7 +1190,7 @@ def test_add_harness_empty_steps_checklist_still_adds_without_mapping_changes(
     )
     assert res.status_code == 303
     page = client.get(res.headers["location"]).text
-    assert "已添加本机 Harness 档案「dsh_deepseek」" in page and "flash-error" not in page
+    assert "已加上「dsh_deepseek」" in page and 'data-kind="error"' not in page
     cfg = load_config(example_config)
     assert "dsh_deepseek" in cfg.harnesses and cfg.steps == before
 
@@ -1194,7 +1200,7 @@ def test_add_harness_empty_steps_checklist_still_adds_without_mapping_changes(
     )
     assert res2.status_code == 303
     page2 = client.get(res2.headers["location"]).text
-    assert "已添加自定义 ACP 渠道「custom_acp」" in page2 and "flash-error" not in page2
+    assert "已加上「custom_acp」" in page2 and 'data-kind="error"' not in page2
     cfg2 = load_config(example_config)
     assert "custom_acp" in cfg2.harnesses and cfg2.steps == before
 
@@ -1214,7 +1220,7 @@ def test_add_custom_acp_and_quick_steps_checklist(example_config: Path, monkeypa
     assert cfg.steps["extract"] == "harness:custom_acp"
     assert cfg.steps["page_digest"] != "harness:custom_acp"  # custom-acp 预设不支持看图
     flash_text = client.get(res.headers["location"]).text
-    assert "因模型能力不满足跳过" in flash_text
+    assert "这几件它做不了，没有交给它" in flash_text
 
     # 快速配置不带 steps_present：保持旧行为（全部兼容步骤）
     res_old = _post(client, "/settings/steps/quick", profile="claude")
@@ -1234,7 +1240,7 @@ def test_add_custom_acp_and_quick_steps_checklist(example_config: Path, monkeypa
     before = example_config.read_text(encoding="utf-8")
     res_empty = _post(client, "/settings/steps/quick", profile="deepseek", steps_present="1")
     assert res_empty.status_code == 303
-    assert "请至少勾选一个步骤" in client.get(res_empty.headers["location"]).text
+    assert "先勾选至少一件事" in client.get(res_empty.headers["location"]).text
     assert example_config.read_text(encoding="utf-8") == before
 
     # 全选 10 个步骤（字段数接近上限）：不应 400；快速配置下拉 option 带 data-usable
@@ -1251,7 +1257,7 @@ def test_add_custom_acp_and_quick_steps_checklist(example_config: Path, monkeypa
     assert "data-usable=" in page
     assert "data-steps-checklist" in page
     assert 'data-need-checked="steps"' in page
-    assert "data-confirm=\"将把选中的 {n} 个步骤改为所选档案" in page
+    assert "data-confirm=\"把勾选的 {n} 件事都交给它" in page
 
 
 def test_delete_target_inline_table_falls_back_to_plain_delete(tmp_path: Path):
@@ -1290,16 +1296,13 @@ fallback = "missing_target"
         encoding="utf-8",
     )
     page = _client_for(example_config).get("/settings").text
-    assert "模型接入概览" in page and 'href="#access"' in page.split('id="access"', 1)[0]
-    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
-    assert "档案 " in access and "已就绪" in access and "未就绪" in access
+    # 有事情做不了时，最上面写清几件、能点过去，分开选的那一块自动展开
+    top = page.split('id="problems"', 1)[1].split('id="who"', 1)[0]
+    assert "件事现在做不了" in top and 'href="#steps"' in top
+    assert '<details class="fold" id="steps" open>' in page
+    access = page.split('id="access"', 1)[1].split('class="note version"', 1)[0]
     assert "备用模型「missing_target」不存在" in access  # cfg.check() 的问题上屏
-    assert "配置问题" in access and "没有配置问题" not in access
-    assert 'href="#steps"' in access
-    assert "添加 API 档案" in access and "添加本机 CLI" in access
-    # 只放链接，不挪动其他 section
-    assert page.index('id="access"') < page.index('id="dataflow"') < page.index('id="models"') \
-        < page.index('id="harnesses"') < page.index('id="steps"')
+    assert 'class="problems plain-list"' in access and "档案" not in access and "渠道" not in access
     assert "<form" not in access and "<button" not in access
 
 
@@ -1328,8 +1331,8 @@ qa_retrieve = "a"
 qa = "a"
 """, encoding="utf-8")
     page = _client_for(cfg_path).get("/settings").text
-    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
-    assert "没有配置问题" in access and "配置问题 " not in access
+    assert 'id="access"' not in page and "条建议" not in page  # 没有问题就不出声
+    assert "件事现在做不了" not in page
 
 
 def test_profile_row_uses_field_sources_and_returns_paths(example_config: Path, monkeypatch):
@@ -1420,10 +1423,9 @@ qa = "m"
     hint = next(i for i in cfg.issues() if i.code == "cap.structured_alias")
     assert hint.level == "hint"
     page = _client_for(cfg_path).get("/settings").text
-    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
-    assert hint.message in access
-    assert f"[{hint.target} · {hint.field}]" in access  # 评审：上屏补齐档案与字段定位
-    assert "配置问题 1 条" in access and "没有配置问题" not in access
+    access = page.split('id="access"', 1)[1].split('class="note version"', 1)[0]
+    assert "1 条建议" in access and "「m」的 structured=json_object" in access  # 建议收着，写明是哪个账号
+    assert "档案" not in access
 
 
 def test_access_overview_issue_location_shows_step_for_duplicate_messages(tmp_path: Path):
@@ -1444,9 +1446,8 @@ report = "k"
     steps = {i.field: i for i in cfg.issues() if i.code == "step.unresolved"}
     assert "steps.extract" in steps and "steps.report" in steps
     page = _client_for(cfg_path).get("/settings").text
-    access = page.split('id="access"', 1)[1].split('id="dataflow"', 1)[0]
-    assert "[k · steps.extract]" in access
-    assert "[k · steps.report]" in access
+    access = page.split('id="access"', 1)[1].split('class="note version"', 1)[0]
+    assert "写笔记：" in access and "写考前报告：" in access
 
 
 def test_access_overview_does_not_count_zero_budget_profile_as_usable_step(tmp_path: Path):
@@ -1633,7 +1634,7 @@ qa = "zero"
     assert set(parser.selects) == set(settings_page.config_edit.STEP_LABELS)
     qa_selected = next(opt for opt in parser.selects["qa"] if opt["selected"])
     assert qa_selected["value"] == "zero"
-    assert "不可用" in qa_selected["label"] and "输入预算为 0" in qa_selected["label"]
+    assert "用不了" in qa_selected["label"] and "输入预算为 0" in qa_selected["label"]
     extract_selected = next(opt for opt in parser.selects["extract"] if opt["selected"])
     assert extract_selected["value"] == "zero"
     # 按页面上实际选中的值提交表单，只显式改 extract → good

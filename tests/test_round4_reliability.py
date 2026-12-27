@@ -193,12 +193,13 @@ def test_doctor_report_covers_all_required_items(example_config: Path) -> None:
     report = doctor.run_doctor(example_config)
     keys = {check.key for check in report.checks}
     assert keys == {"python", "ffmpeg", "seven_zip", "config", "profiles", "storage", "harness", "sync", "local_asr",
-                    "database"}
+                    "database", "notes"}
     assert all(check.status in doctor.STATUS_LABELS for check in report.checks)
     text = doctor.format_report(report)
     assert "环境体检" in text and "Python" in text and "ffmpeg" in text and "7-Zip" in text
     assert "配置文件" in text and "模型档案" in text and "书库与磁盘空间" in text and "本机 Harness 进程池" in text
     assert "云同步文件夹" in text and "本地语音识别" in text and "数据库与备份" in text
+    assert "笔记完整性" in text
     assert "不会自动发送" in text
 
 
@@ -464,18 +465,17 @@ def test_settings_page_shows_version_dataflow_backup_and_feedback(m1_env) -> Non
     cfg.steps["qa"] = "relay"
     with TestClient(create_app(cfg), base_url="http://127.0.0.1") as client:
         page = client.get("/settings").text
-        shelf = client.get("/").text
-    assert f"v{__version__}" in page and f"v{__version__}" in shelf
-    assert "数据会发往哪里" in page and "第三方中转" in page and "relay.example.com" in page
+    assert f"v{__version__}" in page  # 底部状态栏删掉以后，版本号只在设置页
+    assert "看我的内容会发给谁" in page and "（中转站）" in page and "relay.example.com" in page
     assert "在本机处理，不外发" in page
-    assert "附件内容会发给问答模型" not in page  # 设置页不显示问答页提示
-    assert "备份与恢复" in page and "lec backup restore" in page and "lec backup list" in page
-    assert "导出诊断包" in page
+    assert "文件会发给 AI 看" not in page  # 设置页不显示问答页提示
+    assert "备份全部课程" in page and "lec backup restore" in page and "lec backup list" in page
+    assert "打包出错记录" in page
     assert 'action="/settings/diagnostics/bundle"' in page
     assert 'action="/settings/backup' not in page  # 不在网页上提供一键恢复
     assert "https://github.com/2773281213/lecture-analyzer/issues/new/choose" in page
     assert "discussions" not in page.lower()
-    assert "数据会经过第三方中转服务" in page
+    assert "内容会经过中转站" in page
 
 
 def test_desktop_log_survives_rollover_failure_and_concurrent_writes(tmp_path: Path, monkeypatch) -> None:
@@ -510,7 +510,7 @@ def test_settings_shows_course_level_llm_asr(m1_env) -> None:
         course = library.course_by_id(m1_env.course_id)
         library.update_course(course.id, asr="llm:gemini")
     page = TestClient(create_app(m1_env.cfg), base_url="http://127.0.0.1").get("/settings").text
-    assert "录音转写（课程：药理学）" in page
+    assert "录音转文字（课程：药理学）" in page
     assert "在本机处理，不外发" not in page
 
 
@@ -522,7 +522,7 @@ def test_settings_page_shows_refusal_fallback_host(m1_env) -> None:
     cfg.models["backup"] = backup_profile
     cfg.steps["extract"] = "main"
     page = TestClient(create_app(cfg), base_url="http://127.0.0.1").get("/settings").text
-    assert "拒答时改发给" in page and "backup（relay.example.com，第三方中转）" in page
+    assert "被拒绝时改发给" in page and "backup（relay.example.com，中转站）" in page
 
 
 def test_settings_bundle_download_has_csrf_and_zip(m1_env, monkeypatch) -> None:
@@ -538,7 +538,7 @@ def test_settings_bundle_download_has_csrf_and_zip(m1_env, monkeypatch) -> None:
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("application/zip")
     assert "filename*=UTF-8''" in response.headers["content-disposition"]
-    assert quote("诊断包") in response.headers["content-disposition"]
+    assert quote("出错记录") in response.headers["content-disposition"]
     with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
         assert "doctor.txt" in bundle.namelist()
 
@@ -570,8 +570,8 @@ def test_dataflow_fallbacks_course_asr_and_sdk_env_hosts(tmp_path: Path, monkeyp
     row = next(item for item in dataflow.data_flow_rows(cfg) if item.step == "extract")
     assert row.relay is False and len(row.fallbacks) == 1
     assert row.fallbacks[0].name == "backup" and row.fallbacks[0].relay is True
-    assert "老师原话" in dataflow.STEP_CONTENT["extract"]
-    assert "提问附件" in dataflow.STEP_CONTENT["qa_retrieve"]
+    assert "老师说的全部" in dataflow.STEP_CONTENT["extract"]
+    assert "你带的文件" in dataflow.STEP_CONTENT["qa_retrieve"]
 
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://relay3.example.com/v1")
     anthro = make_profile(name="anthro", adapter="anthropic", model="claude-x")
@@ -584,7 +584,7 @@ def test_dataflow_fallbacks_course_asr_and_sdk_env_hosts(tmp_path: Path, monkeyp
     assert dataflow.asr_row(cfg).profile == "backup"
     course = type("Course", (), {"name": "病毒学", "asr": "llm:backup"})()
     rows = dataflow.course_asr_rows(cfg, [course])
-    assert rows[0].label == "录音转写（课程：病毒学）" and rows[0].profile == "backup"
+    assert rows[0].label == "录音转文字（课程：病毒学）" and rows[0].profile == "backup"
     assert dataflow.local_asr_row(cfg, [course]) is None
 
 
@@ -610,7 +610,7 @@ def test_qa_page_hint_lists_retrieval_and_answer_hosts(m1_env) -> None:
     page = TestClient(create_app(cfg), base_url="http://127.0.0.1").get(
         f"/courses/{m1_env.course_id}/qa"
     ).text
-    assert "附件内容会发给问答模型" in page and "检索模型" in page
+    assert "文件会发给 AI 看" in page and "找内容由" in page
     assert "relay.example.com" in page and "api.anthropic.com" in page
 
 
@@ -691,7 +691,7 @@ def test_qa_page_shows_attachment_privacy_hint(m1_env) -> None:
     page = TestClient(create_app(m1_env.cfg), base_url="http://127.0.0.1").get(
         f"/courses/{m1_env.course_id}/qa"
     ).text
-    assert "附件内容会发给" in page and "截图前请遮挡" in page
+    assert "文件会发给 AI 看" in page and "截图前先遮住姓名和学号" in page
 
 
 # ---------- 接手复核补充回归测试（K1/K2/K4/K5/K6/K7/K8/K9/K10/K13/K14/K15/K16） ----------
@@ -887,13 +887,13 @@ def test_dataflow_same_host_qa_hint_sdk_endpoint_label_local_gateway_and_public_
     qa_html = TestClient(create_app(cfg), base_url="http://127.0.0.1").get(
         f"/courses/{m1_env.course_id}/qa"
     ).text
-    assert "检索" in qa_html and "回答" in qa_html and "relay.example.com" in qa_html
+    assert "找内容" in qa_html and "回答" in qa_html and "relay.example.com" in qa_html
 
     cfg.steps["qa_retrieve"] = "missing_url"
     cfg.steps["qa"] = "missing_url"
     assert "api.openai.com" not in dataflow.qa_hosts(cfg)
-    assert dataflow.profile_fallbacks(cfg.models["shared"])[0].endpoint == "未填写接口地址"
-    assert "老师原话" in dataflow.STEP_CONTENT["qa"]
+    assert dataflow.profile_fallbacks(cfg.models["shared"])[0].endpoint == "还没填地址"
+    assert "老师的话" in dataflow.STEP_CONTENT["qa"]
 
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://anthro-relay.example.com")
     anthro = make_profile(name="claude_env", adapter="anthropic", model="claude-x", base_url="")
@@ -905,14 +905,13 @@ def test_dataflow_same_host_qa_hint_sdk_endpoint_label_local_gateway_and_public_
     cfg.models["local_gw"] = make_profile(name="local_gw", model="qwen", base_url="http://127.0.0.1:3000/v1")
     cfg.asr.backend = "llm:local_gw"
     settings_html = TestClient(create_app(cfg), base_url="http://127.0.0.1").get("/settings").text
-    assert "本机服务（如果是转发网关，数据仍可能外发）" in settings_html
+    assert "这台电脑上的服务（它自己转发的话，内容还是会出去）" in settings_html
     assert "本机（不外发）" not in settings_html
     assert "在本机处理，不外发" not in settings_html
 
     assert public_name(r"C:\Users\me\资料.zip!ch1.pdf") == "ch1.pdf"
     assert public_name(r"D:\课件\重要!期末复习.pdf") == "重要!期末复习.pdf"
     assert public_name(r"D:\录音\a.zip!b.m4a", archive_entry=False) == "a.zip!b.m4a"
-
 
 
 

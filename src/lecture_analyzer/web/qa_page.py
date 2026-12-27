@@ -9,6 +9,8 @@ import logging
 import secrets
 from collections.abc import Sequence
 from contextlib import suppress
+from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
@@ -20,6 +22,7 @@ from ..job_runner import log_path
 from ..jobs import Job, JobStore
 from ..knowledge import CourseMemory
 from ..library import Course, Library, LibraryError, safe_name
+from ..pipeline.ingest import page_file
 from ..pipeline.qa import (
     ANSWER_STYLE_LABELS, ANSWER_STYLES, DEFAULT_ATTACHMENT_QUESTION, MAX_QUESTION_CHARS,
     current_homework_items, has_choice_prefix, label_base, preview_homework,
@@ -36,23 +39,43 @@ from .forms import (
     LONG_FORM_BYTES, MAX_FORM_BYTES, BodyTooLargeError, attachment_headers, enqueue, flash, int_field, library_of,
     read_body_limited, read_form, redirect,
 )
-from .views import spine_color
+from .looks_page import word_style
 
 router = APIRouter()
 _LOG = logging.getLogger(__name__)
 MAX_BULK_REASK = 30
 MAX_HINT_LECTURES = 3
 MAX_REASK_NOTE_CHARS = 300
-# 证据编号首字母对应的中文类型（与提示词里的证据分区、report_render 的标签一致）
+# 证据编号首字母对应的中文类型（与提示词里的证据分区一致）
 EVIDENCE_KINDS: tuple[tuple[str, str], ...] = (
-    ("N", "笔记"), ("T", "转写"), ("Q", "原话"), ("M", "资料题"),
-    ("P", "课件"), ("E", "例题"), ("F", "附件"),
+    ("N", "笔记"), ("T", "老师的话"), ("Q", "说到考试的话"), ("M", "资料里的题"),
+    ("P", "课件"), ("E", "例题"), ("F", "你带的文件"),
 )
 _EVIDENCE_KIND_BY_CODE = dict(EVIDENCE_KINDS)
 
 
+def mark_gone(data_dir: Path, course_id: int, asked: dict[str, Any]) -> None:
+    """依据里的课件图片、随问题带的附件，文件已经不在的记下来（gone）：页面照样列出来，但不给点开是 404 的链接。"""
+    def missing(token: str) -> bool:
+        try:
+            get_attachment(data_dir, course_id, token)
+        except AttachmentError:
+            return True
+        return False
+
+    gone = {str(item.get("id")): missing(str(item.get("id"))) for item in asked.get("attachments") or []}
+    for item in asked.get("attachments") or []:
+        item["gone"] = gone[str(item.get("id"))]
+    for view in (asked.get("evidence") or {}).values():
+        if view["id"][0] == "P":
+            view["gone"] = not page_file(data_dir, view["material_id"], view["page_no"]).is_file()
+        elif view["id"][0] == "F":
+            token = str(view.get("token"))
+            view["gone"] = gone[token] if token in gone else missing(token)
+
+
 def evidence_summary(evidence: dict) -> str:
-    """把一轮回答的证据按类型汇总成一行，如「出处（12）：笔记 5 · 原话 3 · 课件 4」（只列非零类型）。
+    """把一轮回答的证据按类型汇总成一行，如「出处 12 处：笔记 5、课件 4」（只列非零类型）。
 
     页面正文里的编号默认隐藏，出处折叠块需要一个能一眼看懂的标题；没有证据时返回空串，模板据此不渲染该块。
     """
@@ -65,7 +88,7 @@ def evidence_summary(evidence: dict) -> str:
     if not total:
         return ""
     parts = [f"{label} {counts[label]}" for _code, label in EVIDENCE_KINDS if counts.get(label)]
-    return f"出处（{total}）：" + " · ".join(parts)
+    return f"出处 {total} 处：" + "、".join(parts)
 
 
 def _csrf_ok(request: Request) -> bool:
@@ -95,7 +118,7 @@ def _thread_jobs(library: Library, course: Course, thread: int, answered_at: str
 async def upload_attachment(request: Request, course_id: int) -> Response:
     """接收拖进来的一个文件。文件名放在查询参数里，正文是文件本身（不依赖 multipart 解析库）。"""
     if not _csrf_ok(request):
-        return JSONResponse({"error": "页面令牌已失效，请刷新页面后重试"}, status_code=403)
+        return JSONResponse({"error": "这一页打开太久了，刷新一下再试"}, status_code=403)
     with library_of(request) as library:
         try:
             library.course_by_id(course_id)
@@ -105,7 +128,7 @@ async def upload_attachment(request: Request, course_id: int) -> Response:
     try:
         data = await read_body_limited(request, MAX_FILE_BYTES)
     except BodyTooLargeError:
-        return JSONResponse({"error": f"附件超过 {MAX_FILE_BYTES // (1024 * 1024)} MB，请压缩或拆分后再上传"},
+        return JSONResponse({"error": f"文件超过 {MAX_FILE_BYTES // (1024 * 1024)} MB，压缩或拆开再加"},
                             status_code=413)
     try:
         attachment = save_attachment(request.app.state.cfg.data_dir, course_id, name, data)
@@ -137,7 +160,7 @@ def download_attachment(request: Request, course_id: int, token: str) -> FileRes
 async def remove_attachment(request: Request, course_id: int, token: str) -> Response:
     """删除一个还没提交提问的上传；已提交的附件随对话保留。"""
     if not _csrf_ok(request):
-        return JSONResponse({"error": "页面令牌已失效，请刷新页面后重试"}, status_code=403)
+        return JSONResponse({"error": "这一页打开太久了，刷新一下再试"}, status_code=403)
     with library_of(request) as library:
         try:
             library.course_by_id(course_id)
@@ -170,7 +193,7 @@ def _all_threads(library: Library, course: Course) -> list[ThreadSummary]:
 async def preview_attachments(request: Request, course_id: int) -> Response:
     """提交前只读预览：本机拆题并估算批次数和费用，不调用任何模型。"""
     if not _csrf_ok(request):
-        return JSONResponse({"error": "页面令牌已失效，请刷新页面后重试"}, status_code=403)
+        return JSONResponse({"error": "这一页打开太久了，刷新一下再试"}, status_code=403)
     with library_of(request) as library:
         try:
             library.course_by_id(course_id)
@@ -227,14 +250,16 @@ def _qa_harness_context(cfg: object, course_id: int, thread: int) -> dict[str, i
 
 
 @router.get("/courses/{course_id}/qa", response_class=HTMLResponse)
-def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0, kp: int = 0) -> HTMLResponse:
+def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0, kp: int = 0, about: str = "") -> HTMLResponse:
     """thread 为 0 时是新对话；lecture 为预先选好的提问范围（从讲的页面点「就这一讲提问」）；
-    kp 是总复习 / 考前报告卡片上「提问」入口带来的知识点编号，只用来预填提问框。"""
+    kp 是看重点 / 考前报告里「问一个问题」带来的考点编号，about 是没有编号的考点名（AI 整理好的），都只用来预填提问框。"""
     with library_of(request) as library:
         course = library.course_by_id(course_id)
         store = QAStore(library)
         turns = store.thread(course, thread) if thread else []
         pending, failed = _thread_jobs(library, course, thread, turns[-1].created_at if turns else "")
+        for asked in [*(turn.result for turn in turns), *(job.params for job in [*pending, *failed])]:
+            mark_gone(request.app.state.cfg.data_dir, course_id, asked)
         last_scope = turns[-1].lecture_id if turns else None  # 追问时默认沿用上一问的范围
         last_tutor = (bool(turns[-1].result.get("tutor")) if turns else
                       next((bool(job.params.get("tutor")) for job in [*pending, *failed]), False))
@@ -256,6 +281,8 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0,
         if kp and not thread and ready:
             name = next((point.name for point in CourseMemory(library).tree(course) if point.key == kp), "")
             prefill = f"关于「{name}」：" if name else ""
+        elif about.strip() and not thread and ready:
+            prefill = f"关于「{about.strip()[:60]}」："
         scope = lecture or last_scope or 0
         has_multi_turns = any(bool(turn.result.get("questions")) for turn in turns)
         latest_multi_turn_id = next((turn.id for turn in reversed(turns) if turn.result.get("questions")), 0)
@@ -266,7 +293,8 @@ def qa_page(request: Request, course_id: int, thread: int = 0, lecture: int = 0,
             if (entries := choice_quick_entries(turn.result.get("questions") or []))
         }
         context = {
-            "course": course, "spine": spine_color(course), "threads": _all_threads(library, course), "thread": thread,
+            "course": course, "threads": _all_threads(library, course), "thread": thread,
+            "answering": {_job_thread(job) for job in JobStore(library).of_kind(course, "qa") if not job.finished},
             "turns": turns, "pending": pending, "failed": failed, "lectures": library.lectures(course),
             "scope": scope if scope in ready else 0, "ready": ready, "tutor_default": last_tutor,
             "question_prefill": prefill,
@@ -297,18 +325,18 @@ def _validated_reask_indices(
     if not values:
         return []
     if attachments:
-        raise HTTPException(400, "重试重答时不能再添加附件")
+        raise HTTPException(400, "再问一次时不能加文件")
     if len(values) > MAX_BULK_REASK:
-        raise HTTPException(400, f"一次最多重答 {MAX_BULK_REASK} 题")
+        raise HTTPException(400, f"一次最多再问 {MAX_BULK_REASK} 题")
     if any(not value.isdigit() or int(value) < 1 for value in values):
-        raise HTTPException(400, "重答的题目序号必须是正整数")
+        raise HTTPException(400, "要再问的题号不对")
     if not thread:
-        raise HTTPException(400, "重答需要指定对话")
+        raise HTTPException(400, "没有说是哪一段问答")
     items = _thread_homework_items(QAStore(library).thread(course, thread))
     valid = {int(item["index"]) for item in items}
     indices = list(dict.fromkeys(int(value) for value in values))
     if any(index not in valid for index in indices):
-        raise HTTPException(400, "要重答的这道题不在当前对话的作业记录里")
+        raise HTTPException(400, "这道题不在这段问答里")
     return indices
 
 
@@ -320,7 +348,7 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
         raise HTTPException(400, f"问题最多 {MAX_QUESTION_CHARS} 字")
     answer_style = form.get("answer_style", "default").strip() or "default"
     if answer_style not in ANSWER_STYLES:
-        raise HTTPException(400, "不支持的回答风格")
+        raise HTTPException(400, "没有这种答法")
     question_range = form.get("question_range", "").strip()
     if len(question_range) > 200:
         raise HTTPException(400, "题号范围最多 200 字")
@@ -330,7 +358,7 @@ async def ask(request: Request, course_id: int) -> RedirectResponse:
         if lecture_id and library.lecture_by_id(lecture_id).course_id != course.id:
             raise HTTPException(400, "所选的讲不属于这门课")
         if lecture_id and lecture_id not in _ready_lectures(library, course):
-            raise HTTPException(400, "这一讲还没有整合进课程记忆，先处理这一讲再提问")
+            raise HTTPException(400, "这一讲还没有整理好，先整理这一讲再问")
         attachments = resolve_attachments(request.app.state.cfg.data_dir, course.id, form.getlist("attachment"))
         if not question:
             if not attachments:
@@ -429,7 +457,7 @@ def _validated_hint_seqs(
     seqs: list[int] = []
     for value in unique:
         if not value.isdigit() or int(value) < 1:
-            raise HTTPException(400, "讲次编号必须是正整数")
+            raise HTTPException(400, "讲的编号不对")
         lecture_id = int(value)
         try:
             lecture = library.lecture_by_id(lecture_id)
@@ -438,7 +466,7 @@ def _validated_hint_seqs(
         if lecture.course_id != course.id:
             raise HTTPException(400, "所选的讲不属于这门课")
         if lecture.id not in ready:
-            raise HTTPException(400, "所选的讲还没有整合进课程记忆")
+            raise HTTPException(400, "选的这一讲还没有整理好")
         seqs.append(lecture.seq)
     return sorted(set(seqs))
 
@@ -450,7 +478,7 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
     thread = int_field(form, "thread", "对话编号", required=True)
     answer_style = form.get("answer_style", "default").strip() or "default"
     if answer_style not in ANSWER_STYLES:
-        raise HTTPException(400, "不支持的回答风格")
+        raise HTTPException(400, "没有这种答法")
     note = form.get("note", "").strip()
     if len(note) > MAX_REASK_NOTE_CHARS:
         raise HTTPException(400, f"补充说明最多 {MAX_REASK_NOTE_CHARS} 字")
@@ -459,7 +487,7 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
         course = library.course_by_id(course_id)
         turns = QAStore(library).thread(course, thread)  # type: ignore[arg-type]
         if not turns:
-            raise HTTPException(404, "这段对话里还没有可重答的题目")
+            raise HTTPException(404, "这段问答里没有能再问的题")
         ready = _ready_lectures(library, course)
         hint_seqs: list[int] = []
         if mode == "unsolved":
@@ -467,12 +495,12 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
             if turn_id:
                 target = next((t for t in turns if t.id == turn_id), None)
                 if target is None or not isinstance(target.result.get("questions"), list):
-                    raise HTTPException(400, "找不到要重答的逐题记录")
+                    raise HTTPException(400, "没找到要再问的题")
             elif not _thread_homework_items(turns):
-                raise HTTPException(400, "找不到要重答的逐题记录")
+                raise HTTPException(400, "没找到要再问的题")
             unsolved = _unsolved_current_items(turns)[:MAX_BULK_REASK]
             if not unsolved:
-                raise HTTPException(400, "当前作业已经没有未找到或回答失败的题目")
+                raise HTTPException(400, "没有要再问的题了，都答好了")
             refs = "、".join(_canonical_ref_text(item) for item in unsolved)
             question = f"{refs}，请再仔细从课程笔记和课件中查找依据并作答"
             indices = [int(item["index"]) for item in unsolved]  # type: ignore[arg-type]
@@ -483,7 +511,7 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
             matched = None
             if raw_index:  # 卡片重答优先用结构化序号定位：多附件重号时 label 无法唯一定位
                 if not raw_index.isdigit() or int(raw_index) < 1:
-                    raise HTTPException(400, "重答的题目序号必须是正整数")
+                    raise HTTPException(400, "要再问的题号不对")
                 matched = next((item for item in items if int(item["index"]) == int(raw_index)), None)
             if matched is None:
                 matched = next(
@@ -492,7 +520,7 @@ async def reask(request: Request, course_id: int) -> RedirectResponse:
                     None,
                 )
             if matched is None:
-                raise HTTPException(400, "这道题不在当前对话的作业记录里")
+                raise HTTPException(400, "这道题不在这段问答里")
             hint_seqs = _validated_hint_seqs(library, course, form.getlist("hint_lecture"), ready)
             parts = [_canonical_ref_text(matched)]
             if hint_seqs:
@@ -523,7 +551,7 @@ def _export_bundle(request: Request, course_id: int, thread: int, turn: int) -> 
             raise HTTPException(404, "没有这门课") from None
         turns = QAStore(library).thread(course, thread)
     if not turns:
-        raise HTTPException(404, "这段对话没有可导出的记录")
+        raise HTTPException(404, "这段问答还没有答案，没有可存的")
     try:
         data = merge_thread_questions(turns, turn_id=turn or None)
     except ValueError as exc:
@@ -548,10 +576,11 @@ def export_qa_markdown(request: Request, course_id: int, thread: int, turn: int 
 
 
 @router.get("/courses/{course_id}/qa/{thread}/export.docx")
-def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 1) -> Response:
+def export_qa_docx(request: Request, course_id: int, thread: int, turn: int = 0, clean: int = 1,
+                   size: str = "") -> Response:
     """默认导出纯净版；`?clean=0` 兼容旧的带出处版链接。"""
     course, data = _export_bundle(request, course_id, thread, turn)
-    payload = render_qa_docx(course.name, data, clean=bool(clean))
+    payload = render_qa_docx(course.name, data, clean=bool(clean), style=word_style(request, size))
     filename = _export_filename(course, thread, turn, bool(clean), "docx")
     return Response(payload, media_type=DOCX_MIME, headers=attachment_headers(filename))
 
@@ -604,22 +633,23 @@ async def delete_thread(request: Request, course_id: int, thread: int) -> Redire
 
 @router.post("/courses/{course_id}/qa/{thread}/reset")
 async def reset_thread(request: Request, course_id: int, thread: int) -> RedirectResponse:
-    """重置这段对话的 Harness 上下文：先取消在途的 QA 任务（经 Broker 取消对应会话的在途 turn），
+    """让它忘掉前面的对话：记下从哪一轮起不再带上，再重置本机工具那边的会话。先取消在途的 QA 任务（经 Broker 取消对应会话的在途 turn），
     再清映射与登记过的原生会话，防止旧调用回写过期的 last_seen_turn_id。"""
     await read_form(request)
     with library_of(request) as library:
         course = library.course_by_id(course_id)
         jobs = [job for job in JobStore(library).of_kind(course, "qa")
                 if _job_thread(job) == thread and not job.finished]
+        QAStore(library).forget_before(course, thread)
     for job in jobs:
         request.app.state.jobs.cancel(job.id)
     from ..llm.harness.broker import reset_scope_harness
 
     result = reset_scope_harness(request.app.state.cfg.data_dir, course_id, f"qa:{thread}")
     if result.unconfirmed:
-        flash(request, "重置请求已提交，未确认（Broker 响应超时）", "warning")
+        flash(request, "以后再问不会带上前面的问答；电脑上的工具还没回话，不确定那边清掉没有", "warning")
     elif result.busy:
-        flash(request, f"已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试", "warning")
+        flash(request, "以后再问不会带上前面的问答；电脑上的工具正忙，那边的记录没清掉，过一会儿再点一次", "warning")
     else:
-        flash(request, "已重置这段对话的上下文")
+        flash(request, "以后再问不会带上前面的问答，问过的都还在")
     return redirect(f"/courses/{course_id}/qa?thread={thread}")

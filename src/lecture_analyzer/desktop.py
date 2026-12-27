@@ -3,8 +3,9 @@
 - 书库：按 LEC_CONFIG、当前目录的 config.toml、记下的书库文件夹查找（config.find_config_path）；都没有时先显示
   首次设置页：新建书库（默认"文档\\课程书架"）或选择已有的书库文件夹，新建的接着打开设置页填写模型和密钥；
 - 网页服务只监听 127.0.0.1，端口由系统分配，在后台线程里运行；关窗后停止，后台任务随之结束（下次启动标为中断）；
-- 原生的选文件、选文件夹对话框通过 JS 接口（DesktopApi）提供，网页里的 app.js 调用；
+- 原生的选文件、选文件夹对话框通过 JS 接口（DesktopApi）提供，网页里的 ui.js 调用；
 - 同一时间只运行一个书架：再次启动时把已经打开的窗口切到前台；
+- 命令行（AI 整理完入库时）可以留一张字条，让正开着这个书库的窗口跳到指定页面（open_request）；
 - 关窗时还有没结束的后台任务，先确认；
 - 没有 WebView2 运行时的电脑（少数 Windows 10），改用系统浏览器打开书架，并提示下载地址。
 """
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import io
+import json
 import logging
 import os
 import socket
@@ -22,6 +24,7 @@ import time
 import traceback
 import webbrowser
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, TypeVar
@@ -30,6 +33,7 @@ from . import apphome
 from .books import VIDEO_SUFFIXES
 from .config import ConfigError, find_config_path, load_config
 from .documents import SUPPORTED_SUFFIXES
+from .ui_state import Theme, load_ui
 
 WINDOW_TITLE = "课程书架"
 APP_ID = "LectureAnalyzer.Desktop"  # Windows 任务栏分组和单实例互斥体用的名字
@@ -83,13 +87,94 @@ def already_running() -> bool:
     _mutex = kernel32.CreateMutexW(None, False, APP_ID)
     if ctypes.get_last_error() != ERROR_ALREADY_EXISTS:
         return False
+    focus_window()
+    return True
+
+
+def focus_window() -> None:
+    """把已经打开的书架窗口切到前台；找不到窗口时什么也不做。"""
     user32 = ctypes.windll.user32
     user32.FindWindowW.restype = ctypes.c_void_p
     window = user32.FindWindowW(None, WINDOW_TITLE)
     if window:
         user32.ShowWindow(ctypes.c_void_p(window), SW_RESTORE)
         user32.SetForegroundWindow(ctypes.c_void_p(window))
+
+
+# ---------- 让正开着的书架跳到某一页（入库命令用） ----------
+
+SYNCHRONIZE = 0x00100000
+OPEN_REQUEST_SECONDS = 1.0  # 窗口隔这么久看一次有没有字条
+OPEN_REQUEST_MAX_AGE = 60.0  # 太旧的字条不再理会（例如当时窗口正在关闭）
+
+
+def shelf_running() -> bool:
+    """有没有书架正开着（只看互斥体在不在，不去占用它）。"""
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenMutexW.restype = ctypes.c_void_p
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    handle = kernel32.OpenMutexW(SYNCHRONIZE, False, APP_ID)
+    if not handle:
+        return False
+    kernel32.CloseHandle(handle)
     return True
+
+
+def _state_path(name: str) -> Path:
+    return apphome.settings_file().with_name(name)
+
+
+def _read_state(name: str) -> dict[str, Any]:
+    try:
+        data = json.loads(_state_path(name).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_state(name: str, data: dict[str, Any]) -> None:
+    path = _state_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def running_library() -> Path | None:
+    """正开着的书架打开的是哪个书库（数据目录）；旧版程序不写这个记录，返回空。"""
+    data = _read_state("desktop-instance.json")
+    value = data.get("data_dir")
+    pid = data.get("pid")
+    from .llm.harness.job import pid_alive
+
+    if not isinstance(value, str) or not isinstance(pid, int) or not pid_alive(pid):
+        return None
+    return Path(value)
+
+
+def same_library(left: Path, right: Path) -> bool:
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
+
+
+def write_open_request(data_dir: Path, url_path: str) -> None:
+    _write_state("desktop-open.json", {"data_dir": str(data_dir), "path": url_path, "at": time.time()})
+
+
+def take_open_request(data_dir: Path) -> str:
+    """取走给这个书库的字条，返回要打开的站内地址；没有、过期或是给别的书库的返回空串。"""
+    data = _read_state("desktop-open.json")
+    path, target, at = data.get("path"), data.get("data_dir"), data.get("at")
+    if not isinstance(path, str) or not isinstance(target, str) or not same_library(Path(target), data_dir):
+        return ""
+    with suppress(OSError):
+        _state_path("desktop-open.json").unlink()
+    fresh = isinstance(at, (int, float)) and time.time() - at <= OPEN_REQUEST_MAX_AGE
+    return path if fresh and is_site_path(path) else ""
+
+
+def is_site_path(path: str) -> bool:
+    """只接受站内地址（/ 开头），不打开外部网址。"""
+    return path.startswith("/") and not path.startswith(("//", "/\\"))
 
 
 def has_webview2() -> bool:
@@ -525,13 +610,39 @@ def window_size_looks_maximized(width: int, height: int) -> bool:
     return work_width > 0 and work_height > 0 and width >= work_width * 0.97 and height >= work_height * 0.97
 
 
+def windows_is_dark() -> bool:
+    """Windows「选择模式」里应用用的是不是深色；读不到（旧系统、不是 Windows）时按深色，和界面的默认一致。"""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize") as key:
+            return winreg.QueryValueEx(key, "AppsUseLightTheme")[0] == 0
+    except (ImportError, OSError):
+        return True
+
+
+# 六套配色首页的底色，和 shell.css 里的 --room 一致
+ROOMS = {"night": "#19191B", "academy": "#131B18", "aurora": "#1A1822", "mono": "#E6E8EA", "paper": "#E6DFD3", "fluent": "#DBE3EC"}
+
+
+def window_background(data_dir: Path | None = None) -> str:
+    """网页画出来之前窗口的底色：和首页的底色一样，不会先闪一下别的颜色。
+
+    用户选的配色在书库里抄了一份（web/themes.keep_theme）：跟着 Windows 换的，按现在的深浅用他给深色或浅色挑的那套；
+    不跟着换的，一直是他点的那套。还没有书库、没选过、读不到时，用 Windows 深浅对应的默认那套。
+    """
+    dark = windows_is_dark()
+    theme = load_ui(data_dir).theme if data_dir else Theme()
+    return ROOMS.get(theme.chosen or (theme.night if dark else theme.day)) or ROOMS["night" if dark else "mono"]
+
+
 def setup_page() -> str:
     """首次设置页（本地 HTML，样式与书架一致）。"""
     from jinja2 import Environment, FileSystemLoader, select_autoescape
 
     web = Path(__file__).parent / "web"
     env = Environment(loader=FileSystemLoader(web / "templates"), autoescape=select_autoescape())
-    style = (web / "static" / "style.css").read_text(encoding="utf-8")
+    style = "\n".join((web / "static" / name).read_text(encoding="utf-8") for name in ("shell.css", "pages.css"))
     default_home = apphome.default_home()
     return env.get_template("setup.html").render(
         style=style, default_home=str(default_home), sync_warning=apphome.sync_warning(default_home)
@@ -544,6 +655,7 @@ class DesktopApp:
         self.server: ServerThread | None = None
         self._maximized = False
         self._minimized = False
+        self._closed = threading.Event()
 
     def start_server(self, config: Path) -> str:
         from .web import create_app
@@ -554,7 +666,22 @@ class DesktopApp:
         server = ServerThread(create_app(load_config(config)))
         url = server.start()
         self.server = server
+        try:  # 只是给命令行看的一张字条，写不进去（磁盘满了）也要能打开
+            _write_state("desktop-instance.json",
+                         {"pid": os.getpid(), "data_dir": str(server.app.state.cfg.data_dir)})
+        except OSError:
+            logging.getLogger(__name__).warning("没有记下现在开着哪个书库", exc_info=True)
         return url
+
+    def _follow_open_requests(self) -> None:
+        """后台线程：看到给这个书库的字条就跳过去（入库命令留的，见 handoff/shelf.py）。"""
+        while not self._closed.wait(OPEN_REQUEST_SECONDS):
+            server = self.server
+            if server is None:
+                continue
+            path = take_open_request(server.app.state.cfg.data_dir)
+            if path:
+                self.window.load_url(server.url.rstrip("/") + path)
 
     def open_library(self, config: Path, welcome: bool) -> None:
         """首次设置完成：启动网页服务，窗口转到书架（新建的书库先到设置页）。
@@ -617,13 +744,13 @@ class DesktopApp:
         if not count:
             self._remember_window()
             return True
-        if not ask(f"还有 {count} 个后台任务没有完成。关闭书架会暂停它们：下次打开后在「后台任务」里点「全部继续」"
-                   "接着做（已完成的步骤不会丢失）。\n\n确定要关闭吗？"):
+        if not ask(f"还有 {count} 件事没有做完。现在关上会停下，做好的都留着；下次打开，在「处理记录」里点「全部接着做」。"
+                   "\n\n要关上吗？"):
             return False
         self._remember_window()
         return True
 
-    def run(self, config: Path | None) -> None:
+    def run(self, config: Path | None, open_path: str = "") -> None:
         import webview
 
         webview.settings["ALLOW_DOWNLOADS"] = True  # 考前报告的 Markdown 等可以下载
@@ -633,12 +760,17 @@ class DesktopApp:
         options: dict[str, Any] = {
             "js_api": DesktopApi(self), "width": geometry["width"], "height": geometry["height"],
             "min_size": (geometry["min_width"], geometry["min_height"]),
-            "text_select": True, "zoomable": True, "background_color": "#F5EFE4",
+            "text_select": True, "zoomable": True, "background_color": window_background(),
         }
         if geometry["x"] is not None and geometry["y"] is not None:
             options["x"], options["y"] = geometry["x"], geometry["y"]
         if config is not None:
-            self.window = webview.create_window(WINDOW_TITLE, self.start_server(config), **options)
+            url = self.start_server(config)
+            if self.server is not None:
+                options["background_color"] = window_background(self.server.app.state.cfg.data_dir)
+            if open_path and is_site_path(open_path):
+                url = url.rstrip("/") + open_path
+            self.window = webview.create_window(WINDOW_TITLE, url, **options)
         else:
             self.window = webview.create_window(WINDOW_TITLE, html=setup_page(), **options)
         self.window.events.closing += self.confirm_close
@@ -647,10 +779,12 @@ class DesktopApp:
         self._subscribe("minimized", self._on_minimized)
         if self._maximized:
             self._subscribe("shown", self._restore_maximized_if_needed)
+        threading.Thread(target=self._follow_open_requests, name="lec-open-requests", daemon=True).start()
         storage = apphome.settings_file().parent / "webview"  # 固定目录：不用无痕临时目录，避免关窗时删目录竞态报错
         try:
             webview.start(icon=str(ICON) if ICON.is_file() else None, private_mode=False, storage_path=str(storage))
         finally:
+            self._closed.set()
             if self.server is not None:
                 self.server.stop()
 
@@ -676,7 +810,7 @@ def find_library(explicit: Path | None = None) -> Path | None:
         return None
 
 
-def main(config: Path | None = None) -> None:
+def main(config: Path | None = None, open_path: str = "") -> None:
     if os.name == "nt":
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)  # 任务栏显示书架的图标
         if already_running():
@@ -687,7 +821,7 @@ def main(config: Path | None = None) -> None:
         if os.name == "nt" and not has_webview2():
             run_in_browser(find_library(config))
         else:
-            DesktopApp().run(find_library(config))
+            DesktopApp().run(find_library(config), open_path)
     except Exception as exc:  # 程序边界：没有控制台，出错时弹出说明，详细信息写进 desktop.log
         traceback.print_exc()
         inform(f"书架没能启动：{exc}")

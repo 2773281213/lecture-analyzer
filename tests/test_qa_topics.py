@@ -342,11 +342,11 @@ def test_topic_export_and_page_render_item_cards(m1_env, monkeypatch):
     assert "**题目**：" not in markdown
 
     page = _client(m1_env).get(f"/courses/{course.id}/qa?thread=1").text
-    assert "逐条整理复习要点" in page
-    assert "共 26 条" in page
+    assert "一条一条整理，26 条" in page
+    assert "一共 26 条" in page
     assert "5" in page and "柠檬酸发酵的菌种" in page
-    assert "这一条未找到依据" in page
-    assert "查看要点原文" in page
+    assert "这一条课里没找到" in page
+    assert "看这一条的原文" not in page  # 标题里写全了的，不再放一个「看原文」
 
 
 def test_ordinary_homework_still_uses_homework_route(m1_env, monkeypatch):
@@ -395,7 +395,7 @@ def test_evidence_trim_order_stays_as_designed_in_round6():
 def test_only_square_bracket_ids_are_treated_as_evidence():
     """引用编号只认 [N1] 这种方括号写法（复核结论：不是缺陷，是既定口径）。
 
-    浏览器里还有〔第 3 讲 12:34〕这类文字出处与 [K12] 知识点编号：前者原样留在正文里、
+    浏览器里还有〔第 3 讲 12:34〕这类文字出处与 [K12] 考点编号：前者原样留在正文里、
     不计入证据编号；后者删掉，因为它不是可核对的出处。所以模型若只写这两种，
     basis 仍会判成「没有依据」——这条测试把该口径固定下来，改动它会改变「有依据」的判定。
     """

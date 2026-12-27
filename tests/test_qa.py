@@ -90,7 +90,7 @@ def test_lecture_scope_and_nothing_found(m1_env, monkeypatch):
         other = library.add_course("病毒学", CourseSettings())
         with pytest.raises(LibraryError, match="不属于"):
             answer_question(m1_env.cfg, library, other, "问题", lecture, report=lambda _: None)
-        with pytest.raises(LibraryError, match="还没有整合进课程记忆"):
+        with pytest.raises(LibraryError, match="还没有整理好的内容"):
             answer_question(m1_env.cfg, library, other, "问题", report=lambda _: None)
         with pytest.raises(LibraryError, match="不能为空"):
             answer_question(m1_env.cfg, library, course, "   ", report=lambda _: None)

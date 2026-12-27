@@ -35,7 +35,8 @@ from ..pipeline.renotes import estimate_renotes
 from ..pipeline.review import kp_priority
 from ..render import group_by_chapter
 from .forms import (
-    LONG_FORM_BYTES, Form, enqueue, flash, int_field, library_of, numbers, read_form, redirect, submit_job,
+    LONG_FORM_BYTES, Form, enqueue, flash, int_field, lecture_back, library_of, numbers, read_form, redirect,
+    run_message, startable, submit_job,
 )
 
 router = APIRouter()
@@ -66,7 +67,8 @@ async def analyze(request: Request, course_id: int) -> RedirectResponse:
         if lecture_id is not None and library.lecture_by_id(lecture_id).course_id != course.id:
             raise HTTPException(400, "所选的讲不属于这门课")
         ExamPlanStore(library).save_inputs(course, lecture_id, clean_user_text(form.get("user_text", "")))
-        return submit_job(request, library, course, "exam_plan", {"lecture": lecture_id})
+        return submit_job(request, library, course, "exam_plan", {"lecture": lecture_id}, _anchor(course_id),
+                          "开始从录音里找老师说的考试安排，找到后给你核对")
 
 
 @router.post("/courses/{course_id}/exam-plan/save")
@@ -86,7 +88,7 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
         plan = parse_plan(form, previous, chapters, memory_incomplete=memory_incomplete)
         store.save_edit(course, plan)
         if form.get("action") != "confirm":
-            flash(request, "已保存考试方案（还没有确认）")
+            flash(request, "先存着了，点「存好」才算数")
             return redirect(_anchor(course_id))
         course, changed = store.confirm(course)
         noted = library.noted_lecture_count(course.id)
@@ -104,24 +106,23 @@ async def save(request: Request, course_id: int) -> RedirectResponse:
             maybe_rebase_notes_on_allocation_change(
                 library, course, previous, previous_fingerprint, confirmed_plan, confirmed_fingerprint)
         if requested and course.slides == "unset":
-            flash(request, "已确认考试方案。这门课还没有选择是否提供课件，所以没有重新整理笔记；"
-                           "请先在课程页选择，再点「按新方案重新整理」")
+            flash(request, "存好了。这门课还没有选有没有课件，所以没有重写笔记。先选好，再到「更多」里重写")
             return redirect(_anchor(course_id))
         if requested:
             # 方案变了：沿用原来的全课重整；方案没变（例如事后才点「重新整理」）：只重做过时的讲，
             # 没有过时的讲时重做全部已有笔记的讲
             ids = [] if changed else _renotes_lecture_ids(library, course)
-            job = enqueue(request, library, course, "run", {"lectures": ids, "force": ["extract"]})
-            return redirect(f"/jobs/{job}")
+            return submit_job(request, library, course, "run", {"lectures": ids, "force": ["extract"]},
+                              f"/courses/{course_id}#chapters", "存好了，开始按新的考试说明重写笔记")
         job = _continue(request, library, course)
     if job is None:
         if changed and noted:
-            flash(request, "已确认考试方案：已有笔记保持不变（只更新打分与总复习，总复习里相关章节会提示待更新）；"
-                           "以后新处理的讲使用新方案")
+            flash(request, "存好了。写好的笔记没有动，以后新整理的讲按新的写")
         else:
-            flash(request, "已确认考试方案" + ("" if changed else "（内容没有变化）"))
+            flash(request, "存好了" + ("" if changed else "，内容没有变化"))
         return redirect(_anchor(course_id))
-    return redirect(f"/jobs/{job}")
+    flash(request, "存好了，接着整理没做完的讲")
+    return redirect(_anchor(course_id))
 
 
 @router.post("/courses/{course_id}/exam-plan/clean-other")
@@ -139,11 +140,11 @@ async def clean_other(request: Request, course_id: int) -> RedirectResponse:
         store = ExamPlanStore(library)
         stored = store.get(course)
         if stored is None or stored.plan is None:
-            flash(request, "还没有考试方案，无需清理")
+            flash(request, "还没有填题型和分值，没有改动")
             return redirect(_anchor(course_id))
         plan, removed = strip_phantom_other_types(stored.plan)
         if not removed:
-            flash(request, "没有需要清理的空白「其他」题型行")
+            flash(request, "没有空白的「其他」，没有改动")
             return redirect(_anchor(course_id))
         clean = course.exam_plan == "confirmed" and not plan_has_unconfirmed_edits(library, course)
         old_fingerprint = stored.confirmed_fingerprint
@@ -151,9 +152,9 @@ async def clean_other(request: Request, course_id: int) -> RedirectResponse:
         if clean:
             new_fingerprint = store.sync_confirmed_fingerprint(course)
             rebase_notes_plan(library, course, old_fingerprint, new_fingerprint)
-            flash(request, f"已清理 {removed} 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用")
+            flash(request, f"清掉了 {removed} 行空白的「其他」，笔记不用重写")
         else:
-            flash(request, f"已清理 {removed} 条旧版空白「其他」题型；方案尚未确认，请点「保存并确认」使清理生效")
+            flash(request, f"清掉了 {removed} 行空白的「其他」，点「存好」才算数")
     return redirect(_anchor(course_id))
 
 
@@ -175,19 +176,20 @@ async def renotes(request: Request, course_id: int) -> RedirectResponse:
             if library.lecture_by_id(lecture_id).course_id != course.id:
                 raise HTTPException(400, "所选的讲不属于这门课")
         if course.exam_plan != "confirmed":
-            flash(request, "请先保存并确认考试方案，再按新方案重新整理笔记")
+            flash(request, "先把题型和分值存好，再重写笔记")
             return redirect(_anchor(course_id))
         if plan_has_unconfirmed_edits(library, course):
-            flash(request, "考试方案有未保存并确认的修改：请先保存并确认，再按新方案重新整理笔记")
+            flash(request, "题型和分值改过，还没存好。先在「考试」里点「存好」，再重写笔记")
             return redirect(_anchor(course_id))
         if course.slides == "unset":
-            flash(request, "先在这门课选择是否提供课件，再按新方案重新整理笔记")
+            flash(request, "先选这门课有没有课件，再重写笔记")
             return redirect(_anchor(course_id))
         if not ids and not library.noted_lecture_count(course.id):
-            flash(request, "这门课还没有整理过笔记，不用重新整理")
+            flash(request, "这门课还没有写过笔记，没有改动")
             return redirect(_anchor(course_id))
-        job = enqueue(request, library, course, "run", {"lectures": ids, "force": ["extract"]})
-    return redirect(f"/jobs/{job}")
+        params = {"lectures": ids, "force": ["extract"]}
+        return submit_job(request, library, course, "run", params, lecture_back(form, f"/courses/{course_id}#chapters"),
+                          run_message(library, params))
 
 
 @router.post("/courses/{course_id}/exam-plan/skip")
@@ -198,9 +200,10 @@ async def skip(request: Request, course_id: int) -> RedirectResponse:
         course = ExamPlanStore(library).skip(library.course_by_id(course_id))
         job = _continue(request, library, course)
     if job is None:
-        flash(request, "已跳过考试方案：后续分析不使用考试方案，可以随时回来分析或填写")
+        flash(request, "这门课不设题型和分值。按题型看重点时，先按常见题型分，随时可以回来填")
         return redirect(_anchor(course_id))
-    return redirect(f"/jobs/{job}")
+    flash(request, "这门课不设题型和分值，接着整理没做完的讲")
+    return redirect(_anchor(course_id))
 
 
 def _continue(request: Request, library: Library, course: Course) -> int | None:
@@ -212,13 +215,15 @@ def _continue(request: Request, library: Library, course: Course) -> int | None:
         return None
     if all(lecture.step_state(step) in FINISHED for lecture in lectures for step in STEPS):
         return None
-    return enqueue(request, library, course, "run", {"lectures": [], "force": []})
+    # 录音不在原处的讲先不做，别的照做；课程页会写明是哪几讲
+    doable, _ = startable(library, request.app.state.cfg.data_dir, course, {"lectures": [], "force": []})
+    return enqueue(request, library, course, "run", doable) if doable is not None else None
 
 
 # ---------- 表格 → 方案 ----------
 
 
-MEMORY_INCOMPLETE_MESSAGE = "课程记忆正在重建或尚未整合完，完成后再核对章节分组"
+MEMORY_INCOMPLETE_MESSAGE = "考点正在重新分章，或者还没有分好，等分好了再选各章占多少"
 
 
 def course_memory_incomplete(library: Library, course: Course) -> bool:
@@ -300,7 +305,7 @@ def _chapter_weights(
             continue
         row_id = row["id"] or (f"r{old_index}" if old_index is not None else f"n{i}")
         if row_id in row_ids:
-            raise HTTPException(400, "分组行标识重复，请刷新页面后重试")
+            raise HTTPException(400, "页面上的内容对不上了，刷新以后再试一次")
         weights.append(item)
         row_ids.append(row_id)
     if len(weights) > MAX_ITEMS:
@@ -315,7 +320,7 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
     percent_text = row["percent"].strip()
     if not label:
         if chapter_range or percent_text:
-            raise HTTPException(400, "分组名称不能为空")
+            raise HTTPException(400, "有一行没写是哪几章")
         return None
     if not percent_text and chapter_range == "rest" and old is not None and old.percent_error:
         same = (old.label, old.chapter_range) == (label, chapter_range)
@@ -323,14 +328,14 @@ def _chapter_weight(row: dict[str, str], old: PlanChapterWeight | None) -> PlanC
             label=label, chapter_range=chapter_range, percent=0.0, percent_error=old.percent_error,
             chapters=list(old.chapters) if same else [], evidence=_evidence(old, same),
         )
-    raw_percent = _number(percent_text, "章节占比")
+    raw_percent = _number(percent_text, "占多少")
     if raw_percent > 100:
-        raise HTTPException(400, f"章节占比要在 0 到 100 之间：{percent_text}")
+        raise HTTPException(400, f"占多少要在 0 到 100 之间：{percent_text}")
     percent = canonical_percent(raw_percent)
     if raw_percent > 0 and percent <= 0:
-        raise HTTPException(400, f"章节占比要在 0 到 100 之间且保留两位小数后大于 0：{percent_text}")
+        raise HTTPException(400, f"占多少要在 0 到 100 之间，不能是 0：{percent_text}")
     if percent <= 0 and chapter_range != "rest":
-        raise HTTPException(400, f"章节占比要大于 0：{percent_text}")
+        raise HTTPException(400, f"占多少要大于 0：{percent_text}")
     same = old is not None and (old.label, old.chapter_range, canonical_percent(old.percent)) == (
         label, chapter_range, percent)
     # 暂存旧行的绑定：普通提交由章节行覆盖；章节暂时为空时保留旧绑定，章节恢复后继续生效
@@ -406,14 +411,14 @@ def _reconcile_chapter_bindings(
             if not name:
                 continue
             if name in seen_rows:
-                raise HTTPException(400, f"章节「{name}」被重复提交")
+                raise HTTPException(400, f"这一章「{name}」选了两次")
             seen_rows.add(name)
             if order is not None and name not in current:
-                raise HTTPException(400, f"章节「{name}」在当前课程记忆中不存在")
+                raise HTTPException(400, f"这一章「{name}」已经不在考点的分章里")
             if review_required and not choice:
                 index = order.index(name) + 1 if name in current else 0
-                prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
-                raise HTTPException(400, f"{prefix}还没有选择所属分组，请选择后再保存")
+                prefix = f"第{index}章《{name}》" if index else f"这一章「{name}」"
+                raise HTTPException(400, f"{prefix}还没有算进哪一行，选好再存")
             chosen = ""
             if choice:
                 label = id_to_label.get(choice)
@@ -423,9 +428,9 @@ def _reconcile_chapter_bindings(
                         label = choice
                     else:
                         index = order.index(name) + 1 if name in current else 0
-                        prefix = f"第{index}章《{name}》" if index else f"章节「{name}」"
+                        prefix = f"第{index}章《{name}》" if index else f"这一章「{name}」"
                         raise HTTPException(
-                            400, f"{prefix}选择的分组已删除或未填写名称，请重新选择所属分组")
+                            400, f"{prefix}原来在的那一行删掉了，重新选一下")
                 chosen = label
                 by_label.setdefault(label, []).append(name)
             submitted[name] = chosen
@@ -433,7 +438,7 @@ def _reconcile_chapter_bindings(
             for chapter in order:
                 if not submitted.get(chapter):
                     index = order.index(chapter) + 1
-                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+                    raise HTTPException(400, f"第{index}章《{chapter}》还没有算进哪一行，选好再存")
     if order is not None:
         if not submitted_rows and not order:
             # 当前课程确实还没有任何章节：旧行保留原有绑定，新行保持未绑定
@@ -444,7 +449,7 @@ def _reconcile_chapter_bindings(
         if submitted_rows:
             for chapter in order:
                 if chapter not in submitted:
-                    raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
+                    raise HTTPException(400, "考点重新分过章了，刷新以后再选一遍")
         if old_bindings:
             if submitted_rows:
                 for chapter, old_label in old_bindings:
@@ -455,12 +460,12 @@ def _reconcile_chapter_bindings(
                     if chosen == old_label or (chosen and chosen != old_label):
                         continue
                     index = order.index(chapter) + 1
-                    raise HTTPException(400, f"第{index}章《{chapter}》还没有选择所属分组，请选择后再保存")
+                    raise HTTPException(400, f"第{index}章《{chapter}》还没有算进哪一行，选好再存")
             else:
                 if order and any(chapter in current for chapter, _label in old_bindings):
-                    raise HTTPException(400, "课程章节已更新，请刷新页面后重新核对分组")
+                    raise HTTPException(400, "考点重新分过章了，刷新以后再选一遍")
                 if review_required and order:
-                    raise HTTPException(400, f"第1章《{order[0]}》还没有选择所属分组，请选择后再保存")
+                    raise HTTPException(400, f"第1章《{order[0]}》还没有算进哪一行，选好再存")
     updated: list[PlanChapterWeight] = []
     for w in weights:
         if w.chapter_range == "rest":
@@ -481,17 +486,17 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
         return
     labels = [w.label.strip() for w in weights]
     if any(not label for label in labels):
-        raise HTTPException(400, "分组名称不能为空")
+        raise HTTPException(400, "有一行没写是哪几章")
     if len(set(labels)) != len(labels):
-        raise HTTPException(400, "分组名称不能重复")
+        raise HTTPException(400, "有两行选的章一样")
     if sum(1 for w in weights if w.chapter_range == "rest") > 1:
-        raise HTTPException(400, "最多只能有一个「其余章节」分组（rest）")
+        raise HTTPException(400, "「其余各章」只能有一行")
     if not any(w.percent_error for w in weights):
         for w in weights:
             if w.percent <= 0 or w.percent > 100:
-                raise HTTPException(400, f"分组「{w.label}」的占比要在 0 到 100 之间（不含 0）")
+                raise HTTPException(400, f"「{w.label}」占多少要在 0 到 100 之间，不能是 0")
         if sum(percent_units(w.percent) for w in weights) != 10000:
-            raise HTTPException(400, "各组占比合计必须等于 100%")
+            raise HTTPException(400, "各章占的加起来要正好是 100%")
     order = list(chapters_in_order) if chapters_in_order is not None else None
     used: set[str] = set()
     for w in weights:
@@ -499,9 +504,9 @@ def _validate_chapter_weights(plan: ExamPlan, chapters_in_order: Sequence[str] |
             continue
         for chapter in w.chapters:
             if order and chapter not in order:
-                raise HTTPException(400, f"章节「{chapter}」在当前课程记忆中不存在")
+                raise HTTPException(400, f"这一章「{chapter}」已经不在考点的分章里")
             if chapter in used:
-                raise HTTPException(400, f"章节「{chapter}」不能同时属于多个分组")
+                raise HTTPException(400, f"这一章「{chapter}」选了两次")
             used.add(chapter)
 
 
@@ -743,7 +748,7 @@ def chapter_rows(library: Library, course: Course, memory: CourseMemory, chapter
             clue = clue[:59] + "…"
         for number in numbers:
             if number != index:
-                mismatches.append(f"第{index}章《{chapter}》的线索是第{number}章")
+                mismatches.append(f"这里的第 {index} 章《{chapter}》，课件上是第 {number} 章")
                 break
         stat = stats_by_chapter.get(chapter, [0, 0])
         rows.append({
@@ -755,8 +760,7 @@ def chapter_rows(library: Library, course: Course, memory: CourseMemory, chapter
         })
     warning = ""
     if mismatches:
-        warning = ("检测到教材/课件章号与课程章节顺序不完全一致（如 " + "；".join(mismatches[:3])
-                   + "），当前按课程章节顺序预选，请核对每章所属分组。")
+        warning = "课件上写的第几章，和这里不完全一样：" + "；".join(mismatches[:2]) + "。选的时候看章的名字。"
     return rows, warning
 
 
@@ -811,8 +815,8 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
             for chapter in weight.chapters if chapter not in chapters
         ))
         if missing_names:
-            note = ("绑定的章节在课程记忆中已不存在：" + "、".join(missing_names)
-                    + "。请核对下列章节归组，重新选择缺失章对应的分组后再保存。")
+            note = ("这几章已经不在考点的分章里：" + "、".join(missing_names)
+                    + "。请在下面重新选一遍再存。")
             warning = f"{warning} {note}".strip()
     summaries: dict[str, dict[str, int]] = {}
     for weight in (form_plan.chapter_weights if form_plan else ()):
@@ -827,15 +831,15 @@ def plan_context(library: Library, course: Course, cfg: AppConfig | None = None,
     if plan is not None and rules is not None:
         reasons = "；".join(rules.reasons)
         if plan.chapter_weights:
-            distribution_state = "生效" if (rules.groups and not rules.reasons) else f"未生效：{reasons or '条件不满足'}"
+            distribution_state = "在用" if (rules.groups and not rules.reasons) else f"还没用上：{reasons or '条件不满足'}"
         if plan.single_type_per_kp or plan.min_per_chapter >= 1:
-            constraints_state = "生效" if rules.active else f"未生效：{reasons or '条件不满足'}"
+            constraints_state = "在用" if rules.active else f"还没用上：{reasons or '条件不满足'}"
         if course.exam_plan != "confirmed":
-            paused = "考试方案已跳过，规则不执行" if course.exam_plan == "skipped" else "方案尚未确认，规则暂停执行"
+            paused = "你选了不设题型和分值" if course.exam_plan == "skipped" else "核对以后点「就是这样」才算数"
             if plan.chapter_weights:
-                distribution_state = f"未生效：{paused}"
+                distribution_state = f"还没用上：{paused}"
             if plan.single_type_per_kp or plan.min_per_chapter >= 1:
-                constraints_state = f"未生效：{paused}"
+                constraints_state = f"还没用上：{paused}"
     if rules is not None and rules.groups:
         rest_labels = {w.label for w in (plan.chapter_weights if plan else ()) if w.chapter_range == "rest"}
         display_groups = [{"label": g.label, "chapters": list(g.chapters), "percent": g.percent,

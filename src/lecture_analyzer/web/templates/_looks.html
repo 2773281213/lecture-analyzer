@@ -1,0 +1,29 @@
+{# 外观：从书脊或首页翻出来，不离开当前页，点一下当场看到。配色记 Cookie，字体字号存书库（POST /looks） #}
+<dialog class="flap" tabindex="-1" id="flap-looks" aria-labelledby="flap-looks-title" data-csrf="{{ csrf_token }}"{% if looks.size_saved %} data-size-saved="1"{% endif %}>
+  <div data-looks-view="main">
+    {{ ui_part.flap_head("flap-looks", "外观") }}
+    <p class="note">点一下就换，不用存。书的颜色不会变。</p>
+    {% for kind, title, dark in [("night", "晚上用", true), ("day", "白天用", false)] %}
+    <h3 id="looks-{{ kind }}">{{ title }}</h3>
+    <div class="looks" role="group" aria-labelledby="looks-{{ kind }}">
+      {% for t in THEMES if t.dark == dark %}<button type="button" class="look" data-set-theme="{{ t.id }}" data-kind="{{ kind }}" aria-pressed="{{ 'true' if t.id == ui[kind] else 'false' }}"><span class="room" data-theme="{{ t.id }}" data-tone="{{ 'dark' if dark else 'light' }}" aria-hidden="true">{% for cover in ("virus", "ferment", "industry") %}<i data-cover="{{ cover }}"></i>{% endfor %}<i class="leafy">文</i></span><span>{{ t.name }}</span></button>
+      {% endfor %}
+    </div>
+    {% endfor %}
+    <p class="note" data-look-hint role="status" hidden></p>
+    <label class="switch">跟着 Windows 变深变浅<input type="checkbox" role="switch" data-pref="follow"{{ " checked" if ui.follow }}></label>
+    <h3 id="size-label">字多大</h3>
+    <div class="sizes" role="group" aria-labelledby="size-label">{% for key, (label, scale) in SIZES.items() %}<button type="button" class="btn line" data-set-size="{{ key }}" aria-pressed="{{ 'true' if key == looks.size else 'false' }}">{{ label }}</button>{% endfor %}</div>
+    {% for key, title, font, default in [("font", "字体", looks.font, "默认"), ("said", "老师原话的字体", looks.said, "默认，宋体")] %}
+    <button type="button" class="do" data-font-target="{{ key }}"><span>{{ title }}</span><span class="state" data-font-name="{{ key }}" data-value="{{ font.name if font else '' }}">{{ font.name if font else default }}</span></button>
+    {% endfor %}
+    <div class="sample" aria-hidden="true"><p class="said"><span class="hl">这一题考试一定会出。</span></p><p>看过的会记住，下次从这里接着看。</p></div>
+    <p class="note after">打印和存成的 Word 也用这里的字体。</p>
+  </div>
+  <div data-looks-view="fonts" hidden>
+    <header><button type="button" class="btn plain" data-fonts-back>{{ ui_part.icon("back") }}<b data-fonts-title>字体</b></button></header>
+    <p class="said sample" data-sample>考试不考定义，考你怎么用 · 한국어 자막 · ABC 123</p>
+    <label class="field"><span class="sr">找字体</span><input type="search" data-font-find placeholder="找字体" autocomplete="off"></label>
+    <div class="fonts" data-fonts role="group" aria-label="字体"></div>
+  </div>
+</dialog>

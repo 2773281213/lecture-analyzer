@@ -18,7 +18,9 @@ from urllib.parse import urlsplit
 
 from .base import (
     HarnessChannel,
+    InputTooLargeError,
     ModelProfile,
+    ModelUnavailableError,
     QuotaExhaustedError,
     TruncatedOutputError,
     effective_structured,
@@ -210,6 +212,7 @@ _QUOTA_TEXT = re.compile(
     r"|余额不足|额度不足|额度已用尽|余额已用尽|欠费",
     re.IGNORECASE,
 )
+_HARNESS_CLI_MISSING_TEXT = re.compile(r"指定的本机 CLI 不存在|(?:找不到|未找到)本机[^，。]*CLI")
 _HARNESS_NOT_LOGGED_TEXT = re.compile(r"未登录或登录已失效")
 _HARNESS_CLI_INCOMPATIBLE_TEXT = re.compile(r"CLI 版本可能不兼容|参数被拒绝")
 @dataclass(frozen=True)
@@ -286,7 +289,7 @@ def _harness_spec(target: Target) -> tuple[str, str]:
 
 def _key_source(target: Target) -> str:
     if not isinstance(target, ModelProfile):
-        return "本机 Harness（复用本地登录）"
+        return "用这台电脑上登录好的工具"
     try:
         from ..config import field_sources
 
@@ -306,6 +309,12 @@ def _is_native_output_limit(target: Target) -> bool:
     return target.harness_kind in _NATIVE_OUTPUT_LIMIT
 
 
+# 这几种是根本没测成（没装、没登录、额度用完、连不上），不能说成「不支持」
+NOT_TESTED_CODES = frozenset({
+    "harness.cli_missing", "harness.not_logged", "harness.cli_incompatible", "harness.quota",
+    "harness.model_unavailable", "http.auth", "http.forbidden", "http.model_not_found",
+    "http.not_found_url", "http.quota", "http.rate_limit",
+})
 RULES: tuple[HintRule, ...] = (
     HintRule(
         code="output.truncated",
@@ -313,10 +322,26 @@ RULES: tuple[HintRule, ...] = (
         field="max_output",
     ),
     HintRule(
+        code="harness.model_unavailable",
+        exc_types=(ModelUnavailableError,),
+        applies=_is_harness,
+        field="model",
+    ),
+    HintRule(
+        code="harness.input_too_large",
+        exc_types=(InputTooLargeError,),
+        applies=_is_harness,
+    ),
+    HintRule(
         code="harness.quota",
         exc_types=(QuotaExhaustedError,),
         applies=_is_harness,
         field="fallback",
+    ),
+    HintRule(
+        code="harness.cli_missing",
+        pattern=_HARNESS_CLI_MISSING_TEXT,
+        applies=_is_harness,
     ),
     HintRule(
         code="harness.not_logged",
@@ -537,24 +562,33 @@ def _message_for(
             return "输出达到上限被截断，请调大 max_output，或调低本步骤的 effort。"
         return (
             f"本机 {cli} 自身的输出上限把结果截断了，这个 CLI 不受 max_output 控制。"
-            "整理笔记可调小 max_output 以多分段；其他步骤建议改用 API 档案。"
+            "整理笔记可调小 max_output 以多分段；其他步骤建议改用自己密钥的模型。"
         )
     if rule.code == "harness.quota":
         reset_at = str(getattr(exc, "reset_at", "") or "")
         reset_hint = reset_clause(reset_at) or "额度恢复时间以服务端为准"
         return (
             f"本机 {cli} 的订阅额度用完了（{reset_hint}）。"
-            "请配置备用档案，并开启 fallback_on_quota。"
+            "请配置备用模型，并开启 fallback_on_quota。"
+        )
+    if rule.code == "harness.model_unavailable":
+        return "当前型号已不可用，请到设置页的 model 字段换一个型号。"
+    if rule.code == "harness.input_too_large":
+        return "单条消息超过这个工具能接受的长度：请减少资料，或换用没有这个限制的模型。"
+    if rule.code == "harness.cli_missing":
+        return (
+            f"电脑上没找到 {cli}。装好以后点「重新找一遍电脑上的工具」；"
+            "自己填过命令位置的，看看那个位置对不对。"
         )
     if rule.code == "harness.not_logged":
         return (
             f"本机 {cli} 没有登录，或登录已失效。"
-            f"请在终端运行 `{login_hint}`，再点本卡的「测试连接」。"
+            f"请在终端运行 `{login_hint}`，再点「测一下能不能用」。"
         )
     if rule.code == "harness.cli_incompatible":
         return (
-            f"本机 {cli} 的 CLI 版本可能不兼容或参数被拒绝。请先点「刷新本机 CLI 检测」；"
-            "若开启了只读工作区，可在卡片上关闭 workspace_access，或改用 API 档案。"
+            f"本机 {cli} 的 CLI 版本可能不兼容或参数被拒绝。请先点「重新找一遍电脑上的工具」；"
+            "若开启了只读工作区，可在卡片上关闭 workspace_access，或改用自己密钥的模型。"
         )
     if rule.code == "http.auth":
         return f"密钥被服务拒绝了（当前来源：{key_source}）。请核对密钥是否与接口地址配套。"
@@ -564,7 +598,7 @@ def _message_for(
             "可能是账号没有该型号权限、地区限制或中转站拦截，不代表一定是密钥错误。"
         )
     if rule.code == "http.model_not_found":
-        return "服务端找不到这个型号；请点「获取可用型号」重新选择。"
+        return "服务端找不到这个型号；请点「查可用型号」重新选择。"
     if rule.code == "http.not_found_url":
         diagnosis = _base_url_diagnosis(target)
         if diagnosis is not None:
@@ -593,7 +627,7 @@ def _message_for(
     if rule.code == "param.beta":
         return "Anthropic 中转或服务不接受 beta / fallback 参数，建议关闭 options.refusal_fallback。"
     if rule.code == "http.quota":
-        return "账户余额或额度不足，请充值；或配置备用档案并开启 fallback_on_quota。"
+        return "账户余额或额度不足，请充值；或配置备用模型并开启 fallback_on_quota。"
     if rule.code == "http.rate_limit":
         return "本次请求被服务限流，请稍后再试。"
     if rule.code == "http.524":
@@ -645,6 +679,7 @@ __all__ = [
     "HintRule",
     "Issue",
     "IssueLevel",
+    "NOT_TESTED_CODES",
     "RULES",
     "Target",
     "diagnose",

@@ -1,4 +1,4 @@
-"""拒答自动轮换：主模型拒绝作答时改用备用档案重跑同一次请求。"""
+"""拒答自动轮换：主模型拒绝作答时改用备用模型重跑同一次请求。"""
 
 import pytest
 from pydantic import BaseModel

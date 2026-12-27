@@ -318,9 +318,9 @@ def test_r7_1_reask_validation_and_bulk_cap(m1_env):
     token = _csrf(client)
     html = client.get(f"/courses/{course.id}/qa?thread=1").text
     assert 'data-qa-filter="none"' in html
-    assert "重答 / 补充提示" in html
-    assert "重答当前仍失败/未找到的 30 题（共 35 题" in html
-    assert '<details class="qa-sources" data-evidence>' in html  # 出处清单默认收起（关掉依据时整块不显示）
+    assert "<summary>再问一次</summary>" in html and "再问这道题" in html
+    assert "把没答成和没找到的 30 题再问一次" in html and "一共 35 题，每次最多 30 题" in html
+    assert '<details class="fold qa-sources" data-evidence>' in html  # 出处清单默认收起（关掉依据时整块不显示）
 
     # 非法标签、跨课讲次、未整合讲次、超过 3 讲、无 CSRF 均拒绝
     assert client.post(f"/courses/{course.id}/qa/reask", data={"thread": 1, "reask_label": "二、1"}).status_code == 403
@@ -437,14 +437,16 @@ def test_r7_2_merge_export_markdown_and_docx_roundtrip(m1_env):
     docx_bytes = render_qa_docx(course.name, merged, clean=False)
     with zipfile.ZipFile(io.BytesIO(docx_bytes)) as zf:
         assert zf.testzip() is None
+        body = zf.read("word/document.xml").decode("utf-8")
+    assert '<w:vertAlign w:val="subscript" /></w:rPr><w:t>ss</w:t>' in body
     out_path = m1_env.tmp_path / "exported.docx"
     out_path.write_bytes(docx_bytes)
     att = StoredAttachment("e" * 24, course.id, "exported.docx", len(docx_bytes),
                            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                            ".docx", out_path, "2026-12-01T00:00:00")
     read_back = read_attachments([att], m1_env.tmp_path / "work")[0].text
-    # 公式转为可读文本：$C_{ss}$ → C_ss（下标含字母时保留下划线写法），正文里不再留 $ 定界符
-    assert "哮喘题 & <测试>" in read_back and "C_ss" in read_back and "$" not in read_back
+    # 公式转为可读文本：$C_{ss}$ 的 ss 是真正的下标（上面看过），正文里不留下划线，也不留 $ 定界符
+    assert "哮喘题 & <测试>" in read_back and "Css" in read_back and "$" not in read_back
     assert "首选硝酸甘油 [N2]" in read_back and "参考出处" in read_back
 
     # HTTP 下载路由（默认纯净 / 单轮 / 显式带出处 / 404）
@@ -1130,7 +1132,7 @@ def test_review_docx_mixed_images_follow_their_question(m1_env, monkeypatch):
 def test_review_frontend_preview_resets_range_and_hides_on_failure():
     """前端：非逐题模式清空并禁用题号范围；预览失败隐藏旧预览并重置控件。"""
     app_js = (Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web"
-              / "static" / "app.js").read_text(encoding="utf-8")
+              / "static" / "qa.js").read_text(encoding="utf-8")
     assert "function resetRangeField()" in app_js
     reset_block = app_js.split("function resetRangeField()", 1)[1].split("}", 1)[0]
     assert "rangeWrap.hidden = true" in reset_block

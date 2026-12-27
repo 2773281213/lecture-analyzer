@@ -1,0 +1,7 @@
+{# 在本页看课件图片：<a class="page-link" href="图片" data-pages='[{"url", "label"}, …]'>，脚本在 ui.js，样式在 shell.css #}
+{% import "_parts.html" as part with context %}
+<dialog id="page-viewer" class="card pages" aria-labelledby="page-title">
+  <header><h2 id="page-title">课件</h2><button type="button" class="btn plain" data-close>{{ part.icon("close") }}关上</button></header>
+  <div class="page-box"><img alt="" data-page-image><p class="note" data-page-none hidden>这一页的图片不在了，重新加这份课件就会有。</p></div>
+  <div class="btns"><button type="button" class="btn line" data-page-turn="-1">{{ part.icon("back") }}上一页</button><span class="note" data-page-count></span><button type="button" class="btn line" data-page-turn="1">下一页{{ part.icon("next") }}</button></div>
+</dialog>

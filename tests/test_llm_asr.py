@@ -84,7 +84,7 @@ def test_piece_rejected_at_request_stage_is_split_and_retried(three_second_wav: 
     对半切开后能转写。以前这种 400 会一路抛到任务层，整讲转写失败。"""
     monkeypatch.setattr(llm_backend, "MIN_PIECE_SECONDS", 1)
     responses = [
-        ContentBlockedError("模型档案「gemini」的这次输入被上游的内容审核拦下（HTTP 400），没有产生结果",
+        ContentBlockedError("「gemini」的这次输入被上游的内容审核拦下（HTTP 400），没有产生结果",
                             Usage(15, 0)),
         _chunk(("00:00", "00:01", "zh", "前半段")),
         _chunk(("00:00", "00:01", "zh", "后半段")),

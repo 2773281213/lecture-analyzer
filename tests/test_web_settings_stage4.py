@@ -52,7 +52,7 @@ def _card(html: str, anchor: str) -> str:
 def _row(html: str, step: str) -> str:
     start = html.index(f'data-step-row="{step}"')
     text = html[start:]
-    return text[:text.index("</tr>")]
+    return text[:text.index("data-step-row=", 1)] if "data-step-row=" in text[1:] else text[:text.index("</form>")]
 
 
 def _api_error(status: int, message: str):
@@ -79,25 +79,25 @@ vision = false
     memory_keyring.store[("lecture-analyzer", "NEW_RELAY_KEY")] = "sk-new"
     client = _client_for(example_config)
     card = _card(client.get("/settings").text, "model-new_relay")
-    assert 'class="access-steps"' in card and "接入进度" in card
+    assert 'class="unused"' in card and "还没有事情交给它做" in card and "测一下能不能用" in card
     assert 'data-fetch-remote="new_relay"' in card
     assert 'data-test-profile="new_relay"' in card
     assert 'data-check-capabilities="new_relay"' in card
-    assert "分配到步骤" in card and "未使用" in card
+    assert "交给它做…" in card and "没有在用" in card
     assert 'action="/settings/steps/quick"' in card
 
-    # 完成状态来自 U-4 的状态与 probe_cache：测试连接成功后进度里的 chip 同步为连接通过
+    # 完成状态来自 U-4 的状态与 probe_cache：测试连接成功后进度里的 chip 同步为能连上
     monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.1s，输入 1 / 输出 1 token", None))
     tested = _post_json(client, "/settings/models/new_relay/test")
     assert tested.json()["ok"] is True
     card = _card(client.get("/settings").text, "model-new_relay")
-    assert "access-steps" in card and "连接通过" in card
+    assert 'class="unused"' in card and "已经测过" in card and "能连上" in card
 
     # 分配到步骤后不再显示接入进度
     res = _post(client, "/settings/steps/quick", profile="new_relay", steps_present="1", steps="qa")
     assert res.status_code == 303
     card = _card(client.get("/settings").text, "model-new_relay")
-    assert "access-steps" not in card
+    assert 'class="unused"' not in card
 
 
 def test_access_progress_hidden_when_only_referenced_by_course_transcript(example_config: Path, memory_keyring):
@@ -111,12 +111,12 @@ audio = true
 """)
     memory_keyring.store[("lecture-analyzer", "COURSE_ONLY_KEY")] = "sk-course"
     client = _client_for(example_config)
-    assert "access-steps" in _card(client.get("/settings").text, "model-course_only")
+    assert 'class="unused"' in _card(client.get("/settings").text, "model-course_only")
     with Library(load_config(example_config).data_dir / "lecture.db") as library:
         course = library.add_course("药理学", CourseSettings(subject="药理学"))
         library.update_course(course.id, asr="llm:course_only")
     card = _card(client.get("/settings").text, "model-course_only")
-    assert "access-steps" not in card
+    assert 'class="unused"' not in card
 
 
 # ---------- U-8 步骤映射矩阵与 memory.py 分段公式 ----------
@@ -173,28 +173,27 @@ qa_retrieve = "harness:slow_h"
     memory_keyring.store[("lecture-analyzer", "BROKEN_KEY")] = "sk-broken"
     html = _client_for(path).get("/settings").text
 
-    steps_section = html.split('id="steps"', 1)[1].split('id="asr"', 1)[0]
-    for header in ("<th>步骤</th>", "<th>档案</th>", "<th>所需能力</th>", "<th>状态</th>", "<th>备用链 / 提示</th>"):
-        assert header in steps_section
+    steps_section = html.split('id="steps"', 1)[1].split('id="accounts"', 1)[0]
+    assert steps_section.count("data-step-row=") == 10 and "不行时换" in steps_section  # 一件事一行，备用的写在下面
     assert 'name="effort"' not in steps_section  # 不加 effort 下拉
 
     digest_row = _row(steps_section, "page_digest")
-    assert "看图" in digest_row and "已填密钥·未验证" in digest_row
-    assert "→ backup_novision ⚠ 缺少看图" in digest_row
+    assert "要能看图" in digest_row and "填了密钥，没测过" in digest_row
+    assert "→ backup_novision（不会看图，用不上）" in digest_row
 
     extract_row = _row(steps_section, "extract")
-    assert "单段约 1.9 万字" in extract_row and "超过的讲会分段整理" in extract_row
+    assert "一段大约写 1.9 万字" in extract_row and "更长的课会分几段整理" in extract_row
 
     qa_row = _row(steps_section, "qa")
-    assert "→ ghost ✗ 不存在（不会生效）" in qa_row
+    assert "→ ghost（不存在，用不上）" in qa_row
 
     slow_row = _row(steps_section, "qa_retrieve")
-    assert "冷启动约 2–5 秒/次" in slow_row
+    assert "每次要多等 2–5 秒" in slow_row
 
     # 原有慢 Harness 汇总提示保留
     assert 'id="slow-harness-steps-warning"' in steps_section
     # 单模型快速配置与步骤保存表单共存
-    assert 'id="quick-single-model"' in steps_section
+    assert 'id="quick-single-model"' in html
     assert 'action="/settings/steps"' in steps_section
 
 
@@ -237,7 +236,7 @@ structured = "json_schema"
     )
     monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (False, "401 Incorrect API key", auth_issue))
     body = _post_json(client, "/settings/models/fix_test/test").json()
-    assert body["status"]["label"] == "连接失败"
+    assert body["status"]["label"] == "连不上"
     assert body["fix"] == {
         "text": "密钥被服务拒绝了（当前来源：凭据管理器）。",
         "href": "#model-fix_test-f-key",
@@ -245,7 +244,7 @@ structured = "json_schema"
         "suggested": None,
     }
     assert "401 Incorrect API key" in body["detail"]
-    assert body["message"] == "「fix_test」（m）连接失败：密钥被服务拒绝了（当前来源：凭据管理器）。"
+    assert body["message"] == "「fix_test」（m）连不上：密钥被服务拒绝了（当前来源：凭据管理器）。"
     assert "401 Incorrect API key" not in body["message"]
 
     # 无 JS：flash 消息带同一字段的链接，并带 ?open=adv；原始错误不放进 flash 文案
@@ -259,7 +258,7 @@ structured = "json_schema"
 
     # 无 JS 打开 ?open=adv 时，服务端把高级区 details 渲染成 open
     page_open = client.get("/settings?open=adv").text
-    assert '<details class="card-advanced" id="model-fix_test-adv" open>' in page_open
+    assert '<details class="fold card-advanced" id="model-fix_test-adv" open>' in page_open
 
     structured_issue = Issue(
         level="hint", code="param.structured", target="fix_test", field="structured",
@@ -279,17 +278,17 @@ structured = "json_schema"
     assert caps["fix"] == {
         "text": structured_issue.message,
         "href": "#model-fix_test-f-structured",
-        "label": "高级设置 › 结构化输出",
+        "label": "更多选项 › 结构化输出",
         "suggested": "json_object",
     }
     assert "json_object" in str(caps["results"][0]["fix"])
-    assert caps["message"] == "「fix_test」能力检测：结构化输出：不支持"
+    assert caps["message"] == "「fix_test」测下来：结构化输出：不支持"
     assert caps["results"][0]["detail"] == "response_format not supported"
     nojs_caps = _post(client, "/settings/models/fix_test/capabilities")
     page_caps = client.get(nojs_caps.headers["location"]).text
     assert "response_format not supported" not in page_caps
     assert 'href="/settings?open=adv#model-fix_test-f-structured"' in page_caps
-    assert "去改：高级设置 › 结构化输出" in page_caps
+    assert "去改：更多选项 › 结构化输出" in page_caps
 
 
 def test_remote_fix_uses_base_url_anchor_and_nojs_link(example_config: Path, monkeypatch, memory_keyring):
@@ -311,7 +310,7 @@ api_key_env = "FIX_REMOTE_KEY"
     assert body["fix"]["href"] == "#model-fix_remote-f-base_url"
     assert body["fix"]["suggested"] == "https://relay.example/v1"
     assert "/v1" in body["fix"]["text"]
-    assert body["error"].startswith("查询「fix_remote」可用型号失败：")
+    assert body["error"].startswith("没查到「fix_remote」的可用型号：")
     assert "The requested URL" not in body["error"]
     assert "The requested URL" in body["detail"] and len(body["detail"]) <= 201
 
@@ -329,7 +328,7 @@ api_key_env = "FIX_REMOTE_KEY"
         lambda target: (_ for _ in ()).throw(ConfigError("x" * 100 + secret + " tail")),
     )
     bad = _post_json(client, "/settings/models/fix_remote/remote").json()
-    assert bad["error"] == "查询「fix_remote」可用型号失败"
+    assert bad["error"] == "没查到「fix_remote」的可用型号"
     assert secret not in bad["detail"] and "leakchunk" not in bad["detail"]
     assert len(bad["detail"]) <= 201
 
@@ -430,10 +429,10 @@ api_key_env = "FIX_NONE_KEY"
     assert body["fix"] == {
         "text": message,
         "href": "#model-fix_none-f-max_output",
-        "label": "高级设置 › 输出上限",
+        "label": "更多选项 › 输出上限",
         "suggested": None,
     }
-    assert body["message"] == f"「fix_none」（m）连接失败：{message}"
+    assert body["message"] == f"「fix_none」（m）连不上：{message}"
     assert "None" not in body["message"]
 
     nojs = _post(client, "/settings/models/fix_none/test")
@@ -441,21 +440,22 @@ api_key_env = "FIX_NONE_KEY"
     assert "请调小 max_output" in page
     assert 'href="/settings?open=adv#model-fix_none-f-max_output"' in page
     assert "建议值：None" not in page and "建议改为 None" not in page
-    source = (Path(settings_page.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+    source = (Path(settings_page.__file__).parent / "static" / "settings.js").read_text(encoding="utf-8")
     assert "fix.suggested !== null" in source
 
 
 def test_app_js_has_generic_reveal_and_render_fix_hooks():
-    source = (Path(settings_page.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
-    assert "function revealHash()" in source
-    assert 'target.closest("details:not([open])")' in source
+    source = (Path(settings_page.__file__).parent / "static" / "settings.js").read_text(encoding="utf-8")
+    # 带 # 打开折叠内容的那段各页共用，在 ui.js；设置页写了 data-reveal 才有
+    shared = (Path(settings_page.__file__).parent / "static" / "ui.js").read_text(encoding="utf-8")
+    assert "function reveal()" in shared and 'target.closest("details:not([open])")' in shared
+    assert "is-field-error" in shared
     assert "function renderFix(card, fix, detail)" in source
     assert "data-fix-box" in source
-    assert "is-field-error" in source
 
 
 def _flash_box(html: str) -> str:
-    start = html.index('class="flash ')
+    start = html.index('class="toast"')
     text = html[start:]
     return text[:text.index("</div>")]
 
@@ -482,7 +482,7 @@ api_key_env = "NO_URL_NOJS_KEY"
     nojs = _post(client, "/settings/models/no_url_nojs/test")
     assert nojs.status_code == 303
     flash_html = _flash_box(client.get(nojs.headers["location"]).text)
-    assert "「no_url_nojs」（m）连接失败：" in flash_html
+    assert "「no_url_nojs」（m）连不上：" in flash_html
     assert "未填写接口地址" in flash_html
     assert "LLMError:" not in flash_html
 

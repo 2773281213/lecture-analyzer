@@ -1,0 +1,77 @@
+/* 十种封面各自的颜色。图案在 covers.svg，按编号对上；哪门课用哪种由 covers.py 挑。
+   --cover 封面  --deep 腰带  --ink-1 主图形  --ink-2 撞色的点睛  --ink-3 暗部  --ink-4 次图形
+   --go 实心按钮和「当前这一个」  --go-on 按钮上的字  --go-press 按下去
+   封面的颜色白天晚上都一样，只有 --go 这一组分深浅。改颜色要过 tests/test_covers.py 的对比度。 */
+[data-cover] { --shine: #ffffff; }  /* 图案里的高光，十种共用 */
+
+/* 病毒外壳 */
+[data-cover="virus"] {
+  --cover: #23479a; --deep: #142c66; --ink-1: #8fb0ee; --ink-2: #ff9a78; --ink-3: #16306f; --ink-4: #5d84d2;
+  --go: #7ba0f7; --go-on: #0b1734; --go-press: #97b5fb;
+}
+
+/* 气泡 */
+[data-cover="ferment"] {
+  --cover: #ab4714; --deep: #6b2807; --ink-1: #f0a06a; --ink-2: #ffe9d2; --ink-3: #7c2f0a; --ink-4: #d4702f;
+  --go: #f29a62; --go-on: #2b0f02; --go-press: #f8b083;
+}
+
+/* 杆菌 */
+[data-cover="industry"] {
+  --cover: #1c6349; --deep: #0d3d2c; --ink-1: #7fc7a0; --ink-2: #f4b9c4; --ink-3: #0f4431; --ink-4: #3f9470;
+  --go: #66c096; --go-on: #03200f; --go-press: #85d0ad;
+}
+
+/* 叶片 */
+[data-cover="leaf"] {
+  --cover: #5b6512; --deep: #383f06; --ink-1: #c6d14e; --ink-2: #ff7f5c; --ink-3: #3b430a; --ink-4: #8d9c2b;
+  --go: #b4c23e; --go-on: #1b1f02; --go-press: #c7d263;
+}
+
+/* 碳管 */
+[data-cover="lattice"] {
+  --cover: #0a6670; --deep: #043f48; --ink-1: #83d3d6; --ink-2: #ffc93c; --ink-3: #06444d; --ink-4: #3095a0;
+  --go: #55bdc6; --go-on: #02191d; --go-press: #7dd0d6;
+}
+
+/* 波纹 */
+[data-cover="wave"] {
+  --cover: #8a1e56; --deep: #4d0c2e; --ink-1: #ef6f78; --ink-2: #ffdc5e; --ink-3: #5c1037; --ink-4: #b7345f;
+  --go: #ee82a0; --go-on: #31071c; --go-press: #f49db5;
+}
+
+/* 等高线 */
+[data-cover="contour"] {
+  --cover: #80600c; --deep: #4f3a04; --ink-1: #f0cb62; --ink-2: #46bfc6; --ink-3: #513a05; --ink-4: #bf952b;
+  --go: #dcae3c; --go-on: #221800; --go-press: #e8c264;
+}
+
+/* 齿轮 */
+[data-cover="gear"] {
+  --cover: #47525d; --deep: #2a333c; --ink-1: #b9c5cf; --ink-2: #ffb02e; --ink-3: #2c363f; --ink-4: #7d8c99;
+  --go: #a9b7c4; --go-on: #11171c; --go-press: #c0cbd5;
+}
+
+/* 翻开的书 */
+[data-cover="pages"] {
+  --cover: #a31c2e; --deep: #690c1a; --ink-1: #ffb39a; --ink-2: #6fd3c9; --ink-3: #710e1e; --ink-4: #dc5f58;
+  --go: #f5786f; --go-on: #300407; --go-press: #f9968e;
+}
+
+/* 行星 */
+[data-cover="planet"] {
+  --cover: #5a3099; --deep: #371a66; --ink-1: #bfa6f4; --ink-2: #ffad4d; --ink-3: #3e2075; --ink-4: #8a66d0;
+  --go: #b08ff0; --go-on: #180a34; --go-press: #c4aaf6;
+}
+
+/* 浅色界面 */
+[data-tone="light"] [data-cover="virus"], [data-tone="light"][data-cover="virus"] { --go: #23479a; --go-on: #ffffff; --go-press: #18367c; }
+[data-tone="light"] [data-cover="ferment"], [data-tone="light"][data-cover="ferment"] { --go: #a34312; --go-on: #ffffff; --go-press: #85340a; }
+[data-tone="light"] [data-cover="industry"], [data-tone="light"][data-cover="industry"] { --go: #1c6349; --go-on: #ffffff; --go-press: #124a35; }
+[data-tone="light"] [data-cover="leaf"], [data-tone="light"][data-cover="leaf"] { --go: #56600f; --go-on: #ffffff; --go-press: #424a08; }
+[data-tone="light"] [data-cover="lattice"], [data-tone="light"][data-cover="lattice"] { --go: #0a6670; --go-on: #ffffff; --go-press: #054e56; }
+[data-tone="light"] [data-cover="wave"], [data-tone="light"][data-cover="wave"] { --go: #8a1e56; --go-on: #ffffff; --go-press: #6b1341; }
+[data-tone="light"] [data-cover="contour"], [data-tone="light"][data-cover="contour"] { --go: #785a0a; --go-on: #ffffff; --go-press: #5e4605; }
+[data-tone="light"] [data-cover="gear"], [data-tone="light"][data-cover="gear"] { --go: #47525d; --go-on: #ffffff; --go-press: #343d46; }
+[data-tone="light"] [data-cover="pages"], [data-tone="light"][data-cover="pages"] { --go: #a31c2e; --go-on: #ffffff; --go-press: #821322; }
+[data-tone="light"] [data-cover="planet"], [data-tone="light"][data-cover="planet"] { --go: #5a3099; --go-on: #ffffff; --go-press: #44217a; }

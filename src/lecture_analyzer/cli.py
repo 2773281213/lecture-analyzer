@@ -14,12 +14,13 @@ from rich.table import Table
 from .cli_common import ConfigOption, console, friendly_errors, load_cfg, open_library, progress
 from .cli_backup import backup_app
 from .cli_diagnostics import doctor_command
+from .cli_handoff import handoff_app
 from .cli_materials import lecture_pages, material_app, report
 from .cli_plan import plan_app
 from .asr import language_problem
 from .config import AppConfig, ConfigError
 from .course import CourseSettings, build_settings
-from .library import SLIDES_LABELS, Course, Library, LibraryError
+from .library import SLIDES_LABELS, Course, Library, LibraryError, error_text
 from .llm import HarnessChannel, LLMError, ModelProfile
 from .timecode import format_ms
 
@@ -31,6 +32,7 @@ app.add_typer(lecture_app, name="lecture")
 app.add_typer(material_app, name="material")
 app.add_typer(plan_app, name="plan")
 app.add_typer(backup_app, name="backup")
+app.add_typer(handoff_app, name="handoff")
 lecture_app.command("pages")(lecture_pages)
 app.command("report")(report)
 app.command("doctor")(doctor_command)
@@ -323,12 +325,14 @@ def lecture_add_part(
 ) -> None:
     """给已有的一讲追加节（按顺序接在后面）。已转写的节不会重新转写。"""
     from .locks import hold, lecture_lock
+    from .recordings import check_earlier_parts
 
     cfg = load_cfg(config)
     with friendly_errors(), open_library(cfg) as library:
         lecture = library.lecture(library.course(course), seq)
         busy = f"第 {lecture.seq} 讲正在后台处理，请等这一讲处理完后再追加节"
         with hold(lecture_lock(cfg.data_dir, lecture.id), wait=0, busy=busy):
+            check_earlier_parts(cfg.data_dir, lecture)
             for path in media:
                 lecture = library.add_part(lecture.id, path.resolve())
     console.print(f"第 {seq} 讲现在共 {len(lecture.parts)} 节，运行 `lec run {escape(course)} {seq}` 重新处理")
@@ -444,12 +448,17 @@ def run(
                 announce=lambda lecture: console.print(f"[bold]「{escape(course)}」第 {lecture.seq} 讲[/bold]"),
             )
         except AwaitingExamPlan as exc:  # 停在整理笔记之前，不算出错
-            console.print(f"[yellow]{escape(str(exc))}[/yellow]")
+            console.print(f"[yellow]{escape(error_text(exc))}[/yellow]")
             console.print(f"查看：`lec plan show {escape(course)}`；确认：`lec plan confirm {escape(course)}`；"
                           f"跳过：`lec plan skip {escape(course)}`。确认后再运行 `lec run {escape(course)}` 接着处理")
             return
     if not processed:
-        console.print("所有讲都已处理完成")
+        if seq is not None:
+            console.print(
+                "这一讲没有需要处理的步骤，笔记没有变化；要重新整理，请加 --force extract"
+            )
+        else:
+            console.print("所有讲都已处理完成")
         return
     console.print("[green]完成[/green]：运行 `lec serve` 打开书架阅读")
 
@@ -636,11 +645,14 @@ def serve(
 
 
 @app.command()
-def desktop(config: ConfigOption = None) -> None:
+def desktop(
+    config: ConfigOption = None,
+    open_path: Annotated[str, typer.Option("--open", help="打开后直接到哪一页（站内地址，如 /courses/1）")] = "",
+) -> None:
     """打开桌面窗口（安装版双击「课程书架」即可；开发时用这个命令）。还没有书库时先显示首次设置。"""
     from .desktop import main as desktop_main
 
-    desktop_main(config)
+    desktop_main(config, open_path)
 
 
 @app.command()

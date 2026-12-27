@@ -1,444 +1,100 @@
-{% extends "base.html" %}
-{% from "_katex.html" import katex_head %}
-{% from "_forms.html" import jobs_panel %}
-{% from "_nav.html" import course_side %}
+{# 看重点：三种排法共用这一页。服务端把这种排法的考点全部排好，review.js 一次显示一个；没有脚本时整页往下看。
+   内容是 cards.py 的 sheet；AI 整理好的还多出版本、核对结果（ai_page.ai_view），正在看某一次进展时有 step。 #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% import "_review_parts.html" as rv with context %}
+{% import "_handoff_panel.html" as panels with context %}
+{% import "_ai_step.html" as steps with context %}
 {% set nav = "review" %}
-{% block title %}{{ course.name }} 总复习 · 课程书架{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% include "_recall_head.html" %}<style>@page { margin: 15mm 14mm; }</style>{% endblock %}
-{% block side %}
-{% call course_side(course, active="review") %}
-{# 侧栏目录按「章 / 题型」折叠：默认只展开第一组，其余只显示标题；app.js 跟随滚动高亮到某个知识点时会自动展开它所在的组 #}
-{% if mode == "types" %}
-{% if type_groups %}
-<p class="side-group"><span>{{ selected_type }}</span></p>
-<ol class="side-toc" data-spy>
-  {% for group in type_groups %}
-  {% set type_idx = loop.index %}
-  <li class="toc-chapter-item">
-    <details class="toc-chapter" open>
-      <summary><a href="#t-{{ type_idx }}">{{ group.question_type }}</a></summary>
-      <ol>{% for entry in group.entries %}<li><a href="#t-{{ type_idx }}-k-{{ entry.key }}" title="{{ entry.name }}">{{ entry.name }}</a></li>{% endfor %}</ol>
-    </details>
-  </li>
-  {% endfor %}
-</ol>
-{% endif %}
-{% else %}
-<p class="side-group"><span>章节</span></p>
-<ol class="side-toc" data-spy>
-  {# 全是「不考」知识点的已生成章节正文不渲染，目录里也不列（与导出一致）；未生成 / 待更新的章节照常列，
-     旧格式（upgradable）章节同样按「有导语、有点考条目」判断，不再留一个空目录项 #}
-  {% set toc_open = namespace(done=false) %}
-  {% for chapter in chapters %}
-  {% if chapter.state in ("missing", "stale") or chapter.overview_md or chapter.entries | selectattr("priority", "gt", 0) | list %}
-  {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
-  <li class="toc-chapter-item">
-    <details class="toc-chapter"{{ " open" if not toc_open.done }}>
-      <summary><a href="#ch-{{ ch_num }}">{{ chapter.chapter }}</a></summary>
-      <ol>{% for entry in chapter.entries if entry.priority > 0 %}<li{% if entry.priority < 2 %} class="toc-rest"{% endif %}><a href="#k-{{ entry.key }}" title="{{ entry.name }}">{{ entry.name }}</a></li>{% endfor %}</ol>
-    </details>
-  </li>
-  {% set toc_open.done = true %}
+{% set css = "review.css" %}
+{% set url = "/courses/%d" % course.id %}
+{% set ai = mode == "ai" %}
+{% set bar = spine(course) %}
+{% set flags = bar.flags %}
+{% set full = sheet.cards | length > 0 %}
+{% set bad_n = doc.issues | length if ai else 0 %}
+{% block title %}{{ course.name }}，看重点 · 课程书架{% endblock %}
+{% block head %}
+<script>
+// 带编号来的旧链接，编号是哪种排法里的就去哪种；先跳再显示，不会闪一下
+(function (hash, mode) {
+  const wanted = /^#(k|ch)-\d+$/.test(hash) && (mode === "ai" || hash[1] === "c") ? "points" : /^#t-\d+/.test(hash) ? "types" : mode;
+  if (wanted !== mode) location.replace("{{ url }}/review?mode=" + wanted + hash);
+  // 有脚本才一次看一个；带编号来的，等翻到那一个再露出来
+  document.documentElement.classList.add("paged");
+  if (hash.length > 1) document.documentElement.classList.add("seeking");
+})(location.hash, "{{ mode }}");
+</script>
+{% include "_review_head.html" %}
+{% if ai %}<script defer src="/static/handoff.js?v={{ static_version }}"></script>{% endif %}{% endblock %}
+{% block main %}
+<main class="page review" id="main" tabindex="-1" data-mode="{{ mode }}" data-home="{{ url }}" data-scope="{{ sheet.reading.scope }}" data-start="{{ sheet.start }}" data-open-at="{{ open_at }}"{% if look %} data-look="1"{% endif %}{% if writing %} data-writing="{{ writing | map(attribute='id') | join(' ') }}"{% endif %}{% if ai %} data-ai-page="{{ url }}/review?mode=ai"{% if step %} data-handoff="{{ step.item.id }}" data-step="{{ step.kind }}"{% if step.codexhost %} data-codexhost{% endif %}{% endif %}{% endif %}>
+  <h1 class="sr">{{ course.name }}，看重点</h1>
+  {% if full %}
+  <div class="strip" id="strip">
+    <button type="button" class="strip-main" id="toc-btn" aria-expanded="false" aria-controls="toc"><span class="name">{{ part.icon("list") }}目录</span><span class="where"></span><span class="nth"></span><span class="tally"></span></button>
+    {% if back_to %}<a class="btn line" id="back-to" href="{{ back_to }}" hidden>{{ part.icon("back") }}<span>回到刚才看的</span></a>{% endif %}
+    <button type="button" class="btn plain" id="widen" hidden></button>
+    <button type="button" class="btn plain" data-dialog="export">{{ part.icon("print") }}<span>打印</span></button>
+    <div class="track" id="track" aria-hidden="true"></div>
+  </div>
   {% endif %}
-  {% endfor %}
-</ol>
-{% endif %}
-{% endcall %}
-{% endblock %}
-{% block toolbar %}
-{# 三页统一的粘性顶栏：左边标题，右边固定顺序 自测模式 → 显示依据 → 导出 → 模式/范围切换。
-   窄屏（≤768px）里标题区可收缩、面包屑隐藏，「全部｜重点｜未复习」与搜索框在内容区第一行，顶栏保持单行。 #}
-<header class="page-toolbar">
-  <div><span class="crumb"><a href="/courses/{{ course.id }}">{{ course.name }}</a> › 总复习</span><h1>{{ course.name }} · 总复习{% if mode == "types" %} · {{ selected_type or "按题型" }}{% endif %}</h1></div>
-  <span class="grow"></span>
-  {% include "_recall_toggle.html" %}
-  {% include "_evidence_toggle.html" %}
-  <details class="export-menu no-print">
-    <summary class="button button-quiet">导出</summary>
-    <div class="export-menu-panel">
-      <button type="button" class="menu-item" onclick="window.print()">打印 / 另存为 PDF</button>
-      {# 题型名只存转义后的值，`&type=` 写在链接里：放进 set 变量会被自动转义成 `&amp;type=` #}
-      {% set type_q = (selected_type | urlencode) if mode == "types" and selected_type else "" %}
-      {% if mode == "types" and selected_type and type_tabs | length > 1 %}
-      <div class="menu-row"><span class="menu-label">当前题型（{{ selected_type }}）</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types{% if type_q %}&type={{ type_q }}{% endif %}">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types{% if type_q %}&type={{ type_q }}{% endif %}">MD</a></div>
-      {% endif %}
-      {% if mode == "types" %}
-      <div class="menu-row"><span class="menu-label">全部题型</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types">MD</a></div>
-      <div class="menu-row"><span class="menu-label">全部题型（仅重点）</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=types&focus=1">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=types&focus=1">MD</a></div>
-      {% else %}
-      <div class="menu-row"><span class="menu-label">全部知识点</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=points">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=points">MD</a></div>
-      <div class="menu-row"><span class="menu-label">仅重点（★★ 以上）</span>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/docx?mode=points&focus=1">Word</a>
-        <a class="menu-link" href="/courses/{{ course.id }}/review/markdown?mode=points&focus=1">MD</a></div>
-      {% endif %}
-    </div>
-  </details>
-  <nav class="seg no-print" aria-label="复习模式">
-    {# 范围只由内容区那套「全部｜重点｜未复习」管，这里切模式时不再把 ?focus=1 带过去，免得人被锁在裁剪后的视图里 #}
-    <a class="{{ 'is-active' if mode == 'points' }}" href="/courses/{{ course.id }}/review?mode=points">重点知识点</a>
-    <a class="{{ 'is-active' if mode == 'types' }}" href="/courses/{{ course.id }}/review?mode=types">按题型</a>
-  </nav>
-</header>
-{% endblock %}
-{% block body %}
-{% set type_q = ("&type=" ~ (selected_type | urlencode)) if mode == "types" and selected_type else "" %}
-<div style="--spine: {{ spine_var(course.id) }}">
-  <main class="course-page review-main" lang="{{ course.settings.html_lang }}">
-    <header class="page-intro">
-      {# 打印时不印复习进度与星级说明：留一行简短状态，长的星级口径收进折叠 #}
-      <div class="meta-bar no-print">
-      {# 范围切换与进度并成一行；顶栏只留「重点知识点｜按题型」模式切换。
-         这里只有一份范围控件：全部｜重点｜未复习 + 搜索框都是纯前端过滤（app.js），不重新请求页面，
-         命中的知识点在折叠区里时自动展开、清空筛选后收回。服务端 ?focus=1 保留给老书签与直链
-         （只渲染 ★★ 及以上，页面直接落在「重点」）；带它打开时点「全部」或「未复习」会跳到
-         data-full-url 的同模式完整页面，因为 ★ 条目服务端根本没渲染、页内过滤找不回来。 #}
-      <nav class="seg review-filter" aria-label="显示范围" data-review-filter{% if focus %} data-server-focus="1" data-full-url="/courses/{{ course.id }}/review?mode={{ mode }}{{ type_q }}"{% endif %}>
-        <button type="button" aria-pressed="{{ 'false' if focus else 'true' }}" data-review-scope="all">全部</button>
-        <button type="button" aria-pressed="{{ 'true' if focus else 'false' }}" data-review-scope="focus">重点</button>
-        <button type="button" aria-pressed="false" data-review-scope="unreviewed">未复习</button>
-      </nav>
-      <label class="review-search" title="按知识点名称或正文搜索">
-        <input type="search" placeholder="搜索知识点…" aria-label="搜索知识点" data-review-search maxlength="60" autocomplete="off">
-      </label>
-      <div class="review-progress">
-      <p class="meta no-print">
-        <span data-review-full-kp>已复习 {{ kp_reviewed }}/{{ kp_total }} 个知识点（重点 {{ key_reviewed }}/{{ key_total }}）</span>
-        {% if kp_stale %} · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>{% endif %}
-        {% if mode != "types" %} · 每章默认展开 ★★ 及以上知识点{% endif %}
-      </p>
-      <details class="meta-tip no-print">
-        <summary>星级说明</summary>
-        <p class="meta">{% if mode == "types" %}{% if allocation and allocation.rules_active.exclusive %}同一个知识点只保留一种题型，正文是本题型的答题内容。{% else %}同一个知识点可能出现在多个题型里，正文是本题型的答题内容。{% endif %}{% else %}重要程度由老师的考点信号计算：★★★ 提示考试或明确划重点，★★ 强调、易错或多次讲到，★ 一般；每章默认展开 ★★ 及以上知识点，其余折叠在章末。{% endif %}</p>
-      </details>
-      </div>
-      </div>
-      {{ jobs_panel(active_jobs) }}
-      {% if mode == "types" and allocation_notice %}
-      <p class="notice small">{{ allocation_notice }}</p>
-      {% endif %}
-      {% if mode == "types" and rule_reasons %}
-      <p class="notice small">分配规则未生效：{{ rule_reasons | join("；") }}</p>
-      {% endif %}
-      {% if mode == "types" and type_book.unclassified_pending %}
-      <p class="notice small">{{ type_book.unclassified_pending }} 个知识点待归类，点更新会先自动归类。</p>
-      {% endif %}
-      {% if mode == "types" and allocation %}
-      <details class="type-strategy allocation-summary" open>
-        <summary>分布核对表（{{ allocation.ratio_note }}）</summary>
-        {% if allocation.groups %}
-        <div class="table-wrap">
-          <table class="signals">
-            <thead><tr><th>分组</th><th>覆盖章节</th><th>占比</th><th>目标</th><th>实际</th></tr></thead>
-            <tbody>
-            {% for g in allocation.groups %}
-            <tr><td>{{ g.label }}</td><td>{{ g.chapters | join("、") }}</td><td>{{ '%g' | format(g.percent) }}%</td><td>{{ g.target }}</td><td>{{ g.actual }}</td></tr>
-            {% endfor %}
-            </tbody>
-          </table>
-        </div>
-        {% endif %}
-        {% if allocation.chapter_counts %}<p class="meta">各章主项数：{% for chapter, count in allocation.chapter_counts.items() %}{{ chapter }} {{ count }}{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
-        {% if allocation.uncovered %}<p class="meta">未覆盖章：{% for item in allocation.uncovered %}{{ item.chapter }}（{{ item.reason }}）{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
-        <p class="meta">待归类 {{ allocation.pending_classify | length }} 个知识点{% if allocation.no_suitable %} · 无合适题型 {{ allocation.no_suitable | length }} 个知识点{% endif %}{% if allocation.over_quota %} · 超题型配额 {{ allocation.over_quota }} 个主项{% endif %}</p>
-        {% for warning in allocation.warnings %}<p class="meta">{{ warning }}</p>{% endfor %}
-      </details>
-      {% endif %}
-      {% if mode == "types" and (stale_types or missing_types or type_book.unclassified_pending) %}
-      {# 过期状态横幅：折叠区之外，几笔说清要更新什么 + 现有的更新按钮；全部 ready 时不出现 #}
-      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions notice-compact no-print review-stale-banner">
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="types">
-        <span class="notice-text">{% if stale_types %}{{ stale_types | length }} 种题型待更新{% endif %}{% if missing_types %}{% if stale_types %}、{% endif %}{{ missing_types | length }} 种题型未生成{% endif %}{% if type_book.unclassified_pending %}{% if stale_types or missing_types %}、{% endif %}{{ type_book.unclassified_pending }} 个知识点待归类{% endif %}。</span>
-        <button class="button">{{ "自动归类并生成 / 更新" if type_book.unclassified_pending else "生成剩余 / 更新题型" }}</button>
-      </form>
-      {% endif %}
-      {% if mode == "types" %}
-      {% if type_book.generic %}
-      <div class="notice"><p>本课还没有配置有效的考试题型，将按通用题型（选择、填空、名词解释、简答、论述、计算）自动归类；也可以先去<a href="/courses/{{ course.id }}#exam-plan">考试方案</a>指定实际题型。</p></div>
-      {% elif type_book.single_type_hint %}
-      <div class="notice"><p>当前考试方案只有「{{ type_book.groups[0].question_type }}」一种题型；如实际考试还有其他题型，可在<a href="/courses/{{ course.id }}#exam-plan">考试方案</a>补充。</p></div>
-      {% endif %}
-      {% if type_book.classified > 0 %}<p class="meta">其中 {{ type_book.classified }} 个知识点由模型自动归类。</p>{% endif %}
-      {% if not active_type_count and not type_book.unclassified_pending %}
-      {% if has_stored_type_reviews %}
-      <div class="notice form-actions no-print">
-        <span>还有残留的旧按题型复习讲义。</span>
-        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课残留的按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
-      </div>
-      {% elif has_type_map %}
-      <div class="notice form-actions no-print">
-        <span>还留着本课题型的自动归类缓存。</span>
-        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。">清除自动归类</button>
-      </div>
-      {% endif %}
-      {% else %}
-      {% if ready_type_count == 0 and not stale_types %}
-      {# 未生成提示压成紧凑的单行内联条：和题型页签、通用答题要求叠在一起时也不把首屏第一张卡片挤下去 #}
-      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions notice-compact no-print">
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="types">
-        <span class="notice-text">按题型复习还没有生成，下面先按题型列出现有要点。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
-        <button class="button">{{ "自动归类并生成按题型复习" if type_book.unclassified_pending else "生成按题型复习" }}</button>
-        {% if classify_estimate %}
-        <button class="button button-quiet" name="classify_only" value="1">仅自动归类（{{ classify_estimate.classify_brief() }}）</button>
-        {% endif %}
-        {% if has_stored_type_reviews %}
-        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课残留的按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
-        {% elif has_type_map %}
-        <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。">清除自动归类</button>
-        {% endif %}
-      </form>
-      {% else %}
-      <details class="review-manage no-print">
-        <summary>管理按题型复习</summary>
-        <p class="meta">{% if pending_type_count > 0 or type_book.unclassified_pending > 0 %}{% if missing_types %}还有 {{ missing_types | length }} 种题型未生成：{{ missing_types[:5] | join("、") }}{% if missing_types | length > 5 %} 等 {{ missing_types | length - 5 }} 种{% endif %}；{% endif %}{% if stale_types %}这些题型的内容有更新，待重新生成：{{ stale_types[:5] | join("、") }}{% if stale_types | length > 5 %} 等 {{ stale_types | length - 5 }} 种{% endif %}；{% endif %}{% if type_book.unclassified_pending %}还有 {{ type_book.unclassified_pending }} 个知识点待自动归类。{% endif %}{% endif %}{% if pending_type_count == 0 and type_book.unclassified_pending == 0 and upgradable_types %}全部 {{ primary_type_count }} 种题型都已生成，其中 {{ upgradable_types | length }} 种可用新版格式重写（不影响现在使用）。{% elif pending_type_count == 0 and type_book.unclassified_pending == 0 %}全部 {{ primary_type_count }} 种题型的复习讲义已是最新。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
-        <div class="form-actions">
-          {% if pending_type_count > 0 or type_book.unclassified_pending > 0 %}
-          <form method="post" action="/courses/{{ course.id }}/review/generate">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <input type="hidden" name="mode" value="types">
-            <button class="button">生成剩余 / 更新题型</button>
-          </form>
-          {% else %}
-          <form method="post" action="/courses/{{ course.id }}/review/generate">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <input type="hidden" name="mode" value="types">
-            <button class="button button-quiet" name="all" value="1" data-confirm="重新生成全部题型的复习讲义？会重新调用模型。">重新生成全部题型</button>
-          </form>
-          {% endif %}
-          <button class="button button-quiet" type="submit" form="del-review-types" data-confirm="删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除按题型复习</button>
-        </div>
-        <ul class="manage-list">
-          {# 每行按钮按题型名查到页签序号再绑定隐藏表单：序号与 form id 一一对应，绝不会串到别的题型 #}
-          {% for tab in type_tabs %}
-          {% set tab_idx = type_tab_index.get(tab.name, loop.index) %}
-          <li>
-            <span>{{ tab.name }}</span>
-            {% if tab.has_primary %}
-            <span class="chip {{ 'state-stale' if tab.state == 'stale' else ('state-pending' if tab.state == 'missing' else ('state-hint' if tab.state == 'upgradable' else 'state-done')) }}">{{ {"missing": "未生成", "stale": "待更新", "upgradable": "可用新格式重写", "ready": "已生成"}[tab.state] }}</span>
-            {% else %}
-            <span class="chip state-hint">仅附录</span><span class="muted small">（{{ tab.extra_count }} 个候选）</span>
-            {% endif %}
-            <span class="grow"></span>
-            {% if tab.has_primary and tab.state == "missing" %}
-            <button class="button button-quiet small" type="submit" form="gen-type-{{ tab_idx }}">生成本题型</button>
-            {% elif tab.has_primary %}
-            <button class="button button-quiet small" type="submit" form="gen-type-{{ tab_idx }}" name="all" value="1" data-confirm="重新生成「{{ tab.name }}」的复习讲义？会重新调用模型。">重新生成本题型</button>
-            {% endif %}
-            {% if tab.has_record %}
-            <button class="button button-quiet small" type="submit" form="del-type-{{ tab_idx }}" data-confirm="删除「{{ tab.name }}」的复习讲义？各讲笔记和「已复习」进度不会受影响。">删除本题型</button>
-            {% endif %}
-          </li>
-          {% endfor %}
-        </ul>
-      </details>
-      {% endif %}
-      {% endif %}
-      {% if has_stored_type_reviews or has_type_map %}
-      <form id="del-review-types" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="types">
-      </form>
-      {% endif %}
-      {# 每个题型一套隐藏表单（按全部题型输出，question_type 就是该题型名）：管理列表与正文标题旁的
-         按钮都用 form="gen-type-N" / "del-type-N" 绑定，N 是题型在页签里的序号，与题型名严格对应 #}
-      {% for tab in type_tabs %}
-      {% set tab_idx = type_tab_index.get(tab.name, loop.index) %}
-      <form id="gen-type-{{ tab_idx }}" method="post" action="/courses/{{ course.id }}/review/generate" class="no-print" hidden>
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="types">
-        <input type="hidden" name="question_type" value="{{ tab.name }}">
-      </form>
-      {% if tab.has_record %}
-      <form id="del-type-{{ tab_idx }}" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="types">
-        <input type="hidden" name="question_type" value="{{ tab.name }}">
-      </form>
-      {% endif %}
-      {% endfor %}
-      {% if type_tabs | length > 1 %}
-      <nav class="seg type-tabs no-print" aria-label="选择题型">
-        {% for tab in type_tabs %}
-        {% if tab.state == "stale" %}{% set tip = tab.name ~ "（待更新）" %}
-        {% elif tab.state == "missing" %}{% set tip = tab.name ~ "（未生成）" %}
-        {% elif tab.state == "upgradable" %}{% set tip = tab.name ~ "（可用新格式重写）" %}
-        {% else %}{% set tip = tab.name %}{% endif %}
-        <a class="{{ 'is-active' if tab.name == selected_type }}"{% if tab.name == selected_type %} aria-current="page"{% endif %}
-           href="/courses/{{ course.id }}/review?mode=types&type={{ tab.name | urlencode }}"
-           title="{{ tip }}">{% if tab.state in ("stale", "missing") %}<i class="tab-dot state-{{ 'stale' if tab.state == 'stale' else 'pending' }}" aria-hidden="true"></i>{% elif tab.state == "upgradable" %}<i class="tab-dot state-hint" aria-hidden="true"></i>{% endif %}{{ tab.name }}<span class="tab-count">{{ tab.count }}</span></a>
-        {% endfor %}
-      </nav>
-      {% endif %}
-      {% else %}
-      {% if total_chapters > 0 %}
-      {% if ready_count == 0 and not stale %}
-      <form method="post" action="/courses/{{ course.id }}/review/generate" class="notice form-actions notice-compact no-print">
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <span class="notice-text">还没有生成复习讲义，下面先按章节列出各讲笔记要点。{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</span>
-        <button class="button">生成总复习</button>
-        {% if has_stored_review %}
-        <button class="link-button" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除旧版总复习</button>
-        {% endif %}
-      </form>
-      {% endif %}
-      {# 旧版讲义格式只在页面顶部提一次（带 no-print），不再每章重复、也不在章标题旁挂按钮；这里只管生成 / 重写 / 删除 #}
-      {% if upgradable %}
-      <p class="meta hint no-print">有 {{ upgradable | length }} 章还是旧版讲义格式，照常可用；需要新版格式时可在「管理复习讲义」里按章或全部重写。</p>
-      {% endif %}
-      {% if ready_count > 0 or stale %}
-      <details class="review-manage no-print">
-        <summary>管理复习讲义</summary>
-        <p class="meta">{% if pending_count > 0 %}{% if missing %}还有 {{ missing | length }} 章未生成：{{ missing[:5] | join("、") }}{% if missing | length > 5 %} 等 {{ missing | length - 5 }} 章{% endif %}；{% endif %}{% if stale %}这些章节的内容有更新，待重新生成：{{ stale[:5] | join("、") }}{% if stale | length > 5 %} 等 {{ stale | length - 5 }} 章{% endif %}。{% endif %}{% elif ready_count > 0 %}{% if upgradable %}全部 {{ total_chapters }} 章都已生成，其中 {{ upgradable | length }} 章可用新版格式重写（不影响现在使用）。{% else %}全部 {{ total_chapters }} 章复习讲义已是最新。{% endif %}{% else %}还有残留的旧总复习讲义。{% endif %}{% if review_estimate %} <span class="muted small">{{ review_estimate.describe() }}</span>{% endif %}</p>
-        <div class="form-actions">
-          {% if pending_count > 0 %}
-          <form method="post" action="/courses/{{ course.id }}/review/generate">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <button class="button">生成剩余 / 更新章节</button>
-          </form>
-          <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除本课已生成的全部总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除全部总复习</button>
-          {% else %}
-          <form method="post" action="/courses/{{ course.id }}/review/generate">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <button class="button button-quiet" name="all" value="1" data-confirm="重新生成全部章节的复习讲义？会重新调用模型。">重新生成全部</button>
-          </form>
-          <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除本课已生成的全部总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除全部总复习</button>
-          {% endif %}
-        </div>
-        {% if chapters %}
-        <ul class="manage-list">
-          {% for chapter in chapters %}
-          {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
-          <li>
-            <span>{{ chapter.chapter }}</span>
-            <span class="chip {{ 'state-stale' if chapter.state == 'stale' else ('state-pending' if chapter.state == 'missing' else ('state-hint' if chapter.state == 'upgradable' else 'state-done')) }}">{{ {"missing": "未生成", "stale": "待更新", "upgradable": "可用新格式重写", "ready": "已生成"}[chapter.state] }}</span>
-            <span class="grow"></span>
-            {% if chapter.state == "missing" %}
-            <button class="button button-quiet small" type="submit" form="gen-ch-{{ ch_num }}">生成本章</button>
-            {% elif chapter.state == "stale" %}
-            <button class="button button-quiet small" type="submit" form="gen-ch-{{ ch_num }}">更新本章</button>
-            {% else %}
-            <button class="button button-quiet small" type="submit" form="gen-ch-{{ ch_num }}" name="all" value="1" data-confirm="重新生成「{{ chapter.chapter }}」这一章的复习讲义？会重新调用模型。">重写本章</button>
-            <button class="button button-quiet small" type="submit" form="del-ch-{{ ch_num }}" data-confirm="删除「{{ chapter.chapter }}」这一章的复习讲义？各讲笔记和「已复习」进度不会受影响。">删除本章</button>
-            {% endif %}
-          </li>
-          {% endfor %}
-        </ul>
-        {% endif %}
-      </details>
-      {% endif %}
-      {% if has_stored_review %}
-      <form id="del-review-points" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
-        <input type="hidden" name="csrf" value="{{ csrf_token }}">
-        <input type="hidden" name="mode" value="points">
-      </form>
-      {% endif %}
-      {% elif has_stored_review %}
-      <div class="notice form-actions no-print">
-        <span>还有残留的旧总复习讲义。</span>
-        <button class="button button-quiet" type="submit" form="del-review-points" data-confirm="删除残留的旧总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">删除总复习</button>
-        <form id="del-review-points" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
-          <input type="hidden" name="csrf" value="{{ csrf_token }}">
-          <input type="hidden" name="mode" value="points">
-        </form>
-      </div>
-      {% endif %}
-      {% endif %}
-    </header>
-
-    {# 页内筛选（全部｜重点｜未复习 + 搜索）一条都没命中时给一句话，而不是静悄悄一片空白 #}
-    <p class="notice no-print" data-review-empty hidden>没有符合当前筛选条件的知识点。</p>
-
-    {% if mode == "types" %}
-    {% set global_rules = type_groups[0].global_rules if type_groups else () %}
-    {% if type_groups and global_rules %}
-    {# 通用答题要求可能很长：默认收进折叠，首屏留给下面的题型和知识点；导出仍按原样写在文件开头 #}
-    <details class="type-strategy">
-      <summary>通用答题要求（{{ global_rules | length }} 条）</summary>
-      <div class="prose"><ul>{% for rule in global_rules %}<li>{{ rule }}</li>{% endfor %}</ul></div>
-    </details>
-    {% endif %}
-    {% for group in type_groups %}
-    {% set type_idx = loop.index %}
-    {% set tab_idx = type_tab_index.get(group.question_type, type_idx) %}
-    {# 本题专属要求：考试方案里的全局要求已经在上面写过一次，这里只列只属于本题型的部分 #}
-    {% set exclusive_rules = namespace(items=[]) %}
-    {% for rule in group.rules %}{% if rule not in global_rules %}{% set _ = exclusive_rules.items.append(rule) %}{% endif %}{% endfor %}
-    <section id="t-{{ type_idx }}" class="block">
-      <h2>{{ group.question_type }} <span class="count">{% if group.entries %}{{ group.entries | length }} 个知识点{% else %}仅附录 {{ group.extra_entries | length }} 个候选{% endif %}</span>{% if group.plan_row %} <span class="count">{{ type_brief(group.plan_row) }}</span>{% endif %}{% if not group.entries and group.extra_entries %} <span class="chip state-hint no-print">仅附录</span>{% elif group.entries and group.state == "missing" %} <span class="chip state-pending no-print">未生成</span>{% elif group.entries and group.state == "stale" %} <span class="chip state-stale no-print">待更新</span>{% elif group.entries and group.state == "upgradable" %} <span class="chip state-hint no-print">可用新格式重写</span>{% endif %}<span class="grow"></span>{% if selected_type_estimate %}<span class="count no-print">{{ selected_type_estimate }}</span>{% endif %}{% if group.entries and group.state in ("missing", "stale") %}<button class="button button-quiet small no-print" type="submit" form="gen-type-{{ tab_idx }}">{{ "生成本题型" if group.state == "missing" else "更新本题型" }}</button>{% endif %}</h2>
-      {# 答题要求只来自考试方案；模型自由发挥的 strategy_md 不再渲染（它写出来全是放之四海皆准的套话） #}
-      {% if exclusive_rules.items %}
-      <div class="type-strategy">
-        <div class="prose"><strong>本题答题要求</strong><ul>{% for rule in exclusive_rules.items %}<li>{{ rule }}</li>{% endfor %}</ul></div>
-      </div>
-      {% endif %}
-      {% for entry in group.entries %}{% include "_review_entry.html" %}{% endfor %}
-      {% if group.extra_entries %}
-      <details class="rest-points">
-        <summary>本题型其余 {{ group.extra_entries | length }} 个候选知识点<span class="no-print">（点开查看）</span></summary>
-        {% for entry in group.extra_entries %}{% with type_idx = type_idx ~ "-extra" %}{% include "_review_entry.html" %}{% endwith %}{% endfor %}
-      </details>
-      {% endif %}
+  <div class="lines-top">
+  {% if pending %}<div class="top-line"><p><b>有 {{ bad_n }} 条没通过核对，还没存进书架。</b>标红的就是。</p><button type="button" class="btn line" data-step-open>看是哪几条</button></div>
+  {% elif outdated %}<div class="top-line"><p><b>这是第 {{ shown.version }} 版，不是最新的。</b></p><a class="btn line" href="{{ url }}/review?mode=ai">看最新的</a></div>
+  {% elif entry and (entry.acts or not doing) %}<div class="top-line{{ ' ' ~ entry.tone if entry.tone }}" data-entry><p><b>{{ entry.title }}{{ "，" if entry.tone == "run" else "。" }}</b><span>{{ entry.text }}</span></p><a class="btn {{ 'plain' if entry.tone == 'run' else 'line' }}" href="{{ entry.href }}">{{ entry.button }}</a></div>
+  {% elif doing %}<div class="top-line run" data-notice><p><b>{{ doing }}，不用等它。</b><span>现在的照常能看。</span></p><button type="button" class="btn line" data-reload hidden>看新的</button></div>
+  {% elif bad_n %}<div class="top-line"><p><b>有 {{ bad_n }} 条没通过核对。</b>标红的就是，考前先听一遍原话。</p><button type="button" class="btn line" data-dialog="checked">看是哪几条</button></div>{% endif %}
+  </div>
+  <div class="spread{{ ' long' if 'long' in flags }}{{ ' recall' if 'recall' in flags }}{{ ' show-src' if 'sources' in flags }}" id="spread" tabindex="-1" data-seen="{{ sheet.seen_keys }}">
+    <div class="print-only print-head"><p class="name">{{ course.name }}{{ "考前资料" if ai else "，看重点" }}</p><p><span data-print-count></span>★ 是老师说会考的。{% if bad_n %}标了「没通过核对」的有 {{ bad_n }} 条，先听原话再背。{% endif %}</p></div>
+    {% if ai and doc.lost %}<div class="print-only lost">{% for issue in doc.lost %}<p><b>{{ issue.label }}。</b>{{ plain_issue(issue.text) }}</p>{% endfor %}</div>{% endif %}
+    {% for p in sheet.parts %}
+    <section class="part" id="{{ p.anchor }}" data-title="{{ p.title }}" data-note="{{ p.note }}"{% if not p.cards %} data-only-text{% endif %}>
+      {{ rv.part_head(p) }}
+      {% for c in p.cards %}{{ rv.leaves(c, p, sheet.start, ("k-%s" % (loop.nextitem or loop.previtem).post_key) if loop.length > 1 and not ai else "") }}{% endfor %}
     </section>
-    {% else %}
-    <p class="notice">{% if focus %}{% if selected_type %}题型「{{ selected_type }}」没有标为重点的知识点{% else %}没有标为重点的知识点{% endif %}{% elif type_book.unclassified_pending %}这门课的知识点还没有标注适合的题型：点上面的「自动归类并生成按题型复习」，先按内容归类再整理。{% else %}还没有可以按题型整理的知识点：处理完至少一讲后会自动整合。{% endif %}</p>
     {% endfor %}
-    {% else %}
-    {# 老师或考试通知明确说不考的知识点不在章节里展开长卡片，全课统一收在页面最末的折叠清单里（与导出一致） #}
-    {% set excluded = namespace(names=[]) %}
-    {% for chapter in chapters %}
-    {% set ch_num = chapter_numbers.get(chapter.chapter, loop.index) %}
-    {% set ch_est = chapter_estimates.get(chapter.chapter, "") %}
-    {% for entry in chapter.entries if entry.priority == 0 %}{% set _ = excluded.names.append(entry.name) %}{% endfor %}
-    {# 每章都渲染两个隐藏表单：「管理复习讲义」里的「重写本章 / 删除本章」按 form="gen-ch-N" / "del-ch-N"
-       提交，章节正文被跳过时表单也必须在，否则按钮点了没反应 #}
-    <form id="gen-ch-{{ ch_num }}" method="post" action="/courses/{{ course.id }}/review/generate" class="no-print" hidden>
-      <input type="hidden" name="csrf" value="{{ csrf_token }}">
-      <input type="hidden" name="chapter" value="{{ chapter.chapter }}">
-    </form>
-    {% if chapter.state != "missing" %}
-    <form id="del-ch-{{ ch_num }}" method="post" action="/courses/{{ course.id }}/review/delete" class="no-print" hidden>
-      <input type="hidden" name="csrf" value="{{ csrf_token }}">
-      <input type="hidden" name="mode" value="points">
-      <input type="hidden" name="chapter" value="{{ chapter.chapter }}">
-    </form>
-    {% endif %}
-    {# 已生成、没有导语、条目全是不考的章节：不再渲染一个空标题（与导出的做法一致；旧格式 upgradable 同样处理）；
-       未生成 / 待更新的章节照常显示，页式标题旁的「生成本章 / 更新本章」按钮必须保留 #}
-    {% if chapter.state in ("missing", "stale") or chapter.overview_md or chapter.entries | selectattr("priority", "gt", 0) | list %}
-    <section id="ch-{{ ch_num }}" class="block">
-      <h2>{{ chapter.chapter }}{% if chapter.state == "missing" %} <span class="chip state-pending no-print">未生成</span>{% endif %}{% if chapter.state == "stale" %} <span class="chip state-stale no-print">待更新</span>{% endif %}<span class="grow"></span>{% if ch_est %}<span class="count no-print">{{ ch_est }}</span>{% endif %}{% if chapter.state in ("missing", "stale") %}<button class="button button-quiet small no-print" type="submit" form="gen-ch-{{ ch_num }}">{{ "生成本章" if chapter.state == "missing" else "更新本章" }}</button>{% endif %}</h2>
-      {% if chapter.overview_md %}<div class="prose overview">{{ demote_headings(chapter.overview_md, 4) | md }}</div>{% endif %}
-      {% set must = chapter.entries | selectattr("priority", "ge", 2) | list %}
-      {% set rest = chapter.entries | selectattr("priority", "equalto", 1) | list %}
-      {% for entry in must %}{% include "_review_entry.html" %}{% endfor %}
-      {% if rest %}
-      <details class="rest-points">
-        <summary>{{ "本章没有重点知识点，" if not must }}其余 {{ rest | length }} 个一般知识点（★<span class="no-print">，点开查看</span>）</summary>
-        {% for entry in rest %}{% include "_review_entry.html" %}{% endfor %}
-      </details>
-      {% endif %}
-    </section>
-    {% endif %}
-    {% else %}
-    <p class="notice">{{ "没有标为重点的知识点" if focus else "课程记忆还没有建立：处理完至少一讲后会自动整合。" }}</p>
-    {% endfor %}
-    {% if excluded.names %}
-    <details class="rest-points" id="excluded">
-      <summary>不考的知识点（{{ excluded.names | length }} 个）<span class="no-print">（点开查看）</span></summary>
-      <ul class="prose">{% for name in excluded.names %}<li>{{ name }}</li>{% endfor %}</ul>
-    </details>
-    {% endif %}
-    {% endif %}
-  </main>
-</div>
+    <div class="finish" id="finish" hidden><h2 class="t" tabindex="-1"></h2><p></p><div class="btns"><button type="button" class="btn go" data-go="again"></button><button type="button" class="btn plain" data-go="all" hidden></button>{% for p in sheet.last_looks %}<button type="button" class="btn plain" data-part-open="{{ p.anchor }}">{{ p.title }}</button>{% endfor %}</div></div>
+    {% if not full %}{# 一个考点都没有 #}
+    <div class="wrap solo empty">
+      {% if mode == "types" and book.unclassified_pending %}<h2 class="t">考点还没分到题型里</h2><p>分好以后，每种题型备几个、怎么答，都在这里。{{ estimate.describe() if estimate }}</p>
+      <div class="btns">{% if doing %}<b>{{ doing }}，不用等它。</b>{% else %}<button class="btn go" form="write-all">分好题型并写答案</button>{% endif %}<a class="btn plain" href="{{ url }}/review?mode=points&keep=1">先按章节看</a></div>
+      {{ rv.views() }}
+      {% else %}<h2 class="t">还没有考点</h2><p>录音整理好一讲，这里就有内容了。</p><div class="btns"><a class="btn go" href="{{ url }}">去看每节课</a></div>{% endif %}
+    </div>{% endif %}
+  </div>
+  {% if full %}
+  <footer class="foot" id="foot"><div class="first"><button type="button" class="btn plain" data-go="prev">{{ part.icon("back") }}<span>上一个</span></button></div>
+    <div class="second"><button type="button" class="btn go" data-go="done">看完了，下一个</button><button type="button" class="btn plain" data-go="skip">先跳过</button><button type="button" class="btn plain end" data-go="src" aria-pressed="false">看出处</button></div></footer>
+  <div class="endpaper" aria-hidden="true">{{ part.art(bar.cover) }}</div>
+
+  <section class="toc" id="toc" aria-label="目录" tabindex="-1">
+    {{ rv.views() }}
+    {% if ai %}<p class="note about">{% if shown %}第 {{ shown.version }} 版，{{ label_of(shown.harness) }} 在 {{ shown.created_at[:10] | cn_iso }}整理{% else %}{{ step.label }} 刚写好，还没存进书架{% endif %}{% if check.unread %}，有几段没有逐句读{% endif %}。<button type="button" class="link" data-dialog="checked">这份资料怎么来的</button></p>{% endif %}
+    {% for tip in tips or [] %}<p class="note">{{ tip }} <a class="link" href="{{ url }}#exam-plan">去「考试」看</a></p>{% endfor %}
+    <div class="toc-tools"><input type="search" class="find" id="find" placeholder="找一个词" aria-label="找一个词" maxlength="60" autocomplete="off">
+      {% for key, label, n in [("all", "全部", sheet.total), ("exam", "老师说会考的", sheet.count(4)), ("key", "重点和强调过的", sheet.count(2)), ("unseen", "没看过的", sheet.total)] %}{% if key in ("all", "unseen") or (n and n < sheet.total and not (key == "key" and n == sheet.count(4))) %}<button type="button" class="btn line" data-scope="{{ key }}" aria-pressed="{{ 'true' if key == sheet.reading.scope else 'false' }}">{{ label }} <span data-n>{{ n }}</span></button>{% endif %}{% endfor %}</div>
+    {% if sheet.count(4) %}<p class="note key"><span class="hl">涂黄的</span>是老师说会考的。</p>{% endif %}
+    <p class="toc-none" id="toc-none" role="status" hidden><span></span> <button type="button" class="link"></button></p>
+    {% for p in sheet.parts %}{{ rv.toc_part(p) }}{% endfor %}
+    {% if sheet.skipped %}<details class="fold skipped"><summary>老师说不考的 {{ sheet.skipped | length }} 个</summary><ol>{% for c in sheet.skipped %}{{ rv.toc_row(c) }}{% endfor %}</ol></details>{% endif %}
+  </section>
+  {% endif %}
+  {% if step %}<section class="step-page" id="step"><div class="wrap solo">{{ steps.step_box(step, doc, step.label) }}</div></section>{% endif %}
+  <p class="sr" id="live" aria-live="polite"></p>
+</main>
+<form id="seen-form" method="post" action="{{ url }}{{ '/handoffs/seen' if ai else '/reviewed' }}" hidden>{{ part.csrf() }}</form>
+{% if full %}{% include "_review_export.html" %}{% endif %}
+{% if ai %}
+{% include "_ai_checked.html" %}
+{{ panels.dialogs() }}
+{% else %}{% include "_review_handout.html" %}{% endif %}
 {% endblock %}
-{% block status %}总复习{% endblock %}
+{% block more_reading %}{% if full %}<h3>看的时候</h3>
+<label class="switch do"><span>遮住答案，自己先想</span><input type="checkbox" data-flag="recall"{{ " checked" if "recall" in flags }}></label>
+<label class="switch do"><span>换成一长页，往下滚着看</span><input type="checkbox" data-flag="long"{{ " checked" if "long" in flags }}></label>
+<label class="switch do only-long"><span>每条后面写出处</span><input type="checkbox" data-flag="sources"{{ " checked" if "sources" in flags }}></label>
+{{ part.row("拿这个问一个问题", "", "", url ~ "/qa", 'data-ask') }}{% endif %}{% endblock %}
+{% block more_offers %}{% if offer and not ai %}{{ part.offer(offer) }}{% endif %}{% endblock %}
+{% block more_rest %}{% if not ai %}{{ part.row("软件自己写的讲义", "同一个考点合成一条，写短一点" if mode == "points" else "给每种题型写好答案", ("写了 %d 份" % written) if written else "还没写", "", 'data-dialog="handout"') }}{% endif %}{% endblock %}

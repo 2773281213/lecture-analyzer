@@ -311,7 +311,7 @@ def test_blank_other_rows_are_dropped_when_generating_and_rendering():
                          [{"name": "其他", "count": 0, "points_each": 0, "total_points": 0, "share": 0, "note": ""}],
                          [{"type": "其他", "ranks": [1]}])
     text = render_report_markdown("考前报告", other_only)
-    assert "题型与分值（考试方案）" not in text and "| 其他 |" not in text
+    assert "题型与分值（考试说明）" not in text and "| 其他 |" not in text
 
 
 def test_every_export_mode_has_no_model_name_warnings_quotes_or_evidence_ids():

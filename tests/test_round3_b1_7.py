@@ -198,7 +198,7 @@ def test_d6_6_qa_attachment_section_has_trim_rank(m1_env, monkeypatch):
             m1_env.cfg, library, course, "长附件里的要点是什么？", report=lambda _: None, attachments=[att],
         )
     assert res["found"] is True
-    assert "精简" in res["note"] and "学生上传的附件" in res["note"]
+    assert "内容太多，这些只看了一部分或没有看" in res["note"] and "学生上传的附件" in res["note"]
 
 
 # ---------- D-7：消除 build_evidence / plan_context / course_references N+1 ----------

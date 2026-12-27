@@ -18,7 +18,7 @@ from .backup import BackupError
 from .config import AppConfig, ConfigError, load_config
 from .course import SettingsError
 from .documents import DocumentError
-from .library import Library, LibraryError
+from .library import Library, LibraryError, error_text
 from .llm import LLMError
 from .media import MediaError
 from .pipeline.memory import BudgetError
@@ -61,7 +61,7 @@ def friendly_errors() -> Iterator[None]:
     try:
         yield
     except FRIENDLY_ERRORS as exc:
-        console.print(f"[red]{escape(str(exc))}[/red]")
+        console.print(f"[red]{escape(error_text(exc))}[/red]")
         raise typer.Exit(1) from exc
 
 

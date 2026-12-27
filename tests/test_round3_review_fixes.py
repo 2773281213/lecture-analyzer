@@ -33,10 +33,11 @@ from lecture_analyzer.pipeline.integrate import (
 )
 from lecture_analyzer.pipeline.memory import Section, assemble, input_budget
 from lecture_analyzer.pipeline.qa import answer_question, clean_citations
+from lecture_analyzer.pipeline.run import STEPS
 from lecture_analyzer.pipeline.validate import validate_signals
 from lecture_analyzer.qa_attachments import save_attachment
 from lecture_analyzer.schemas import LectureNotes
-from lecture_analyzer.web import create_app, views
+from lecture_analyzer.web import create_app
 
 from .conftest import REPO_ROOT, RoutingProvider, make_profile
 from .test_pipeline_run import _run
@@ -110,7 +111,7 @@ def test_r1_stale_prefix_lecture_after_add_part_does_not_replay_old_log(tmp_path
         # 给 stale 的第 3 讲追加节：不得保留 log_current 标记
         lib.add_part(ids[3], tmp_path / "3-2.wav")
         assert lib.lecture_by_id(ids[3]).step_state("integrate") == ""
-        assert views.lecture_state(lib.lecture_by_id(ids[3])) == ("pending", "待处理")
+        assert not any(lib.lecture_by_id(ids[3]).step_state(step) for step in STEPS)  # 又成了还没整理的一讲
 
         # 重建课程记忆：第 3 讲旧日志应被丢弃、不可重放，K3「新B」不得错并「概念3」
         assert [lec.seq for lec in plan_rebuild(lib, CourseMemory(lib), course, None)] == [4]
@@ -164,7 +165,7 @@ def test_r1_failed_or_paused_new_notes_after_add_part_does_not_replay_old_log(tm
             # 给第 1 讲追加节
             lib.add_part(ids[1], sub / "1-2.wav")
             assert lib.lecture_by_id(ids[1]).step_state("integrate") == ""
-            assert views.lecture_state(lib.lecture_by_id(ids[1])) == ("pending", "待处理")
+            assert not any(lib.lecture_by_id(ids[1]).step_state(step) for step in STEPS)  # 又成了还没整理的一讲
 
             # 处理第 3 讲：第 1 讲旧日志不得重放，且应置 pending 使第 2、3 讲重新整合
             outcome = integrate_through(
@@ -332,7 +333,7 @@ def test_r3_everyday_foreign_words_ignored_and_lead_preserved():
 
 
 def test_r4_clean_citations_strip_only_removes_k_ids(m1_env, monkeypatch):
-    """R4 回归：supplement_md 的 strip_only 必须能去掉 [K3]、[N2, K7] 等知识点编号，同时保留术语。"""
+    """R4 回归：supplement_md 的 strip_only 必须能去掉 [K3]、[N2, K7] 等考点编号，同时保留术语。"""
     cleaned, _ = clean_citations(
         "受体脱敏见 [K3]；另见 [N2, K7] 和 [k 3]；[H1] 受体；[M1]。",
         set(),
@@ -455,21 +456,17 @@ def test_r6_quick_single_model_form_has_confirm_with_step_count(m1_env):
     tag = match.group(0)
     confirm = re.search(r'data-confirm="([^"]+)"', tag)
     assert confirm is not None, "单模型快速配置表单缺少 data-confirm"
-    assert re.search(r"(?:\d+|\{n\})\s*个步骤", confirm.group(1)), f"确认文案应写明覆盖几个步骤：{confirm.group(1)}"
+    assert re.search(r"(?:\d+|\{n\})\s*件事", confirm.group(1)), f"确认文案应写明覆盖几个步骤：{confirm.group(1)}"
 
 
 # ---------- R7 & R8：CSS [hidden] 规则不被 .line / .pill 覆盖 ----------
 
 
 def test_r7_r8_css_hidden_rule_protects_line_and_pill():
-    """R7 / R8 回归：style.css 必须确保 [hidden] 能隐藏 display:grid 的 .line 与 display:inline-flex 的 .pill。"""
-    css = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "style.css").read_text(encoding="utf-8")
+    """R7 / R8 回归：样式表必须确保 [hidden] 能隐藏 display:grid / inline-flex 的元素（听写的句子、设置里的胶囊）。"""
+    css = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "shell.css").read_text(encoding="utf-8")
     has_global = bool(re.search(r"\[hidden\]\s*\{[^}]*display\s*:\s*none\s*!important", css))
-    has_specific = (
-        bool(re.search(r"\.line\[hidden\]\s*\{[^}]*display\s*:\s*none", css))
-        and bool(re.search(r"\.(?:pill|remote-model-item)\[hidden\]\s*\{[^}]*display\s*:\s*none", css))
-    )
-    assert has_global or has_specific
+    assert has_global
 
 
 # ---------- R9：删除对话时日志被占用不 500，且附件必须清理 ----------
@@ -561,7 +558,7 @@ def test_r10_save_profile_validates_key_before_write_and_syncs_memory_on_keyring
     assert client.app.state.cfg.profile("gemini").model == "gemini-2.5-pro"
     assert client.app.state.cfg.profile("gemini").resolved_base_url() == "https://relay3.example/v1"
     page2 = client.get("/settings").text
-    assert "型号和接口地址" in page2 and "密钥保存失败" in page2
+    assert "型号和接口地址" in page2 and "密钥没存上" in page2
 
 
 # ---------- R11：已暂停任务的已耗时停止在 updated_at ----------
@@ -588,8 +585,8 @@ def test_r11_paused_job_elapsed_stops_at_updated_at(m1_env):
     assert f'data-finished="{paused_at}"' in attrs
     assert text == "3 分 0 秒"
 
-    app_js = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    assert "FINISHED.includes(box.dataset.state)" in app_js.split("function watchJobPage", 1)[1].split("async function poll", 1)[0]
+    jobs_js = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "jobs.js").read_text(encoding="utf-8")
+    assert "FINISHED.includes(box.dataset.state)" in jobs_js.split("function tickElapsed", 1)[1].split("setInterval", 1)[0]
 
 
 # ---------- R12：打包启动器与 lec.cmd 清空 PYTHONPATH / PYTHONHOME ----------
@@ -687,11 +684,11 @@ def test_extra_d_ajax_probe_and_remote_handle_non_json_response(m1_env):
         assert resp.status_code == 403
         assert "application/json" not in resp.headers.get("content-type", "").lower()
 
-    app_js = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "app.js").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "settings.js").read_text(encoding="utf-8")
     # 两个 AJAX 提交处理器都应走统一的 readJsonResponse，不得裸调 resp.json()，并对 403 非 JSON 提示页面已过期
     remote_block = app_js.split('form[data-fetch-remote]', 1)[1].split('form[data-test-profile]', 1)[0]
     test_block = app_js.split('form[data-test-profile]', 1)[1].split('form.review-toggle', 1)[0]
     assert "const data = await resp.json()" not in remote_block
     assert "const data = await resp.json()" not in test_block
     assert "readJsonResponse(resp" in remote_block and "readJsonResponse(resp" in test_block
-    assert "页面已过期，请刷新后重试" in app_js
+    assert "页面已过期，刷新以后再试一次" in app_js

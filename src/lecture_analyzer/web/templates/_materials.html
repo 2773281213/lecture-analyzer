@@ -1,0 +1,31 @@
+{# 一门课的「课件」：一份一行，只在不正常时写认到哪了；加课件折着，删除要先勾 #}
+{% from "_fields.html" import csrf, paths, plus with context %}
+{% set form_open = not (materials or importing) %}
+<header class="head"><div><h1>课件</h1>
+  <p data-live="materials-summary">{% if materials %}一共 {{ materials | length }} 份{% if pending_materials %}，{{ pending_materials }} 份还没认完字{% else %}，都认好了{% endif %}。{% elif course.slides == "none" %}你选了这门课没有课件。真题、教材、复习提纲也可以放进来。{% else %}课件、教材、往年真题、考试通知都可以放进来。{% endif %}</p></div>
+  <div class="btns">{% if pending_materials and not watch %}<form method="post" action="{{ url }}/materials/process">{{ csrf() }}<button class="btn line" title="只认还没认的页">接着认字</button></form>{% endif %}
+  <button type="button" class="btn line" data-toggle="import-material" aria-controls="import-material" aria-expanded="{{ 'true' if form_open else 'false' }}"{% if form_open %} hidden{% endif %}>{{ plus() }}加课件</button></div></header>
+<div data-live="materials-importing">{% if importing %}<div class="strip-note" role="status"><div><b>{{ importing.title }}</b><p>{{ importing.text }}</p></div></div>{% endif %}</div>
+{% if course.slides == "unset" %}<div class="strip-note"><div><b>这门课有课件吗？</b><p>选好以后才会开始整理录音。{{ "还有别的课件，点「加课件」接着加。" if importing else "有就在下面加。" }}</p></div><form method="post" action="{{ url }}/slides">{{ csrf() }}<button class="btn line">这门课没有课件</button></form></div>{% endif %}
+<section class="sheet-box" id="import-material"{{ "" if form_open else " hidden" }}>
+  <form method="post" action="{{ url }}/materials">{{ csrf() }}
+    {{ paths("paths", "选文件、文件夹或压缩包，可以一次选好几个", "material-paths", pick="any", types="documents", hint="原来的文件不动，书库里存一份。同一个文件夹里的图片合成一份。", placeholder="每行一个，如 D:\\课件\\第1章.pdf") }}
+    <div class="fields"><label class="field"><span>是什么</span><select name="kind" required>{% for key, label in MATERIAL_KINDS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
+      <label class="field"><span>名字，不填就用文件名</span><input name="title" maxlength="200"></label></div>
+    <label class="tick"><input type="checkbox" name="process" value="1" checked>加好马上认里面的字</label>
+    <div class="btns"><button class="btn go">加进来</button>{% if not form_open %}<button type="button" class="btn plain" data-toggle="import-material">先不加</button>{% endif %}</div></form></section>
+<div data-live="materials-list">
+{% if materials %}
+<form class="decks" method="post" action="{{ url }}/materials/delete" data-need-checked="material" data-empty="先勾选要删除的" data-confirm="删掉勾选的 {n} 份？原来的文件不受影响。">{{ csrf() }}
+  <ul>
+  {% for row in materials %}{% set m = row.material %}
+  <li><label class="box"><input type="checkbox" name="material" value="{{ m.id }}"{{ " data-duplicate" if row.same_as }} aria-label="勾选「{{ m.title }}」"></label>
+    <a href="/materials/{{ m.id }}"><span class="t">{{ m.title }}</span>
+      <span class="d">{{ m.kind_label }}{% if m.page_count %}，{{ m.page_count }} 页{% endif %}{% if row.same_as %}，和另一份重复{% endif %}
+      {% if m.step_state("digest") == "failed" %}<b class="bad">停下了，认到第 {{ row.digested }} 页，共 {{ m.page_count }} 页</b>{% elif m.step_state("digest") != "done" %}<b>{% if m.page_count %}认到第 {{ row.digested }} 页，共 {{ m.page_count }} 页{% else %}还没拆出页面{% endif %}</b>{% elif m.kind in ITEM_KINDS and m.step_state("items") != "done" %}<b>还没拆出题目</b>{% elif row.stale %}<b>题目要重新对应考点，下次更新讲义时会做</b>{% endif %}</span></a></li>
+  {% endfor %}
+  </ul>
+  <div class="btns">{% if duplicates %}<button type="button" class="btn plain" data-check-duplicates>勾上重复的 {{ duplicates }} 份</button>{% endif %}{% if materials | length > 1 %}<label class="tick"><input type="checkbox" data-check-all="material">全勾上</label>{% endif %}<button class="btn danger" data-when-checked>删掉勾选的</button><span class="note" data-when-none>要删就先勾上</span></div>
+</form>
+{% endif %}
+</div>

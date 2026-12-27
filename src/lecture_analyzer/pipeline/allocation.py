@@ -2,7 +2,8 @@
 
 - allocation_rules：把 ExamPlan 里的结构化规则解析成分配器要用的 AllocRules（阶段 C/D 共用）；
 - hamilton：最大余数法取整，用于按权重分整数（如每组的复习主项数）；
-- allocate：单次分层费用最小费用流（M5）：覆盖 > 超配额 > 重复 > rank 和 > 偏好，全部进费用，一次求解，无退让。
+- allocate：单次分层费用最小费用流（M5）：覆盖 > 超配额 > 重复 > rank 和 > 偏好，全部进费用，一次求解，无退让；
+- type_slots / pick_essays：题型综合判断用的名额（按考几题定，不按分值）与论述题取舍。
 """
 
 from __future__ import annotations
@@ -13,6 +14,10 @@ from fractions import Fraction
 from typing import Any, Sequence
 
 from ..exam_plans import ExamPlan, canonical_percent, has_allocation_rules, normalize_plan_types, percent_units
+
+
+# 方案改过还没保存生效时，页面和诊断都用这一句
+UNCONFIRMED_NOTICE = "改过以后还没点「存好」"
 
 
 @dataclass(frozen=True)
@@ -26,6 +31,8 @@ class AllocPoint:
     first_seq: int
     cands: tuple[str, ...]  # 合法题型名，按偏好排序；可能为空
     pending: bool = False  # 无候选且仍待归类（没有有效归类缓存）；False 且无候选表示「无合适题型」
+    lock: int = 0  # 越大越先占名额：用户改放、选中的大题、老师点名的题型；0 = 按重要程度排
+    pinned: bool = False  # 用户改放的：一定留下；有名额时不占名额，也不挤掉别的题
 
 
 @dataclass(frozen=True)
@@ -141,7 +148,7 @@ def allocation_rules(
     reasons: list[str] = []
     has_rules = has_allocation_rules(plan)
     if has_unconfirmed_edits and has_rules:
-        reasons.append("方案有未确认的修改，规则暂停生效，请点保存并确认")
+        reasons.append(UNCONFIRMED_NOTICE)
         return AllocRules(False, (), False, False, None, False, tuple(reasons))
     if not has_rules:
         # 完全没设规则的课程：只保存基础字段不产生「规则暂停」诊断，保持 v0.9.0 的结构
@@ -213,10 +220,10 @@ def _resolve_distribution(
         chapters = [c for c in declared if c in memory_set]
         missing.extend(c for c in declared if c not in memory_set)
         if len(chapters) < len(declared):
-            warnings.append(f"「{label}」有章节在课程记忆中已不存在，请复核")
+            warnings.append(f"「{label}」有的章已经不在现在的分章里了，请复核")
         if missing:
             names = "、".join(dict.fromkeys(missing))
-            reasons.append(f"绑定的章节在课程记忆中已不存在：{names}（请核对章节归组后重新保存）")
+            reasons.append(f"填的章现在的分章里没有：{names}（请核对章节归组后重新保存）")
             return False, (), reasons, warnings
         if not chapters:
             reasons.append(f"「{label}」尚未选择对应章节")
@@ -255,6 +262,96 @@ def _type_weights(plan: ExamPlan) -> dict[str, float] | None:
     if all(t.count > 0 for t in valid):
         return {t.name: t.count for t in valid}
     return None
+
+
+# ---------- 名额与论述题取舍（题型综合判断） ----------
+
+MAX_ESSAY_SLOTS = 8
+MAX_TYPE_SLOTS = 30  # 每种题型最多备多少个，与旧的主项上限一致
+# 题型代码 → (名额是题数的几倍, 没填题数时每题按几分反推, 题数分值都没填时先备几个)
+_SLOT_RULES = {
+    **dict.fromkeys(("essay", "case"), (3, 20.0, 6)),
+    **dict.fromkeys(("short", "term", "calculation", "other"), (2, 5.0, 20)),
+    **dict.fromkeys(("choice", "fill", "judge"), (1, 2.0, 20)),
+}
+
+
+@dataclass(frozen=True)
+class TypeSlots:
+    """一种题型考几题、备几个。"""
+
+    count: int  # 考几题；0 = 没填也推不出来
+    slots: int  # 最多备几个
+    estimated: bool = False  # 题数是估算的，要请用户补填
+
+    def note(self, prepared: int) -> str:
+        """页面上的一句话：「考 2 题，备了 6 个」。"""
+        if not self.estimated:
+            return f"考 {self.count} 题，备了 {prepared} 个"
+        if self.count:
+            return f"没填题数，按分值估算考 {self.count} 题，备了 {prepared} 个，请到考试方案补填题数"
+        return f"没填题数，先备了 {prepared} 个，请到考试方案补填题数"
+
+
+def _question_count(row: dict[str, Any] | None, default_points: float) -> tuple[int, bool]:
+    """(考几题, 是否估算)：没填题数时按分值反推。"""
+    row = row or {}
+    if row.get("count", 0) > 0:
+        return int(row["count"]), False
+    total = row.get("total_points", 0) or 0
+    if total <= 0:
+        return 0, True
+    return max(1, int(total / (row.get("points_each", 0) or default_points) + 0.5)), True
+
+
+def type_slots(targets: Sequence[tuple[str, str, dict[str, Any] | None]]) -> dict[str, TypeSlots]:
+    """每种题型的名额；targets 是 (题型名, 题型代码, 方案题型行)。名额按题数定，不按分值。"""
+    result: dict[str, TypeSlots] = {}
+    for name, key, row in targets:
+        times, default_points, default_slots = _SLOT_RULES.get(key, _SLOT_RULES["other"])
+        count, estimated = _question_count(row, default_points)
+        cap = MAX_ESSAY_SLOTS if times == 3 else MAX_TYPE_SLOTS
+        result[name] = TypeSlots(count, min(cap, count * times) if count else default_slots, estimated)
+    return result
+
+
+_FIT_POINTS = {3: 10.0, 2: 6.0}  # 适合程度换成 10 分制：3 能写满一道大题，2 勉强
+_FIT_FLOOR = {3: 1.5, 2: 5.0}  # 够格的最低重要程度：老师几乎没讲、或勉强成题又不重要的，不拿来凑数
+
+
+@dataclass(frozen=True)
+class EssayCandidate:
+    """一道可能的论述题，可以由几个知识点合成。"""
+
+    keys: tuple[int, ...]  # 第一个是代表
+    chapter: str
+    importance: float  # 满分 10
+    fit: int  # 3 / 2
+    lock: int = 0  # 2 用户改放，1 老师点名，0 按分排
+
+    @property
+    def score(self) -> float:
+        return round(0.5 * self.importance + 0.5 * _FIT_POINTS.get(self.fit, 0.0), 2)
+
+
+def pick_essays(candidates: Sequence[EssayCandidate], slots: int, *, chapters: int) -> list[EssayCandidate]:
+    """点名的先进，其余按重要程度和适合程度各一半排，取到名额为止；同一章不超过名额的一半，不够格不凑数。
+
+    chapters 是全课章数：只有一章的课不限制同章数量。用户改放的一律保留。
+    """
+    ordered = sorted(candidates, key=lambda c: (-c.lock, -c.score))  # 同分时保持传入的先后
+    limit = max(1, slots // 2) if chapters > 1 else slots
+    picked: list[EssayCandidate] = []
+    per_chapter: dict[str, int] = {}
+    for item in ordered:
+        if item.lock < 2 and len(picked) >= slots:
+            break
+        if not item.lock and (item.importance < _FIT_FLOOR.get(item.fit, 99.0)
+                              or per_chapter.get(item.chapter, 0) >= limit):
+            continue
+        picked.append(item)
+        per_chapter[item.chapter] = per_chapter.get(item.chapter, 0) + 1
+    return picked
 
 
 # ---------- 最小费用流（原图 + 残量网络，SPFA，按建边顺序遍历） ----------
@@ -334,6 +431,22 @@ def _quota(n: int, weights: dict[str, float], type_names: Sequence[str], type_ca
     return result
 
 
+def _max_assignable(points: Sequence[AllocPoint], cands_of: dict[int, tuple[str, ...]], slots_of: dict[int, int],
+                    capacity: dict[str, int]) -> int:
+    """只看题型名额，这些候选最多能放下多少个（名额填不满时，章节比例按实际能放下的数量算）。"""
+    type_nodes = {name: index for index, name in enumerate(capacity, start=1)}
+    first = len(type_nodes) + 1
+    sink = first + len(points)
+    adj: list[list[list[Any]]] = [[] for _ in range(sink + 1)]
+    for node, point in enumerate(points, start=first):
+        _add_edge(adj, 0, node, slots_of[point.key], 0)
+        for name in cands_of[point.key]:
+            _add_edge(adj, node, type_nodes[name], 1, 0)
+    for name, node in type_nodes.items():
+        _add_edge(adj, node, sink, capacity[name], 0)
+    return _min_cost_flow(adj, 0, sink, sum(capacity.values()))
+
+
 def allocate(
     points: Sequence[AllocPoint],
     chapters_in_order: Sequence[str],
@@ -342,8 +455,14 @@ def allocate(
     *,
     type_cap: int = 30,
     min_total: int = 10,
+    type_limits: dict[str, int] | None = None,
+    chosen: Sequence[tuple[int, str]] | None = None,
 ) -> Allocation:
     """单次分层费用最小费用流（M5），确定性。
+
+    type_limits 给出每种题型的名额时（题型综合判断），名额就是上限，不再按分值配比，也不会超出；
+    章节比例、一个知识点一种题型、每章保底照常生效。用户改放的（pinned）另外加在后面，不占这些名额。
+    chosen 给出已经选好的（知识点, 题型）时不再重新选，只加上用户改放的、统计诊断。
 
     费用字典序：①在最大流量下覆盖章数最多 → ②超出题型配额最少 → ③重复使用同一 KP 最少 →
     ④rank 和最小 → ⑤偏好序号和最小。
@@ -360,12 +479,13 @@ def allocate(
     point_by_key = {p.key: p for p in all_points}
     excluded = sum(1 for p in all_points if p.priority <= 0)
 
-    ranked = sorted(eligible, key=lambda p: (-p.priority, -p.score, p.first_seq, p.key))
+    ranked = sorted(eligible, key=lambda p: (-p.lock, -p.priority, -p.score, p.first_seq, p.key))
     rank_of = {p.key: index for index, p in enumerate(ranked)}
     cands_of = {p.key: tuple(dict.fromkeys(t for t in p.cands if t in type_set)) for p in eligible}
     slots_of = {p.key: (1 if rules.exclusive else len(cands_of[p.key])) if cands_of[p.key] else 0
                 for p in eligible}
-    active_points = [p for p in eligible if slots_of[p.key] > 0]
+    counted = [p for p in eligible if type_limits is None or not p.pinned]  # 参加分名额的
+    active_points = [p for p in counted if slots_of[p.key] > 0]
 
     extra_chapters = sorted({(p.chapter or "未分章节") for p in all_points} - set(chapters))
     all_chapters = chapters + extra_chapters
@@ -376,10 +496,11 @@ def allocate(
         chapter_slots[chapter] = chapter_slots.get(chapter, 0) + slots_of[p.key]
         points_by_chapter.setdefault(chapter, []).append(p)
 
-    E = sum(slots_of.values())
-    F = sum(slots_of[p.key] for p in eligible if p.priority >= 2)
+    E = sum(slots_of[p.key] for p in counted)
+    F = sum(slots_of[p.key] for p in counted if p.priority >= 2)
     H = sum(1 for c in chapters if chapter_slots.get(c, 0) > 0) if rules.cover_chapters else 0
     type_count = len(type_list)
+    capacity = {t: type_cap if type_limits is None else max(0, type_limits.get(t, 0)) for t in type_list}
 
     if rules.groups:
         group_defs = [(g.label, tuple(dict.fromkeys(g.chapters)), g.percent) for g in rules.groups]
@@ -388,7 +509,10 @@ def allocate(
         group_defs = [("", tuple(chapters), 100.0)]
         C_g = [E]
 
-    budget = min(E, type_cap * type_count, max(F, H, min_total)) if type_count else 0
+    if type_limits is not None:
+        budget = _max_assignable(active_points, cands_of, slots_of, capacity)
+    else:
+        budget = min(E, type_cap * type_count, max(F, H, min_total)) if type_count else 0
     if rules.groups:
         for (_, _, percent), slots in zip(group_defs, C_g):
             if percent > 0 and slots > 0:
@@ -401,7 +525,7 @@ def allocate(
     N_eff = sum(min(target, slots) for target, slots in zip(targets_g, C_g))
 
     weights: dict[str, float] | None = None
-    if rules.type_weights is not None:
+    if rules.type_weights is not None and type_limits is None:
         candidate_weights = {t: float(rules.type_weights.get(t, 0.0)) for t in type_list}
         if sum(candidate_weights.values()) > 0:
             weights = candidate_weights
@@ -468,10 +592,10 @@ def allocate(
             _add_edge(adj, type_node, sink, q, 0)
             _add_edge(adj, type_node, sink, type_cap - q, OVF, meta=("overflow", type_name))
         else:
-            _add_edge(adj, type_node, sink, type_cap, 0)
+            _add_edge(adj, type_node, sink, capacity[type_name], 0)
 
-    flow = _min_cost_flow(adj, source, sink, N_eff) if N_eff > 0 else 0
-    selected: list[tuple[int, str]] = []
+    flow = len(chosen) if chosen is not None else _min_cost_flow(adj, source, sink, N_eff) if N_eff > 0 else 0
+    selected: list[tuple[int, str]] = list(chosen or ())
     over_quota = 0
     for edges in adj:
         for edge in edges:
@@ -485,6 +609,10 @@ def allocate(
                 selected.append((meta[1], meta[2]))
             elif meta[0] == "overflow":
                 over_quota += used
+
+    # 用户改放的一律留在主项里：不占名额，或被章节比例、每章保底挤掉的，都加在后面
+    placed = {key for key, _ in selected}
+    selected += [(p.key, cands_of[p.key][0]) for p in ranked if p.pinned and cands_of[p.key] and p.key not in placed]
 
     primary: dict[str, list[int]] = {t: [] for t in type_list}
     owner: dict[int, str] = {}
@@ -531,13 +659,13 @@ def allocate(
 
     def type_capacity_full(chapter_candidates: list[AllocPoint]) -> bool:
         """该章所有候选题型是否都已达到题型上限（只是已知限制，不等同于唯一根因）。"""
-        return not any(type_counts.get(t, 0) < type_cap
+        return not any(type_counts.get(t, 0) < capacity[t]
                        for p in chapter_candidates for t in cands_of[p.key])
 
     def capacity_truncated(chapter_candidates: list[AllocPoint]) -> bool:
         """题型上限或总名额被 type_cap×题型数截断，属于容量原因（无法唯一归因时仍写题型容量）。"""
         return type_capacity_full(chapter_candidates) or bool(
-            type_list and type_cap > 0 and N >= type_cap * len(type_list))
+            type_list and type_cap > 0 and N >= sum(capacity.values()))
 
     uncovered: list[dict[str, str]] = []
     if rules.cover_chapters:
@@ -577,14 +705,14 @@ def allocate(
         if not rules.groups:
             break
         target, actual = targets_g[index], group_actual[index]
-        if C_g[index] == 0:
+        if C_g[index] == 0 and not actual:
             warnings.append(f"「{label}」组内没有有候选的知识点（目标 {target} 个、实际 0 个；无候选）")
         elif actual < target:
             if actual >= group_caps[index] and C_g[index] <= target:
                 why = "组容量耗尽（组内可用候选已用尽）"
             elif actual < group_caps[index]:
                 unselected_has_room = any(
-                    type_counts.get(t, 0) < type_cap
+                    type_counts.get(t, 0) < capacity[t]
                     for chapter in def_chapters
                     for p in points_by_chapter.get(chapter, [])
                     for t in cands_of[p.key]

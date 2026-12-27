@@ -60,7 +60,6 @@ PHARM_PLAN = {
     9: [(45, "钙通道阻滞剂与 β 受体阻断药抗心绞痛")],
     12: [(67, "骨质疏松防治与钙磷代谢调节药物")],
 }
-PHARM_KEYS = [key for rows in PHARM_PLAN.values() for key, _ in rows]
 PHARM_PAGE_TEXT = {
     7: ("三、解热镇痛抗炎药物分类",
         "三、解热镇痛抗炎药物分类：水杨酸盐类、乙酰苯胺类、芳基乙酸类、芳基丙酸类、1,2-苯并噻嗪类、选择性 COX-2 抑制药。"),
@@ -416,12 +415,12 @@ def test_multi_result_page_renders_cards(m1_env):
         QAStore(library).add(course, None, 1, "作业", result, ["fake"])
     client = _client(m1_env)
     page = client.get(f"/courses/{course.id}/qa?thread=1").text
-    assert "逐题作答 · 2 题" in page
+    assert "一题一题答，2 题" in page
     assert "第 1 题" in page and "第 2 题（二、3）" in page
-    assert "课程中没有找到依据" in page
-    assert "逐题作答暂不支持引导思考，已直接给出逐题答案" in page
+    assert "课里没找到" in page
+    assert "一次问很多题时不能先引导，下面直接给了答案" in page
     assert "本次作业分节重新编号" in page
-    assert "有题目没有引用课程证据" in page
+    assert "有的题没写出自课里哪儿" in page
 
 
 def test_course_only_source_controls_checkbox_and_chip(m1_env):
@@ -439,7 +438,7 @@ def test_course_only_source_controls_checkbox_and_chip(m1_env):
         }, ["fake"])
     client = _client(m1_env)
     page = client.get(f"/courses/{course.id}/qa?thread=1").text
-    assert "按你的要求：只用课程内容" in page
+    assert "按你写的要求，只用课上的内容" in page
     assert 'name="course_only" value="1" checked' not in page
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -451,14 +450,21 @@ def test_course_only_source_controls_checkbox_and_chip(m1_env):
             "course_only_source": "checkbox",
         }, ["fake"])
     page = client.get(f"/courses/{course.id}/qa?thread=2").text
-    assert "只用课程内容" in page and "按你的要求" not in page
+    assert "只用课上的内容</span>" in page and "按你写的要求" not in page
     assert 'name="course_only" value="1" checked' in page
 
 
-def test_qa_item_card_uses_defined_background_variable():
-    css = Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web" / "static" / "style.css"
-    text = css.read_text(encoding="utf-8")
-    assert ".qa-item-card" in text and "background: var(--card-bg)" in text
+def test_new_pages_only_use_defined_css_variables():
+    """提问页踩过：卡片底色用了没定义的变量，整块变透明。新样式里用到的变量都要有定义或给了备用值。"""
+    static = Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web" / "static"
+    text = "".join(path.read_text(encoding="utf-8") for path in sorted(static.glob("*.css")))
+    templates = "".join(p.read_text(encoding="utf-8") for p in (static.parent / "templates").glob("*.html"))
+    scripts = "".join(p.read_text(encoding="utf-8") for p in static.glob("*.js"))
+    defined = set(re.findall(r"(--[\w-]+)\s*:", text + templates)) | set(re.findall(r'"(--[\w-]+)"', scripts))
+    used = set(re.findall(r"var\((--[\w-]+)\)", text))
+    looks = "".join(path.read_text(encoding="utf-8") for path in (static.parents[1] / "looks.py", static.parent / "book_cover.py"))
+    assert ".qa-item-card" in text
+    assert {name for name in used - defined if name not in looks} == set()
     assert "background: var(--card);" not in text
 
 
@@ -1476,8 +1482,8 @@ def test_truncation_wording_only_mentions_unanswered_questions_in_multi(m1_env):
     client = _client(m1_env)
     single_page = client.get(f"/courses/{course.id}/qa?thread=1").text
     multi_page = client.get(f"/courses/{course.id}/qa?thread=2").text
-    assert "只展开了一部分" in single_page and "未展开的题目没有作答" not in single_page
-    assert "未展开的题目没有作答" in multi_page
+    assert "只展开了一部分" in single_page and "没展开的题没有答" not in single_page
+    assert "没展开的题没有答" in multi_page
 
 def test_concurrent_retrieval_many_batches(m1_env, monkeypatch):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -2005,14 +2011,14 @@ def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch
 
     client = _client(m1_env)
     html_refusal = client.get(f"/courses/{course.id}/qa?thread=10").text
-    assert f"本轮已改用备用档案 {fallback.name} 作答。" in html_refusal
-    assert "主档案额度已用尽" not in html_refusal
+    assert f"这一次换成备用的 {fallback.name} 来答。" in html_refusal
+    assert "原来那个额度用完了" not in html_refusal
 
     html_quota = client.get(f"/courses/{course.id}/qa?thread=11").text
-    assert f"本轮已改用备用档案 {fallback.name} 作答（主档案额度已用尽，预计 2026-12-03 04:00 恢复）。" in html_quota
+    assert f"这一次换成备用的 {fallback.name} 来答（原来那个额度用完了，预计 2026-12-03 04:00 恢复）。" in html_quota
 
     html_multi = client.get(f"/courses/{course.id}/qa?thread=12").text
-    assert f"本轮已改用备用档案 {fallback.name} 作答（主档案额度已用尽，预计 2026-12-03 04:00 恢复）。" in html_multi
+    assert f"这一次换成备用的 {fallback.name} 来答（原来那个额度用完了，预计 2026-12-03 04:00 恢复）。" in html_multi
 
     html_legacy = client.get(f"/courses/{course.id}/qa?thread=13").text
     assert "qa-fallback-note" not in html_legacy
@@ -2021,13 +2027,13 @@ def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch
     for sample in (res_refusal, res_quota, multi_res):
         for clean in (False, True):
             md = render_qa_markdown(course.name, sample, clean=clean)
-            assert "备用档案" not in md and "额度已用尽" not in md
+            assert "备用模型" not in md and "额度已用尽" not in md
             docx_bytes = render_qa_docx(course.name, sample, clean=clean)
             with zipfile.ZipFile(io.BytesIO(docx_bytes), "r") as zf:
                 xml_text = zf.read("word/document.xml").decode("utf-8")
-            assert "备用档案" not in xml_text and "额度已用尽" not in xml_text
+            assert "备用模型" not in xml_text and "额度已用尽" not in xml_text
 
-    # 6) extract 步回落时，任务摘要包含备用档案与预计恢复时间
+    # 6) extract 步回落时，任务摘要包含备用模型与预计恢复时间
     _run(m1_env)
     notes_obj = LectureNotes(
         title="量效关系", outline=["剂量分段"], knowledge_points=[],
@@ -2056,8 +2062,8 @@ def test_fallback_visibility_in_qa_extract_and_clean_exports(m1_env, monkeypatch
         runner = run_mod.LectureRunner(m1_env.cfg, library, lec, run_mod.RunOptions(), report=lambda _: None)
         state, detail = runner._step_extract()
     assert state == "done"
-    assert f"备用档案 {fallback.name} 接手" in detail
-    assert "原档案额度预计 2026-12-03 04:00 恢复" in detail
+    assert f"备用模型 {fallback.name} 接手" in detail
+    assert "原来的模型额度预计 2026-12-03 04:00 恢复" in detail
 
 
 def _qa_harness_capture(m1_env, monkeypatch):

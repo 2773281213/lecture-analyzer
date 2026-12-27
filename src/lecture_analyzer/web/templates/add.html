@@ -1,0 +1,50 @@
+{# 加录音：先挑哪门课，再选录音，其余不填也行。挑的课一变，lesson.js 把交上去的地址换成那门课的；新开一门课交到 /add #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% from "_fields.html" import csrf, interpreter, like_summary, paths with context %}
+{% set nav = "add" %}
+{% set css = "lesson.css" %}
+{% block title %}加录音 · 课程书架{% endblock %}
+{% block head %}<script defer src="/static/lesson.js?v={{ static_version }}"></script>{% endblock %}
+{% block main %}
+<main class="page flow" id="main" tabindex="-1"><div class="wrap solo">
+  <header class="head"><div><h1>加录音</h1><p>放进哪门课？</p></div></header>
+  <form method="post" action="/add" data-add>{{ csrf() }}
+    <div class="pick" role="radiogroup" aria-label="放进哪门课">
+      {% for b in books %}<label data-cover="{{ b.cover }}"><input type="radio" name="course" value="{{ b.id }}" data-one="/courses/{{ b.id }}/lectures" data-many="/courses/{{ b.id }}/lectures/batch/preview" data-next="{{ b.next_seq }}"{{ " checked" if b.id == picked }}><span class="mini">{{ part.art(b.cover) }}{{ slip(b.name) }}</span><span>{{ b.name }}</span></label>
+      {% endfor %}<label><input type="radio" name="course" value="new" data-one="/add" data-many="/add" data-next="1"{{ " checked" if not picked }}><span class="mini new">{{ part.icon("plus") }}</span><span>新开一门课</span></label>
+    </div>
+    {# 没有录音的课在书架上直接点到这里来，它自己的几页从这一句进去 #}
+    {% for b in books if b.empty %}<p class="note after" data-only-for="{{ b.id }}"{{ " hidden" if b.id != picked }}>这门课还没有录音。也可以<a class="link" href="/courses/{{ b.id }}">先加课件，或者改名、删掉这门课</a></p>
+    {% endfor %}
+    <div class="new-book" data-new-book{{ " hidden" if picked }}>
+      <label class="field"><span>课名</span><input name="name" maxlength="{{ MAX_COURSE_NAME }}" placeholder="比如：细胞生物学"></label>
+      <fieldset><legend>老师讲课说什么话，混着说就都勾上</legend><div class="btns">{% for code in COMMON_LANGUAGES %}<label class="tick"><input type="checkbox" name="teaching" value="{{ code }}"{{ " checked" if code in defaults.languages }}>{{ LANGUAGE_NAMES[code] }}</label>{% endfor %}</div></fieldset>
+      <p class="note">手边没有录音？<a class="link" href="/courses/new">先把这门课开好，录音以后再加</a></p>
+    </div>
+    <div class="drop">
+      <div class="native-only" data-before><b>录音在哪？</b><p class="note">录像也行，可以一次选好几个。</p><button type="button" class="btn go" data-pick="files" data-types="media" data-target="field-add-paths">选录音</button></div>
+      <div class="after" data-after hidden><b data-chosen-title></b><ul class="chosen" data-chosen></ul></div>
+      <div class="field browser-only"><label for="field-add-paths">录音或录像在哪，一行一个</label>
+        <textarea id="field-add-paths" name="paths" rows="3" spellcheck="false" placeholder="D:\录课\第1讲.m4a"></textarea>
+        <p class="note">在资源管理器里按住 Shift 右键点文件，选「复制文件地址」，粘贴到这里。</p></div>
+      <fieldset class="many" data-many-files hidden><legend class="sr">这几个怎么放</legend>
+        <label class="tick"><input type="radio" name="split" value="1" checked>按文件名分成几讲，先核对</label>
+        <label class="tick"><input type="radio" name="split" value="">都是同一讲，接起来</label></fieldset>
+      <div class="btns" data-start><button class="btn go" data-add-button data-many-text="下一步，核对分讲">开始</button><button type="button" class="btn plain native-only" data-pick="files" data-types="media" data-target="field-add-paths">再选几个</button></div>
+    </div>
+    <p class="note after">只记下文件在哪，不会复制一份。放好以后别挪走。</p>
+    <details class="fold extra">{{ like_summary("data-new-book" ~ (" hidden" if picked else "")) }}
+      <div data-new-book{{ " hidden" if picked }}>{{ interpreter(defaults.interpreted_to) }}</div>
+      <div class="fields">
+        <label class="field" data-one-lecture><span>第几讲</span><input name="seq" inputmode="numeric" pattern="[0-9]*" value="1"></label>
+        <label class="field"><span>哪天上的课</span><input type="date" name="date"></label>
+        <label class="field"><span>是什么课</span><select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
+        <label class="field" data-one-lecture><span>标题</span><input name="title" maxlength="200" placeholder="不填就按内容起"></label>
+      </div>
+      <div data-one-lecture>{{ paths("slides", "这一讲专门的课件，不选就自动找", "lecture-slides", pick="file", types="documents", required=false, rows=1, placeholder="如 D:\\课件\\第1章.pdf") }}</div>
+      <label class="tick"><input type="checkbox" name="run" value="1" checked>加好马上整理</label>
+    </details>
+  </form>
+</div></main>
+{% endblock %}

@@ -562,7 +562,7 @@ def test_claude_driver_text_usage_and_errors(tmp_path: Path, monkeypatch):
     assert "调大档案「claude_local」的 max_output" in str(trunc_info.value)
     assert "调低本步骤的 effort" in str(trunc_info.value)
 
-    # 订阅额度耗尽（未配备用档案时提示配置 fallback）
+    # 订阅额度耗尽（未配备用模型时提示配置 fallback）
     p_quota = _claude_provider(tmp_path, monkeypatch, stub_mode="quota")
     with pytest.raises(QuotaExhaustedError, match="options.fallback") as qinfo:
         p_quota.generate_text([TextPart("hi")])
@@ -1324,14 +1324,19 @@ time.sleep(60)
     if os.name == "nt":
         import subprocess
         deadline = time.monotonic() + 5.0
+        # 不解码：tasklist 的话按当时控制台的代码页写，不一定是 GBK，解不出来 stdout 就是 None；编号只有数字，直接找
+        gone = str(grandchild_pid).encode()
         while True:
-            out = subprocess.run(
-                ["tasklist", "/FI", f"PID eq {grandchild_pid}"], capture_output=True, text=True
-            ).stdout
-            if str(grandchild_pid) not in out or time.monotonic() >= deadline:
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {grandchild_pid}"], capture_output=True).stdout
+            if gone not in out or time.monotonic() >= deadline:
                 break
             time.sleep(0.2)
-        assert str(grandchild_pid) not in out
+        assert gone not in out
+
+
+# 不读输入的子进程自己要活 8 秒；4 秒以内停下来就说明没有被它堵住。
+# 计时里含起一个 Python 的时间，机器忙的时候光这一步就要一秒多，线定到 1.5 秒会误报；放宽到 4 秒，真堵住了还是要等满 8 秒，抓得出来。
+CHILD_SECONDS, SOON = 8, 4
 
 
 def _slow_stdin_sleeper(tmp_path: Path, name: str):
@@ -1339,7 +1344,7 @@ def _slow_stdin_sleeper(tmp_path: Path, name: str):
     stub_code = f"""
 import os, pathlib, time
 pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
-time.sleep(2.4)
+time.sleep({CHILD_SECONDS})
 """
     _, resolved = _write_py_stub(tmp_path, f"{name}.py", stub_code)
     return resolved, pid_file
@@ -1361,7 +1366,7 @@ def test_run_cli_process_large_stdin_timeout_not_blocked(tmp_path: Path):
             )
     elapsed = time.monotonic() - started
     pid = int(pid_file.read_text(encoding="utf-8"))
-    assert 0.35 <= elapsed < 1.5
+    assert 0.35 <= elapsed < SOON
     assert not job.pid_alive(pid)
     with harness_slot(kind, 1, timeout_s=0.5):
         pass
@@ -1396,10 +1401,10 @@ def test_run_cli_process_large_stdin_cancel_not_blocked(tmp_path: Path):
     pid = int(pid_file.read_text(encoding="utf-8"))
     started = time.monotonic()
     cancel.set()
-    thread.join(timeout=2)
+    thread.join(timeout=SOON + 1)
     elapsed = time.monotonic() - started
     assert not thread.is_alive()
-    assert elapsed < 1.5
+    assert elapsed < SOON
     assert isinstance(holder.get("exc"), HarnessCancelled)
     assert not harness_job.pid_alive(pid)
     with harness_slot(kind, 1, timeout_s=0.5):
@@ -1430,7 +1435,7 @@ def test_acp_send_large_input_timeout_and_cancel_not_blocked(tmp_path: Path):
         started = time.monotonic()
         with pytest.raises(TimeoutError):
             client.send(payload, deadline=time.monotonic() + 0.5)
-        assert time.monotonic() - started < 1.5
+        assert time.monotonic() - started < SOON
         assert not job.pid_alive(int(pid_file.read_text(encoding="utf-8")))
     finally:
         kill_tree(proc)
@@ -1457,9 +1462,9 @@ def test_acp_send_large_input_timeout_and_cancel_not_blocked(tmp_path: Path):
         assert pid_file.is_file()
         start = time.monotonic()
         cancel.set()
-        thread.join(timeout=2)
+        thread.join(timeout=SOON + 1)
         assert not thread.is_alive()
-        assert time.monotonic() - start < 1.5
+        assert time.monotonic() - start < SOON
         assert isinstance(holder.get("exc"), HarnessCancelled)
         assert not job.pid_alive(int(pid_file.read_text(encoding="utf-8")))
     finally:
@@ -1681,7 +1686,7 @@ def test_harness_slot_queue_cancel_raises_cancelled_not_transient():
         thread.start()
         time.sleep(0.05)
         cancelled.set()
-        thread.join(timeout=2)
+        thread.join(timeout=SOON + 1)
         assert not thread.is_alive()
     assert isinstance(result.get("exc"), HarnessCancelled)
     # 再验证 retry_transient 只捕获 HarnessTransientError，取消异常会原样穿透，不产生新请求。
@@ -1746,7 +1751,7 @@ def test_fallback_on_quota_for_harness_vs_non_harness():
     # FakeProvider 每次成功调用固定记 Usage(10, 5)
     backup = FakeProvider(["备用正文"], profile=make_profile(name="api_backup", adapter="anthropic", model="claude-backup"))
 
-    # Harness 渠道默认开启 fallback_on_quota：遇到 QuotaExhaustedError 自动切到备用档案并合并用量
+    # Harness 渠道默认开启 fallback_on_quota：遇到 QuotaExhaustedError 自动切到备用模型并合并用量
     harness_profile = HarnessChannel(name="claude_local", harness="claude-code", model="opus")
     assert harness_profile.fallback_on_quota is True
     primary_harness = FakeProvider([QuotaExhaustedError("额度用尽", Usage(5, 0), "2026-12-02 05:00")], profile=harness_profile)
@@ -1847,7 +1852,7 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
 
     # 1. HarnessChannel 与 endpoint_label 不含路径或用户名
     assert p_claude.has_usable_auth is True
-    assert p_claude.endpoint_label() == "本机 Harness：Claude Code（claude.exe）"
+    assert p_claude.endpoint_label() == "电脑上的 Claude Code（claude.exe）"
     assert str(tmp_path) not in p_claude.endpoint_label()
     assert p_agy.has_usable_auth is False
     assert p_agy.auth_issue() == "未找到本机 CLI（Antigravity）"
@@ -1862,7 +1867,7 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     monkeypatch.setattr(cli_common, "console", Console(width=240))
     out = CliRunner().invoke(cli_app, ["models", "--config", str(cfg_path)])
     assert out.exit_code == 0, out.output
-    assert "本机 Harness：Claude Code（claude.exe）" in out.output
+    assert "电脑上的 Claude Code（claude.exe）" in out.output
     assert "未找到本机 CLI（Antigravity）" in out.output
     assert "缺少密钥" not in out.output
 
@@ -1876,11 +1881,11 @@ command = {json.dumps(str(tmp_path / "missing-agy.exe"))}
     page = client.get("/settings")
     assert page.status_code == 200
     html = page.text
-    assert "本机 Harness（复用本地登录）" in html
+    assert "用订阅额度" in html
     assert "claude.exe" in html
     assert "claude auth login" in html
-    assert "未找到本机 CLI（Antigravity）" in html
-    harness_section = html.split('id="harnesses"', 1)[1].split('id="steps"', 1)[0]
+    assert "电脑上没找到 Antigravity" in html
+    harness_section = html.split('id="harnesses"', 1)[1].split('id="models"', 1)[0]
     assert 'name="base_url"' not in harness_section
     assert 'name="key"' not in harness_section
     assert "/settings/models/agy_gemini/access" not in html  # harness 渠道不显示中转/官方切换
@@ -2032,7 +2037,7 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     page = client.get("/settings")
     assert page.status_code == 200
     assert 'id="add-harness-form"' in page.text
-    assert "添加本机 Harness 渠道" in page.text
+    assert "电脑上装好的工具" in page.text
     assert "claude.exe" in page.text and "agy.cmd" in page.text
 
     # 缺少 CSRF 返回 403
@@ -2079,7 +2084,7 @@ def test_settings_add_harness_profile_flow_and_desktop_stop_timeout(example_conf
     assert updated3.steps["qa"] == "harness:claude_local"
 
 
-def test_qa_and_settings_observability_and_slow_step_warning(tmp_path: Path):
+def test_qa_and_settings_observability_and_slow_step_warning(tmp_path: Path, monkeypatch):
     import uuid
 
     from lecture_analyzer.apphome import harness_cache_root
@@ -2134,14 +2139,16 @@ session_mode = "persistent"
     c1 = TestClient(create_app(cfg), base_url=BASE)
     qa_api_html = c1.get(f"/courses/{course.id}/qa?thread=1").text
     assert "data-harness-context" not in qa_api_html
-    assert "当前池：" not in c1.get("/settings").text
+    assert "现在开着：" not in c1.get("/settings").text
     assert "slow-harness-steps-warning" not in c1.get("/settings").text
 
     # 2) Harness QA + 无 Broker：回退只读 SessionStore 展示上下文统计
     cfg_harness = cfg.model_copy(update={"steps": {**cfg.steps, "qa": "claude_local"}})
+    # 提问框里才写它记着几轮：当作有处理好的讲
+    monkeypatch.setattr("lecture_analyzer.web.qa_page._ready_lectures", lambda library, course: {1})
     c2 = TestClient(create_app(cfg_harness), base_url=BASE)
     qa_off_html = c2.get(f"/courses/{course.id}/qa?thread=1").text
-    assert "上下文：4 轮 · 最近输入 2890 token" in qa_off_html
+    assert "现在记着前面 4 轮对话" in qa_off_html
 
     # 3) Broker 存活 + 将慢步骤设为 Harness：设置页展示当前池统计与慢步骤提示，且不泄露令牌
     cfg_slow = cfg.model_copy(
@@ -2159,9 +2166,9 @@ session_mode = "persistent"
         finally:
             hb._pool._sessions.clear()
             hb._pool._busy.clear()
-        assert "当前 Claude Code 进程池（全部渠道合计）：活跃 1 / 空闲 1" in settings_html
-        assert "slow-harness-steps-warning" in settings_html and "2–5 秒/次" in settings_html
-        assert "上下文：4 轮 · 最近输入 2890 token" in qa_live_html
+        assert "Claude Code 现在开着：1 个在忙，1 个空着" in settings_html
+        assert "slow-harness-steps-warning" in settings_html and "2–5 秒" in settings_html
+        assert "现在记着前面 4 轮对话" in qa_live_html
         assert hb.token not in settings_html and hb.token not in qa_live_html
 
 
@@ -2361,7 +2368,7 @@ cleanup_conversation = true
     assert reloaded.channel("agy_gemini").audio is True
     assert not any("[asr]" in problem for problem in reloaded.check())
 
-    # 3) 通过网页勾选 gpt 的「支持听音频」，保存后 gpt 也出现在大模型转写选项中；deepseek 未勾选仍被拒绝
+    # 3) 通过网页勾选 gpt 的「支持听录音」，保存后 gpt 也出现在大模型转写选项中；deepseek 未勾选仍被拒绝
     res_gpt = client.post(
         "/settings/models/gpt",
         data={"csrf": csrf, "model": "gpt-4o-audio", "base_url": "https://relay.example/v1",

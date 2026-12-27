@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 from .library import Course, Library, LibraryError
+
+FORGOTTEN = "forgotten"  # 记在某一轮的结果里：之后提问不再带上到这一轮为止的问答
 
 
 @dataclass(frozen=True)
@@ -103,9 +106,27 @@ class QAStore:
         row = self.conn.execute("SELECT COALESCE(MAX(thread), 0) + 1 FROM qa WHERE course_id = ?", (course.id,))
         return int(row.fetchone()[0])
 
+    def forget_before(self, course: Course, thread: int) -> None:
+        """「让它忘掉前面的对话」：在最后一轮上记一笔，之后提问不再带上到这一轮为止的问答；问答本身都留着。"""
+        row = self.conn.execute(
+            "SELECT id, result_json FROM qa WHERE course_id = ? AND thread = ? ORDER BY id DESC LIMIT 1",
+            (course.id, thread)).fetchone()
+        if row is None:
+            return
+        result = {**json.loads(row["result_json"]), FORGOTTEN: True}
+        self.conn.execute("UPDATE qa SET result_json = ? WHERE id = ?",
+                          (json.dumps(result, ensure_ascii=False), row["id"]))
+        self.conn.commit()
+
     def delete_thread(self, course: Course, thread: int) -> None:
         self.conn.execute("DELETE FROM qa WHERE course_id = ? AND thread = ?", (course.id, thread))
         self.conn.commit()
+
+
+def remembered(turns: Sequence[QATurn]) -> list[QATurn]:
+    """还记得的那几轮：最后一次「让它忘掉前面的对话」之后的。"""
+    start = next((i + 1 for i in range(len(turns) - 1, -1, -1) if turns[i].result.get(FORGOTTEN)), 0)
+    return list(turns[start:])
 
 
 def _turn(row: Any) -> QATurn:

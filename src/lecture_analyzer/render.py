@@ -44,9 +44,33 @@ def _time_label(segment_ids: Sequence[int], segments: Sequence[Segment]) -> str:
     return format_ms(start) if start is not None else "-"
 
 
+_PAGE_LABEL = re.compile(r"(.+) 第 (\d+) 页")
+
+
 def pages_label(pages: Sequence[int], labels: Sequence[str] = ()) -> str:
-    """P3（ch2-分类与复制策略 第 5 页）；labels[i - 1] 是 Pi 在课程资料里的出处。"""
-    return "、".join(f"P{p}（{labels[p - 1]}）" if 0 < p <= len(labels) else f"P{p}" for p in pages) or "无"
+    """「ch2-光合作用，第 5–8、12 页」：同一份课件只写一遍名字，连着的页合成一段。
+    labels[i - 1] 是 Pi 在课程资料里的出处（materials.page_labels）；没有出处的只能写 P3。"""
+    found: dict[str, list[int]] = {}
+    unknown: list[str] = []
+    for page in pages:
+        match = _PAGE_LABEL.fullmatch(labels[page - 1]) if 0 < page <= len(labels) else None
+        if match:
+            found.setdefault(match[1], []).append(int(match[2]))
+        else:
+            unknown.append(f"P{page}")
+    return "；".join([f"{title}，第 {_page_spans(numbers)} 页" for title, numbers in found.items()]
+                    + (["、".join(unknown)] if unknown else [])) or "无"
+
+
+def _page_spans(numbers: Sequence[int]) -> str:
+    """[57, 58, 59, 63] 写成「57–59、63」。"""
+    spans: list[list[int]] = []
+    for number in sorted(set(numbers)):
+        if spans and number == spans[-1][1] + 1:
+            spans[-1][1] = number
+        else:
+            spans.append([number, number])
+    return "、".join(str(first) if first == last else f"{first}–{last}" for first, last in spans)
 
 
 def _skipped_pages(signal: Any, labels: Sequence[str]) -> str:

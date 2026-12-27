@@ -1,5 +1,5 @@
-"""设置页：模型档案（型号、接口地址、密钥、测试连接、获取可用型号）、单模型快速配置与各步骤用哪个模型、
-转写方案和本地模型、资料识别并发数、费用统计。第一次使用时（?welcome=1）页面顶部置顶引导与模型配置。
+"""设置页：一行一件事。谁来帮你整理、书架、备份和求助、少用的。
+第一次使用时（?welcome=1）顶上有一段引导，「加一个」自动展开。
 
 - 密钥只显示"已设置 / 来源"，从不回显；保存时存进 Windows 凭据管理器（config_edit.save_key）；
 - config.toml 的修改保留注释（config_edit.py）；改完重新读取配置，后台任务的子进程每次都重新读取；
@@ -8,11 +8,14 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 import os
 import re
 import shlex
+import tomllib
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime
@@ -47,9 +50,10 @@ from ..llm.probe import (
     short_error_for_target,
 )
 from ..pipeline.memory import max_transcript_tokens
+from . import views
 from .forms import attachment_headers, enqueue, flash, int_field, library_of, read_form, redirect
 from .manage_courses import LOCAL_ASR
-from .model_select import profile_option_groups
+from .model_select import named_unready, profile_option_groups, shown_rows, target_titles
 
 router = APIRouter()
 _LOG = logging.getLogger(__name__)
@@ -60,15 +64,15 @@ _SLOW_HARNESS_STEPS = ("page_digest", "match", "qa_retrieve")
 _WORKSPACE_RISK = {
     "claude-code": ("低", "--restricted 只读沙箱，只能用 Read / Glob / Grep"),
     "antigravity": ("高", "文件工具不经权限确认、不受工作区目录限制"),
-    "deepseek-harness": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现"),
-    "custom-acp": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于 CLI 实现"),
+    "deepseek-harness": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于工具本身"),
+    "custom-acp": ("未验证", "客户端会拒绝全部权限请求，但能否限制目录取决于工具本身"),
 }
 # 各渠道只读隔离状态行（Codex 由隔离开关动态生成）
 _ISOLATION_STATUS = {
     "claude-code": "已隔离（--safe-mode、--strict-mcp-config）",
     "antigravity": "部分隔离（--include-default-customizations=false，作用域待实测）",
-    "deepseek-harness": "取决于 CLI",
-    "custom-acp": "取决于 CLI",
+    "deepseek-harness": "取决于工具本身",
+    "custom-acp": "取决于工具本身",
 }
 
 
@@ -129,7 +133,7 @@ def _step_selection_from_form(
     raw = form.getlist("steps")
     selected = config_edit.normalize_step_selection(raw)
     if require_one and not selected:
-        return None, "请至少勾选一个步骤"
+        return None, "先勾选至少一件事"
     return selected, None
 
 
@@ -194,27 +198,27 @@ def _target_anchor(target: ModelProfile | HarnessChannel) -> str:
     return f"harness-{target.name}" if isinstance(target, HarnessChannel) else f"model-{target.name}"
 
 
-_CAP_LABELS = {"vision": "看图", "audio": "听音频", "structured": "结构化输出"}
+_CAP_LABELS = {"vision": "看图", "audio": "听录音", "structured": "结构化输出"}
 # U-12：Issue.field → 卡片控件 id 后缀与界面标签（只做锚点映射，不在这里写诊断规则）
 _FIELD_ANCHORS: dict[str, tuple[str, str]] = {
     "model": ("-f-model", "型号"),
     "base_url": ("-f-base_url", "接口地址"),
     "api_key_env": ("-f-key", "密钥"),
-    "structured": ("-f-structured", "高级设置 › 结构化输出"),
-    "vision": ("-f-vision", "高级设置 › 看图"),
-    "audio": ("-f-audio", "高级设置 › 听音频"),
-    "supports_effort": ("-f-supports_effort", "高级设置 › 支持思考档位"),
-    "max_output": ("-f-max_output", "高级设置 › 输出上限"),
-    "max_context": ("-f-max_context", "高级设置 › 上下文上限"),
-    "timeout_s": ("-f-timeout_s", "高级设置 › 超时秒数"),
-    "fallback": ("-f-fallback", "备用档案"),
-    "options.fallback": ("-f-fallback", "高级设置 › 备用档案"),
-    "fallback_on_quota": ("-f-fallback_on_quota", "高级设置 › 额度用尽时回落"),
-    "max_concurrency": ("-f-max_concurrency", "高级设置 › 并发上限"),
-    "options.stream": ("-f-stream", "高级设置 › 流式输出"),
-    "options.include_usage": ("-f-include_usage", "高级设置 › 统计流式用量"),
-    "options.max_tokens_param": ("-f-max_tokens_param", "高级设置 › 输出上限参数名"),
-    "options.refusal_fallback": ("-f-refusal_fallback", "高级设置 › 拒答回退"),
+    "structured": ("-f-structured", "更多选项 › 结构化输出"),
+    "vision": ("-f-vision", "更多选项 › 看图"),
+    "audio": ("-f-audio", "更多选项 › 听录音"),
+    "supports_effort": ("-f-supports_effort", "更多选项 › 能调想多久"),
+    "max_output": ("-f-max_output", "更多选项 › 输出上限"),
+    "max_context": ("-f-max_context", "更多选项 › 上下文上限"),
+    "timeout_s": ("-f-timeout_s", "更多选项 › 超时秒数"),
+    "fallback": ("-f-fallback", "备用模型"),
+    "options.fallback": ("-f-fallback", "更多选项 › 备用模型"),
+    "fallback_on_quota": ("-f-fallback_on_quota", "更多选项 › 额度用完换备用"),
+    "max_concurrency": ("-f-max_concurrency", "更多选项 › 同时几个"),
+    "options.stream": ("-f-stream", "更多选项 › 流式输出"),
+    "options.include_usage": ("-f-include_usage", "更多选项 › 统计流式用量"),
+    "options.max_tokens_param": ("-f-max_tokens_param", "更多选项 › 输出上限参数名"),
+    "options.refusal_fallback": ("-f-refusal_fallback", "更多选项 › 被拒绝时换一个"),
 }
 
 
@@ -287,24 +291,13 @@ def _base_url_save_warning(
     return text, _flash_link_for_field(target, first.field, open_advanced=False)
 
 
-def _format_checked_at(value: Any) -> str:
-    """把记录的 ISO 时间转成界面用的「MM-DD HH:MM」；解析失败时原样返回。"""
-    text = str(value or "").strip()
-    if not text:
-        return ""
-    try:
-        return datetime.fromisoformat(text).strftime("%m-%d %H:%M")
-    except ValueError:
-        return text
-
-
 def _record_title(record: dict[str, Any] | None) -> str:
     if not isinstance(record, dict):
         return ""
     parts: list[str] = []
     checked = str(record.get("checked_at") or "")
     if checked:
-        parts.append(f"探测时间：{checked}")
+        parts.append(f"测试时间：{checked}")
     ping = record.get("ping")
     if isinstance(ping, dict):
         detail = str(ping.get("detail") or "")
@@ -325,51 +318,51 @@ def status_for(
 ) -> dict[str, str]:
     """U-4 / D20：由静态就绪信息与探测缓存记录算出一个 chip（label / cls / title）。
 
-    - 未配置：缺少密钥 / 没填型号 / 缺少接口地址 / 未找到 CLI；
-    - API 前置：已填密钥·未验证（本机免密·未验证）；Harness 前置：已找到 CLI·登录状态未知；
-    - 探测记录：已过期 → 能力异常 → 能力已验证 → 连接通过 / 连接失败；
-    - 全部的能力都是 skipped 时不算「能力已验证」，连接状态保持不变。
+    - 还没填密钥 / 没填型号 / 缺少接口地址 / 未找到 CLI；
+    - API 前置：填了密钥，没测过（不用密钥，没测过）；Harness 前置：装了，没测过；
+    - 探测记录：已过期 → 能力异常 → 能用 → 能连上 / 连不上；
+    - 全部的能力都是 skipped 时不算「能用」，连接状态保持不变。
     """
     title = _record_title(record)
     if not row.get("ready"):
         if not str(row.get("model") or "").strip():
-            reason = "没填型号"
+            reason = "还没填型号"
         elif row.get("missing_base_url"):
-            reason = "缺少接口地址"
+            reason = "还没填地址"
         elif row.get("key_invalid"):
-            reason = "密钥变量名不合法"
+            reason = "密钥的名字不合法"
         elif row.get("is_harness"):
-            reason = str(row.get("auth_issue") or "未找到 CLI")
+            return {"label": _plain_issue(str(row.get("auth_issue") or "电脑上没找到这个工具")), "cls": "state-failed", "title": title}
         else:
-            reason = "缺少密钥"
-        return {"label": f"未配置：{reason}", "cls": "state-failed", "title": title}
+            reason = "还没填密钥"
+        return {"label": reason, "cls": "state-failed", "title": title}
 
     if isinstance(record, dict):
         if is_stale:
-            return {"label": "已过期：配置已改，请重新测试", "cls": "state-stale", "title": title}
+            return {"label": "设置改过，要重新测", "cls": "state-stale", "title": title}
         failed = probe_cache.capability_failed(record)
         if failed:
             labels = "、".join(_CAP_LABELS.get(key, key) for key in failed)
-            return {"label": f"能力异常：{labels}", "cls": "state-failed", "title": title}
+            return {"label": f"测了不行：{labels}", "cls": "state-failed", "title": title}
         if probe_cache.capability_verified(record):
-            return {"label": "能力已验证", "cls": "state-done", "title": title}
+            return {"label": "能用", "cls": "state-done", "title": title}
         ping = record.get("ping")
         ping_status = str(ping.get("status") or "") if isinstance(ping, dict) else ""
         if ping_status == "ok":
-            return {"label": "连接通过", "cls": "state-done", "title": title}
+            return {"label": "能连上", "cls": "state-done", "title": title}
         if ping_status in ("failed", "inconclusive"):
-            label = "连接失败" if ping_status == "failed" else "连接结果不明"
+            label = "连不上" if ping_status == "failed" else "没测出来"
             cls = "state-failed" if ping_status == "failed" else "state-stale"
             return {"label": label, "cls": cls, "title": title}
 
     if row.get("is_harness"):
-        return {"label": "已找到 CLI·登录状态未知", "cls": "state-pending", "title": title}
+        return {"label": "装了，没测过", "cls": "state-pending", "title": title}
     key_source = str(row.get("key_source") or "")
     if "本机免密" in key_source or key_source == "不需要密钥" or (
         row.get("key_optional") and not row.get("key_set")
     ):
-        return {"label": "本机免密·未验证", "cls": "state-pending", "title": title}
-    return {"label": "已填密钥·未验证", "cls": "state-pending", "title": title}
+        return {"label": "不用密钥，没测过", "cls": "state-pending", "title": title}
+    return {"label": "填了密钥，没测过", "cls": "state-pending", "title": title}
 
 
 def _structured_groups_for(adapter: str, current: str) -> list[dict[str, Any]]:
@@ -528,7 +521,7 @@ def _fallback_display(
             reason = {
                 "fallback.missing": "不存在",
                 "fallback.unconfigured": "未填型号",
-                "fallback.invalid": "当前不可用",
+                "fallback.invalid": "现在用不了",
             }[issue.code]
             entries.append({
                 "name": wanted, "ok": False, "kind": "invalid", "missing": [],
@@ -549,17 +542,17 @@ def _step_hints(step: str, target: ModelProfile | HarnessChannel) -> list[str]:
     """U-8：慢 Harness 提示与整理笔记的分段字数（按 memory.py 的公式算，不设经验阈值）。"""
     hints: list[str] = []
     if isinstance(target, HarnessChannel) and step in _SLOW_HARNESS_STEPS:
-        hints.append("本机 Harness 冷启动约 2–5 秒/次")
+        hints.append("用电脑上的工具做，每次要多等 2–5 秒")
     if step == "extract":
         tokens = max_transcript_tokens(target)
         chars = max(0, math.floor(tokens / target.tokens_per_char))
         if chars > 0:
             hints.append(
-                f"单段约 {_format_transcript_chars(chars)} 转写（不计课件和提示词，实际更少），"
-                "超过的讲会分段整理"
+                f"一段大约写 {_format_transcript_chars(chars)}老师的话（不算课件，实际更少），"
+                "更长的课会分几段整理"
             )
         else:
-            hints.append("当前输出/上下文预算不足，无法分段整理")
+            hints.append("一次能读能写的太少，没法分段整理")
     return hints
 
 
@@ -575,7 +568,7 @@ def _build_step_rows(
         target = cfg._resolve_optional_target(current) if current else None
         if target is None:
             status = {
-                "label": "未配置：引用不存在" if current else "未配置：未选择档案",
+                "label": "选的账号已经不在了" if current else "还没选交给谁",
                 "cls": "state-failed",
                 "title": "",
             }
@@ -584,7 +577,7 @@ def _build_step_rows(
         else:
             ref = cfg.ref_for_target(target)
             status = status_by_ref.get(ref) or {
-                "label": "未配置", "cls": "state-failed", "title": "",
+                "label": "还没填好", "cls": "state-failed", "title": "",
             }
             chain, issues = fallback_chain(cfg, ref)
             fallback = _fallback_display(step, target, chain, issues)
@@ -652,6 +645,86 @@ def _access_progress(
     }
 
 
+# 旧版本有、现在不再支持的设置：写清楚为什么不起作用
+_RETIRED = {
+    "jobs.heavy_workers": "处理录音、导入资料这类事，这个版本一次只做一件",
+    "jobs.light_workers": "写讲义、写考前报告、提问这类事，这个版本一次只做一件（可以和处理录音同时进行）",
+}
+
+
+def ignored_settings(cfg: AppConfig) -> list[dict[str, str]]:
+    """配置文件里写了、但这个版本不认的项：整节不认时逐项列出来，带上写的值和不起作用的原因。"""
+    issues = [i for i in cfg.issues() if i.code in ("config.unknown_field", "config.unknown_step")]
+    if not issues:
+        return []
+    try:
+        raw = tomllib.loads(cfg.source.read_text(encoding="utf-8-sig")) if cfg.source else {}
+    except (OSError, ValueError):
+        raw = {}
+    found = []
+    for issue in issues:
+        value: Any = raw
+        for part in issue.field.split("."):
+            value = value.get(part) if isinstance(value, dict) else None
+        entries = {f"{issue.field}.{key}": item for key, item in value.items()} if isinstance(value, dict) and value else {issue.field: value}
+        for name, item in entries.items():
+            why = _RETIRED.get(name) or (
+                f"没有这一项，是不是想写 {issue.suggested}" if issue.suggested else "这个版本没有这一项"
+            )
+            found.append({"name": f"{name} = {json.dumps(item, ensure_ascii=False, default=str)}" if item is not None else name, "why": why})
+    return found
+
+
+_ISSUE_WORDS = (
+    (re.compile(r"(?:模型)?(?:档案|渠道)(?=「)"), ""),
+    (re.compile(r"步骤「(\w+)」"), lambda m: f"「{config_edit.STEP_LABELS.get(m[1], m[1]).split('（')[0]}」"),
+    (re.compile(r"未找到本机 CLI（([^）]*)）"), r"电脑上没找到 \1"),
+    (re.compile(r"没有填写 model"), "没填型号"), (re.compile(r"没有填写接口地址"), "没填地址"),
+    (re.compile(r"没有名为(「[^」]*」)的(?:模型档案|渠道|账号|本机|或|工具| |Harness)+"), r"没有\1"),
+)
+
+
+def _plain_issue(text: str) -> str:
+    """配置检查的话换成设置页上的叫法。"""
+    for pattern, words in _ISSUE_WORDS:
+        text = pattern.sub(words, text)
+    return text
+
+
+def _issue_texts(cfg: AppConfig) -> tuple[list[str], list[str]]:
+    """配置检查的结果：影响使用的、只是建议的。没填型号又没在用的账号不提建议。"""
+    problems: list[str] = []
+    advice: list[str] = []
+    for issue in cfg.issues():
+        if issue.code in ("config.unknown_field", "config.unknown_step"):
+            continue
+        text = _plain_issue(issue.message)
+        if issue.field.startswith("steps."):
+            step = config_edit.STEP_LABELS.get(issue.field[6:], issue.field[6:]).split("（")[0]
+            text = text if step in text else f"{step}：{text}"
+        if issue.level != "hint":
+            problems.append(text)
+            continue
+        target = cfg._resolve_optional_target(issue.target) if issue.target else None
+        if target is None or target.is_configured:
+            advice.append(text)
+    return list(dict.fromkeys(problems)), list(dict.fromkeys(advice))
+
+
+def _used_text(cfg: AppConfig, ref: str) -> str:
+    """这个账号现在做几件事。"""
+    count = sum(_same_ref(cfg, cfg.steps.get(step, ""), ref) for step in config_edit.STEP_LABELS)
+    parts = [f"{count} 件事在用"] if count else []
+    if cfg.asr.backend == "llm" and _same_ref(cfg, cfg.asr.llm_profile, ref):
+        parts.append("录音转文字在用")
+    return "，".join(parts) or "没有在用"
+
+
+def _same_ref(cfg: AppConfig, ref: str, other: str) -> bool:
+    target = cfg._resolve_optional_target(ref)
+    return target is not None and cfg.ref_for_target(target) == other
+
+
 def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
     from ..llm.harness.broker import read_pool_stats
 
@@ -673,6 +746,13 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         row["status"] = status_for(row, record, stale)
         row["advanced"] = _advanced_values(cfg.harnesses[row["name"]])
     rows = [*api_rows, *harness_rows]
+    titles = target_titles(cfg)
+    for row in rows:
+        row["title"] = titles.get(row["ref"], row["name"])
+        row["used"] = _used_text(cfg, row["ref"])
+        row["how"] = f"电脑上的 {row['harness_name']}，用订阅额度" if row["is_harness"] else (
+            f"中转站 {row['relay_host']}" if row["relay_host"] else "自己的密钥"
+        )
     status_by_ref = {row["ref"]: row["status"] for row in rows}
     compatible_counts = {row["ref"]: sum(1 for _, _, _, usable in steps if row["ref"] in usable) for row in rows}
     for row in rows:
@@ -697,7 +777,14 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         row["ref"]: [step for step, _, _, usable in steps if row["ref"] in usable] for row in rows
     }
     # 全站 <optgroup> 分组下拉：只在这里构造两组选项与规范选中值，模板只做循环渲染。
-    quick_default = ready_rows[0] if ready_rows else (rows[0] if rows else None)
+    # 「全部交给」默认停在现在用得最多的那一个上
+    most_used = Counter(
+        cfg.ref_for_target(target) for step in config_edit.STEP_LABELS
+        if (target := cfg._resolve_optional_target(cfg.steps.get(step, "")))
+    ).most_common(1)
+    in_use = next((row for row in rows if most_used and row["ref"] == most_used[0][0]), None)
+    problems, advice = _issue_texts(cfg)
+    quick_default = in_use or (ready_rows[0] if ready_rows else (rows[0] if rows else None))
     quick_ref = quick_default["ref"] if quick_default else ""
     quick_groups = profile_option_groups(
         cfg,
@@ -772,7 +859,7 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "conservative_note": llm_presets.CONSERVATIVE_MAX_OUTPUT_NOTE,
         "api_profiles": list(cfg.models),
         "harness_names": list(cfg.harnesses),
-        "legacy_harness_models": sorted(cfg.legacy_harness_models),
+        "legacy_harness_models": sorted(target_titles(cfg).get(f"harness:{name}", name) for name in cfg.legacy_harness_models),
         "slow_harness_steps": slow_harness_steps,
         "steps": steps, "asr": cfg.asr, "ASR_BACKENDS": config_edit.ASR_BACKENDS,
         "LOCAL_ASR": LOCAL_ASR, "audio_profiles": [row["ref"] for row in rows if row["audio"]],
@@ -784,12 +871,40 @@ def settings_view(cfg: AppConfig, courses=()) -> dict[str, Any]:
         "app_version": __version__,
         "backup_items": backups, "last_backup": latest_backup,
         "backup_keep": backup_store.KEEP_BACKUPS, "backup_interval_hours": backup_store.BACKUP_INTERVAL_HOURS,
-        "dataflow": dataflow.data_flow_rows(cfg), "dataflow_asr": dataflow.asr_row(cfg),
-        "dataflow_course_asr": dataflow.course_asr_rows(cfg, courses),
+        "dataflow": shown_rows(cfg, dataflow.data_flow_rows(cfg)),
+        "dataflow_asr": (shown_rows(cfg, [row for row in [dataflow.asr_row(cfg)] if row]) or [None])[0],
+        "dataflow_course_asr": shown_rows(cfg, dataflow.course_asr_rows(cfg, courses)),
         "dataflow_local_asr": dataflow.local_asr_row(cfg, courses),
         "access_summary": _access_summary(cfg, rows),
+        "ignored": ignored_settings(cfg), "in_use": in_use,
+        "unready": named_unready(cfg, views.unready_models(cfg, views.ready_profiles(cfg))),
+        "problems": problems, "advice": advice,
+        "config_dir": cfg.source.parent if cfg.source else cfg.root,
+        "asr_now": _asr_now(cfg, titles),
         "feedback_url": community.NEW_ISSUE_URL,
     }
+
+
+# 费用里除了各步骤，还有这几样
+_COST_STEPS = {"handoff_check": "核对 AI 整理好的资料", "transcribe": "录音转文字", "asr": "录音转文字", "classify": "分题型"}
+
+
+def _cost_step(step: str) -> str:
+    return _COST_STEPS.get(step) or config_edit.STEP_LABELS.get(step, step).split("（")[0]
+
+
+def _amount(tokens: int | None) -> str:
+    return f"{(tokens or 0) / 10_000:.1f} 万" if (tokens or 0) >= 10_000 else str(tokens or 0)
+
+
+def _asr_now(cfg: AppConfig, titles: dict[str, str]) -> str:
+    """现在由谁把录音变成文字，一句话。"""
+    if cfg.asr.backend != "llm":
+        return config_edit.ASR_BACKENDS.get(cfg.asr.backend, cfg.asr.backend).split("（")[0]
+    target = cfg._resolve_optional_target(cfg.asr.llm_profile)
+    if target is None:
+        return "还没选交给谁"
+    return f"现在用 {titles.get(cfg.ref_for_target(target), target.name)}"
 
 
 def _funasr_presets() -> list[str]:
@@ -875,18 +990,18 @@ def _harness_row(
         isolation_problem = codex_isolation_problem(channel) or ""
         if channel.isolate_user_config:
             if isolation_problem:
-                isolation_status = f"隔离未生效：{isolation_problem}"
+                isolation_status = f"没能隔开你自己的设置：{isolation_problem}"
             else:
                 isolation_status = "已隔离（独立 CODEX_HOME）"
         else:
             isolation_status = "会读取你的 ~/.codex 配置和 AGENTS.md"
     else:
-        isolation_status = _ISOLATION_STATUS.get(channel.harness_kind, "取决于 CLI")
+        isolation_status = _ISOLATION_STATUS.get(channel.harness_kind, "取决于工具本身")
     workspace_confirm = ""
     if risk_level == "高":
         workspace_confirm = (
-            f"开启只读工作区后，{spec.display_name if spec else channel.harness_kind} "
-            "的文件工具可能不经权限确认且不受工作区目录限制，确定继续？"
+            f"让它翻看课程文件后，{spec.display_name if spec else channel.harness_kind} "
+            "可能不问你就读别的文件夹里的文件。要继续吗？"
         )
     return {
         "name": name, "adapter": channel.adapter, "model": channel.model, "base_url": "",
@@ -894,7 +1009,7 @@ def _harness_row(
         "url_placeholder": channel.base_url_hint(),
         "endpoint_label": channel.endpoint_label(),
         "requires_base_url": False, "missing_base_url": False,
-        "key_env": "", "key_source": "本机 Harness（复用本地登录）",
+        "key_env": "", "key_source": "用这台电脑上登录好的工具",
         "key_set": False, "key_in_credential": False,
         "key_invalid": False, "key_optional": False,
         "ready": channel.is_configured and not auth_issue,
@@ -951,7 +1066,8 @@ def settings_page(request: Request, welcome: int = 0, open: str = "") -> HTMLRes
 
     cfg = sync_cfg_from_disk(request.app)
     with library_of(request) as library:
-        costs = library.cost_summary()
+        costs = [{**row, "step": _cost_step(str(row["step"])), "input_tokens": _amount(row["input_tokens"]),
+                  "output_tokens": _amount(row["output_tokens"])} for row in library.cost_summary()]
         courses = library.courses()
     context = {
         **settings_view(cfg, courses),
@@ -1006,13 +1122,13 @@ def _advanced_form_values(
 
 def _profile_name(request: Request, name: str) -> str:
     if name not in request.app.state.cfg.models:
-        raise HTTPException(404, "没有这个模型档案")
+        raise HTTPException(404, "没有这个账号")
     return name
 
 
 def _harness_name(request: Request, name: str) -> str:
     if name not in request.app.state.cfg.harnesses:
-        raise HTTPException(404, "没有这个本机 Harness 渠道")
+        raise HTTPException(404, "没有这个本机工具")
     return name
 
 
@@ -1065,11 +1181,11 @@ async def add_api_profile(request: Request) -> RedirectResponse:
         try:
             config_edit.save_key(updated, key_env, raw_key)
         except ValueError as exc:
-            flash(request, f"已添加「{name}」，但密钥保存失败：{exc}{warn_text}", "error", link=warn_link)
+            flash(request, f"已添加「{name}」，但密钥没存上：{exc}{warn_text}", "error", link=warn_link)
             return redirect(f"/settings#model-{name}")
-        flash(request, f"已添加 API / 中转站档案「{name}」，并将 {key_env} 存入凭据管理器{warn_text}", link=warn_link)
+        flash(request, f"已加上「{name}」，并将 {key_env} 存入凭据管理器{warn_text}", link=warn_link)
     else:
-        flash(request, f"已添加 API / 中转站档案「{name}」{warn_text}", link=warn_link)
+        flash(request, f"已加上「{name}」{warn_text}", link=warn_link)
     return redirect(f"/settings#model-{name}")
 
 
@@ -1099,11 +1215,11 @@ async def add_harness(request: Request) -> RedirectResponse:
         return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
     applied, skipped = _applied_steps_for_harness(kind, steps_arg, apply_steps)
-    msg = f"已添加本机 Harness 档案「{name}」"
+    msg = f"已加上「{name}」"
     if applied:
-        msg += f"，并已将步骤切换到此渠道：{_step_labels(applied)}"
+        msg += f"，这几件事改由它来做：{_step_labels(applied)}"
     if skipped:
-        msg += f"（因模型能力不满足跳过：{_step_labels(skipped)}）"
+        msg += f"（这几件它做不了，没有交给它：{_step_labels(skipped)}）"
     flash(request, msg)
     return redirect(f"/settings#harness-{name}")
 
@@ -1134,11 +1250,11 @@ async def add_custom_acp(request: Request) -> RedirectResponse:
         return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
     applied, skipped = _applied_steps_for_harness("custom-acp", steps_arg, apply_steps)
-    msg = f"已添加自定义 ACP 渠道「{name}」"
+    msg = f"已加上「{name}」"
     if applied:
-        msg += f"，并已将步骤切换到此渠道：{_step_labels(applied)}"
+        msg += f"，这几件事改由它来做：{_step_labels(applied)}"
     if skipped:
-        msg += f"（因模型能力不满足跳过：{_step_labels(skipped)}）"
+        msg += f"（这几件它做不了，没有交给它：{_step_labels(skipped)}）"
     flash(request, msg)
     return redirect(f"/settings#harness-{name}")
 
@@ -1157,9 +1273,9 @@ async def migrate_harnesses(request: Request) -> RedirectResponse:
         return redirect("/settings#harnesses")
     set_app_cfg(request.app, updated)
     if moved:
-        flash(request, f"已迁移 {len(moved)} 个旧格式渠道：{'、'.join(moved)}")
+        flash(request, f"已改成新写法 {len(moved)} 个旧写法的工具：{'、'.join(moved)}")
     else:
-        flash(request, "没有需要迁移的旧格式渠道")
+        flash(request, "没有要改的旧写法")
     return redirect("/settings#harnesses")
 
 
@@ -1175,7 +1291,7 @@ async def refresh_harness_discovery(request: Request) -> RedirectResponse:
     sync_cfg_from_disk(request.app)
     await read_form(request)
     clear_discovery_cache()
-    flash(request, "已刷新本机 CLI 检测")
+    flash(request, "已重新找过一遍电脑上的工具")
     return redirect("/settings#harnesses")
 
 
@@ -1219,11 +1335,11 @@ async def save_profile(request: Request, name: str) -> RedirectResponse:
         try:
             config_edit.save_key(updated, key_env, raw_key)
         except ValueError as exc:
-            flash(request, f"已保存「{name}」的型号和接口地址，但密钥保存失败：{exc}{warn_text}", "error", link=warn_link)
+            flash(request, f"存好了「{name}」的型号和接口地址，但密钥没存上：{exc}{warn_text}", "error", link=warn_link)
             return redirect(f"/settings#model-{name}")
-        flash(request, f"已保存「{name}」的型号、接口地址，并将 {key_env} 存入凭据管理器{warn_text}", link=warn_link)
+        flash(request, f"存好了「{name}」的型号、接口地址，并将 {key_env} 存入凭据管理器{warn_text}", link=warn_link)
     else:
-        flash(request, f"已保存「{name}」的型号和接口地址{warn_text}", link=warn_link)
+        flash(request, f"存好了「{name}」的型号和接口地址{warn_text}", link=warn_link)
     return redirect(f"/settings#model-{name}")
 
 
@@ -1265,7 +1381,7 @@ async def delete_api_profile(request: Request, name: str) -> RedirectResponse:
     if updated is None:
         return redirect(anchor)
     set_app_cfg(request.app, updated)
-    flash(request, f"已删除 API / 中转站档案「{name}」（凭据管理器里的密钥未自动删除，如不再共用可在清理前单独删除）")
+    flash(request, f"已删除「{name}」（它的密钥还留在 Windows 凭据管理器里）")
     return redirect("/settings#models")
 
 
@@ -1309,7 +1425,7 @@ async def save_harness(request: Request, name: str) -> RedirectResponse:
         return redirect(f"/settings#harness-{name}")
     set_app_cfg(request.app, updated)
     # C-12：保存设置不主动重置会话（不打断在途任务）；池键含运行时指纹，下次调用自然重建
-    flash(request, f"已保存「{name}」的设置，常驻会话会在下次调用时按新设置重建")
+    flash(request, f"存好了「{name}」的设置，下次用到它就按新的来")
     return redirect(f"/settings#harness-{name}")
 
 
@@ -1325,14 +1441,14 @@ async def reset_harness_sessions(request: Request, name: str) -> RedirectRespons
     try:
         result = await run_in_threadpool(reset_channel_harness, request.app.state.cfg.data_dir, name)
     except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只提示，不改配置
-        flash(request, f"重置本机 Harness 渠道「{name}」的会话失败：{short_error(exc)}", "error")
+        flash(request, f"没能清空「{name}」的对话：{short_error(exc)}", "error")
         return redirect(f"/settings#harness-{name}")
     if result.unconfirmed:
-        flash(request, "重置请求已提交，未确认（Broker 响应超时）", "warning")
+        flash(request, "已经让它清空对话，正在清空，还没有确认", "warning")
     elif result.busy:
-        flash(request, f"已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试", "warning")
+        flash(request, f"清空了 {result.cleaned} 段对话；还有 {result.busy} 段正在用，等一会儿再试", "warning")
     else:
-        flash(request, f"已重置 {result.cleaned} 个关联会话")
+        flash(request, f"已清空 {result.cleaned} 段对话")
     return redirect(f"/settings#harness-{name}")
 
 
@@ -1350,20 +1466,20 @@ async def delete_harness(request: Request, name: str) -> RedirectResponse:
     try:
         result = await run_in_threadpool(reset_channel_harness, updated.data_dir, name)
     except Exception as exc:  # noqa: BLE001 —— 运行态清理失败只警告，不把删除改成失败
-        flash(request, f"已删除本机 Harness 渠道「{name}」，但运行态清理失败：{short_error(exc)}", "error")
+        flash(request, f"已删除「{name}」，但它的对话没有清干净：{short_error(exc)}", "error")
         return redirect("/settings#harnesses")
     if result.unconfirmed:
         _LOG.warning("删除渠道 %s 后运行态重置响应超时，结果未确认", name)
-        flash(request, f"已删除本机 Harness 渠道「{name}」，重置请求已提交，未确认", "warning")
+        flash(request, f"已删除「{name}」，它的对话正在清空，还没有确认", "warning")
     elif result.busy:
         _LOG.warning("删除渠道 %s 后有 %d 个会话正忙未重置", name, result.busy)
         flash(
             request,
-            f"已删除本机 Harness 渠道「{name}」（已重置 {result.cleaned} 个；{result.busy} 个会话正忙，稍后再试）",
+            f"已删除「{name}」（清空了 {result.cleaned} 段对话；还有 {result.busy} 段正在用，等一会儿再试）",
             "warning",
         )
     else:
-        flash(request, f"已删除本机 Harness 渠道「{name}」（并重置 {result.cleaned} 个关联会话）")
+        flash(request, f"已删除「{name}」（并清空 {result.cleaned} 段对话）")
     return redirect("/settings#harnesses")
 
 
@@ -1379,15 +1495,15 @@ async def set_profile_access(request: Request, name: str) -> RedirectResponse:
 
     def change(cfg: AppConfig) -> tuple[AppConfig, str]:
         updated, cleared = config_edit.set_gemini_access(cfg, name, mode)
-        message = f"已切换「{name}」为{labels[mode]}；请重新「测试连接」和「检测能力」"
+        message = f"「{name}」已改成{labels[mode]}，要重新测一下能不能用"
         if cleared:
             message = f"已清除中转地址 {cleared}。{message}"
         if mode == "official":
-            # 档案里的地址删了，但 SDK 自己会读这个环境变量；它仍指向中转时官方直连不会生效
+            # 档案里的地址删了，但 SDK 自己会读这个环境变量；它仍指向中转时直接连官方不起作用
             sdk_url = os.environ.get("GOOGLE_GEMINI_BASE_URL", "").strip()
             if sdk_url:
                 message += (
-                    f" 环境变量 GOOGLE_GEMINI_BASE_URL 仍指向 {sdk_url}，官方直连不会生效，"
+                    f" 环境变量 GOOGLE_GEMINI_BASE_URL 仍指向 {sdk_url}，直接连官方不起作用，"
                     "请到 .env 或系统环境里删除"
                 )
         return updated, message
@@ -1406,7 +1522,7 @@ async def save_key(request: Request, name: str) -> RedirectResponse:
 
     def change(cfg: AppConfig) -> tuple[None, str]:
         config_edit.save_key(cfg, profile.api_key_env, value)
-        return None, f"已把 {profile.api_key_env} 保存到 Windows 凭据管理器"
+        return None, f"已把 {profile.api_key_env} 存进 Windows 凭据管理器"
 
     _apply(request, change)
     return redirect(f"/settings#model-{name}")
@@ -1437,11 +1553,7 @@ def _status_for_target(
     return status_for(row, record, stale)
 
 
-_PROBE_CONFIG_CHANGED = "配置已改变，本次结果未保存"
-
-
-def _probe_target_anchor(target: ModelProfile | HarnessChannel) -> str:
-    return _target_anchor(target)
+_PROBE_CONFIG_CHANGED = "设置改过了，这次测的没有记下"
 
 
 def _current_probe_target(
@@ -1487,7 +1599,7 @@ def _snapshot_cancelled_status(request: Request, target_ref: str) -> dict[str, s
     if current is not None:
         return _probe_record_status(cfg_now, current)
     return {
-        "label": "已过期：配置已改，请重新测试",
+        "label": "设置改过，要重新测",
         "cls": "state-stale",
         "title": _PROBE_CONFIG_CHANGED,
     }
@@ -1508,7 +1620,7 @@ def _discarded_probe_status(
     current = _current_probe_target(cfg, snapshot.target)
     if current is None:
         return {
-            "label": "已过期：配置已改，请重新测试",
+            "label": "设置改过，要重新测",
             "cls": "state-stale",
             "title": _PROBE_CONFIG_CHANGED,
         }
@@ -1592,13 +1704,13 @@ async def _probe_test(request: Request, target_ref: str) -> Response:
             status = _status_for_target(cfg_now, current, record, False)
             if not ok and issue is not None:
                 msg = snapshot.redact(
-                    f"「{snapshot.target.name}」（{current.model}）连接失败：{issue.message}"
+                    f"「{snapshot.target.name}」（{current.model}）连不上：{issue.message}"
                 )
                 fix_payload = _fix_payload(current, issue)
                 flash_link = _flash_link_for_issue(current, issue)
             elif not ok:
                 msg = snapshot.redact(
-                    f"「{snapshot.target.name}」（{current.model}）连接失败"
+                    f"「{snapshot.target.name}」（{current.model}）连不上"
                 )
             else:
                 msg = snapshot.redact(
@@ -1620,7 +1732,7 @@ async def _probe_test(request: Request, target_ref: str) -> Response:
     flash_message = msg
     if not ok and issue is None:
         # 有 JS 时前端会把 detail 放进折叠的「原始错误」，JSON 的 message 保持不含原始错误（U-12）；
-        # 无 JS 的 flash 没有折叠区，未命中诊断规则时附上简短原因，避免只看到「连接失败」。
+        # 无 JS 的 flash 没有折叠区，未命中诊断规则时附上简短原因，避免只看到「连不上」。
         reason = _brief_ping_reason(safe_text)
         if reason:
             flash_message = snapshot.redact(f"{msg}：{reason}")
@@ -1634,11 +1746,11 @@ def _capability_text(result: CapabilityResult) -> str:
     if result.status == "failed":
         return "不支持"
     if result.status == "inconclusive":
-        return "结论不明"
+        return "没测成"
     if result.status == "transport_only":
         return "仅验证传输"
     if result.status == "skipped":
-        return "未声明"
+        return "没勾选，没测"
     return result.status or "未知"
 
 
@@ -1683,7 +1795,7 @@ async def _probe_capabilities(request: Request, target_ref: str) -> Response:
     elif all_skipped:
         status = _probe_record_status(cfg_now, current)
         text = "；".join(f"{result.label}：{_capability_text(result)}" for result in safe_results)
-        msg = snapshot.redact(f"「{snapshot.target.name}」能力检测：{text}")
+        msg = snapshot.redact(f"「{snapshot.target.name}」测下来：{text}")
     else:
         assert current is not None
         record = probe_cache.write_capabilities(
@@ -1700,7 +1812,7 @@ async def _probe_capabilities(request: Request, target_ref: str) -> Response:
         else:
             status = _status_for_target(cfg_now, current, record, False)
             text = "；".join(f"{result.label}：{_capability_text(result)}" for result in safe_results)
-            msg = snapshot.redact(f"「{snapshot.target.name}」能力检测：{text}")
+            msg = snapshot.redact(f"「{snapshot.target.name}」测下来：{text}")
     if not discarded and top_issue is not None and current is not None:
         fix_payload = _fix_payload(current, top_issue)
         flash_link = _flash_link_for_issue(current, top_issue)
@@ -1739,7 +1851,7 @@ async def _probe_remote(
     except Exception as exc:  # noqa: BLE001 —— 统一先按目标密钥脱敏、再截断
         detail = short_error_for_target(exc, target)
         issue = diagnose(exc, target)
-        friendly = f"查询「{target.name}」可用型号失败"
+        friendly = f"没查到「{target.name}」的可用型号"
         if issue is not None:
             friendly += f"：{issue.message}"
         if _wants_json(request):
@@ -1752,7 +1864,7 @@ async def _probe_remote(
     if _wants_json(request):
         return JSONResponse({"ok": True, "models": models, "fix": None})
     preview = "、".join(models[:15]) + (f"……（共 {len(models)} 个）" if len(models) > 15 else "")
-    flash(request, f"「{target.name}」可用型号：{preview}" if models else f"「{target.name}」服务端没有返回可用型号")
+    flash(request, f"「{target.name}」可用型号：{preview}" if models else f"「{target.name}」没有查到可用型号")
     return redirect(f"/settings#{anchor}")
 
 
@@ -1827,29 +1939,25 @@ async def quick_steps(request: Request) -> RedirectResponse:
         updated, applied, skipped = config_edit.apply_single_model(
             cfg, name, include_asr=include_asr, steps=chosen_steps
         )
-        msg = f"已将 {len(applied)} 个步骤设为「{name}」"
-        if include_asr and cfg.resolve_target(name).can_transcribe_audio:
-            msg += "，并启用大模型转写"
+        target = cfg.resolve_target(name)
+        title = target_titles(cfg).get(cfg.ref_for_target(target), name)
+        changed = [step for step in applied if updated.steps.get(step) != previous.get(step)]
+        msg = f"{len(applied)} 件事都交给了「{title}」" if changed or not applied else f"没有改动，这 {len(applied)} 件事本来就交给「{title}」"
+        if include_asr and target.can_transcribe_audio:
+            msg += "，录音转文字也交给了它"
         if skipped:
-            skipped_labels = "、".join(config_edit.STEP_LABELS[s].split("（")[0] for s in skipped)
-            msg += f"（因模型能力不满足跳过：{skipped_labels}）"
-        changed_old = [
-            f"{config_edit.STEP_LABELS[s].split('（')[0]}={previous.get(s, '')}"
-            for s in applied if previous.get(s) and previous.get(s) != name
-        ]
-        if changed_old:
-            msg += f"；原分配：{'、'.join(changed_old)}"
+            msg += f"（这几件它做不了，没有交给它：{_step_labels(skipped)}）"
         return updated, msg
 
     _apply(request, change)
-    return redirect("/settings#steps")
+    return redirect("/settings#who")
 
 
 @router.post("/settings/steps")
 async def save_steps(request: Request) -> RedirectResponse:
     form = await read_form(request, SETTINGS_FORM_BYTES)
     steps = {step: form[step] for step in config_edit.STEP_LABELS if form.get(step)}
-    _apply(request, lambda cfg: (config_edit.set_steps(cfg, steps), "已保存各步骤使用的模型"))
+    _apply(request, lambda cfg: (config_edit.set_steps(cfg, steps), "存好了"))
     return redirect("/settings#steps")
 
 
@@ -1858,7 +1966,7 @@ async def save_asr(request: Request) -> RedirectResponse:
     form = await read_form(request, SETTINGS_FORM_BYTES)
     keys = ("backend", "funasr_preset", "qwen3_size", "device", "model_dir", "llm_profile")
     values = {key: form[key] for key in keys if key in form}
-    _apply(request, lambda cfg: (config_edit.set_asr(cfg, values), "已保存转写设置"))
+    _apply(request, lambda cfg: (config_edit.set_asr(cfg, values), "存好了，以后按这个办法把录音变成文字"))
     return redirect("/settings#asr")
 
 
@@ -1866,7 +1974,7 @@ async def save_asr(request: Request) -> RedirectResponse:
 async def save_general(request: Request) -> RedirectResponse:
     form = await read_form(request)
     workers = int_field(form, "digest_workers", "并发数") or 1
-    _apply(request, lambda cfg: (config_edit.set_general(cfg, workers), "已保存"))
+    _apply(request, lambda cfg: (config_edit.set_general(cfg, workers), "存好了"))
     return redirect("/settings#general")
 
 
@@ -1875,7 +1983,7 @@ async def download_models(request: Request) -> RedirectResponse:
     form = await read_form(request)
     spec = form.get("spec", "")
     if spec not in LOCAL_ASR:
-        raise HTTPException(400, "未知的转写方案")
+        raise HTTPException(400, "没有这种转文字的办法")
     with library_of(request) as library:
         job_id = enqueue(request, library, None, "download_models", {"spec": spec})
     return redirect(f"/jobs/{job_id}")
@@ -1890,5 +1998,5 @@ async def diagnostics_bundle(request: Request) -> Response:
         content = await run_in_threadpool(bundle_bytes, report)
     except BundleError as exc:
         raise HTTPException(500, str(exc)) from exc
-    filename = f"课程书架-诊断包-{datetime.now():%Y%m%d-%H%M%S}.zip"
+    filename = f"课程书架-出错记录-{datetime.now():%Y%m%d-%H%M%S}.zip"
     return Response(content=content, media_type="application/zip", headers=attachment_headers(filename))

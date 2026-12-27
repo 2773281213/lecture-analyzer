@@ -1,0 +1,49 @@
+{# 选文件、重做这些表单部件，样式在 lesson.css，脚本在 lesson.js #}
+{% macro csrf() -%}<input type="hidden" name="csrf" value="{{ csrf_token }}">{%- endmacro %}
+{% macro plus() -%}<svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>{%- endmacro %}
+
+{# 选本机的文件，交上去的是每行一个路径。桌面程序里按按钮选，选好的列出文件名；浏览器里没有这个对话框，粘贴完整路径。
+   pick：files 多个文件、file 一个文件、any 文件或文件夹；types：对话框里的文件类型；key：页面上唯一的名字 #}
+{% macro paths(name, label, key, pick="files", types="", required=true, rows=2, hint="", placeholder="每行一个文件，如 D:\\录课\\第1讲.mp4") -%}
+<div class="field picker" data-picker{% if required %} data-required{% endif %}><label for="field-{{ key }}">{{ label }}</label>
+  <ul class="chosen native-only" data-chosen hidden></ul>
+  <div class="btns native-only">
+    <button type="button" class="btn line" data-pick="{{ 'file' if pick == 'file' else 'files' }}" data-types="{{ types }}" data-target="field-{{ key }}">选文件</button>
+    {% if pick == "any" %}<button type="button" class="btn plain" data-pick="folder" data-target="field-{{ key }}">选一个文件夹</button>{% endif %}
+  </div>
+  <textarea class="browser-only" id="field-{{ key }}" name="{{ name }}" rows="{{ rows }}" spellcheck="false" placeholder="{{ placeholder }}"></textarea>
+  <p class="note browser-only">在资源管理器里按住 Shift 右键点文件，选「复制文件地址」，粘贴到这里。</p>
+  {% if hint %}<p class="note">{{ hint }}</p>{% endif %}
+</div>
+{%- endmacro %}
+
+{# 重做：只有一组单选，交上去的 force 就是选中的那一个 #}
+{% macro redo_choices() -%}
+{% for value, title, note in [("", "只做没做完的", "已经做好的不动"), ("extract", "笔记写得不好", "重写笔记，不重新听录音"), ("slides", "课件对错了", "重新找对应的课件页，再写笔记"), ("transcribe", "老师的话听错得多", "重新听一遍录音，再写笔记，最慢"), ("all", "全部从头来", "从读录音开始")] %}
+<label class="choice"><input type="radio" name="force" value="{{ value }}"{{ " checked" if not value }}><span>{{ title }}</span><small>{{ note }}</small></label>
+{% endfor %}
+<details class="fold"><summary>从别的某一步起重做</summary>
+{% for value, title, note in [("media", "从读录音起", "录音文件换过时用"), ("validate", "从核对老师的话起", "笔记不动，重新核对原话"), ("integrate", "从和前几讲对上起", "重新合并考点"), ("book", "只重新导出文件", "内容不变")] %}
+<label class="choice"><input type="radio" name="force" value="{{ value }}"><span>{{ title }}</span><small>{{ note }}</small></label>
+{% endfor %}</details>
+{%- endmacro %}
+
+{# 听原话的按钮；没有时间的只写第几讲 #}
+{% macro hear(lecture_id, seq, t) -%}
+{% if t is not none %}<button type="button" class="time" data-hear="{{ lecture_id }}" data-t="{{ t }}" aria-label="听第 {{ seq }} 讲 {{ t | ts }} 的原话">第 {{ seq }} 讲 {{ t | ts }}</button>{% else %}<a href="/lectures/{{ lecture_id }}">第 {{ seq }} 讲</a>{% endif %}
+{%- endmacro %}
+
+{# 有人现场翻译吗；attrs 写 form="…" 这类 #}
+{% macro interpreter(chosen, attrs="") -%}
+<label class="field short"><span>有人现场翻译吗</span>
+  <select name="interpreted_to" {{ attrs | safe }}>
+    <option value="">没有</option>
+    {% for code in COMMON_LANGUAGES %}<option value="{{ code }}"{{ " selected" if code == chosen }}>翻译成{{ LANGUAGE_NAMES[code] }}</option>{% endfor %}
+    {% if chosen and chosen not in COMMON_LANGUAGES %}<option value="{{ chosen }}" selected>翻译成{{ LANGUAGE_NAMES.get(chosen, chosen) }}</option>{% endif %}
+  </select></label>
+{%- endmacro %}
+
+{# 新开一门课时折着的那一行：带上了最近那门课的现场翻译就写明，改了语言由 lesson.js 跟着改 #}
+{% macro like_summary(attrs="") -%}
+<summary><span>补几句说明，不填也行</span><small class="note" data-like="{{ like }}" {{ attrs | safe }}>{{ like_note }}</small></summary>
+{%- endmacro %}

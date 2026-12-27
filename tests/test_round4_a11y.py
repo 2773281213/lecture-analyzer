@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,17 +26,21 @@ from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.library import Library, LibraryError
 from lecture_analyzer.render import render_srt, render_vtt
 from lecture_analyzer.web import create_app
+from lecture_analyzer.web.covers import COVERS
+from lecture_analyzer.web.themes import NIGHT, THEMES
 
 from .conftest import REPO_ROOT
 from .test_pipeline_run import _run
 from .test_web import BASE, _post
 
-CSS = (REPO_ROOT / "src/lecture_analyzer/web/static/style.css").read_text(encoding="utf-8")
+SHELL_CSS = (REPO_ROOT / "src/lecture_analyzer/web/static/shell.css").read_text(encoding="utf-8")
+SHELL_JS = (REPO_ROOT / "src/lecture_analyzer/web/static/shell.js").read_text(encoding="utf-8")
+COVERS_CSS = (REPO_ROOT / "src/lecture_analyzer/web/static/covers.css").read_text(encoding="utf-8")
+ALL_CSS = "\n".join(path.read_text(encoding="utf-8") for path in sorted((REPO_ROOT / "src/lecture_analyzer/web/static").glob("*.css")))
 LECTURE_TEMPLATE = (REPO_ROOT / "src/lecture_analyzer/web/templates/lecture.html").read_text(encoding="utf-8")
-BASE_TEMPLATE = (REPO_ROOT / "src/lecture_analyzer/web/templates/base.html").read_text(encoding="utf-8")
-SETTINGS_TEMPLATE = (REPO_ROOT / "src/lecture_analyzer/web/templates/settings.html").read_text(encoding="utf-8")
+LAYOUT_TEMPLATE = (REPO_ROOT / "src/lecture_analyzer/web/templates/layout.html").read_text(encoding="utf-8")
+HEAD_TEMPLATE = (REPO_ROOT / "src/lecture_analyzer/web/templates/_head.html").read_text(encoding="utf-8")
 READER_JS = (REPO_ROOT / "src/lecture_analyzer/web/static/reader.js").read_text(encoding="utf-8")
-APP_JS = (REPO_ROOT / "src/lecture_analyzer/web/static/app.js").read_text(encoding="utf-8")
 
 
 class RecordingRunner:
@@ -143,33 +148,42 @@ def test_remember_window_size_round_trip(tmp_path, monkeypatch):
 # ---------- A11Y-2：主题对比度、字号与键盘可达性 ----------
 
 
-def _theme_blocks(css: str) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
-    """从样式表里取出各主题根块的变量，以及 aurora 关闭毛玻璃的变体。"""
-    themes: dict[str, dict[str, str]] = {}
-    variants: dict[str, dict[str, str]] = {}
-    for match in re.finditer(r"(?P<sel>[^{}]+)\{(?P<body>[^{}]*)\}", css, re.S):
-        selector = re.sub(r"/\*.*?\*/", "", match.group("sel"), flags=re.S).strip()
-        parts = [part.strip() for part in selector.split(",")]
-        names: list[str] = []
-        glass_off = False
-        for part in parts:
-            if part == ":root":
-                continue
-            found = re.fullmatch(r'\[data-theme="([\w-]+)"\](?:\[data-glass="off"\])?', part)
-            if found is None:
-                names = []
-                break
-            names.append(found.group(1))
-            glass_off = glass_off or '[data-glass="off"]' in part
-        if len(set(names)) != 1:
-            continue
-        body = re.sub(r"/\*.*?\*/", "", match.group("body"), flags=re.S)
-        declarations = {f"--{key}": value.strip() for key, value in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", body)}
-        if glass_off:
-            variants[names[0]] = declarations
-        else:
-            themes[names[0]] = declarations
-    return themes, variants
+def _declarations(body: str) -> dict[str, str]:
+    return {f"--{key}": " ".join(value.split()) for key, value in re.findall(r"--([\w-]+)\s*:\s*([^;]+);", body)}
+
+
+def _variables(theme: str, cover: str = "") -> dict[str, str]:
+    """某套配色、翻开某本书时每个变量是什么：六套配色和默认值在 shell.css，封面在 covers.css。
+
+    页面上这几样正好都写在一个属性上（data-theme、data-tone、data-cover），按样式表里的先后往上盖就行。
+    """
+    tone = "dark" if theme in NIGHT else "light"
+    found: dict[str, str] = {}
+    for css in (SHELL_CSS, COVERS_CSS):
+        text = re.sub(r"/\*.*?\*/", "", css, flags=re.S).rsplit("@media print {\n", 1)[0]  # 打印时的变量不算
+        for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", text):
+            for part in (x.strip() for x in selector.rsplit(";", 1)[-1].split(",")):
+                needs = dict(re.findall(r'\[data-(theme|tone|cover)(?:="(\w+)")?\]', part))
+                bare = re.sub(r'\[data-(?:theme|tone|cover)(?:="\w+")?\]|:root|:scope', "", part).strip()
+                if not bare and all(value in ("", have) and (name != "cover" or have) for name, value in needs.items()
+                                    for have in [{"theme": theme, "tone": tone, "cover": cover}[name]]):
+                    found.update(_declarations(body))
+                    break
+    return found
+
+
+def _resolve(variables: dict[str, str], value: str, under: tuple[int, int, int] | None = None) -> tuple[int, int, int]:
+    """把 var()、color-mix()、带透明度的颜色算成最后看到的颜色；under 是垫在底下的。"""
+    for _ in range(9):
+        value = re.sub(r"var\((--[\w-]+)\)", lambda found: variables[found.group(1)], value)
+    if mixed := re.fullmatch(r"color-mix\(in srgb, (.+?) ([\d.]+)%, (.+)\)", value):
+        one, two, part = _resolve(variables, mixed.group(1)), _resolve(variables, mixed.group(3)), float(mixed.group(2)) / 100
+        return tuple(round(x * part + y * (1 - part)) for x, y in zip(one, two))  # type: ignore[return-value]
+    if found := re.fullmatch(r"rgb\((\d+) (\d+) (\d+) / ([\d.]+)\)", value):
+        value = f"rgba({found[1]}, {found[2]}, {found[3]}, {float(found[4])})"
+    color = _parse_color(value)
+    assert color[3] == 255 or under is not None, value
+    return _flatten(color, under or (0, 0, 0))
 
 
 def _parse_color(value: str) -> tuple[int, int, int, int]:
@@ -214,64 +228,80 @@ def _contrast(foreground: tuple[int, int, int], background: tuple[int, int, int]
     return (lighter + 0.05) / (darker + 0.05)
 
 
-def _theme_variables() -> dict[str, dict[str, str]]:
-    themes, variants = _theme_blocks(CSS)
-    assert set(themes) >= {"paper", "fluent", "mono", "academy", "night", "aurora"}
-    resolved = {name: dict(values) for name, values in themes.items()}
-    resolved["aurora-glass-off"] = {**themes["aurora"], **variants["aurora"]}
-    return resolved
+THEME_IDS = [theme["id"] for theme in THEMES]
 
 
-def _saturate(color: tuple[int, int, int], amount: float) -> tuple[int, int, int]:
-    """CSS filter: saturate(amount) 的 3x3 矩阵，用来还原毛玻璃面板下面的实际底色。"""
-    matrix = [
-        [0.213 + 0.787 * amount, 0.715 - 0.715 * amount, 0.072 - 0.072 * amount],
-        [0.213 - 0.213 * amount, 0.715 + 0.285 * amount, 0.072 - 0.072 * amount],
-        [0.213 - 0.213 * amount, 0.715 - 0.715 * amount, 0.072 + 0.928 * amount],
-    ]
-    return tuple(
-        max(0, min(255, round(sum(matrix[row][column] * color[column] for column in range(3)))))
-        for row in range(3)
-    )
+def _color_pairs() -> dict[tuple[str, str], str]:
+    """所有样式表里，同一条规则同时写了文字颜色和底色的，都要够清楚：{(文字变量, 底色变量): 选择器}。"""
+    pairs: dict[tuple[str, str], str] = {}
+    for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", ALL_CSS, flags=re.S)):
+        text = re.search(r"(?<![\w-])color:\s*var\((--[\w-]+)\)", body)
+        ground = re.search(r"background(?:-color)?:\s*var\((--[\w-]+)\)\s*(?:!important\s*)?(?:;|$)", body)
+        if text and ground and selector.strip() != "button.check":  # 没勾上时对勾就是看不见的
+            pairs[text.group(1), ground.group(1)] = selector.strip()
+    assert len(pairs) >= 8
+    return pairs
 
 
-def _underpaints(theme: str, variables: dict[str, str]) -> list[tuple[int, int, int]]:
-    """面板下面实际会出现的底色：极光是 .app 的径向渐变色块，Fluent 是线性渐变。"""
-    if theme == "fluent":
-        colors = ("#dbe5f4", "#e9e6f3", "#f1e7ec", variables["--bg"])
-        return [_parse_color(color)[:3] for color in colors]
-    if theme.startswith("aurora"):
-        amount = 1.3 if theme == "aurora" else 1.0  # 关闭毛玻璃时 backdrop-filter 也没有 saturate
-        colors = ("#b4c4ff", "#f6bfe8", "#b2ecdb", variables["--bg"])
-        return [_saturate(_parse_color(color)[:3], amount) for color in colors]
-    return [_parse_color(variables["--bg"])[:3]]
+# 文字和它会落在哪些底色上。书页、屋里、搁板、垫起来的一块、输入框；封面和腰带；书名签；荧光笔；提示条
+GROUNDS = ("--room", "--page", "--raise", "--hover", "--field", "--plank")
+TEXT_ON = {
+    "--text": GROUNDS, "--text-2": GROUNDS, "--text-3": GROUNDS, "--bad": ("--page", "--hover", "--raise"),
+    "--go-on": ("--go", "--go-press"), "--page": ("--text",), "--on-cover": ("--cover", "--deep"),
+    "--slip-on": ("--slip",), "--mark-on": ("--mark", "--mark-edge"),
+    "--go": ("--page", "--hover"),  # 抽屉里「开着」这种字
+}
 
 
-@pytest.mark.parametrize("theme", ["paper", "fluent", "mono", "academy", "night", "aurora", "aurora-glass-off"])
-def test_small_text_meets_wcag_aa(theme):
-    variables = _theme_variables()[theme]
-    base = _parse_color(variables["--bg"])
-    assert base[3] == 255, f"{theme} 的 --bg 必须是不透明颜色"
+@pytest.mark.parametrize("theme", THEME_IDS)
+@pytest.mark.parametrize("cover", ["", *COVERS])
+def test_every_text_is_readable_in_every_theme_and_book(theme, cover):
+    """六套配色 × 每本书的颜色（和课外的页面）× 文字和底色的每一对，都不低于 WCAG AA 的 4.5:1。"""
+    variables = _variables(theme, cover)
+    pairs = {(text, ground): "明细" for text, grounds in TEXT_ON.items() for ground in grounds} | _color_pairs()
+    checked = 0
+    for (text, ground), where in pairs.items():
+        if not cover and {text, ground} & {"--cover", "--deep"}:
+            continue
+        background = _resolve(variables, f"var({ground})")
+        ratio = _contrast(_resolve(variables, f"var({text})"), background)
+        assert ratio >= 4.5, f"{theme} 的 {text} 在 {ground} 上（{where}）只有 {ratio:.2f}:1"
+        checked += 1
+    assert checked >= 28
+    if cover:  # 腰带上的小字是半透明的白
+        soft = re.search(r"\.obi \.where \{[^}]*color: ([^;]+);", ALL_CSS).group(1)
+        deep = _resolve(variables, "var(--deep)")
+        assert _contrast(_resolve(variables, soft, deep), deep) >= 4.5
 
-    groups = {
-        "--muted": ("--main-bg", "--panel-bg", "--th-bg", "--card-bg", "--card-alt"),
-        "--side-muted": ("--side-bg",),
-        "--rail-fg": ("--rail-bg",),
-    }
-    for foreground_name, surface_names in groups.items():
-        foreground = _parse_color(variables[foreground_name])
-        backgrounds = [
-            _flatten(_parse_color(variables[surface]), under)
-            for surface in surface_names
-            if surface in variables
-            for under in _underpaints(theme, variables)
-        ]
-        worst = min(backgrounds, key=lambda background: _contrast(foreground[:3], background))
-        ratio = _contrast(foreground[:3], worst)
-        assert ratio >= 4.5, (
-            f"{theme} 的 {foreground_name}（{variables[foreground_name]}）在最不利底色"
-            f"（实际叠加后 {worst}）只有 {ratio:.2f}:1，未达到 WCAG AA 的 4.5:1"
-        )
+
+@pytest.mark.parametrize("theme", THEME_IDS)
+def test_things_to_click_have_a_visible_edge(theme):
+    """描边按钮、输入框、开关的边，和旁边的底色至少 3:1。"""
+    variables = _variables(theme)
+    for ground in ("--page", "--room", "--hover", "--field"):
+        ratio = _contrast(_resolve(variables, "var(--edge)"), _resolve(variables, f"var({ground})"))
+        assert ratio >= 3, f"{theme} 的描边在 {ground} 上只有 {ratio:.2f}:1"
+
+
+def test_links_are_underlined():
+    """能点的文字要看得出来：不靠颜色，一律有下划线；后面的样式不能再把线去掉。"""
+    assert re.search(r"p a:not\(\[class\]\), \.link \{ text-decoration: underline;", SHELL_CSS)
+    # 折着的那一行、听原话的时间也一样
+    assert re.search(r"\.fold > summary \{[^}]*text-decoration: underline", SHELL_CSS)
+    assert re.search(r"\.dock :is\(\.time, \.place a\) \{[^}]*text-decoration: underline", SHELL_CSS)
+    for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", re.sub(r"/\*.*?\*/", "", ALL_CSS, flags=re.S)):
+        if re.search(r"text-decoration(?:-line)?:\s*none", body):
+            assert not re.search(r"(?:\.link|\.time|\.plain)(?![\w-])(?!\))", selector), selector
+
+
+@pytest.mark.parametrize("theme", THEME_IDS)
+@pytest.mark.parametrize("cover", ["", *COVERS])
+def test_cells_differ_without_colour(theme, cover):
+    """不靠颜色也分得出：细格子里看过的和没看过的，深浅差得开（哪套配色、哪本书都是）。"""
+    variables = _variables(theme, cover)
+    seen, unseen = (_resolve(variables, f"var({name})") for name in ("--go", "--line"))
+    assert _contrast(seen, unseen) >= 3, f"{_contrast(seen, unseen):.2f}"
+    assert ".cells i.on { background: var(--cell-on, var(--go)); }" in SHELL_CSS and "background: var(--cell, var(--line))" in SHELL_CSS
 
 
 def test_contrast_helper_composites_translucent_backgrounds():
@@ -280,23 +310,30 @@ def test_contrast_helper_composites_translucent_backgrounds():
     assert _contrast((0, 0, 0), background) > 5
 
 
-def test_font_size_preference_and_reduced_motion_are_wired():
-    assert "--ui-font-size" in CSS
-    assert 'html[data-font-size="large"]' in CSS and 'html[data-font-size="xlarge"]' in CSS
-    assert "@media (prefers-reduced-motion: reduce)" in CSS
-    assert "data-font-size" in BASE_TEMPLATE  # 页面绘制前从 localStorage 应用
-    assert "lec_font_size" in BASE_TEMPLATE
-    for level in ("standard", "large", "xlarge"):
-        assert f'data-font-size="{level}"' in SETTINGS_TEMPLATE
-    assert "lec_font_size" in APP_JS and "localStorage" in APP_JS
+def test_font_size_preference_and_reduced_motion_are_wired(m1_env):
+    from lecture_analyzer.looks import SIZES
+
+    # 样式表里的档位和 looks.SIZES 一致，见 test_looks
+    assert "font-size: calc(16px * var(--zoom))" in SHELL_CSS and "html:root[data-theme]" in SHELL_CSS
+    assert "@media (prefers-reduced-motion: reduce)" in SHELL_CSS
+    assert "data-font-size" in HEAD_TEMPLATE  # 服务端直接写在 <html> 上，页面不会先按标准字号画一遍
+    client = _client(m1_env)
+    for url in ("/", "/settings"):
+        page = client.get(url).text
+        for level in SIZES:
+            assert f'data-set-size="{level}"' in page
+    assert "lec_font_size" in SHELL_JS and "localStorage" in SHELL_JS  # 旧版本记在浏览器里的字号搬过来一次
 
 
 def test_skip_link_and_transcript_keyboard_access():
-    assert 'class="skip-link" href="#main"' in BASE_TEMPLATE
-    assert 'id="main"' in BASE_TEMPLATE
-    assert 'class="line" data-t="{{ s.start_ms }}" tabindex="0"' in LECTURE_TEMPLATE
-    assert 'class="line"' in LECTURE_TEMPLATE and "tabindex=" in LECTURE_TEMPLATE
-    assert "Enter" in READER_JS and ".line[data-t]" in READER_JS
+    assert 'class="skip" href="#main"' in LAYOUT_TEMPLATE
+    templates = REPO_ROOT / "src/lecture_analyzer/web/templates"
+    pages = [path for path in templates.glob("*.html") if '{% extends "layout.html" %}' in path.read_text(encoding="utf-8")]
+    assert len(pages) >= 14
+    for path in pages:  # 每一页的正文都接得住「跳到正文」
+        assert re.search(r'<main [^>]*id="main"[^>]*tabindex="-1"', path.read_text(encoding="utf-8")), path.name
+    assert re.search(r'<li class="ln[^>]*data-t="\{\{ s.start_ms \}\}"\{% if playable %\} tabindex="0"', LECTURE_TEMPLATE)
+    assert "Enter" in READER_JS and "#transcript .ln" in READER_JS
 
 
 # ---------- A11Y-3：WebVTT 字幕 ----------
@@ -353,14 +390,18 @@ def test_vtt_part_offsets_and_player_track(m1_env):
     video.write_bytes(b"fake")
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         lecture = library.add_lecture(library.course_by_id(m1_env.course_id), 9, [video])
+        library.set_part_duration(lecture.id, 1, 2_000)
+        library.replace_segments(lecture.id, [Segment(0, 1_000, "第一句")])
     page = client.get(f"/lectures/{lecture.id}").text
-    assert '<track kind="subtitles" srclang="zh" label="转写" default' in page
+    assert '<track kind="subtitles" srclang="zh" label="老师的话" default' in page
     assert f'/lectures/{lecture.id}/vtt?part=1' in page
 
 
-def test_player_can_collapse_and_remembers_state():
-    assert 'id="player-details"' in LECTURE_TEMPLATE and "<summary>" in LECTURE_TEMPLATE
-    assert "lec_player_collapsed" in LECTURE_TEMPLATE + READER_JS
+def test_picture_is_folded_until_asked_for():
+    """播放器挪到页面底部的一条，不用再收起；录像画面默认收着，点「看画面」才占地方。"""
+    assert 'id="show-screen" aria-expanded="false" aria-controls="screen"' in LECTURE_TEMPLATE
+    assert '<div class="screen" id="screen" hidden>' in LECTURE_TEMPLATE
+    assert 'setAttribute("aria-expanded"' in READER_JS
     assert "vttBase" in READER_JS and "?part=" in READER_JS  # 多节切换时同步字幕
 
 
@@ -420,8 +461,8 @@ def test_batch_preview_and_confirm_create_grouped_lectures(m1_env, tmp_path):
     preview = _post(client, f"/courses/{m1_env.course_id}/lectures/batch/preview",
                     paths="\n".join(str(path) for path in media), kind="normal", run="0")
     assert preview.status_code == 200
-    assert "批量添加预览" in preview.text
-    assert "第 4 讲" in preview.text and "第 5 讲" in preview.text
+    assert "<h1>看看分得对不对</h1>" in preview.text and "加进去 2 讲" in preview.text
+    assert 'name="seq0" value="4"' in preview.text and 'name="seq1" value="5"' in preview.text
     assert "第4讲-1.mp4" in preview.text and "第4讲-2.mp4" in preview.text
     assert preview.text.count('name="files0"') == 2 and preview.text.count('name="files1"') == 1
     assert 'name="include0"' in preview.text and 'name="include1"' in preview.text
@@ -518,7 +559,7 @@ def test_gemini_official_route_warns_when_sdk_env_still_points_to_relay(example_
     page = client.get(res.headers["location"]).text
     assert "已清除中转地址 https://relay.example/v1" in page
     assert "GOOGLE_GEMINI_BASE_URL 仍指向 https://sdk-relay.example/" in page
-    assert "官方直连不会生效" in page
+    assert "直接连官方不起作用" in page
     reloaded = load_config(example_config).profile("gemini")
     assert reloaded.resolved_base_url() is None
     assert reloaded.request_url() == "https://sdk-relay.example/"
@@ -527,12 +568,12 @@ def test_gemini_official_route_warns_when_sdk_env_still_points_to_relay(example_
 def test_settings_page_offers_gemini_access_mode(m1_env):
     client = _client(m1_env)
     page = client.get("/settings").text
-    assert "接入方式" in page
+    assert "官方还是中转站" in page
     assert "中转站（OpenAI 兼容 /v1）" in page and "Google 官方直连" in page
     response = _post(client, "/settings/models/gemini/access", mode="official")
     assert response.status_code == 303
     page = client.get(response.headers["location"]).text
-    assert "已切换" in page and "测试连接" in page and "检测能力" in page
+    assert "已改成" in page and "要重新测一下能不能用" in page
     assert load_config(m1_env.cfg.root / "config.toml").profile("gemini").adapter == "gemini"
     bad = _post(client, "/settings/models/gemini/access", mode="unknown")
     assert bad.status_code == 400
@@ -669,9 +710,12 @@ def test_batch_confirm_rejects_too_large_seq_without_partial_write(m1_env, tmp_p
         assert {lecture.seq for lecture in library.lectures(library.course_by_id(m1_env.course_id))} == {3}
 
 
-def test_batch_folder_input_strips_quotes():
-    """H7：网页版拼接文件夹路径前先去掉资源管理器带的引号。"""
-    assert "replace(/^[\"']+|[\"']+$/g, \"\")" in APP_JS
+def test_pasted_paths_keep_working_with_explorer_quotes(m1_env, tmp_path):
+    """H7：在浏览器里打开时，粘贴资源管理器「复制文件地址」带引号的路径，一样认得。"""
+    media = tmp_path / "第9讲.mp4"
+    media.write_bytes(b"x")
+    response = _post(_client(m1_env), f"/courses/{m1_env.course_id}/lectures/batch/preview", paths=f'"{media}"')
+    assert response.status_code == 200 and str(media) in html.unescape(response.text)
 
 
 def test_render_vtt_collapses_internal_blank_lines_without_changing_srt():

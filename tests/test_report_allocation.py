@@ -136,18 +136,18 @@ def test_report_distribution_fills_from_ranked_and_renders_table(m1_env, monkeyp
         assert "plan_table" not in result and result.get("groups") is None
 
         markdown = render_report_markdown("考前报告", result)
-        assert "## 章节分布（按考试方案）" in markdown and "> 按复习主项数近似卷面分布" in markdown
+        assert "## 章节分布（按考试说明）" in markdown and "> 按复习主项数近似卷面分布" in markdown
         assert "| 第一章组 | 第一章 | 50% | 2 | 2 |" in markdown
         assert "| 第二章组 | 第二章 | 50% | 1 | 1 |" in markdown
-        assert "程序补位：2 个考点（按考试方案章节分布补位）" in markdown
+        assert "程序补位：2 个考点（按考试说明的章节分布补位）" in markdown
         assert "未覆盖章：无" in markdown
 
         report_id, path = save_report(library, m1_env.cfg.data_dir, plan, result)
         export_markdown = path.read_text(encoding="utf-8")
-        assert "## 章节分布（按考试方案）" in export_markdown and "程序补位：2 个考点" in export_markdown
+        assert "## 章节分布（按考试说明）" in export_markdown and "程序补位：2 个考点" in export_markdown
         client = TestClient(create_app(m1_env.cfg), base_url=BASE)
         page = client.get(f"/reports/{report_id}").text
-        assert "章节分布（按考试方案）" in page and "第一章组" in page and "程序补位：2 个考点" in page
+        assert "每章排了几个" in page and "第一章组" in page and "软件补了 2 个考点" in page
     finally:
         library.close()
 
@@ -173,7 +173,7 @@ def test_report_local_scope_renormalizes_groups_and_marks_local(m1_env, monkeypa
         assert any("局部报告" in warning for warning in result["warnings"])
         assert any("供给不足" in warning and "第一章组" in warning for warning in result["warnings"])
         markdown = render_report_markdown("报告", result)
-        assert "## 章节分布（按考试方案）（局部报告）" in markdown
+        assert "## 章节分布（按考试说明）（局部报告）" in markdown
         assert "| 第一章组 | 第一章 | 100% | 2 | 1 |" in markdown
     finally:
         library.close()
@@ -298,7 +298,7 @@ def test_report_full_scope_keeps_empty_rest_group_target_and_gap(m1_env, monkeyp
         report_id, _path = save_report(library, m1_env.cfg.data_dir, plan, result)
         client = TestClient(create_app(m1_env.cfg), base_url=BASE)
         page = client.get(f"/reports/{report_id}").text
-        assert "第二章组" in page and "章节分布（按考试方案）" in page
+        assert "第二章组" in page and "每章排了几个" in page
         assert "承接其他组顺延补位 2 个" in page and "供给不足" in page
         import io
         import re
@@ -439,7 +439,7 @@ def test_report_shortage_notes_dont_claim_unfilled_as_accepted(m1_env, monkeypat
         assert "承接 0 个、未补足 4 个" in markdown and "已顺延" not in markdown
         report_id, _path = save_report(library, m1_env.cfg.data_dir, plan, result)
         page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
-        assert "承接 0 个、未补足 4 个" in page and "已顺延" not in page
+        assert "从别的组补过来 0 个，还差 4 个" in page and "已顺延" not in page
     finally:
         library.close()
 
@@ -703,7 +703,7 @@ def test_report_distribution_keeps_explicit_excluded_in_all_outputs(m1_env, monk
         assert "## 不考的知识点" in disk and "明确不考点" in disk
         client = TestClient(create_app(m1_env.cfg), base_url=BASE)
         page = client.get(f"/reports/{report_id}").text
-        assert "不考的知识点" in page and "明确不考点" in page
+        assert "老师说不考的" in page and "明确不考点" in page
         docx = client.get(f"/reports/{report_id}/docx").content
         with zipfile.ZipFile(io.BytesIO(docx)) as archive:
             xml = archive.read("word/document.xml").decode("utf-8")
@@ -748,9 +748,9 @@ def test_local_report_empty_type_excludes_unqualified_points_from_candidates(m1_
         assert sections["简答题"]["assigned_elsewhere"] == 0
         report_id, _path = save_report(library, m1_env.cfg.data_dir, built, result)
         page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
-        assert "所选范围内没有符合条件的候选" in page
-        assert "可以在总复习里查看" not in page
-        assert "适合这种题型" not in page
+        assert "选的范围里没有适合出这种题的考点" in page
+        assert "去看重点里看" not in page
+        assert "个考点适合出这种题" not in page
         # 全课报告仍把明确不考的 K1 列入排除清单，且不被算作落榜候选
         full, _created2, full_plan = _report(
             m1_env, library, course, monkeypatch=monkeypatch,
@@ -761,6 +761,6 @@ def test_local_report_empty_type_excludes_unqualified_points_from_candidates(m1_
         assert full_sections["简答题"]["candidates"] == 0
         full_id, _path2 = save_report(library, m1_env.cfg.data_dir, full_plan, full)
         full_page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{full_id}").text
-        assert "所选范围内没有符合条件的候选" in full_page and "不合格简答" in full_page
+        assert "选的范围里没有适合出这种题的考点" in full_page and "不合格简答" in full_page
     finally:
         library.close()

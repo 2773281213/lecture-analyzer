@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import re
 import secrets
+from datetime import date
 from typing import Any
 
 from markdown_it import MarkdownIt
@@ -13,6 +14,7 @@ from markupsafe import Markup, escape
 from ..pipeline.qa import DANGLING_LEAD_PREFIXES
 from ..pipeline.report_render import evidence_text
 from ..textnorm import MATH, TEXT_SOURCE, split_code
+from ..timecode import format_ms
 
 _MARKDOWN = MarkdownIt("commonmark", {"html": False, "breaks": True}).enable("table")
 _IMAGE_DATA = re.compile(r"^data:image/(?:png|jpeg|jpg|gif|webp);base64,", re.IGNORECASE)
@@ -160,12 +162,31 @@ def mark_subheads(html: Markup) -> Markup:
 
 def kp_url(course_id: int, key: int) -> str:
     """知识点的具体内容：总复习里这个知识点的条目（要点、老师原话、例题、相关资料；没生成总复习时是各讲笔记原文）。
-    折叠区里的条目打开页面时自动展开（app.js 的 revealHash）。"""
+    折叠区里的条目打开页面时自动展开（ui.js 的 reveal）。"""
     return f"/courses/{course_id}/review#k-{key}"
 
 
+PAGE_GONE = "课件图片已经不在书库里"
+FILE_GONE = "这个文件已经不在书库里"
+
+
+def cite_label(view: dict[str, Any]) -> str:
+    """正文里一个出处写成什么：第几讲几分、第几页课件；编号只有写答案的 AI 认得，不给人看。"""
+    kind = view["id"][0]
+    if kind == "P":
+        return f"课件第 {view['page_no']} 页"
+    if kind == "M":
+        return str(view.get("label") or "资料里的题")
+    if kind == "F":
+        return "你带的文件"
+    return f"第 {view['seq']} 讲" + (f" {format_ms(view['t'])}" if view.get("t") is not None else "")
+
+
 def evidence_url(view: dict[str, Any]) -> str:
-    """出处的链接：原话、转写、笔记、例题跳到录音的时间点；课件页是页面图片；资料题目打开资料页。"""
+    """出处的链接：原话、转写、笔记、例题跳到录音的时间点；课件页是页面图片；资料题目打开资料页。
+    图片或附件的文件已经不在（gone，见 qa_page.mark_gone）时为空，不给点开是 404 的链接。"""
+    if view.get("gone"):
+        return ""
     kind = view["id"][0]
     if kind == "P":
         return f"/materials/{view['material_id']}/pages/{view['page_no']}.png"
@@ -241,6 +262,10 @@ def _mark_evidence_columns(html: str) -> str:
     return _TABLE.sub(lambda match: fix_table(match.group(1)), html)
 
 
+def _cite_title(view: dict[str, Any]) -> Markup:
+    return escape(evidence_text(view).replace("转写片段", "老师的话").replace("附件「", "你带的文件「"))
+
+
 def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     """把回答里的 [N1]、[T2]… 换成出处链接。只替换代码之外的文字部分，不动标签、属性和 <code> 内容
     （markdown-it 的输出里文字中的 < > 都已转义，按标签切分是可靠的）；不在 evidence 里的编号原样保留。
@@ -253,9 +278,13 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
     紧邻句末标点的悬空「见 [N7]」也一起进组，隐藏后不会留下孤零零的「见」字。"""
 
     def link(citation: str, view: dict[str, Any]) -> str:
+        url = evidence_url(view)
+        if not url:
+            gone = PAGE_GONE if view["id"][0] == "P" else FILE_GONE
+            return f'<span class="cite gone" title="{_cite_title(view)}（{gone}）">{escape(cite_label(view))}</span>'
         css = "cite page-link" if view["id"][0] == "P" else "cite"
-        return (f'<a class="{css}" href="{escape(evidence_url(view))}" title="{escape(evidence_text(view))}">'
-                f"{escape(view['id'])}</a>")
+        return (f'<a class="{css}" href="{escape(url)}" title="{_cite_title(view)}">'
+                f"{escape(cite_label(view))}</a>")
 
     def wrap_run(match: re.Match[str]) -> str:
         """一段相邻编号：有效的挨着包成一组，遇到无效编号就先断开（它原样留在组外）。"""
@@ -318,3 +347,23 @@ def cite_links(html: Markup, evidence: dict[str, dict[str, Any]]) -> Markup:
         elif depth == 0:
             parts[index] = _wrap_text_sources(_wrap_dangling_lead(_CITE_RUN.sub(wrap_run, part)))
     return Markup(_mark_evidence_columns("".join(parts)))
+
+
+def cn_date(day: date) -> str:
+    return f"{day.month} 月 {day.day} 日"
+
+
+def cn_iso(text: str) -> str:
+    """2026-10-16 写成 10 月 16 日；不是日期的照原样。"""
+    try:
+        return cn_date(date.fromisoformat(text))
+    except ValueError:
+        return text
+
+
+def duration(ms: int | None) -> str:
+    """一段时长的说法：31 小时 31 分、45 分钟。"""
+    minutes = round((ms or 0) / 60000)
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    return f"{minutes // 60} 小时" + (f" {minutes % 60} 分" if minutes % 60 else "")

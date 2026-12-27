@@ -32,5 +32,5 @@ def test_short_type_guide_organizes_by_question_forms_and_scoring_order():
     assert "二级小点" in short and "不要单列「易错点」" in short
     assert "不设条数和字数上限" in short
     assert "≤" not in short
-    # 页面上「按题型 = 本题型的答题内容」这句说明仍在
-    assert "本题型的答题内容" in (WEB / "templates" / "review.html").read_text(encoding="utf-8")
+    # 页面上仍说明按题型的内容是什么
+    assert "给每种题型写好答案" in (WEB / "templates" / "_review_handout.html").read_text(encoding="utf-8")

@@ -652,7 +652,11 @@ def read(
     """
     dd = data_dir if data_dir is not None else cfg.data_dir
     with _LOCK:
-        _salt, created = _ensure_salt(dd)
+        try:
+            _salt, created = _ensure_salt(dd)
+        except OSError:  # 磁盘满了、文件夹写不进去：当作没检测过，设置页照样要能打开
+            _LOG.warning("检测记录的文件写不进去，这次当作没有检测过", exc_info=True)
+            return None, False
         if created:
             return None, False
         records = _read_records(dd)

@@ -54,9 +54,9 @@ def test_lecture_being_processed_cannot_be_deleted_or_moved(m1_env):
         lecture = library.lecture_by_id(m1_env.lecture_id)
         target = library.add_course("病毒学", CourseSettings())
         with held_elsewhere(lecture_lock(m1_env.cfg.data_dir, lecture.id)):
-            with pytest.raises(LibraryError, match="第 3 讲正在后台处理.*再删除"):
+            with pytest.raises(LibraryError, match="第 3 讲正在整理.*再删除"):
                 delete_lecture(library, m1_env.cfg.data_dir, lecture)
-            with pytest.raises(LibraryError, match="第 3 讲正在后台处理.*再移动"):
+            with pytest.raises(LibraryError, match="第 3 讲正在整理.*再移动"):
                 move_lecture(library, m1_env.cfg.data_dir, lecture, target)
         assert library.lecture_by_id(lecture.id).course_id == m1_env.course_id
         moved = move_lecture(library, m1_env.cfg.data_dir, lecture, target)  # 处理完就可以了
@@ -76,11 +76,11 @@ def test_jobs_that_name_the_lecture_block_deleting_it(m1_env):
         ]
         whole_course_qa = store.add(course, "qa", {"thread": 2, "question": "?", "lecture_id": None})
         for job in blockers:
-            with pytest.raises(LibraryError, match=f"第 3 讲正被后台任务用到（#{job.id} {job.label}"):
+            with pytest.raises(LibraryError, match=f"第 3 讲还有别的事要用（「{job.label}」"):
                 delete_lecture(library, m1_env.cfg.data_dir, lecture)
             store.cancel(job.id)
         store.start(whole_course_qa.id)  # 问整门课的问答正在进行：在读这门课的笔记
-        with pytest.raises(LibraryError, match=f"#{whole_course_qa.id} 问答"):
+        with pytest.raises(LibraryError, match="「问问题」"):
             delete_lecture(library, m1_env.cfg.data_dir, lecture)
         store.finish(whole_course_qa.id, {})
         delete_lecture(library, m1_env.cfg.data_dir, lecture)
@@ -91,7 +91,7 @@ def test_course_memory_busy_makes_delete_wait_then_refuse(m1_env, monkeypatch):
     with Library(_db(m1_env)) as library:
         lecture = library.lecture_by_id(m1_env.lecture_id)
         with held_elsewhere(memory_lock(m1_env.cfg.data_dir, m1_env.course_id)):  # 任务正在整合课程记忆
-            with pytest.raises(LibraryError, match="正在后台整合课程记忆或导出"):
+            with pytest.raises(LibraryError, match="正在后台给知识点分章或导出"):
                 delete_lecture(library, m1_env.cfg.data_dir, lecture)
         assert library.lecture_by_id(lecture.id)
         delete_lecture(library, m1_env.cfg.data_dir, lecture)
@@ -129,11 +129,11 @@ def test_delete_materials_while_other_materials_are_processed(m1_env, monkeypatc
             result = delete_materials(library, data_dir, course, [first])
             assert [job.id for job in result.cancelled] == [only_first.id]
             assert jobs.get(all_materials.id).state == "queued"
-            with pytest.raises(LibraryError, match="「第2章」正在后台处理"):
+            with pytest.raises(LibraryError, match="「第2章」正在识别"):
                 delete_materials(library, data_dir, course, [third, second])
         assert [m.id for m in store.list(course)] == [second.id, third.id]  # 拒绝时一份都不删
         with held_elsewhere(materials_lock(data_dir, course.id)):  # 正在导入资料
-            with pytest.raises(LibraryError, match="正在后台导入资料"):
+            with pytest.raises(LibraryError, match="正在加课件"):
                 delete_materials(library, data_dir, course, [third])
         delete_materials(library, data_dir, course, [second, third])
         assert store.list(course) == []

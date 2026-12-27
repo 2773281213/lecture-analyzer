@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import sqlite3
@@ -24,6 +25,23 @@ from lecture_analyzer.llm import base as llm_base
 from lecture_analyzer.llm.base import Effort, LLMProvider, ModelProfile, Part, Usage
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def dialog(page: str, name: str) -> str:
+    """页面里 id 是 name 的弹框的 HTML；没有这个弹框时返回空字符串。"""
+    found = re.search(rf'<dialog[^>]*? id="{name}".*?</dialog>', page, re.S)
+    return found.group(0) if found else ""
+
+
+def notice(page: str) -> str:
+    """看重点「更多 › 可做可不做」里讲义、题型可以更新的那一条（文字和按钮）；没有时返回空字符串。"""
+    offers = re.findall(r'<div class="offer" data-offer>.*?</div></div>', page, re.S)
+    return next((offer for offer in offers if 'name="token" value="review:' in offer), "")
+
+
+def last_job_id(client: Any) -> int:
+    """刚提交的那个任务的编号：提交后回到原来那一页，地址里不再带任务编号。"""
+    return client.get("/api/jobs").json()["jobs"][0]["id"]
 
 
 class MemoryKeyring(KeyringBackend):
@@ -189,6 +207,22 @@ def integration_json(notes: dict[str, Any], chapter: str = "总论", targets: Se
     signals = [{"signal": i, "note_kp": 1} for i in range(1, len(notes["signals"]) + 1)]
     return json.dumps({"knowledge_points": points, "signals": signals, "references": list(references)},
                       ensure_ascii=False)
+
+
+def judge_by_notes(library, course, types: dict[int, list[str]] | None = None) -> None:
+    """直接存一份有效的综合判断：沿用笔记里标的题型（或 types 指定的），让用例只看生成环节，不多调一次模型。"""
+    from lecture_analyzer.knowledge import CourseMemory
+    from lecture_analyzer.pipeline.review import CourseMaterial
+    from lecture_analyzer.pipeline.review_types import build_assignment_plan
+    from lecture_analyzer.pipeline.type_judgement import resolve_judgement
+    from lecture_analyzer.schemas import KPTypeClassification
+
+    material = CourseMaterial(library, course)
+    plan = build_assignment_plan(library, course, material)
+    output = KPTypeClassification.model_validate({"assignments": [
+        {"kp": f"K{key}", "question_types": names} for key, names in (types or plan.note_map).items()]})
+    judgement = resolve_judgement(output, material, plan.targets, plan.note_map)
+    CourseMemory(library).save_type_map(course.id, plan.judge_fp, judgement.model_dump_json(), make_profile())
 
 
 def make_profile(**overrides: Any) -> ModelProfile:

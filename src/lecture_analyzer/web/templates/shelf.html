@@ -1,0 +1,106 @@
+{# 首页：现在最该看的那本最大，点封面和点实心按钮去同一个地方；其他课站在旁边。数据来自 shelf_page.shelf_view #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% set nav = "shelf" %}
+{% set css = "shelf.css" %}
+
+{% macro size(b) -%}{% if b.lectures %}{{ b.lectures | length }} 讲{% if b.duration_ms %}，{{ b.duration_ms | duration }}{% endif %}{% else %}还没有录音{% endif %}{%- endmacro %}
+{% macro cover(b) -%}{{ part.art(b.cover) }}{{ slip(b.course.name) }}{%- endmacro %}
+{% macro lecture_cells(b) -%}{% if b.lecture_cells %}<span class="cells" aria-hidden="true">{% for cell in b.lecture_cells %}<i{% if cell %} class="{{ cell }}"{% endif %}></i>{% endfor %}</span>{% endif %}{%- endmacro %}
+
+{# 小书：整张封面是一个链接，底下一条写看到哪了 #}
+{% macro small(b) %}
+<div class="stand" data-cover="{{ b.cover }}" data-filter="{{ b.course.name }} {{ b.course.settings.subject }}">
+  <a class="book" href="{{ "/courses/%d" % b.course.id if b.stopped else b.url }}">{{ cover(b) }}
+    <span class="band">
+      {%- if b.doing %}<b>{{ b.doing }}</b>{{ "做好 %d 讲，不用等它" % b.ready if b.ready else "不用等它" }}{{ lecture_cells(b) }}
+      {%- elif b.stopped %}<b>{{ b.stopped.title.split("：")[0] }}</b>点开看看怎么办
+      {%- elif not b.lectures %}<b>还没有录音</b>点开加进来
+      {%- elif not b.total and b.finished %}<b>没有单独的考点</b>点开看每节课
+      {%- elif not b.total %}<b>还没整理</b>点开看看
+      {%- elif b.seen >= b.total %}<b>都看过了</b>一共 {{ b.total }} 个{{ b.unit }}
+      {%- elif b.seen %}<b>看过 {{ b.seen }} 个</b>一共 {{ b.total }} 个{{ b.unit }}
+      {%- else %}<b>还没开始看</b>一共 {{ b.total }} 个{{ b.unit }}{% endif -%}
+    </span></a>
+  <p class="label">{% if b.lectures %}<span>{{ size(b) }}</span>{% endif %}{% if b.exam_label %}<span>{{ b.exam_label }}</span>{% endif %}</p>
+</div>
+{% endmacro %}
+
+{# 大书腰带上的话：上次看到哪、下一个是什么、唯一的实心按钮 #}
+{% macro obi(b) %}
+{% set r = b.big %}
+<div class="obi">
+  {% if not b.total %}
+  {% if not b.lectures %}<p class="where">还没有录音</p><h2>加进来以后，会自动整理出考点</h2><a class="btn go" href="{{ b.url }}">加录音</a>
+  {% elif b.doing %}<p class="where">{{ b.doing }}</p><h2>做好了就能看，不用等它</h2>{{ lecture_cells(b) }}<a class="btn plain" href="{{ b.url }}">看做到哪了</a>
+  {% elif b.finished %}<p class="where">{{ b.lectures | length }} 讲都整理好了</p><h2>没有单独的考点，可以看每节课的笔记</h2><a class="btn go" href="{{ b.url }}">看每节课</a>
+  {% else %}<p class="where">{{ b.lectures | length }} 讲还没整理</p><h2>整理好了，考点会出现在这里</h2><a class="btn go" href="{{ b.url }}">去整理</a>{% endif %}
+  {% else %}
+  {% if not r.next %}<p class="where">{{ b.total }} 个{{ b.unit }}都看过了</p><h2>可以遮住答案，再过一遍</h2>
+  {% elif r.last and r.last.id == r.next.id %}<p class="where">上次看到这一个</p><h2 class="kw" data-words>{{ r.next.name }}</h2>
+  {% elif r.last %}<p class="where one">上次看到：{{ r.last.name }}</p><h2 class="kw" data-words>接下来：{{ r.next.name }}</h2>
+  {% else %}<p class="where">{% if b.seen %}看过 {{ b.seen }} 个，一共 {{ b.total }} 个{{ b.unit }}{% elif b.upcoming and r.exam_left and r.next.quote %}老师说会考的有 {{ r.exam_left | length }} 个没看{% else %}从这个开始，一共 {{ b.total }} 个{{ b.unit }}{% endif %}</p><h2 class="kw" data-words>{{ r.next.name }}</h2>{% endif %}
+  {% if b.cells %}<span class="cells" aria-hidden="true">{% for gap, on in b.cells %}{% if gap %}<i class="gap"></i>{% endif %}<i{% if on %} class="on"{% endif %}></i>{% endfor %}</span>
+  {% else %}<span class="bar" aria-hidden="true"><i style="width: {{ (100 * b.seen / b.total) | round(1) }}%"></i></span>{% endif %}
+  <a class="btn go" href="{{ b.url }}">{{ "再看一遍" if not r.next else "接着看" if r.started else "开始看" }}</a>
+  {% endif %}
+</div>
+{% endmacro %}
+
+{# 停下来等人的：做什么在实心按钮上，也能先看做好的，或者先不管它 #}
+{% macro stopped_obi(b) %}
+{% set t = b.stopped %}{% set home = "/courses/%d" % b.course.id %}
+{% set head, _, why = t.title.partition("：") %}
+<div class="obi">
+  {% if why %}<p class="where">{{ head }}</p>{% endif %}<h2>{{ why or head }}</h2>
+  <p class="why">{{ "前面做好的都在，不用重来。" if t.tone == "stop" and "都留着" in t.text else t.text }}</p>
+  {% if t.action %}<form method="post" action="{{ t.action }}">{{ part.csrf() }}{% for name, value in t.fields %}<input type="hidden" name="{{ name }}" value="{{ "shelf" if name == "back" else value }}">{% endfor %}<button class="btn go" data-busy="好，接着做…">{{ t.button }}</button></form>
+  {% else %}<a class="btn go" href="{{ home }}{{ t.href }}">{{ t.button }}</a>{% endif %}
+  <div class="or">{% if b.total %}<a class="btn plain" href="{{ b.url }}">先看做好的</a>{% endif %}
+    <form method="post" action="/ui/later">{{ part.csrf() }}<input type="hidden" name="token" value="{{ b.token }}"><button class="btn plain">先不管它</button></form></div>
+</div>
+{% endmacro %}
+
+{% block shelf %}
+<div class="shelf">
+  <header class="top">
+    <h1 class="brand"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16.2 5.3l3.8-1 3.1 15.5-3.9 1z"/></svg>课程书架</h1>
+    {% if everything %}<input class="find" type="search" id="course-filter" placeholder="找一门课" aria-label="找一门课" autocomplete="off">{% endif %}
+    {{ part.now(bar, bar.course > 0) }}
+    <a class="btn plain" href="/add">{{ part.icon("plus") }}加录音</a>
+    <button type="button" class="btn plain" data-dialog="flap-looks" aria-haspopup="dialog">{{ part.icon("look") }}外观</button>
+    <a class="btn plain" href="/settings">{{ part.icon("gear") }}设置</a>
+  </header>
+  <main id="main" tabindex="-1">
+  {% if not big %}
+  <section class="stage empty"><div class="stand first"><div class="book blank"><div class="obi"><h2>书架还是空的</h2><p class="why">先开一门课，再把上课的录音放进来。笔记和考点会自动整理好。</p><a class="btn go" href="/courses/new">开第一门课</a></div></div><p class="label"></p></div></section>
+  {% else %}
+  <div id="shelves">
+  <section class="stage">
+    <div class="stand first{{ ' waits' if waits }}" data-cover="{{ big.cover }}">
+      <div class="book">
+        {% if not waits %}<a class="whole" href="{{ big.url }}" tabindex="-1" aria-hidden="true"></a>{% endif %}
+        {{ cover(big) }}{% if big.slip_note %}<span class="tab-note">{{ big.slip_note }}</span>{% endif %}
+        {{ stopped_obi(big) if waits else obi(big) }}
+      </div>
+      <div class="label"><span>{{ size(big) }}</span>
+        {% if big.doing and big.total %}<span>{{ big.doing }}，不用等它</span>
+        {% elif big.upcoming %}<button type="button" class="btn plain" data-dialog="exam-day" title="改考试日期">{{ big.exam | cn_date }}考试</button>
+        {% elif big.lectures and not waits %}<button type="button" class="btn plain" data-dialog="exam-day">哪天考试？填一下</button>{% endif %}</div>
+    </div>
+    {% if not waits and big.big and big.big.next and big.big.next.quote %}
+    <a class="say" href="{{ big.url }}"><blockquote class="kw"><span class="hl" data-words>{{ big.big.next.quote.text }}</span></blockquote><p>{{ big.teacher }}，{{ big.big.next.quote.where }}上说的</p></a>
+    {% elif not waits and big.big and big.big.exam_left %}{# 下一个没有老师的话：说说会考的还剩几个，点了只看这些 #}
+    <a class="say left" href="{{ big.exam_url }}"><p><span class="hl">老师说会考的</span>，还有 {{ big.big.exam_left | length }} 个没看</p><ul>{% for point in big.big.exam_left[:3] %}<li>{{ point.name }}</li>{% endfor %}</ul></a>
+    {% endif %}
+    {% if beside %}<div class="rest n{{ beside | length }}">{% for b in beside %}{{ small(b) }}{% endfor %}</div>{% endif %}
+  </section>
+  {% for tier in tiers %}<section class="tier">{% for b in tier %}{{ small(b) }}{% endfor %}</section>{% endfor %}
+  </div>
+  {% if everything %}<section class="tier found" id="found" hidden>{% for b in everything %}{{ small(b) }}{% endfor %}<p class="none" id="no-course" hidden>没有这个名字的课。</p></section>{% endif %}
+  {% endif %}
+  </main>
+</div>
+{% if big %}{{ part.exam_dialog(big.course, big.exam) }}{% endif %}
+<script defer src="/static/shelf.js?v={{ static_version }}"></script>
+{% endblock %}

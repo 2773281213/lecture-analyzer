@@ -14,7 +14,7 @@ from .test_web_analysis import _client
 
 
 def _chip_block(page: str) -> str:
-    start = page.index('class="qa-num-chips no-print"')
+    start = page.index('class="qa-quick-grid qa-num-chips no-print"')
     return page[start:page.index("</nav>", start)]
 
 
@@ -24,7 +24,7 @@ def test_non_choice_homework_gets_number_chips(m1_env):
     turn_id = _add_turn(m1_env, 1, "作业", _multi_result(grounded=4, total=4))
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
     chips = _chip_block(page)
-    assert "跳到题目：" in chips
+    assert "跳到第 1 题" in chips
     assert f'href="#qa-t{turn_id}-q1"' in chips and f'href="#qa-t{turn_id}-q4"' in chips
     assert "qa-basis-course" not in chips
 
@@ -43,7 +43,10 @@ def test_mixed_choice_and_short_homework_still_gets_chips(m1_env):
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=2").text
     assert 'class="qa-quick-key"' in page  # 选择题仍有答案速查
     chips = _chip_block(page)
-    assert f'href="#qa-t{turn_id}-q1"' in chips and f'href="#qa-t{turn_id}-q7"' in chips
+    # 有答案的在速查里，题号这一排只列没有答案可查的，两边合起来一题不少
+    quick = page.split('class="qa-quick-key"', 1)[1].split("</details>", 1)[0]
+    assert f'href="#qa-t{turn_id}-q1"' in quick and f'href="#qa-t{turn_id}-q1"' not in chips
+    assert f'href="#qa-t{turn_id}-q7"' in chips
     assert "qa-basis-none" in chips  # 没找到依据的那几题用虚框标出来
 
 

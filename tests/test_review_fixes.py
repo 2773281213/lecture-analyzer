@@ -91,7 +91,7 @@ def test_fallback_is_lazy_and_probe_ignores_fallback(monkeypatch):
     monkeypatch.setenv("PRI_KEY", "sk-primary")
     monkeypatch.delenv("MISSING_FB_KEY", raising=False)
 
-    # 仅创建主模型时不应提前初始化备用档案（否则缺少备用密钥会直接失败）
+    # 仅创建主模型时不应提前初始化备用模型（否则缺少备用密钥会直接失败）
     provider = create_provider(primary)
     assert isinstance(provider, FallbackProvider)
     assert provider._fallback is None
@@ -182,7 +182,7 @@ def test_extract_slides_and_exam_plan_report_fallback_profile(m1_env, monkeypatc
     primary_profile = make_profile(name="claude", adapter="anthropic", model="claude-primary")
     fallback_profile = make_profile(name="gemini", adapter="openai_compat", model="gemini-fallback")
 
-    # 1. extract_lecture 触发拒答回退时应记录备用档案
+    # 1. extract_lecture 触发被拒绝时换一个时应记录备用模型
     extract_fb = FallbackProvider(
         FakeProvider([RefusalError("blocked")], primary_profile),
         FakeProvider([json.dumps(LECTURE_NOTES, ensure_ascii=False)], fallback_profile),
@@ -192,7 +192,7 @@ def test_extract_slides_and_exam_plan_report_fallback_profile(m1_env, monkeypatc
     )
     assert extracted.fallback_used and extracted.used_profile.model == "gemini-fallback"
 
-    # 2. match_lecture 触发拒答回退时应记录备用档案
+    # 2. match_lecture 触发被拒绝时换一个时应记录备用模型
     slides_fb = FallbackProvider(
         FakeProvider([RefusalError("blocked")], primary_profile),
         FakeProvider([json.dumps({"ranges": [{"file": 1, "start": 1, "end": 1}], "note": ""})], fallback_profile),

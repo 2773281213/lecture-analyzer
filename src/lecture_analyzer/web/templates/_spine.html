@@ -1,0 +1,17 @@
+{# 书脊：课内每一页的左边。去哪、换一本、更多、正在做的事、外观都在这里 #}
+{% set at = {"review": "review", "course": "course", "lecture": "course", "qa": "qa"}.get(nav, "") %}
+{% set url = "/courses/%d" % course.id %}
+<nav class="spine" aria-label="{{ course.name }}">
+  <a class="home" href="/">{{ ui_part.icon("back") }}书架</a>
+  {% if bar.courses | length > 1 %}<button type="button" class="swap" data-dialog="flap-swap" aria-haspopup="dialog" title="换一本" aria-label="{{ course.name }}，换一本">{{ slip(course.name) }}</button>
+  {% else %}<span class="swap">{{ slip(course.name) }}</span>{% endif %}
+  <ul>
+    {% for key, label, href in [("review", "看重点", "/review"), ("course", "每节课", ""), ("qa", "问问题", "/qa")] %}
+    <li><a href="{{ url }}{{ href }}"{% if at == key %} aria-current="page"{% endif %}>{{ label }}</a></li>
+    {% endfor %}
+    <li><button type="button" data-dialog="flap-more" aria-haspopup="dialog" aria-expanded="false" aria-controls="flap-more"{% if not at %} aria-current="true"{% endif %}>更多</button></li>
+  </ul>
+  <div class="foot-art">{{ ui_part.art(bar.cover) }}</div>
+  {{ ui_part.now(bar) }}
+  <button type="button" class="looks-btn" data-dialog="flap-looks" aria-haspopup="dialog">{{ ui_part.icon("look") }}外观</button>
+</nav>

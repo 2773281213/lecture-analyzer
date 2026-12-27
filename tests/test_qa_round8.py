@@ -198,7 +198,7 @@ def test_r8_multi_reuses_review_types_and_strips_phantom_other(m1_env, monkeypat
 
 
 def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
-    """单讲 Harness 收紧工作区目录、预览标注 Harness 并发上限、100 题摘要不被中途截半。"""
+    """单讲 Harness 收紧工作区目录、预览标注 Harness 同时几个、100 题摘要不被中途截半。"""
     harness_qa = HarnessChannel(
         name="claude_local", harness="claude-code", model="opus", vision=True,
         workspace_access=True, max_concurrency=3,
@@ -209,7 +209,7 @@ def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
     from lecture_analyzer.llm.harness.workspace import wrap_workspace_hint
     assert unscoped_sys == "BASE" + wrap_workspace_hint(WORKSPACE_HINT)
 
-    # 预览在 qa 为 Harness 时暴露订阅标识与并发上限，app.js 中区分 Harness 与未填 API 单价
+    # 预览在 qa 为 Harness 时暴露订阅标识与同时几个，qa.js 中区分 Harness 与未填 API 单价
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         cid, _ = _seed_two_lectures(library, m1_env.media)
         hw = "\n".join(
@@ -225,8 +225,8 @@ def test_r8_harness_scoped_workspace_preview_and_100_turn_summary(m1_env):
     assert prev["answer_is_harness"] is True and prev["answer_concurrency"] == 3
     assert prev["cost_low_usd"] is None and prev["answer_calls"] == 3
 
-    app_js = (Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web" / "static" / "app.js").read_text(encoding="utf-8")
-    assert "使用本机 Harness 订阅额度" in app_js and "未填模型单价，无法估算费用" in app_js
+    app_js = (Path(__file__).resolve().parents[1] / "src" / "lecture_analyzer" / "web" / "static" / "qa.js").read_text(encoding="utf-8")
+    assert "用订阅额度，不另外收费" in app_js and "没填单价算不出多少钱" in app_js
 
     # 100 题紧凑摘要全部保留到第 100 题
     items100 = [
@@ -310,7 +310,7 @@ def test_r8_reask_deduction_error_priority_and_partial_error_note(m1_env, monkey
     assert "部分批次回答失败" in html  # note 已渲染到页面
     assert html.count('name="reask_mode" value="unsolved"') == 1  # 只放在最新一轮多题作业
     assert f'name="reask_turn" value="{turn2}"' in html
-    assert "重答当前仍失败/未找到的 15 题" in html  # 50 里已解 35（初始 5 + turn2 30），只剩 21..35 共 15 题
+    assert "把没答成和没找到的 15 题再问一次" in html  # 50 里已解 35（初始 5 + turn2 30），只剩 21..35 共 15 题
 
     # 即使伪造或提交旧轮 reask_turn=turn1，服务端仍按当前未解决集合仅队列 21..35（15 题）
     r_deduct = client.post(

@@ -8,6 +8,8 @@
 - 暂停：排队中或进行中 → 已暂停（进行中的子进程被结束，之后写回的进度和结果同样不生效）；
   继续：已暂停 → 排队中，按原来的编号排队，已完成的步骤、已识别的页不重做；
 - 重试：失败或已取消的任务按同样的参数重新提交一个新任务（旧任务留在列表里，看得出失败原因）；
+- 从某一步起重做的任务，继续和重试时参数里多一项 since（最早提出重做的时间）：在它之后重做好的步骤不再做一遍。
+  用户重新点「重做」是新任务，没有这一项，全部重做；
 - 清理：删除失败和已取消的任务记录（只是任务记录：已处理好的内容、已完成的步骤都不在任务表里，不受影响）；
 - 书架关闭（或上次意外退出）时没做完的任务标为已暂停，打开后点「继续」接着做；已暂停的任务保持暂停。
 - 任务没结束时照样可以删除、移动其他讲，追加节，删除其他资料：只有正在处理或点名用到那一讲、那份资料的任务才挡住
@@ -32,23 +34,24 @@ class JobKind:
 
 
 JOB_KINDS: dict[str, JobKind] = {
-    "run": JobKind("处理讲", "heavy"),
-    "rebuild": JobKind("重建课程记忆", "heavy"),
-    "exam_plan": JobKind("分析考试方案", "heavy"),  # 与处理讲排在同一队列：要读处理讲刚写好的转写
+    "run": JobKind("整理录音", "heavy"),
+    "rebuild": JobKind("重新给考点分章", "heavy"),
+    "exam_plan": JobKind("找考试说明", "heavy"),  # 与处理讲排在同一队列：要读处理讲刚写好的转写
     "import_material": JobKind("导入资料", "heavy"),
-    "process_material": JobKind("处理资料", "heavy"),
-    "download_models": JobKind("下载本地模型", "heavy"),
-    "report": JobKind("生成考前报告", "light"),
-    "review": JobKind("生成 / 更新总复习", "light"),
-    "qa": JobKind("问答", "light"),
+    "process_material": JobKind("识别资料", "heavy"),
+    "download_models": JobKind("下载录音转文字的模型", "heavy"),
+    "report": JobKind("写考前报告", "light"),
+    "review": JobKind("写讲义", "light"),
+    "qa": JobKind("问问题", "light"),
+    "handoff_import": JobKind("把 AI 整理好的资料存进书架", "light"),
 }
 LANES = ("heavy", "light")
 ACTIVE_STATES = ("queued", "running")
 FINISHED_STATES = ("done", "failed", "cancelled")
 RETRYABLE_STATES = ("failed", "cancelled")
-STATE_LABELS = {"queued": "排队中", "running": "进行中", "paused": "已暂停", "done": "完成", "failed": "失败",
-                "cancelled": "已取消"}
-INTERRUPTED = "书架程序关闭时还没做完，已暂停：点「继续」接着做（已完成的步骤不会重做）"
+STATE_LABELS = {"queued": "排着队", "running": "正在做", "paused": "停下了", "done": "做完了", "failed": "没做成",
+                "cancelled": "不做了"}
+INTERRUPTED = "软件关掉时还没做完，先停下了：点「继续」接着做，做好的部分都留着"
 MAX_PROGRESS_CHARS = 500
 
 
@@ -82,6 +85,16 @@ class Job:
     @property
     def retryable(self) -> bool:
         return self.state in RETRYABLE_STATES
+
+    @property
+    def since(self) -> str:
+        """重做是什么时候提出的：接着做的任务沿用最早那一次的时间。"""
+        return str(self.params.get("since") or self.created_at)
+
+    @property
+    def continued_params(self) -> dict[str, Any]:
+        """接着做这个任务用的参数；没有要求重做的，本来就只做没做完的步骤，原样返回。"""
+        return {**self.params, "since": self.since} if self.kind == "run" and self.params.get("force") else self.params
 
 
 def _now() -> str:
@@ -144,9 +157,10 @@ class JobStore:
                             " WHERE id = ? AND state IN ('queued', 'running')", (_now(), job_id))
 
     def resume(self, job_id: int) -> bool:
-        """已暂停 → 排队中；不是暂停状态时返回 False。"""
-        return self._change("UPDATE job SET state = 'queued', updated_at = ? WHERE id = ? AND state = 'paused'",
-                            (_now(), job_id))
+        """已暂停 → 排队中，已经重做好的步骤不再做一遍；不是暂停状态时返回 False。"""
+        params = _params_json(self.get(job_id).continued_params)
+        return self._change("UPDATE job SET state = 'queued', params = ?, updated_at = ? WHERE id = ? AND state = 'paused'",
+                            (params, _now(), job_id))
 
     def pause_interrupted(self) -> int:
         """书架关闭（或上次意外退出）时没做完的任务：排队中、进行中 → 已暂停，进度说明写明原因，返回几个。
@@ -194,11 +208,18 @@ class JobStore:
         rows = self.conn.execute("SELECT * FROM job WHERE state = 'paused' ORDER BY id")
         return [_job(row) for row in rows]
 
+    def last_of_kind(self, course: Course, kind: str) -> Job | None:
+        """这门课这一类任务里最近提交的一个。"""
+        row = self.conn.execute("SELECT * FROM job WHERE course_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                                (course.id, kind)).fetchone()
+        return _job(row) if row else None
+
     def retry_candidates(self) -> list[Job]:
         """「全部重试」要重新提交的任务：同一门课、同一类型、同样参数的任务只看最新的一个，它失败或被取消时才算
-        （后来已经重新提交并完成、或者还在排队/进行中/暂停的，不再重复提交）。按提交顺序。"""
+        （后来已经重新提交并完成、或者还在排队/进行中/暂停的，不再重复提交）。接着做的和原来那个算同样的。按提交顺序。"""
         rows = self.conn.execute(
-            "SELECT * FROM job WHERE id IN (SELECT MAX(id) FROM job GROUP BY course_id, kind, params)"
+            "SELECT * FROM job WHERE id IN"
+            " (SELECT MAX(id) FROM job GROUP BY course_id, kind, json_remove(params, '$.since'))"
             " AND state IN ('failed', 'cancelled') ORDER BY id")
         return [_job(row) for row in rows]
 
@@ -237,13 +258,18 @@ def unfinished_jobs(library: Library, course: Course) -> list[Job]:
     return sorted(jobs, key=lambda job: job.id)
 
 
+def organizing(library: Library, course: Course) -> bool:
+    """这门课是不是正在整理录音（排着队的、停下的不算）。"""
+    return any(job.kind == "run" and job.state == "running" for job in JobStore(library).active_jobs(course))
+
+
 def ensure_idle(library: Library, course: Course, action: str) -> None:
     """删除整门课之前：这门课不能有还没结束的任务（任务进程正在读写这些数据）。"""
     jobs = unfinished_jobs(library, course)
     if jobs:
-        names = "、".join(f"#{job.id} {job.label}" for job in jobs[:3])
-        raise LibraryError(f"「{course.name}」还有没结束的后台任务（{names}），请等它们完成或取消后再{action}"
-                           "（书架关闭时没做完的任务会变成已暂停，在「后台任务」里继续或取消即可）")
+        names = job_names(jobs)
+        raise LibraryError(f"「{course.name}」还有事没做完（{names}），等它们做完或者不做了，再{action}"
+                           "（关掉软件时没做完的会停下，在「处理记录」里点「接着做」或「不做了」）")
 
 
 # ---------- 删除或移动一讲、删除资料时：只看真正用到它的任务 ----------
@@ -279,10 +305,15 @@ def material_blockers(library: Library, course: Course, material_id: int) -> lis
             if _reading(job) or (job.kind == "report" and material_id in _ids(job.params.get("materials")))]
 
 
+def job_names(jobs: Sequence[Job]) -> str:
+    """给人看的：是哪几件事，同名的只写一次，最多三件。"""
+    return "、".join(list(dict.fromkeys(f"「{job.label}」" for job in jobs))[:3])
+
+
 def ensure_unblocked(jobs: Sequence[Job], what: str, action: str) -> None:
     if jobs:
-        names = "、".join(f"#{job.id} {job.label}" for job in jobs[:3])
-        raise LibraryError(f"{what}正被后台任务用到（{names}），请等它们完成，或在「后台任务」里取消后再{action}")
+        names = job_names(jobs)
+        raise LibraryError(f"{what}还有别的事要用（{names}），等它们做完，或者在「处理记录」里点「不做了」，再{action}")
 
 
 def cancel_orphans(library: Library, course: Course, kind: str, key: str, target_id: int) -> list[Job]:

@@ -6,6 +6,8 @@ import io
 import zipfile
 from xml.etree import ElementTree as ET
 
+import pytest
+
 from lecture_analyzer.docx_render import DOCX_MIME, latex_to_readable, markdown_to_docx
 
 W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
@@ -49,6 +51,9 @@ def test_latex_keeps_unknown_commands_and_never_mangles_prices():
     assert latex_to_readable("未知 $\\foo{bar}$ 兜底") == "未知 \\foo{bar} 兜底"
     assert latex_to_readable("从 $50 降到 $20") == "从 $50 降到 $20"
     assert latex_to_readable("$H^+$ 与 $37^\\circ C$") == "H⁺ 与 37° C"
+    assert latex_to_readable("$r \\in [r_0, r_t]$，$C_1, \\dots$") == "r ∈ [r₀, r_t]，C₁, …"
+    assert latex_to_readable("$14^{\\prime\\prime}$") == "14′′"
+    assert latex_to_readable("$A \\xrightleftharpoons{\\text{酶}} B$") == "A —酶 ⇌ B"
 
 
 def test_latex_block_mode_strips_delimiters():
@@ -112,6 +117,37 @@ def test_latex_keeps_command_words_apart_from_units():
     assert latex_to_readable("$\\ln\\frac{x_t}{x_0}=\\mu t$") == "ln x_t/x₀=μt"
     assert latex_to_readable("$\\log\\frac{N_n}{N_0}$ 与 $3.32\\log N$") == "log N_n/N₀ 与 3.32log N"
     assert latex_to_readable("$\\uparrow$ 与 $\\downarrow$ 表示升降") == "↑ 与 ↓ 表示升降"
+
+
+@pytest.mark.parametrize(("latex", "readable"), [
+    (r"\frac{1}{x}\frac{dx}{dt}", "1/x · dx/dt"),  # 以前连成 1/xdx/dt
+    (r"\mu = \frac{1}{X} \, \frac{\mathrm{d}X}{\mathrm{d}t}", "μ = 1/X · dX/dt"),
+    (r"\frac{x_t}{x_0}\frac{N^{2}}{K_{s}}\frac{a}{b}", "x_t/x₀ · N²/K_s · a/b"),
+    (r"\frac{\mu}{\sigma}\frac{\alpha}{\beta}", "μ/σ · α/β"),
+    (r"\frac{(a+b)}{c}\frac{d}{(e+f)}", "(a+b)/c · d/(e+f)"),
+    (r"\left(\frac{a}{b}\right)\frac{c}{d}", "(a/b) · c/d"),
+    (r"\frac{\frac{a}{b}\frac{c}{d}}{e}", "(a/b · c/d)/e"),
+    (r"\mu_{\max}\frac{S}{K_s+S}X", "μ_max · S/(K_s+S) · X"),
+    (r"x^2\frac{1}{y}(z+1)", "x² · 1/y · (z+1)"),
+    (r"\frac{50}{0.1}10^{6}", "50/0.1 · 10⁶"),
+    (r"\frac{1}{t}\ln\frac{x}{x_0}", "1/t · ln x/x₀"),
+    (r"\frac{g}{\frac{a+b}{c+d}} = \frac{1}{(a+b)(c+d)}", "g/((a+b)/(c+d)) = 1/((a+b)(c+d))"),
+])
+def test_fractions_next_to_a_factor_are_shown_as_a_product(latex, readable):
+    assert latex_to_readable(latex, is_block=True) == readable == latex_to_readable(f"${latex}$")
+
+
+@pytest.mark.parametrize(("latex", "readable"), [
+    (r"\frac{a}{b}\cdot\frac{c}{d} + \frac{e}{f}", "a/b·c/d + e/f"),  # 已经写了运算符
+    (r"\frac{50}{0.1}\text{ PFU/mL}", "50/0.1 PFU/mL"),  # 单位、说明文字
+    (r"\frac{100}{10}\,\mu\text{m}", "100/10 μm"),
+    (r"2\frac{1}{3}", "2 1/3"),  # 带分数
+    (r"\frac{d}{dt}\frac{x}{V}", "d/dt x/V"),  # 求导
+    (r"\int\frac{dx}{x} = \Delta\frac{a}{b}", "∫dx/x = Δa/b"),
+    ("a = \\frac{b}{c}\nd = \\frac{e}{f}", "a = b/c\nd = e/f"),  # 两行是两个式子
+])
+def test_fractions_that_are_not_multiplied_get_no_product_sign(latex, readable):
+    assert latex_to_readable(latex, is_block=True) == readable
 
 
 def test_latex_escaped_underscore_stays_literal():

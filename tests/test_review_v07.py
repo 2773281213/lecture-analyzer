@@ -8,7 +8,7 @@ from lecture_analyzer.asr.base import Segment
 from lecture_analyzer.course import CourseSettings
 from lecture_analyzer.exam_plans import ExamPlan, ExamPlanStore, PlanQuestionType, PlanRule, legacy_review_plan_block
 from lecture_analyzer.knowledge import (
-    CourseMemory, HistorySignal, KnowledgePoint, LectureCache, ResolvedIntegration, ResolvedKP, StoredTypeMap,
+    CourseMemory, HistorySignal, LectureCache, ResolvedIntegration, ResolvedKP, StoredTypeMap,
 )
 from lecture_analyzer.library import Library
 from lecture_analyzer.pipeline import review as review_module
@@ -39,22 +39,21 @@ from lecture_analyzer.pipeline.review_types import (
 
     StoredTypeGroup,
     TargetType,
-    TypeAssignmentPlan,
     TypeEntryView,
     TypeGroupView,
     TypeReviewBook,
-    _resolve_classification,
     build_assignment_plan,
     cached_assignments,
     plan_type_review,
     render_type_review_markdown,
 )
+from lecture_analyzer.pipeline.type_judgement import _small_types
 from lecture_analyzer.pipeline.validate import validate_signals
 from lecture_analyzer.render import display_aliases
 from lecture_analyzer.schemas import KPTypeClassification, LectureNotes, ReviewChapter
 from lecture_analyzer.textnorm import demote_headings
 
-from .conftest import RoutingProvider, make_profile
+from .conftest import RoutingProvider, judge_by_notes, make_profile
 
 DB = "lecture.db"
 
@@ -301,9 +300,29 @@ def test_max_type_primary_truncates_and_estimate_matches_batches(tmp_path, examp
         assert [len(batch.primary) for batch in group.input.batches] == [15, 15]
 
         cfg = load_config(example_config)
-        estimate = review_types.estimate_type_review(cfg, course, planned, assign_plan, material, include_ready=True)
-        # 30 个主力按 20 一批均衡切成 2 批：估算与实际执行一致
+        estimate = review_types.estimate_type_review(cfg, course, planned, assign_plan, material)
+        # 还没有综合判断过：先判断 1 次；30 个主力按 20 一批均衡切成 2 批
+        assert estimate.calls == 3 and estimate.classify_calls == 1
+
+        # 综合判断过以后：考 40 道也最多备 30 个，其余进 extra，不再计归类那一次
+        store = ExamPlanStore(library)
+        store.save_draft(course, ExamPlan(exam_form="闭卷", question_types=[
+            PlanQuestionType(name="简答题", key="short", count=40)]).computed(), "m")
+        course = store.confirm(library.course_by_id(course.id))[0]
+        judge_by_notes(library, course)
+        material = CourseMaterial(library, course)
+        judged = plan_type_review(library, course, material=material)
+        [group] = [item for item in judged if item.input.target.name == "简答题"]
+        assert [kp.key for kp in group.input.primary] == list(range(1, MAX_TYPE_PRIMARY + 1))
+        assert [kp.key for kp in group.input.extra] == list(range(MAX_TYPE_PRIMARY + 1, MAX_TYPE_PRIMARY + 11))
+        assert [len(batch.primary) for batch in group.input.batches] == [15, 15]
+        assign_plan = build_assignment_plan(library, course, material)
+        estimate = review_types.estimate_type_review(cfg, course, judged, assign_plan, material)
         assert estimate.calls == 2 and estimate.classify_calls == 0
+        # 全部重来时连题型也重新判断一次：估算与 generate_type_review(regenerate_all=True) 一致
+        everything = review_types.estimate_type_review(cfg, course, judged, assign_plan, material, include_ready=True)
+        assert everything.calls == 3 and everything.classify_calls == 1
+
         # 少量知识点仍按 MIN_TYPE_KPS 从 ★ 补足（不因截断而少送）
         (tmp_path / "small").mkdir()
         small_lib, small_course, small_material = _priority2_course(tmp_path / "small", 4)
@@ -314,14 +333,12 @@ def test_max_type_primary_truncates_and_estimate_matches_batches(tmp_path, examp
 
 def test_classification_and_old_cache_cap_each_kp_at_two_types():
     """归类每个知识点最多 2 种题型；旧缓存里写了 3 种时只取前 2 种，不报错。"""
-    kp = KnowledgePoint(key=1, name="阿司匹林", chapter="总论", aliases=(), appearances=())
     targets = [TargetType("名词解释", "term", None, ()), TargetType("简答题", "short", None, ()),
               TargetType("论述题", "essay", None, ())]
-    plan = TypeAssignmentPlan(targets=targets, generic=False, note_map={}, unclassified=[kp], classify_fp="")
     output = KPTypeClassification.model_validate({"assignments": [
         {"kp": "K1", "question_types": ["名词解释", "简答题", "论述题"]}]})
     assert MAX_TYPE_ASSIGNMENTS == 2
-    assert _resolve_classification(output, plan) == {1: ["名词解释", "简答题"]}
+    assert _small_types(output.assignments[0], [], targets) == ["名词解释", "简答题"]
 
     stored = StoredTypeMap("fp", StoredTypeAssignments(assignments={1: ["名词解释", "简答题", "论述题"]}).model_dump_json(),
                            "fake-model", "2026-12-07T00:00:00")
@@ -352,7 +369,8 @@ def test_render_review_markdown_has_no_evidence_or_process_lines(tmp_path):
         assert [example["title"] for example in k1.examples] == ["剂量计算例题"]
 
         markdown = render_review_markdown(course, chapters)
-        assert "这个期末一定会考" not in markdown and "- 强调（" not in markdown
+        # 老师直接说会考的原话要带上，其他原话照旧不进导出
+        assert "课内原文：「这个期末一定会考」" in markdown and "【老师说会考】" in markdown and "- 强调（" not in markdown
         assert "<span" not in markdown and "<details" not in markdown
         assert "待重新生成" not in markdown and "还没有生成复习讲义" not in markdown
         assert "本章内容有更新" not in markdown
@@ -455,6 +473,7 @@ def test_type_review_group_records_material_fingerprint_and_format_version(tmp_p
     """按题型也改用材料指纹 + format_version：改提示词不再让所有题型一起变脏。"""
     library, course, _material = _priority2_course(tmp_path, 3)
     with library:
+        judge_by_notes(library, course)
         provider = RoutingProvider({"TypeReviewGroup": [json.dumps({
             "strategy_md": "先结论后机制",
             "entries": [{"kp": f"K{key}", "answer_md": f"要点{key}", "emphasis": [], "examples": []}

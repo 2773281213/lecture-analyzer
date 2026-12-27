@@ -169,16 +169,19 @@ def test_q4_all_vendor_files_exist_and_match_verified_sha256():
     for css_path in (
         VENDOR_DIR / "fonts" / "fonts.css",
         VENDOR_DIR / "katex" / "katex.min.css",
-        REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "style.css",
+        *sorted((REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static").glob("*.css")),
     ):
         css_text = css_path.read_text(encoding="utf-8")
         assert not re.search(r"url\(\s*['\"]?(?:https?:)?//", css_text, re.IGNORECASE), f"{css_path.name} 含外部 url"
         assert not re.search(r"@import\s+[^;]*(?:https?:)?//", css_text, re.IGNORECASE), f"{css_path.name} 含外部 @import"
 
-    style_css = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "style.css").read_text(encoding="utf-8")
-    for font_name in ('"Inter"', '"JetBrains Mono"', '"Noto Sans SC"', '"Noto Serif SC"', '"Microsoft YaHei UI"',
-                      '"Songti SC"', '"STZhongsong"', '"SimSun"', '"Malgun Gothic"'):
-        assert font_name in style_css, f"style.css 缺少预期字体回退 {font_name}"
+    # 界面字体和老师原话的字体都定在 shell.css 开头：中文、西文、韩文各有自带的和系统的两层
+    shell_css = (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / "shell.css").read_text(encoding="utf-8")
+    face, said = (re.search(rf"--{name}: ([^;]+);", shell_css).group(1) for name in ("font-ui", "font-said"))
+    for font_name in ('"Inter"', '"Noto Sans SC"', '"Noto Sans KR"', '"Microsoft YaHei UI"', '"Malgun Gothic"'):
+        assert font_name in face, f"--font-ui 缺少预期字体回退 {font_name}"
+    for font_name in ('"Noto Serif SC"', '"Songti SC"', '"SimSun"', '"Malgun Gothic"'):
+        assert font_name in said, f"--font-said 缺少预期字体回退 {font_name}"
 
 
 def test_q4_all_pages_have_zero_external_resource_links(m1_env):
@@ -231,6 +234,8 @@ def test_q4_all_pages_have_zero_external_resource_links(m1_env):
         ("课程设置", f"/courses/{m1_env.course_id}/settings"),
         ("讲阅读页", f"/lectures/{m1_env.lecture_id}"),
         ("总复习", f"/courses/{m1_env.course_id}/review"),
+        ("总复习·按题型", f"/courses/{m1_env.course_id}/review?mode=types"),
+        ("总复习·AI 整理", f"/courses/{m1_env.course_id}/review?mode=ai"),
         ("考前报告", f"/reports/{report_id}"),
         ("问答", f"/courses/{m1_env.course_id}/qa"),
         ("资料", f"/materials/{material.id}"),
@@ -247,14 +252,25 @@ def test_q4_all_pages_have_zero_external_resource_links(m1_env):
         assert resp.status_code == 200, f"{label} ({path}) 返回 {resp.status_code}"
         html = resp.text
         _assert_no_external_resources(html, f"{label} ({path})")
-        # 所有基于 base.html 的页面均先引入本地 fonts.css，再引入 style.css
+        # 所有页面都先引入本地 fonts.css，再引入 covers.css、shell.css 和自己那份；重做前的 style.css、app.js 已经删掉，谁都不能再引
         assert "/static/vendor/fonts/fonts.css?v=" in html, f"{label} 缺少本地 fonts.css"
-        assert html.index("/static/vendor/fonts/fonts.css?v=") < html.index("/static/style.css?v=")
+        order = [html.index(f"/static/{name}?v=") for name in ("vendor/fonts/fonts.css", "covers.css", "shell.css")]
+        own = re.findall(r'<link rel="stylesheet" href="/static/((?:shelf|review|lesson|pages)\.css)\?v=', html)
+        assert len(own) == 1 and html.index(f"/static/{own[0]}") > order[-1], f"{label} 应该只引用自己那份样式"
+        assert order == sorted(order) and '<html class="ui"' in html and "/static/shell.js?v=" in html, label
+        for name in set(re.findall(r"/static/([^?\"']+)\?v=", html)):
+            assert (REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static" / name).is_file(), f"{label} 引用了不存在的 {name}"
 
         if label in katex_pages:
             css_pos = html.index("/static/vendor/katex/katex.min.css?v=")
+            katex_js = "/static/vendor/katex/katex.min.js?v="
+            if label == "总复习":  # 新版式：review.js 自己画公式，排在 KaTeX 后面
+                auto = html.index("/static/vendor/katex/contrib/auto-render.min.js?v=")
+                assert css_pos < html.index(katex_js) < auto < html.index("/static/review.js?v=")
+                assert len(re.findall(r'<script defer src="/static/(?:vendor/katex/|review\.js)', html)) == 3
+                continue
             reader_pos = html.index("/static/reader.js?v=")
-            katex_pos = html.index("/static/vendor/katex/katex.min.js?v=")
+            katex_pos = html.index(katex_js)
             auto_pos = html.index("/static/vendor/katex/contrib/auto-render.min.js?v=")
             assert css_pos < reader_pos < katex_pos < auto_pos, f"{label} 的 KaTeX 资源顺序错误"
             assert re.search(
@@ -266,12 +282,12 @@ def test_q4_all_pages_have_zero_external_resource_links(m1_env):
                 html,
             )
 
-    # 错误页（404）也基于 base.html，同样不得有外部资源链接
+    # 错误页（404）也基于 layout.html，同样不得有外部资源链接
     err_resp = client.get("/courses/999999")
     assert err_resp.status_code == 404
     _assert_no_external_resources(err_resp.text, "错误页 (/courses/999999)")
 
-    # 桌面首次设置页 setup.html（无 HTTP 服务，直接内联 style.css）：不得有任何外链或相对/本地 URL 坏链
+    # 桌面首次设置页 setup.html（无 HTTP 服务，直接内联 shell.css 和 pages.css）：不得有任何外链或相对/本地 URL 坏链
     setup_html = setup_page()
     _assert_no_external_resources(setup_html, "setup.html")
     assert "/static/" not in setup_html
@@ -301,7 +317,7 @@ def test_q4_static_version_tracks_vendor_subdirs_and_computes_once_on_startup(tm
     static_root = tmp_path / "static"
     katex_file = static_root / "vendor" / "katex" / "katex.min.js"
     font_file = static_root / "vendor" / "fonts" / "inter-latin-wght-normal.woff2"
-    style_file = static_root / "style.css"
+    style_file = static_root / "shell.css"
     for p in (katex_file, font_file, style_file):
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"v1")

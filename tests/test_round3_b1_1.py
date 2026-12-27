@@ -123,14 +123,15 @@ def test_d1_settings_page_does_not_say_direct_official_for_gemini(m1_env, monkey
 # ---------- C-1 / B-1：欢迎页顺序、单表单保存、单模型快速配置、页内获取可用型号 ----------
 
 
-def test_welcome_page_puts_guide_and_models_before_appearance(m1_env):
-    """/settings?welcome=1 将欢迎引导与「模型和密钥」置顶到「外观」之前；常规 /settings 外观仍在上方。"""
+def test_welcome_page_puts_guide_first_and_opens_add_account(m1_env):
+    """第一次用时引导在最上面、「加一个」展开着；平时没有引导、收着。"""
     client = _client(m1_env)
     welcome_html = client.get("/settings?welcome=1").text
     assert welcome_html.index('id="welcome-guide"') < welcome_html.index('id="models"') < welcome_html.index('id="appearance"')
 
     normal_html = client.get("/settings").text
-    assert normal_html.index('id="appearance"') < normal_html.index('id="models"')
+    assert '<details class="fold" id="add-account" open>' in welcome_html
+    assert 'id="welcome-guide"' not in normal_html and '<details class="fold" id="add-account">' in normal_html
 
 
 def test_single_form_can_save_model_url_and_key_together(m1_env, memory_keyring, monkeypatch):
@@ -170,7 +171,7 @@ def test_quick_single_model_applies_compatible_steps_and_keeps_comments(m1_env, 
     _post(client, "/settings/models/deepseek", model="deepseek-chat", base_url="https://api.deepseek.com")
     resp2 = _post(client, "/settings/steps/quick", profile="deepseek")
     page = client.get(resp2.headers["location"]).text
-    assert "跳过" in page and "课件和资料逐页识别" in page
+    assert "没有交给它" in page and "识别课件和资料" in page
     cfg2 = load_config(m1_env.cfg.root / "config.toml")
     assert cfg2.steps["extract"] == "deepseek" and cfg2.steps["page_digest"] == "claude"
 

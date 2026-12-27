@@ -339,7 +339,7 @@ def test_harness_presets_moved_and_config_edit_delegates():
         assert raw == preset.as_dict()
         assert raw["base_name"] == preset.base_name
         assert "kind" not in raw
-    with pytest.raises(config_edit.ConfigError, match="不支持的本机 Harness"):
+    with pytest.raises(config_edit.ConfigError, match="不认识这个工具"):
         config_edit.harness_preset("bogus")
     with pytest.raises(KeyError):
         presets.harness_preset("bogus")

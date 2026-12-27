@@ -1,0 +1,398 @@
+/* 每节课、一节课、考试、课件、课程设置、加录音、新开一门课、核对分讲。变量和公用的零件在 shell.css，这里只写这几页自己的。 */
+
+/* 换封面 */
+.covers { display: flex; flex-wrap: wrap; gap: .7rem; }
+.covers label { position: relative; cursor: pointer; }
+.covers input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
+.covers .mini { position: relative; display: block; width: 4.25rem; height: 5.75rem; overflow: hidden; background: var(--cover); border-radius: 2px 5px 5px 2px; }
+.covers .art { position: absolute; inset: 0; width: 100%; height: 100%; }
+.covers :checked ~ .mini { outline: 3px solid var(--text); outline-offset: 3px; }
+.covers :focus-visible ~ .mini { outline: 3px dashed var(--text); outline-offset: 6px; }
+
+/* ================= 一门课里的三页，看哪一页由 <html data-panel> 定 ================= */
+section[data-panel] { display: none; }
+html[data-panel="chapters"] #chapters, html[data-panel="exam-plan"] #exam-plan, html[data-panel="materials"] #materials { display: block; }
+
+.wrap > .strip-note, [data-live] > .strip-note, #notice .strip-note { margin-bottom: 1.25rem; }
+.strip-note form.btns { flex: none; }
+.strip-note .why p { max-height: 12rem; overflow-y: auto; }
+.empty { padding: 2rem 0; color: var(--text-2); }
+.btns.after { margin-top: .75rem; }
+.tag { display: inline-flex; align-items: center; padding: .05rem .6rem; border: 1px solid var(--line); border-radius: 1rem; font-size: var(--t-note); }
+[data-for] { min-width: 0; }
+
+/* ================= 每节课：一本书的目录页 ================= */
+.chapters { list-style: none; padding: 0; }
+.chapters > li { border-radius: var(--round); margin-inline: -1rem; }
+.chapters > li > a { display: grid; grid-template-columns: 3rem minmax(0, 1fr) auto; gap: 0 1rem; align-items: baseline; padding: .85rem 1rem; border-radius: var(--round); line-height: 1.55; }
+.chapters > li > a:hover { background: var(--hover); }
+.chapters .n { font: 900 1.5rem/1.2 var(--font-book); color: var(--go); text-align: right; }
+.chapters .t { font-size: 1.1875rem; font-weight: 700; overflow-wrap: anywhere; }
+.chapters .m { font-size: var(--t-note); color: var(--text-2); white-space: nowrap; }
+.chapters .d { grid-column: 2 / -1; display: flex; flex-wrap: wrap; align-items: center; gap: .15rem .75rem; font-size: var(--t-note); color: var(--text-2); }
+.chapters .d b { color: var(--go); }
+/* 这一讲现在怎么样：写在这一行下面，按钮也在这里 */
+.chapters .state { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .35rem 1rem; margin-left: 4rem; padding: 0 1rem .9rem; }
+.chapters .state p { font-size: var(--t-ui); font-weight: 500; line-height: 1.5; }
+.chapters .state.stopped p { color: var(--bad); }
+.chapters .state .btn { min-width: 6rem; }
+/* 一条带子：写进笔记的部分，或者做到哪一步 */
+.tape { position: relative; grid-column: 1; display: block; height: .4rem; max-width: 26rem; background: var(--line); border-radius: 2px; overflow: hidden; }
+.tape i { position: absolute; top: 0; bottom: 0; background: var(--text-3); }
+.tape.live i { background: var(--go); }
+.finder { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; margin-bottom: 1rem; }
+.finder .find { flex: 1 1 18rem; max-width: 28rem; }
+.tags { display: flex; flex-wrap: wrap; gap: .25rem; }
+.tags a { display: inline-flex; align-items: center; min-height: var(--tap); padding: 0 .8rem; border-radius: var(--round); font-size: 1rem; }
+.tags a:hover { background: var(--hover); }
+.tags a[aria-current] { background: var(--hover); font-weight: 700; }
+
+/* ================= 一节课 ================= */
+.lesson-page { display: flex; flex-direction: column; scroll-padding: 1.5rem 0 5rem; }
+.lesson { flex: 1 0 auto; width: 100%; display: grid; align-content: start; grid-template-columns: minmax(0, 19rem) minmax(0, 1fr); gap: 0 3.5rem; padding: 2.5rem 3.25rem 0 2.75rem; max-width: 78rem; margin: 0 auto; }
+.body { min-width: 0; padding-bottom: 5rem; }
+.lesson[data-view="notes"] [data-for="said"], .lesson[data-view="said"] [data-for="notes"] { display: none; }
+.side { position: sticky; top: 2.25rem; align-self: start; display: flex; flex-direction: column; max-height: calc(100vh - 3.5rem); padding: .25rem; }
+.lesson-page:has(.player) .side { max-height: calc(100vh - 7.25rem); }
+.side h1 { font: 900 2.125rem/1.35 var(--font-book); overflow-wrap: anywhere; }
+.side h1.long { font-size: 1.5rem; line-height: 1.4; }
+.side h1.very { font-size: 1.1875rem; line-height: 1.5; }
+.side > .note { margin: .5rem 0 1.1rem; }
+.two { display: flex; flex: none; gap: .5rem; margin-bottom: 1rem; }
+.two .btn { flex: 1; padding-inline: .5rem; }
+.toc { display: flex; flex-direction: column; flex: 0 1 auto; min-height: 7rem; overflow: hidden auto; }
+.toc summary { display: none; }
+.sections { position: relative; list-style: none; padding: 0; }
+.sections a { display: flex; align-items: center; gap: .5rem; min-height: var(--tap); padding: .45rem .75rem; border-radius: var(--round); font-size: 1rem; line-height: 1.5; color: var(--text-2); }
+.sections a:hover { background: var(--hover); color: var(--text); }
+.sections a[aria-current] { color: var(--text); font-weight: 700; background: var(--hover); box-shadow: inset .25rem 0 0 var(--go); }
+.sections .seen { flex: none; margin-left: auto; font-size: var(--t-note); font-weight: 400; color: var(--text-3); }
+.sections a:focus-visible, .side .btn:focus-visible { outline-offset: -3px; }
+.finding .note { min-height: 1.6em; margin-top: .25rem; }
+.turn { flex: none; display: flex; flex-wrap: wrap; justify-content: space-between; margin-top: .75rem; padding-top: .6rem; border-top: 1px solid var(--line); }
+.turn .btn { padding-inline: .6rem; gap: .25rem; font-size: 1rem; }
+
+.notes > * + *, #examples > * + * { margin-top: 3rem; }
+.notes > .outline { margin-top: 2.5rem; }
+.part > h2, .part > header h2 { font: 900 1.625rem/1.4 var(--font-book); }
+.part > h2 { margin-bottom: .6rem; }
+.part > header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 1rem; margin-bottom: .5rem; }
+.part .now-tag { display: none; color: var(--go); font-size: var(--t-note); }
+.part.is-playing .now-tag { display: inline; }
+/* 时间：录音在本机时是播放按钮 */
+.time { display: inline-flex; align-items: center; gap: .4rem; min-height: 2rem; padding: 0 .5rem; margin-left: -.5rem; border-radius: var(--round); font-size: var(--t-note); font-variant-numeric: tabular-nums; color: var(--text-2); }
+.time::before { content: ""; border: solid transparent; border-width: .3rem 0 .3rem .48rem; border-left-color: var(--go); }
+.time[data-hear]::before { display: none; }
+.time[data-hear] { padding: 0; margin: 0; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: .3em; }
+.time:hover { background: var(--hover); color: var(--text); }
+.link.see { min-height: 2rem; font-size: var(--t-note); color: var(--text-2); }
+/* 老师的话 */
+.quotes { list-style: none; padding: 0; margin: 0 0 .75rem; display: grid; gap: .5rem; }
+.quotes .fold > * + * { margin-top: .5rem; }
+.quote .under, .quotes .under { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 .75rem; font-size: var(--t-note); line-height: 1.9; color: var(--text-2); }
+.orig summary { list-style: none; cursor: pointer; text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: .3em; }
+.orig summary:hover { text-decoration-color: currentColor; }
+.orig[open] { flex: 1 0 100%; order: 5; }
+.orig p { font: 400 1.0625rem/1.75 var(--font-said); color: var(--text); padding: .15rem 0 .35rem; }
+.foot { margin-top: .9rem; font-size: var(--t-note); line-height: 1.8; color: var(--text-2); }
+.foot p:last-child { display: flex; flex-wrap: wrap; gap: 0 1.25rem; }
+.other-ways { margin: .5rem 0 -.5rem -1.1rem; }
+.outline ol { padding-left: 1.5rem; line-height: 1.8; }
+.next-lesson { margin-top: 3rem; }
+
+.lines { list-style: none; padding: 0; }
+.lines li { display: grid; grid-template-columns: 4.25rem minmax(0, 1fr); gap: 1rem; padding: .35rem .75rem; margin-inline: -.75rem; border-radius: var(--round); font: 400 1.125rem/1.75 var(--font-said); }
+.lines time { font: 400 var(--t-note)/2.1 var(--font-ui); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.lines.can-play li { cursor: pointer; }
+.lines.can-play li:hover { background: var(--hover); }
+.lines .on { background: var(--hover); box-shadow: inset .25rem 0 0 var(--go); font-weight: 700; }
+.lines li:focus-visible { outline-offset: -3px; }
+.said-box { padding-bottom: 30vh; }
+.screen { position: sticky; top: 0; z-index: 3; display: grid; justify-items: center; padding: .5rem 0; margin-bottom: .75rem; background: var(--page); }
+.screen video { max-width: 100%; max-height: 42vh; border-radius: var(--round); background: #000; }
+
+/* 播放条：录音在本机才有，贴在书页最底下 */
+.player { position: sticky; bottom: 0; z-index: 5; flex: none; display: flex; align-items: center; gap: .9rem; min-height: 3.5rem; padding: .25rem 1.5rem .25rem 1.75rem; background: var(--page); box-shadow: 0 -1px 0 var(--line), 0 -.5rem 1.25rem rgb(var(--shade) / calc(var(--shade-a) * .35)); }
+.player > :is(audio, .bare-video) { width: 100%; max-height: 40vh; }
+.player .play { flex: none; display: grid; place-items: center; width: var(--tap); height: var(--tap); border-radius: 50%; background: var(--text); color: var(--page); }
+.player .play::before { content: ""; border: solid transparent; border-width: .5rem 0 .5rem .8rem; border-left-color: currentColor; margin-left: .2rem; }
+.player .play.on::before { border-width: 0 .24rem; border-color: currentColor; width: .85rem; height: .95rem; margin: 0; }
+.clock { flex: none; font-size: var(--t-note); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.clock .all { color: var(--text-2); }
+.track { position: relative; flex: 1 1 10rem; min-width: 6rem; height: var(--tap); cursor: pointer; }
+.track i { position: absolute; top: 50%; height: .4rem; margin-top: -.2rem; border-radius: 2px; pointer-events: none; }
+.track .line { left: 0; right: 0; background: var(--line); }
+.track .band { background: var(--line); box-shadow: 1px 0 0 var(--page), -1px 0 0 var(--page); pointer-events: auto; }
+.track .band.at { background: var(--text-3); }
+.track .lost { pointer-events: auto; background: repeating-linear-gradient(-45deg, var(--edge) 0 2px, transparent 2px 6px), var(--page); }
+.track .lost.off { opacity: .6; }
+.track .done { left: 0; width: 0; background: var(--go); }
+.track .dot { width: .6rem; height: .6rem; margin: -1.05rem 0 0 -.3rem; border-radius: 50%; background: var(--mark); box-shadow: 0 0 0 1px var(--mark-on); pointer-events: auto; }
+.track .head { width: .9rem; height: .9rem; margin: -.45rem 0 0 -.45rem; border-radius: 50%; background: var(--text); left: 0; }
+.menu.up .pop { top: auto; bottom: calc(100% + .4rem); min-width: 17rem; }
+.menu.up .pop .note { padding: .4rem .8rem; }
+.rates { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .4rem; padding: .4rem; }
+.player .btn { padding-inline: .7rem; font-size: 1rem; }
+.follow { font-size: 1rem; white-space: nowrap; }
+
+/* ================= 一件事一行，点开才是表单：管理这一讲、课程设置最下面 ================= */
+.act > summary { list-style: none; }
+.act > summary::after { content: ""; grid-column: 3; grid-row: 1 / span 2; width: .5rem; height: .5rem; border: solid var(--text-3); border-width: 0 2px 2px 0; transform: rotate(45deg) translate(-2px, -2px); }
+.act > summary.do { grid-template-columns: minmax(0, 1fr) auto auto; }
+.act[open] > summary::after { transform: rotate(-135deg) translate(-2px, -2px); }
+.act[open] > summary { background: var(--hover); }
+.act .state { max-width: 14rem; text-align: right; }
+.inside { display: grid; gap: .75rem; padding: .75rem 0 1.25rem; }
+.inside, .inside form { grid-template-columns: minmax(0, 1fr); }
+.inside form { display: grid; gap: .75rem; }
+.inside form.tag { display: inline-flex; gap: .25rem; padding-right: 0; }
+.where { padding-left: 1.25rem; overflow-wrap: anywhere; }
+.inside form.one-line { grid-template-columns: minmax(0, 1fr) auto; align-items: end; }
+.one-line .btn { min-height: 3rem; }
+.taglist { list-style: none; padding: 0; display: flex; flex-wrap: wrap; gap: .5rem; }
+.record { padding: .75rem 1rem; background: var(--hover); border-radius: var(--round); display: grid; gap: .5rem; font-size: var(--t-note); }
+.steps { display: grid; gap: .5rem; font-size: 1rem; }
+.steps div { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: 0 1rem; }
+.steps dt { color: var(--text-2); }
+.steps dd { margin: 0; overflow-wrap: anywhere; }
+.steps dd span { display: block; font-size: var(--t-note); line-height: 1.6; color: var(--text-2); }
+.choice { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 0 .75rem; align-items: center; padding: .45rem .25rem; min-height: var(--tap); cursor: pointer; font-size: var(--t-ui); line-height: 1.45; }
+.choice small { grid-column: 2; font-size: var(--t-note); color: var(--text-2); }
+.redo { gap: 0 !important; }
+.redo .btns { margin-top: .5rem; }
+
+/* 选文件 */
+.picker textarea, .drop textarea { width: 100%; min-height: 4.5rem; padding: .6rem .8rem; border: 1px solid var(--edge); border-radius: var(--round); background: var(--field); font-size: 1rem; line-height: 1.6; resize: vertical; }
+.chosen { list-style: none; padding: 0; display: grid; gap: .25rem; font-size: 1rem; line-height: 1.5; }
+.chosen li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .5rem; padding: .15rem .25rem .15rem .9rem; background: var(--hover); border-radius: var(--round); overflow-wrap: anywhere; }
+
+/* ================= 小窗里的 ================= */
+.card form:not([data-print-form]) { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; margin-top: 1rem; }
+.card form:not([data-print-form]) .btns { margin-top: .25rem; }
+.card .no-slides { margin-top: .5rem; }
+.excerpt { max-height: 16rem; overflow-y: auto; }
+.excerpt li { margin: 0; padding: .2rem 0; font-size: 1.0625rem; }
+.excerpt .more { color: var(--text-2); font-family: var(--font-ui); font-size: var(--t-note); }
+
+/* ================= 考试 ================= */
+.wrap .head + .exam-day .sec { margin-top: 0; }
+.exam-day, .with-button { display: flex; flex-wrap: wrap; align-items: flex-end; justify-content: space-between; gap: .5rem 1.5rem; }
+.exam-day .big { font: 900 2rem/1.4 var(--font-book); }
+.exam-day .big span { margin-left: 1rem; font: 500 var(--t-ui)/1.4 var(--font-ui); color: var(--text-2); }
+.sec .many { margin-left: .75rem; font: 400 var(--t-note)/1.4 var(--font-ui); color: var(--text-2); }
+.facts { font-size: 1.1875rem; font-weight: 500; margin-bottom: .5rem; }
+.kinds { list-style: none; padding: 0; }
+.kinds a { display: grid; grid-template-columns: 9rem minmax(0, 1fr) auto; align-items: baseline; gap: .15rem 1rem; padding: .6rem 1rem .75rem; margin-inline: -1rem; border-radius: var(--round); }
+.kinds a:hover { background: var(--hover); }
+.kinds b { font-size: 1.1875rem; overflow-wrap: anywhere; }
+.kinds .how { color: var(--text-2); font-size: 1rem; }
+.kinds .points { font: 900 1.5rem/1.3 var(--font-book); }
+.kinds .bar { grid-column: 1 / -1; height: .35rem; }
+.kinds .bar i { background: var(--text-3); }
+.kinds .from { margin: -.25rem 0 .6rem; }
+.plan-source { display: block; font-size: var(--t-note); line-height: 1.7; color: var(--text-2); }
+.plan-source .said { font: 400 1.0625rem/1.75 var(--font-said); color: var(--text); }
+.plan-source .bad { display: block; }
+.rules dl { display: grid; gap: 1rem; padding: .25rem 0 .5rem; }
+.rules dt { font-size: var(--t-note); color: var(--text-2); }
+.rules dd { margin: 0; line-height: 1.75; }
+.answer { margin: 1.75rem 0 .5rem; }
+.told .quotes, .exam-day + .fold .quotes, .skipped .quotes { gap: .75rem; }
+.quotes > li { min-width: 0; }
+.skipped .said { font-size: var(--t-body); font-weight: 400; }
+.skipped { margin-top: 2.5rem; }
+.past { list-style: none; padding: 0; }
+.past a { display: grid; gap: 0; padding: .6rem 1rem; margin-inline: -1rem; border-radius: var(--round); }
+.past a:hover { background: var(--hover); }
+/* 折着的那一行后面跟着一句「和发酵学一样：韩语，现场翻译成中文」 */
+.extra > summary { flex-wrap: wrap; gap: 0 1rem; text-decoration: none; }
+.extra > summary > span { text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: .3em; }
+.extra > summary:hover > span { text-decoration-color: currentColor; }
+.extra > summary > small { font-weight: 400; }
+/* 展开来填的一块 */
+.sheet-box { margin: 1rem 0 1.5rem; padding: 1.25rem 1.5rem 1.5rem; border: 1px solid var(--line); border-radius: .75rem; }
+.sheet-box > form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1rem; }
+.sheet-box h3 { font: 700 1.1875rem/1.45 var(--font-book); }
+.sheet-box h4 { font-size: 1rem; }
+.sheet-box > h3 { margin-bottom: .75rem; }
+.plan-form .more > * + * { margin-top: .75rem; }
+.plan-form .more h3 { margin-top: 1.75rem; }
+.table-wrap { overflow-x: auto; }
+.plan-form :is(li, label, .each, .sum) > :is(input:not([type="hidden"], [type="checkbox"]), select) { width: 100%; min-height: var(--tap); padding: .3rem .6rem; border: 1px solid var(--edge); border-radius: var(--round); background: var(--field); font-size: 1rem; }
+/* 一种题型一行：叫什么、几题、每题几分，右边是这一种多少分 */
+.kind-rows { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.kind { display: grid; grid-template-columns: minmax(8rem, 1fr) auto 8rem var(--tap); align-items: center; gap: .5rem 1.25rem; }
+.kind .each { display: flex; align-items: center; gap: .5rem; white-space: nowrap; }
+.plan-form .kind .each input { width: 4rem; text-align: center; }
+.kind .sum { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; }
+.plan-form .kind .sum input { width: 5rem; text-align: right; }
+.plan-form .kind .sum input[readonly] { padding-inline: 0; border-color: transparent; background: none; font: 900 1.5rem/1.3 var(--font-book); color: inherit; }
+.kind-foot { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: .25rem 1rem; padding-right: calc(var(--tap) + 1.25rem); }
+.kind-foot .btn { justify-self: start; margin-left: -1rem; }
+.kind-foot .total { font-size: var(--t-ui); text-align: right; }
+.kind-foot .total b { font: 900 1.75rem/1.3 var(--font-book); margin-inline: .15rem; }
+.kind-foot .total .bad { display: block; font-size: var(--t-note); }
+.plan-form .plan-list.kind-more li { grid-template-columns: minmax(6rem, 10rem) 9rem minmax(0, 1fr); }
+.kind-more b { font-weight: 500; overflow-wrap: anywhere; }
+.with-button [aria-expanded="false"] .opened, .with-button [aria-expanded="true"] .shut { display: none; }
+.plan:has(#plan-edit:not([hidden])) .glance { display: none; }
+.plan-list { list-style: none; padding: 0; display: grid; gap: .5rem; }
+.plan-list li { display: grid; grid-template-columns: minmax(6rem, 10rem) minmax(0, 1fr) auto; align-items: center; gap: .3rem .5rem; }
+.plan-list li.share { grid-template-columns: minmax(0, 1fr) 11rem var(--tap); }
+.plan-list .how-much { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; white-space: nowrap; font-size: 1rem; }
+.plan-form .plan-list .how-much input { width: 5rem; text-align: right; }
+.plan-row-bar { display: flex; align-items: center; gap: 1rem; } .plan-row-bar .btn { margin-left: -1rem; }
+/* 各章占多少分：从哪一章到哪一章，占多少；「其余各章」一直在最下面 */
+.span-pick { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem .75rem; min-width: 0; }
+.span-pick label { display: flex; align-items: center; gap: .5rem; min-width: 0; font-size: 1rem; }
+.span-pick select { min-width: 0; }
+.plan-list [data-span-points] { margin-left: 1.5rem; } .plan-list [data-span-points]:empty { display: none; }
+.span-odd { display: flex; align-items: center; gap: 1rem; min-height: var(--tap); }
+.plan-list .rest-span { order: 1; min-height: var(--tap); padding-top: .25rem; } .rest-span b { margin-right: .75rem; font-weight: 500; }
+.weights { display: grid; gap: .5rem; } .weights .units { margin-left: -1rem; }
+.units .btn[aria-pressed="false"] { color: var(--text-2); }
+.plan-item-evidence { grid-column: 1 / -1; }
+.plan-renotes { padding-top: 1rem; border-top: 1px solid var(--line); }
+.plan-renotes .cost { margin-left: 1.85rem; }
+.plan-renotes:not(:has(:checked)) .cost { display: none; }
+
+/* ================= 课件 ================= */
+.decks ul { list-style: none; padding: 0; margin-bottom: 1rem; }
+.decks li { display: grid; grid-template-columns: auto minmax(0, 1fr); margin-inline: -1rem; }
+.box { display: grid; place-items: center; width: 3.25rem; min-height: var(--tap); cursor: pointer; }
+.decks li a { display: grid; padding: .7rem 1rem .75rem .25rem; border-radius: var(--round); line-height: 1.55; }
+.decks li a:hover { background: var(--hover); }
+.decks .t { font-size: 1.1875rem; font-weight: 700; overflow-wrap: anywhere; }
+.decks .d { font-size: var(--t-note); color: var(--text-2); }
+.decks .d b { margin-left: .5rem; font-weight: 500; color: var(--text); }
+.decks .d b.bad { color: var(--bad); }
+.decks:not(:has([name="material"]:checked)) [data-when-checked], .decks:has([name="material"]:checked) [data-when-none] { display: none; }
+
+/* ================= 加录音、新开一门课、课程设置 ================= */
+.pick { display: flex; flex-wrap: wrap; gap: 1.25rem 1rem; }
+.pick label { position: relative; display: block; width: 6.5rem; cursor: pointer; font-size: 1rem; line-height: 1.4; text-align: center; overflow-wrap: anywhere; }
+.pick input { position: absolute; opacity: 0; inset: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
+.pick .mini { --slip-max: 1.125rem; --slip-room: 8rem; width: 6.5rem; height: 8.75rem; border-radius: var(--book-round); margin-bottom: .5rem; }
+.pick .mini.new { box-shadow: inset 0 0 0 2px var(--edge); display: grid; place-items: center; }
+.pick .slip { position: absolute; left: .6rem; top: 0; }
+.pick input:checked ~ .mini { outline: 3px solid var(--text); outline-offset: 3px; }
+.pick input:checked ~ span:last-child { font-weight: 700; }
+.pick input:focus-visible ~ .mini { outline: 3px dashed var(--text); outline-offset: 6px; }
+.new-book { display: grid; gap: 1rem; max-width: 32rem; margin-top: 1.5rem; }
+.drop { margin-top: 1.75rem; display: grid; justify-items: center; align-content: center; gap: 1rem; min-height: 15rem; border: 2px dashed var(--edge); border-radius: .75rem; padding: 1.75rem; text-align: center; }
+.drop b { font: 900 1.625rem/1.4 var(--font-book); }
+.has-native .drop [data-before]:not([hidden]) { display: grid; justify-items: center; gap: .6rem; }
+.drop :is(.after, .field) { width: 100%; max-width: 34rem; text-align: left; }
+.drop .after b { display: block; text-align: center; margin-bottom: .75rem; }
+.drop .many { text-align: left; }
+.has-native .drop [data-start]:not(.ready) { display: none; }
+body:not(.has-native) .drop .after { display: none; }
+.note.after { margin-top: .75rem; }
+[data-add] .fold { margin-top: .75rem; }
+[data-add] .fold > * + * { margin-top: 1rem; }
+
+.settings .form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 1.25rem; }
+.settings .covers + .form { margin-top: 2rem; }
+.settings [name="name"]:disabled { color: var(--text-3); border-style: dashed; cursor: not-allowed; }  /* 正在整理录音，课名先不让改 */
+.settings .form + .form { margin-top: 1.25rem; }
+.settings .field, .settings .fold .field { max-width: 40rem; }
+.settings .short { max-width: 20rem; }
+.settings .more { display: grid; gap: 1.25rem; padding-top: .5rem; }
+.settings legend, .new-book legend, .card legend { padding: 0; font-size: 1rem; }
+.settings .acts { display: grid; }
+.settings .do:disabled { opacity: 1; color: var(--text-2); }   /* 说的是「不用做」，不是点不动，字要看得清 */
+.settings .do:disabled:hover { background: none; }
+.settings .acts form > .do { width: calc(100% + 1.5rem); }
+.settings .inside { max-width: 40rem; }
+.plain-table { width: 100%; border-collapse: collapse; font-size: var(--t-note); line-height: 1.6; }
+.plain-table :is(th, td) { padding: .4rem .6rem .4rem 0; text-align: left; border-bottom: 1px solid var(--line); }
+.plain-table th { font-weight: 500; color: var(--text-2); white-space: nowrap; }
+.plain-table .n { font-variant-numeric: tabular-nums; }
+
+/* 核对分讲 */
+.batch { list-style: none; padding: 0; margin-bottom: 1.5rem; }
+.batch li { display: grid; grid-template-columns: auto auto minmax(0, 1fr); align-items: center; gap: .25rem 1rem; padding: .75rem 0; border-bottom: 1px solid var(--line); }
+.batch .box { width: 2.5rem; }
+.batch .seq { display: flex; align-items: center; gap: .4rem; font-size: var(--t-ui); }
+.batch :is(.seq input, .title) { min-height: var(--tap); padding: .3rem .7rem; border: 1px solid var(--edge); border-radius: var(--round); background: var(--field); font-size: var(--t-ui); min-width: 0; }
+.batch .seq input { width: 4rem; text-align: center; font-weight: 700; }
+.batch .files { grid-column: 2 / -1; display: grid; font-size: var(--t-note); line-height: 1.6; color: var(--text-2); overflow-wrap: anywhere; }
+.batch .files b { font-weight: 700; color: var(--text); }
+.batch .files b.bad { color: var(--bad); }
+.batch .off > :not(.box) { opacity: .55; }
+.batch .is-conflict .seq input { border-color: var(--bad); }
+
+/* ================= 窄一点，或者字调大以后 ================= */
+@container page (max-width: 54rem) {
+  .lesson { grid-template-columns: minmax(0, 1fr); padding: 2rem 2.25rem 0; }
+  .side, .lesson-page:has(.player) .side { position: static; max-height: none; margin-bottom: 1.75rem; }
+  .side h1 { font-size: 1.875rem; }
+  .two .btn { flex: 0 1 11rem; }
+  .two { margin-bottom: .5rem; }
+  .toc { min-height: 0; overflow: visible; }
+  .toc summary { display: inline-flex; align-items: center; min-height: var(--tap); cursor: pointer; font-size: var(--t-ui); font-weight: 500; text-decoration: underline; text-underline-offset: .3em; text-decoration-color: var(--edge); }
+  .turn { justify-content: flex-start; margin-top: .25rem; }
+  .finding { max-width: 28rem; }
+  .clock .all { display: none; }
+}
+/* 一行放不下一种题型：名字单独一行，下面是几题几分；这一种多少分再放不下就再换一行 */
+@container page (max-width: 48rem) {
+  .plan-list li.share { grid-template-columns: minmax(0, 1fr) var(--tap); }
+  .plan-list li.share > :is(.span-pick, .span-odd, .rest-span > span, input) { grid-column: 1 / -1; }
+  .plan-list .how-much { justify-content: flex-start; }
+  .kind { display: flex; flex-wrap: wrap; gap: .5rem .75rem; padding-bottom: .75rem; border-bottom: 1px solid var(--line); }
+  .plan-form .kind .name { flex: 1 1 calc(100% - var(--tap) - .75rem); width: 0; }
+  .kind .x { order: 1; }
+  .kind .each { order: 2; }
+  .kind .sum { order: 3; margin-left: auto; }
+  .kind-foot { padding-right: 0; }
+}
+@container page (max-width: 40rem) {
+  .span-pick { grid-template-columns: minmax(0, 1fr); }
+  .lesson { padding: 1.5rem 1.5rem 0; }
+  .player { flex-wrap: wrap; gap: 0 .5rem; padding-inline: 1rem; }
+  .track { order: 5; flex: 1 0 100%; height: 1.75rem; }
+  .player .menu { margin-left: auto; }
+  .chapters > li > a { grid-template-columns: 2rem minmax(0, 1fr); }
+  .chapters :is(.m, .d) { grid-column: 2; }
+  .chapters .state { margin-left: 2rem; }
+  .chapters .state .btn { justify-self: start; }
+  .lines li { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .lines time { line-height: 1.5; }
+  .kinds a { grid-template-columns: minmax(0, 1fr) auto; }
+  .kinds .how { grid-column: 1; }
+  .kinds .points { grid-column: 2; grid-row: 1; }
+  .kinds .bar { grid-row: 3; }
+  .sheet-box { padding: 1rem; }
+  .plan-list li { grid-template-columns: minmax(0, 1fr) auto; }
+  .plan-form .plan-list.kind-more li { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+  .kind-more li > input { grid-column: 1 / -1; }
+  .plan-list li > select { grid-column: 1 / -1; }
+  .batch li { grid-template-columns: auto minmax(0, 1fr); }
+  .batch .title { grid-column: 1 / -1; }
+  .batch .files { grid-column: 1 / -1; }
+}
+/* 窗口最大化以后：播放条的线通到两边，按钮和时间轴只到正文那么宽，和上面的笔记对齐（.lesson 的 78rem） */
+@container page (min-width: 84rem) {
+  .player { padding-inline: calc(50% - 39rem + 2.75rem) calc(50% - 39rem + 3.25rem); }
+}
+/* 窗口很矮：小标题自己滚，标题不占太高 */
+@media (max-height: 40rem) { .side h1 { font-size: 1.5rem; } .lesson { padding-top: 1.5rem; } .side { top: 1.25rem; } }
+/* 又窄又矮：长标题只写两行，第一屏要看得到笔记的开头；全名在鼠标停上去的提示里，「每节课」里也有 */
+@media (max-height: 36rem) and (max-width: 56rem) { .side h1 { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; } .side > .note { margin-bottom: .6rem; } }
+
+.print-only { display: none; }
+@media print {
+  .print-only { display: block; margin-bottom: 1rem; }
+  .print-only .name { font: 900 1.75em/1.4 var(--font-book); }
+  .not-printed, .no-said .quotes, .solution > summary, .quotes .fold > summary { display: none !important; }
+  .notes { font-size: var(--print-size, var(--t-body)); }
+  .notes .prose { font-size: 1em; line-height: 1.6; }
+  .notes .part h2 { font-size: 1.3em; }
+  .notes .quote .said { font-size: 1.05em; line-height: 1.6; }
+  .side, .player, #notice, .foot p:last-child, .time, .link.see, .orig, .next-lesson, .outline { display: none !important; }
+  .lesson { display: block; padding: 0; max-width: none; }
+  .lesson-page { display: block; }
+  .part { break-inside: auto; }
+  .part > header { break-after: avoid; }
+}

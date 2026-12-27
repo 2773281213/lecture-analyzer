@@ -102,6 +102,11 @@ class LibraryError(LookupError):
     """书库里找不到对象、输入不合法，或数据不一致。"""
 
 
+def error_text(exc: BaseException) -> str:
+    """显示给使用者的报错：异常原文，加上处理途中用 add_note 补充的说明（例如前面哪几讲没有更新）。"""
+    return "\n".join([str(exc), *getattr(exc, "__notes__", ())])
+
+
 @dataclass(frozen=True)
 class Course:
     id: int
@@ -136,6 +141,18 @@ class Lecture:
 
     def step_state(self, step: str) -> str:
         return str(self.status.get(step, {}).get("state", ""))
+
+    def kept_since(self, since: str) -> bool:
+        """从 since（提出重做的时间）起，这一讲又决定保留原来的、不重做了。"""
+        return str(self.status.get("media", {}).get("kept_at", "")) >= since
+
+    def steps_to_redo(self, steps: Iterable[str], since: str) -> list[str]:
+        """要求重做的这些步骤里，从 since（提出重做的时间）起还没重做好的；没记下完成时间的，按没重做算。
+        用户后来说保留原来的，就一步都不重做；只是当时录音不在的，还要再试。"""
+        if self.kept_since(since) and not self.status["media"].get("absent"):
+            return []
+        return [step for step in steps if self.step_state(step) not in ("done", "skipped")
+                or str(self.status[step].get("at", "")) < since]
 
     @property
     def integrate_log_current(self) -> bool:
@@ -271,17 +288,8 @@ class Library:
     # ---------- 课程（书） ----------
 
     def add_course(self, name: str, settings: CourseSettings, asr: str | None = None, instructions: str = "") -> Course:
-        dir_name = safe_name(name)
-        dir_key = dir_name.casefold()
         with self.immediate():
-            # 导出目录按 safe_name(course.name) 命名（Windows 路径大小写不敏感），禁止与已有课程碰撞
-            for existing in self.courses():
-                if existing.name == name:
-                    raise LibraryError(f"课程「{name}」已存在")
-                if safe_name(existing.name).casefold() == dir_key:
-                    raise LibraryError(
-                        f"课程「{name}」的导出目录名（{dir_name}）与已有课程「{existing.name}」冲突，请换一个名称"
-                    )
+            self._check_name(name)
             position = self.conn.execute("SELECT COALESCE(MAX(position), 0) + 1 FROM course").fetchone()[0]
             try:
                 cursor = self.conn.execute(
@@ -296,6 +304,27 @@ class Library:
             self.conn.execute("UPDATE llm_call SET course_id = NULL WHERE course_id = ?", (cursor.lastrowid,))
         self.conn.commit()
         return self.course(name)
+
+    def _check_name(self, name: str, course_id: int = 0) -> None:
+        """课名不能和别的课一样。导出目录按 safe_name(course.name) 命名（Windows 路径大小写不敏感），也不能碰撞。"""
+        dir_name = safe_name(name)
+        for existing in self.courses():
+            if existing.id == course_id:
+                continue
+            if existing.name == name:
+                raise LibraryError(f"课程「{name}」已存在")
+            if safe_name(existing.name).casefold() == dir_name.casefold():
+                raise LibraryError(
+                    f"课程「{name}」的导出目录名（{dir_name}）与已有课程「{existing.name}」冲突，请换一个名称"
+                )
+
+    def rename_course(self, course_id: int, name: str) -> Course:
+        """改课名；导出目录跟着课名走，要一起搬，见 pipeline.organize.rename_course。"""
+        with self.immediate():
+            self._check_name(name, course_id)
+            self.conn.execute("UPDATE course SET name = ? WHERE id = ?", (name, course_id))
+        self.conn.commit()
+        return self.course_by_id(course_id)
 
     def course(self, name: str) -> Course:
         row = self.conn.execute("SELECT * FROM course WHERE name = ?", (name,)).fetchone()
@@ -540,6 +569,17 @@ class Library:
             status[step] = info
             self._save_status(lecture_id, status)
 
+    def keep_steps(self, lecture_id: int, steps: Iterable[str], *, absent: bool = False) -> None:
+        """这一讲不重做了：把 steps 恢复成做好的，并记下是什么时候决定的（之前要求重做它的任务就不再算没做完）。
+        absent：不是用户说的，是当时录音不在；接着做那个任务时要再试一次。"""
+        with self.immediate():
+            status = self.lecture_by_id(lecture_id).status
+            for step in steps:
+                # 用笔记的时间：听写还是写笔记时的那一份，不能显得比笔记新
+                status[step] = {"state": "done", "at": self.notes_time(lecture_id) or _now(), "detail": "沿用原来的"}
+            status["media"] = {**status.get("media", {}), "kept_at": _now(), "absent": absent}
+            self._save_status(lecture_id, status)
+
     def reset_steps(self, lecture_id: int, steps: Iterable[str]) -> None:
         """清除这些步骤的进度，下次运行时重跑（依赖它们的步骤也会跟着重跑）。"""
         step_list = list(steps)
@@ -699,6 +739,11 @@ class Library:
         """笔记里的页码 P1、P2… 对应的课件页（整理笔记时的快照，之后重新匹配课件也不会错位）。"""
         row = self.conn.execute("SELECT pages FROM lecture_note WHERE lecture_id = ?", (lecture_id,)).fetchone()
         return [PageRef(material_id, page_no) for material_id, page_no in json.loads(row["pages"])] if row else []
+
+    def notes_time(self, lecture_id: int) -> str:
+        """笔记的生成时间，没有笔记时为空串；与各步骤进度里的 at 都由 _now() 写入，可以直接按字符串比较先后。"""
+        row = self.conn.execute("SELECT created_at FROM lecture_note WHERE lecture_id = ?", (lecture_id,)).fetchone()
+        return row["created_at"] if row else ""
 
     def notes_model(self, lecture_id: int) -> tuple[str, str] | None:
         row = self.conn.execute(

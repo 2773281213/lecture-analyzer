@@ -1,0 +1,19 @@
+{# 处理记录的一条，和单独一页共用的部件：能按的按钮、要留意的事 #}
+{% from "_fields.html" import csrf with context %}
+{% macro job_form(job, action, words, back, confirm="", css="btn line") -%}
+<form method="post" action="/jobs/{{ job.id }}/{{ action }}"{% if confirm %} data-confirm="{{ confirm }}"{% endif %}>
+  {{ csrf() }}{% if back %}<input type="hidden" name="back" value="{{ back }}">{% endif %}<button class="{{ css }}">{{ words }}</button>
+</form>
+{%- endmacro %}
+
+{# main：接着做、再试一次用实心按钮（一页只有这一件事时） #}
+{% macro job_buttons(job, back="", main=false) -%}
+{% if job.state in ("queued", "running") %}{{ job_form(job, "pause", "停一下", back) }}
+{% elif job.paused %}{{ job_form(job, "resume", "接着做", back, css="btn go" if main else "btn line") }}
+{% elif job.retryable %}{{ job_form(job, "retry", "再试一次", back, css="btn go" if main else "btn line") }}{% endif %}
+{% if not job.finished %}{{ job_form(job, "cancel", "不做了", back, "这件事不做了？做好的部分会留着，下次接着做。", "btn plain") }}{% endif %}
+{%- endmacro %}
+
+{% macro job_warnings(job) -%}
+{% if job.result.warnings %}<ul class="plain-list">{% for warning in job.result.warnings %}<li>{{ warning | plain }}</li>{% endfor %}</ul>{% endif %}
+{%- endmacro %}

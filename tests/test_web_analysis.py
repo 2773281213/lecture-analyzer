@@ -14,7 +14,7 @@ from lecture_analyzer.pipeline.ingest import import_materials
 from lecture_analyzer.web import create_app
 import lecture_analyzer.web.views as views_module
 
-from .conftest import RoutingProvider
+from .conftest import RoutingProvider, last_job_id
 from .test_materials import _pdf
 from .test_pipeline_run import _run
 from .test_report import _prepare
@@ -64,21 +64,21 @@ def test_report_job_from_course_page(m1_env, monkeypatch):
     _fake_report_models(monkeypatch)
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}")
-    assert "考前分析" in page.text and "模拟题（样例）" in page.text and 'name="lecture" value="3"' in page.text
+    assert "写一份考前报告" in page.text and "模拟题（样例）" in page.text and 'name="lecture" value="3"' in page.text
 
     response = client.post(f"/courses/{m1_env.course_id}/report",
                            data={"csrf": client.app.state.csrf_token, "lecture": "3", "model": "claude"})
-    assert response.status_code == 303 and response.headers["location"].startswith("/jobs/")
-    job_id = int(response.headers["location"].rsplit("/", 1)[1])
+    assert response.status_code == 303 and response.headers["location"] == f"/courses/{m1_env.course_id}#report"
+    job_id = last_job_id(client)
     status = client.get(f"/api/jobs/{job_id}").json()
     assert status["state"] == "done" and status["url"].startswith("/reports/")
-    assert "查看结果" in client.get(f"/jobs/{job_id}").text
+    assert ">看结果</a>" in client.get(f"/jobs/{job_id}").text
 
     report = client.get(status["url"])
     assert report.status_code == 200
     review_link = f'href="/courses/{m1_env.course_id}/review#k-1"'
-    for text in (f'1. <a class="kp-link" {review_link}>阿司匹林的剂量分段</a>', "先背三段剂量", "可能题型：简答题",
-                 "关于本报告", "打印 / 另存为 PDF"):  # 知识点名称链接到总复习里的具体内容
+    for text in (f'1. <a class="kp-link" {review_link}>阿司匹林的剂量分段</a>', "先背三段剂量", "可能考简答题",
+                 "这份报告怎么来的", "data-print>直接打印</button>"):  # 知识点名称链接到总复习里的具体内容
         assert text in report.text
     for text in ("共识分", "参考分"):  # 不显示推断过程（模型名次、分数）
         assert text not in report.text
@@ -90,7 +90,7 @@ def test_report_job_from_course_page(m1_env, monkeypatch):
     assert download.status_code == 200 and "attachment" in download.headers["content-disposition"]
     assert "## 1. 阿司匹林的剂量分段" in download.text
     course_page = client.get(f"/courses/{m1_env.course_id}").text
-    assert status["url"] in course_page and "最近的后台任务" in course_page
+    assert status["url"] in course_page and "再写一份" in course_page
 
 
 def test_legacy_report_and_delete(m1_env):
@@ -126,7 +126,7 @@ def test_failed_job_shows_error_and_review_job(m1_env, monkeypatch):
     monkeypatch.setattr(report_module, "create_provider", lambda profile: (_ for _ in ()).throw(RuntimeError("断网")))
     client = _client(m1_env)
     failed = _post(client, f"/courses/{m1_env.course_id}/report")
-    status = client.get(f"/api/jobs/{failed.headers['location'].rsplit('/', 1)[1]}").json()
+    status = client.get(f"/api/jobs/{last_job_id(client)}").json()
     assert status["state"] == "failed" and "所有模型都没能给出排名" in status["error"]
 
     review = {"overview_md": "本章概览", "entries": [{"kp": "K1", "summary_md": "要点", "sources": [], "emphasis": [],
@@ -134,7 +134,7 @@ def test_failed_job_shows_error_and_review_job(m1_env, monkeypatch):
     monkeypatch.setattr(review_module, "create_provider", lambda profile: RoutingProvider(
         {"ReviewChapter": [json.dumps(review, ensure_ascii=False)]}, profile.model_copy(update={"model": "fake"})))
     done = _post(client, f"/courses/{m1_env.course_id}/review/generate")
-    status = client.get(f"/api/jobs/{done.headers['location'].rsplit('/', 1)[1]}").json()
+    status = client.get(f"/api/jobs/{last_job_id(client)}").json()
     assert status["state"] == "done" and status["url"] == f"/courses/{m1_env.course_id}/review"
     assert "本章概览" in client.get(status["url"]).text
 
@@ -149,7 +149,7 @@ def test_interrupted_jobs_are_failed_on_startup(m1_env):
         pass
     with Library(db) as library:
         stored = JobStore(library).get(job.id)
-    assert stored.state == "paused" and "关闭" in stored.progress
+    assert stored.state == "paused" and "软件关掉时还没做完" in stored.progress
     assert isinstance(create_app(m1_env.cfg).state.jobs, JobRunner)
 
 
@@ -161,7 +161,8 @@ def test_material_page_and_page_images(m1_env):
         MaterialStore(library).set_lecture_pages(m1_env.lecture_id, [], "auto")
     client = _client(m1_env)
     page = client.get(f"/materials/{material.id}")
-    assert page.status_code == 200 and "第二章" in page.text and "继续处理" in page.text  # 还没识别页面
+    assert page.status_code == 200 and "第二章" in page.text and "接着认完" in page.text  # 还没识别页面
+    assert 'id="page-viewer"' in page.text and "课程记忆" not in page.text  # 图片在本页翻着看
     image = client.get(f"/materials/{material.id}/pages/1.png")
     assert image.status_code == 200 and image.content.startswith(b"\x89PNG")
     assert client.get(f"/materials/{material.id}/pages/3.png").status_code == 404
@@ -174,12 +175,12 @@ def test_jobs_api_and_cancel(m1_env):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         job = JobStore(library).add(library.course_by_id(m1_env.course_id), "rebuild", {})
     listing = client.get("/api/jobs").json()
-    assert listing["active"] == 1 and listing["jobs"][0]["label"] == "重建课程记忆" and listing["jobs"][0]["active"]
+    assert listing["active"] == 1 and listing["jobs"][0]["label"] == "重新给考点分章" and listing["jobs"][0]["active"]
     assert client.post(f"/jobs/{job.id}/cancel", data={}).status_code == 403  # 没有令牌
     cancelled = _post(client, f"/jobs/{job.id}/cancel")
     assert cancelled.status_code == 303 and cancelled.headers["location"] == f"/jobs/{job.id}"
     status = client.get(f"/api/jobs/{job.id}").json()
-    assert (status["state"], status["state_label"], status["active"]) == ("cancelled", "已取消", False)
+    assert (status["state"], status["state_label"], status["active"]) == ("cancelled", "不做了", False)
     assert client.get("/api/jobs").json()["active"] == 0
     assert _post(client, "/jobs/999/cancel").status_code == 400
 
@@ -202,20 +203,20 @@ def test_job_pause_resume_retry_buttons(m1_env):
         store.fail(failed.id, "模型请求失败")
 
     page = client.get("/jobs").text
-    assert "全部暂停（2）" in page and "全部重试（1）" in page and "全部继续" not in page
+    assert "全部停一下（2）" in page and "全部再试一次（1）" in page and "全部接着做" not in page
     assert f'action="/jobs/{first.id}/pause"' in page and f'action="/jobs/{failed.id}/retry"' in page
 
     paused = _post(client, f"/jobs/{first.id}/pause", back="jobs")
     assert paused.status_code == 303 and paused.headers["location"] == "/jobs"
-    assert client.get(f"/api/jobs/{first.id}").json()["state_label"] == "已暂停"
+    assert client.get(f"/api/jobs/{first.id}").json()["state_label"] == "停下了"
     job_page = client.get(f"/jobs/{first.id}").text
-    assert f'action="/jobs/{first.id}/resume"' in job_page and "取消任务" in job_page
+    assert f'action="/jobs/{first.id}/resume"' in job_page and f'action="/jobs/{first.id}/cancel"' in job_page
     assert _post(client, f"/jobs/{first.id}/resume").headers["location"] == f"/jobs/{first.id}"
     assert client.get(f"/api/jobs/{first.id}").json()["state"] == "queued"
 
     assert _post(client, "/jobs/pause-all").headers["location"] == "/jobs"
     page = client.get("/jobs").text
-    assert "已暂停 2 个任务" in page and "全部继续（2）" in page and "全部暂停" not in page
+    assert "2 件都停下了" in page and "全部接着做（2）" in page and "全部停一下" not in page
     _post(client, "/jobs/resume-all")
     assert client.get("/api/jobs").json()["active"] == 2
 
@@ -228,7 +229,7 @@ def test_job_pause_resume_retry_buttons(m1_env):
     with Library(db) as library:
         assert JobStore(library).latest(1)[0].id == new.id  # 没有重复提交
     _post(client, "/jobs/retry-all")
-    assert "没有需要重试的任务" in client.get("/jobs").text
+    assert "没有要再试的" in client.get("/jobs").text
     assert _post(client, "/jobs/999/pause").status_code == 400
 
 
@@ -246,7 +247,7 @@ def test_report_page_shows_review_progress(m1_env):
         library.set_reviewed(course.id, "阿司匹林的剂量分段", True)
         report_id = ReportStore(library).add(course, "考前报告", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "共 2 个考点（已复习 1 个）" in page and "去总复习" in page
+    assert "一共 2 个考点，看过 1 个" in page
 
 
 def test_report_progress_checks_name_when_key_was_reused(m1_env, monkeypatch):
@@ -273,7 +274,7 @@ def test_report_progress_checks_name_when_key_was_reused(m1_env, monkeypatch):
         library.set_reviewed(course.id, "阿司匹林的剂量分段", True)
         report_id = ReportStore(library).add(course, "考前报告", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "复习进度：已复习 1/1 个考点" in page
+    assert "一共 1 个考点，看过 1 个" in page
 
 
 def test_old_plan_report_without_candidates_keeps_old_text(m1_env):
@@ -287,8 +288,8 @@ def test_old_plan_report_without_candidates_keeps_old_text(m1_env):
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         report_id = ReportStore(library).add(library.course_by_id(m1_env.course_id), "旧报告", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "这种题型没有排进前列的考点" in page
-    assert "没有标注适合它的知识点" not in page
+    assert "这种题没有排在前面的考点" in page
+    assert "把范围选大一点" not in page
     markdown = _client(m1_env).get(f"/reports/{report_id}/markdown").text
     # 空题型组只在网页上说明：导出不写空 `## 名词解释` 标题，也不写空组提示句
     assert "## 名词解释" not in markdown
@@ -309,19 +310,19 @@ def test_report_shows_must_points_and_folds_the_rest(m1_env):
                   "excluded": [{"name": "药物经济学"}]}
         report_id = ReportStore(library).add(course, "考前报告 2026-10-22 23:30", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    folded = page.index('<details class="rest-points">')
-    assert "必考（★★★，1 个）" in page and page.index('id="p-1"') < folded
+    folded = page.index('<details class="fold rest-points">')
+    assert "最可能考的<small>1 个</small>" in page and page.index('id="p-1"') < folded
     assert folded < page.index('id="p-2"') and folded < page.index('id="p-3"') < page.index("药物经济学")
     assert f'href="/courses/{m1_env.course_id}/review#k-2">肝药酶诱导</a>' in page  # 折叠区里的名称同样是链接
     assert "<li>药物经济学</li>" in page  # 没有编号的（旧数据）不加链接
-    assert "其余 2 个考点（★★ 及以下）和 1 个不考的知识点" in page
+    assert "还有 2 个考点，和老师说不考的 1 个" in page
 
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:  # 没有必考考点时给出说明
         result["points"] = [point(1, 2, "肝药酶诱导", 2)]
         result["excluded"] = []
         report_id = ReportStore(library).add(library.course_by_id(m1_env.course_id), "考前报告 2", {}, result, ["claude"])
     page = _client(m1_env).get(f"/reports/{report_id}").text
-    assert "没有找到 ★★★ 必考考点" in page and "其余 1 个考点" in page
+    assert "老师没有特别强调" in page and "还有 1 个考点" in page
 
 
 def test_review_types_job_and_export(m1_env, monkeypatch):
@@ -337,7 +338,8 @@ def test_review_types_job_and_export(m1_env, monkeypatch):
     client = _client(m1_env)
     submitted = _post(client, f"/courses/{m1_env.course_id}/review/generate", mode="types")
     assert submitted.status_code == 303
-    job_id = int(submitted.headers["location"].rsplit("/", 1)[1])
+    assert submitted.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=types"  # 回到原来那个视图
+    job_id = last_job_id(client)
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
         assert JobStore(library).get(job_id).params == {"mode": "types", "all": False}
     status = client.get(f"/api/jobs/{job_id}").json()
@@ -403,7 +405,7 @@ def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
     ))
     cls_resp = _post(client, url, mode="types", classify_only="1")
     assert cls_resp.status_code == 303
-    cls_job_id = int(cls_resp.headers["location"].rsplit("/", 1)[1])
+    cls_job_id = last_job_id(client)
     cls_status = client.get(f"/api/jobs/{cls_job_id}").json()
     assert cls_status["state"] == "done" and cls_status["url"] == f"/courses/{m1_env.course_id}/review?mode=types"
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -424,7 +426,8 @@ def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
     ))
     type_resp = _post(client, url, mode="types", question_type="名词解释")
     assert type_resp.status_code == 303
-    type_job_id = int(type_resp.headers["location"].rsplit("/", 1)[1])
+    assert type_resp.headers["location"].endswith(f"/review?mode=types&type={quote('名词解释')}")
+    type_job_id = last_job_id(client)
     type_status = client.get(f"/api/jobs/{type_job_id}").json()
     assert type_status["state"] == "done"
     assert type_status["url"] == f"/courses/{m1_env.course_id}/review?mode=types&type={quote('名词解释')}"
@@ -459,13 +462,15 @@ def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
         ch1_fp, ch1_json = reviews_1["药理学总论"].fingerprint, reviews_1["药理学总论"].result_json
 
     ch2_resp = _post(client, url, chapter="解热镇痛药")
-    ch2_job_id = int(ch2_resp.headers["location"].rsplit("/", 1)[1])
+    assert ch2_resp.headers["location"] == f"/courses/{m1_env.course_id}/review?mode=points"
+    ch2_job_id = last_job_id(client)
     ch2_status = client.get(f"/api/jobs/{ch2_job_id}").json()
     assert ch2_status["state"] == "done" and ch2_status["url"] == f"/courses/{m1_env.course_id}/review#ch-2"
 
     # 第二章已是 ready，点「重写本章」（chapter=解热镇痛药 & all=1）：只重做第二章，第一章完全不变
     rewrite_resp = _post(client, url, chapter="解热镇痛药", all="1")
-    rewrite_job_id = int(rewrite_resp.headers["location"].rsplit("/", 1)[1])
+    assert rewrite_resp.status_code == 303
+    rewrite_job_id = last_job_id(client)
     rewrite_status = client.get(f"/api/jobs/{rewrite_job_id}").json()
     assert rewrite_status["state"] == "done" and rewrite_status["url"] == f"/courses/{m1_env.course_id}/review#ch-2"
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -479,9 +484,9 @@ def test_single_chapter_single_type_and_classify_only_jobs(m1_env, monkeypatch):
     exported: list[str] = []
     monkeypatch.setattr(books_module, "export_course", lambda *a, **kw: exported.append("called"))
     noop_m1 = _post(client, url, chapter="药理学总论")
-    assert client.get(f"/api/jobs/{noop_m1.headers['location'].rsplit('/', 1)[1]}").json()["state"] == "done"
+    assert noop_m1.status_code == 303 and client.get(f"/api/jobs/{last_job_id(client)}").json()["state"] == "done"
     noop_m2 = _post(client, url, mode="types", question_type="名词解释")
-    assert client.get(f"/api/jobs/{noop_m2.headers['location'].rsplit('/', 1)[1]}").json()["state"] == "done"
+    assert noop_m2.status_code == 303 and client.get(f"/api/jobs/{last_job_id(client)}").json()["state"] == "done"
     assert exported == []
 
 

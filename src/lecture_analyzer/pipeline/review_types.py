@@ -1,7 +1,8 @@
 """总复习（按题型）：把一门课的知识点按题型归类，再按题型整理答题内容。
 
 模式二与模式一（按章节）共用同一份材料与评分：
-- 先按考试方案的题型给知识点归类：笔记里已按方案标注的题型直接用，没标注的交给模型轻量归类一次；
+- 先给全课知识点分题型：模型通读全课综合判断一次，再按重要程度和名额取舍（见 type_judgement）；
+  还没有综合判断过的课，照旧用笔记里的标注和旧版归类结果显示，更新时才重新判断；
 - 再按题型收集候选知识点，按重要程度和评分排序，组装成与模式一同构的模型输入（K / L / Q / E / M 编号）；
 - 按题型并发调用模型生成答题内容、落库，并负责页面展示数据组装与 Markdown 渲染；
 - 每种题型的存储指纹同样是材料指纹（不含内置提示词与题型格式指引），改提示词不会让全部题型一起变脏。
@@ -12,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from dataclasses import dataclass, replace, field
+from dataclasses import dataclass, field
 from typing import Any, Callable, Sequence
 
 from pydantic import BaseModel
@@ -29,7 +30,9 @@ from ..prompts import load_prompt
 from ..render import display_aliases, group_by_chapter
 from ..schemas import KPTypeClassification, TypeReviewGroup
 from ..textnorm import demote_headings, normalize_zh
-from .allocation import Allocation, AllocPoint, AllocRules, Diagnostics, allocate, allocation_rules
+from .allocation import (
+    Allocation, AllocPoint, AllocRules, Diagnostics, TypeSlots, allocate, allocation_rules, type_slots,
+)
 from .extract import instructions_block, instructions_fingerprint_block
 from .integrate import parse_key
 from .memory import Item, Section, assemble, input_budget, snippet
@@ -41,6 +44,7 @@ from .review import (
     REVIEW_TITLE_LEVEL,
     BatchResult,
     CourseMaterial,
+    Leveled,
     ReviewContext,
     ReviewEstimate,
     StoredChapter,
@@ -75,8 +79,14 @@ from .review import (
     source_view,
     stored_entry_matches,
     strip_repeated_title,
+    told_lines,
 )
 from .scoring import score_course
+from .type_judgement import (
+    MAX_TYPE_ASSIGNMENTS, StoredTypeAssignments, TypeSelection, course_facts, judged_keys, judgement_fingerprint,
+    judgement_sections, judgement_system_prompt, load_judgement, match_target, resolve_judgement, select_types,
+    shown_priority,
+)
 
 DEFAULT_QUESTION_TYPES: tuple[str, ...] = ("选择题", "填空题", "名词解释", "简答题", "论述题", "计算题")
 _TYPE_KEYS = {"选择题": "choice", "填空题": "fill", "名词解释": "term", "简答题": "short",
@@ -105,7 +115,6 @@ TYPE_FORMAT_GUIDES = {
 MIN_TYPE_KPS = 10
 MAX_TYPE_BATCH = 20
 MAX_TYPE_PRIMARY = 30  # 每种题型最多送多少个主力候选：★★ 及以上按重要程度和评分取前 30，其余进 extra
-MAX_TYPE_ASSIGNMENTS = 2  # 每个知识点最多归入几种题型：按题型页与导出都只保留最主要的 1–2 种
 
 
 @dataclass(frozen=True)
@@ -125,7 +134,9 @@ class TypeAssignmentPlan:
     generic: bool  # True 表示方案无有效题型、回退通用 6 题型
     note_map: dict[int, list[str]]  # 来自笔记的有效映射 {kp.key: [题型名, ...]}
     unclassified: list[KnowledgePoint]  # 映射后无任何题型的非排除知识点
-    classify_fp: str  # 对 unclassified 算出的归类指纹；unclassified 为空时为 ""
+    classify_fp: str  # 旧版归类缓存的指纹（只用来认旧缓存）；unclassified 为空时为 ""
+    points: list[KnowledgePoint] = field(default_factory=list)  # 参加综合判断的全部知识点
+    judge_fp: str = ""  # 综合判断的指纹
 
 
 @dataclass
@@ -141,6 +152,7 @@ class TypeGroupInput:
     batches: list[TypeGroupInput] = field(default_factory=list)  # primary 超过 MAX_TYPE_BATCH 时预切好的子输入
     example_owners: dict[tuple[int, int], set[int]] = field(default_factory=dict)  # 例题 (讲编号, 例题序号) -> 归属知识点编号集合
     quote_owners: dict[int, set[int]] = field(default_factory=dict)  # 原话 Q 编号 -> 归属知识点编号集合
+    members: dict[int, tuple[KnowledgePoint, ...]] = field(default_factory=dict)  # 合成的大题 -> 组成它的知识点
 
     def fingerprint(self, system: str) -> str:
         """按未裁剪的材料计算，材料或提示词变了指纹就变；预切好的子输入不参与。"""
@@ -188,14 +200,8 @@ class StoredTypeGroup(BaseModel):
     format_version: int = 1  # 旧记录反序列化得到 1；新生成写入 CURRENT_REVIEW_FORMAT_VERSION
 
 
-class StoredTypeAssignments(BaseModel):
-    """轻量归类缓存的存储格式（存进 review_type_map.result_json）。"""
-
-    assignments: dict[int, list[str]]
-
-
 @dataclass
-class TypeEntryView:
+class TypeEntryView(Leveled):
     key: int
     name: str
     aliases: tuple[str, ...]
@@ -210,6 +216,12 @@ class TypeEntryView:
     materials: list[dict[str, Any]] = field(default_factory=list)
     review_days: int | None = None
     review_stale: bool = False
+    reason: str = ""  # 为什么放在这种题型
+    flags: tuple[str, ...] = ()  # 说法有冲突 / 没有录音 / 没有课件
+    members: tuple[str, ...] = ()  # 合成的大题由哪几个知识点组成
+    keys: tuple[int, ...] = ()  # 改放题型时一起改的知识点编号
+    moved: bool = False  # 用户改放过
+    in_review: bool = False  # 复习课上又讲到
 
 
 @dataclass
@@ -225,6 +237,12 @@ class TypeGroupView:
     generated_at: str
     model: str
     global_rules: tuple[str, ...] = ()  # 考试方案里的全局答题要求：导出时只在文件开头写一次
+    slots: TypeSlots | None = None  # 考几题、备几个
+
+    @property
+    def count_note(self) -> str:
+        """「考 2 题，备了 6 个」；没填题数的写明是估算的。"""
+        return self.slots.note(len(self.entries)) if self.slots else f"{len(self.entries)} 个知识点"
 
 
 @dataclass
@@ -237,6 +255,9 @@ class TypeReviewBook:
     allocation: Diagnostics | None = None  # 规则生效时的分配诊断（无规则为 None）
     no_suitable: int = 0  # 明确没有合适题型的知识点数（与待归类区分）
     rule_reasons: tuple[str, ...] = ()  # 分配规则未生效原因（独立于分配结果，页面/导出共用）
+    needs_judgement: bool = False  # 还没有综合判断过，现在显示的是笔记标注和旧版归类的结果
+    points: int = 0  # 全课一共多少知识点
+    merge_hints: tuple[str, ...] = ()  # 「可能能合成一道论述」的提示
 
 
 def _plan_row(item: PlanQuestionType) -> dict[str, Any]:
@@ -311,15 +332,9 @@ def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType], *, k
     keep_order=False（默认，旧行为）：按 targets 顺序去重；keep_order=True（分配路径）：保留笔记里的原始先后
     （首选在前），去重。
     """
-    by_name = {target.name: target for target in targets}
     resolved: list[TargetType] = []
     for raw in raw_types:
-        text = raw.strip()
-        if not text or text == "其他":
-            continue
-        target = by_name.get(text)
-        if target is None:
-            target = next((t for t in targets if t.key != "other" and normalize_type(text) == t.key), None)
+        target = match_target(raw, targets)
         if target is not None and target not in resolved:
             resolved.append(target)
     if keep_order:
@@ -330,16 +345,15 @@ def map_note_types(raw_types: Sequence[str], targets: Sequence[TargetType], *, k
 def build_classify_system_prompt(
     course: Course, targets: Sequence[TargetType], *, for_fingerprint: bool = False
 ) -> str:
-    """轻量归类用的系统提示词。
+    """旧版逐条归类的系统提示词：现在只用来算旧归类缓存的指纹，让旧结果照常认得出来（不再发给模型）。
 
-    for_fingerprint=True 时只用于计算归类指纹：instructions 沿用旧包装语，与复习材料指纹同口径，
-    使升级提示词措辞不会让有补充要求的课程归类缓存失效（实际调用始终用新措辞）。
+    for_fingerprint=True 时 instructions 沿用更早的包装语，与复习材料指纹同口径。
     """
     instructions = (
         instructions_fingerprint_block(course.instructions) if for_fingerprint else instructions_block(course.instructions)
     )
     return load_prompt(
-        "review_classify",
+        "review_classify_v1",
         subject=course.settings.subject,
         teaching=course.settings.teaching_description,
         instructions=instructions,
@@ -367,7 +381,7 @@ def build_type_system_prompt(course: Course, target: TargetType) -> str:
 
 
 def _classify_item(material: CourseMaterial, kp: KnowledgePoint) -> Item:
-    """轻量归类输入里的一条知识点：编号、名称、摘要，有例题时标「含例题」。"""
+    """旧版归类输入里的一条知识点（只用来算旧归类缓存的指纹）。"""
     line = f"[K{kp.key}] {kp.name}｜{snippet(material.fallback_summary(kp), 120)}"
     if material.examples.get(kp.key):
         line += "｜含例题"
@@ -375,16 +389,13 @@ def _classify_item(material: CourseMaterial, kp: KnowledgePoint) -> Item:
 
 
 def _classify_fingerprint(course: Course, targets: Sequence[TargetType], items: Sequence[Item]) -> str:
-    """归类指纹 = 系统提示词 + 全部未归类知识点的输入；材料或提示词变了就变。
-
-    提示词部分使用旧包装语口径（只影响指纹），实际归类调用仍用新措辞。
-    """
+    """旧版归类缓存的指纹 = 旧系统提示词 + 全部未归类知识点的输入。"""
     text = build_classify_system_prompt(course, targets, for_fingerprint=True) + "\n".join(item.full for item in items)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
 
 
 def build_assignment_plan(library: Library, course: Course, material: CourseMaterial) -> TypeAssignmentPlan:
-    """先合并笔记里已按方案标注的题型，剩下的非排除知识点交给模型轻量归类。"""
+    """列出参加综合判断的知识点；同时合并笔记里的题型标注，供还没有综合判断的课显示。"""
     targets, generic = resolve_target_types(ExamPlanStore(library).active(course))
     note_map: dict[int, list[str]] = {}
     unclassified: list[KnowledgePoint] = []
@@ -398,7 +409,21 @@ def build_assignment_plan(library: Library, course: Course, material: CourseMate
             unclassified.append(kp)
     items = [_classify_item(material, kp) for kp in unclassified]
     classify_fp = _classify_fingerprint(course, targets, items) if items else ""
-    return TypeAssignmentPlan(targets, generic, note_map, unclassified, classify_fp)
+    return TypeAssignmentPlan(targets, generic, note_map, unclassified, classify_fp, course_facts(material).points,
+                              judgement_fingerprint(course, targets, judgement_sections(material)))
+
+
+def judgement_pending(stored: StoredTypeMap | None, plan: TypeAssignmentPlan) -> set[int] | None:
+    """综合判断还差哪些知识点；从来没有综合判断过时为 None（只有旧版归类的也算没有）。
+
+    材料变了（指纹不一致）时优先报新增或改名的知识点；都对得上、只是内容改了，就算全部待判断。
+    """
+    judgement = load_judgement(stored)
+    if judgement is None or stored is None:
+        return None
+    points = {kp.key for kp in plan.points}
+    missing = points - judged_keys(judgement, plan.points)
+    return missing if missing or stored.fingerprint == plan.judge_fp else points
 
 
 def cached_assignments(
@@ -464,6 +489,7 @@ def merge_assignments(
     return MergedAssignments(assignments, pending, classified, no_suitable)
 
 
+_JUDGE_ASK = "请通读上面全课的知识点，判断每个知识点适合的题型，并列出能写成大题的内容。"
 _REFERENCE = re.compile(r"^\s*[A-Za-z]\s*\d+\s*$")
 
 
@@ -475,82 +501,53 @@ def typed_references(values: Sequence[str], prefix: str) -> list[str]:
             and re.sub(r"\s+", "", value or "").upper().startswith(wanted)]
 
 
-def _resolve_classification(output: KPTypeClassification, plan: TypeAssignmentPlan) -> dict[int, list[str]]:
-    """只保留未归类知识点的有效题型（每知识点前 2 个去重）；模型漏写的知识点记为没有适合题型。
-
-    旧缓存里写了 3 种题型的知识点照样能读出来，展示与导出只取前 2 种，不报错。
-    """
-    unclassified = {kp.key for kp in plan.unclassified}
-    valid_names = {target.name for target in plan.targets}
-    result: dict[int, list[str]] = {}
-    for item in output.assignments:
-        key = parse_key(item.kp)
-        if key is None or key not in unclassified or key in result:
-            continue
-        types: list[str] = []
-        for name in item.question_types:
-            text = name.strip()
-            if text in valid_names and text not in types:
-                types.append(text)
-            if len(types) >= MAX_TYPE_ASSIGNMENTS:
-                break
-        result[key] = types
-    for key in unclassified:
-        result.setdefault(key, [])
-    return result
+def judgement_stale(stored: StoredTypeMap | None, plan: TypeAssignmentPlan) -> bool:
+    """要不要（重新）综合判断：没有判断过，或判断之后材料变了。"""
+    pending = judgement_pending(stored, plan)
+    return pending is None or bool(pending)
 
 
 def ensure_type_assignments(
     ctx: ReviewContext, course: Course, plan: TypeAssignmentPlan, material: CourseMaterial,
     *, regenerate_all: bool = False,
 ) -> tuple[dict[int, list[str]], int]:
-    """补齐归类：没有未归类知识点时清掉旧缓存；否则查缓存，缓存失效就调一次模型并落库。
+    """保证有一份当前有效的综合判断：没有、材料变了或要求全部重来时，让模型通读全课判断一次并落库。
 
-    返回 (完整映射 {kp.key: [题型名, ...]}, 本次被归类或缓存命中的知识点数)。
+    返回 ({知识点编号: [首选题型, 备选题型]}, 有题型的知识点数)。
     """
     memory = CourseMemory(ctx.library)
-    if not plan.unclassified:
+    if not plan.points:
         if memory.type_map(course.id) is not None:
             memory.clear_type_map(course.id)
-        return (dict(plan.note_map), 0)
-
+        return ({}, 0)
     stored = memory.type_map(course.id)
-    merged = merge_assignments(plan.note_map, plan.unclassified, stored, plan.classify_fp, plan.targets)
-    if not regenerate_all and not merged.pending:
-        return (merged.assignments, merged.classified)
+    judgement = load_judgement(stored)
+    if judgement is None or regenerate_all or judgement_stale(stored, plan):
+        judgement = _judge_course(ctx, course, plan, material)
+    return dict(judgement.assignments), sum(bool(types) for types in judgement.assignments.values())
 
-    pending_keys = ({kp.key for kp in plan.unclassified} if regenerate_all else set(merged.pending))
-    pending_kps = [kp for kp in plan.unclassified if kp.key in pending_keys]
-    system = build_classify_system_prompt(course, plan.targets)
-    items = [_classify_item(material, kp) for kp in pending_kps]
-    ask = "请为下面每个课程知识点选择最适合出成的 1–2 种题型。"
+
+def _judge_course(
+    ctx: ReviewContext, course: Course, plan: TypeAssignmentPlan, material: CourseMaterial,
+) -> StoredTypeAssignments:
+    """调用一次模型，通读全课判断每部分内容适合什么题型。"""
+    system = judgement_system_prompt(course, plan.targets)
     profile = ctx.provider.profile
-    assembled = assemble(
-        [Section("课程知识点", items, trim_rank=1, trim_note="输入超出预算，已精简：{count} 个知识点")],
-        input_budget(profile, ctx.budget),
-        profile,
-        fixed_chars=len(system) + len(ask),
-    )
+    assembled = assemble(judgement_sections(material), input_budget(profile, ctx.budget), profile,
+                         fixed_chars=len(system) + len(_JUDGE_ASK))
     try:
         result = ctx.provider.generate_structured(
-            [TextPart(assembled.text), TextPart(ask)], KPTypeClassification, system=system, effort=ctx.effort
+            [TextPart(assembled.text), TextPart(_JUDGE_ASK)], KPTypeClassification, system=system, effort=ctx.effort
         )
     except LLMError as exc:
         # 失败请求已消耗的用量也要记账；0 用量由 log_call 跳过
         ctx.library.log_call(None, "review", profile, exc.usage, course_id=course.id)
         raise
     used = billed_profile(result, ctx.provider.profile)
-    sub_plan = replace(plan, unclassified=pending_kps)
-    classified = _resolve_classification(result.output, sub_plan)
-    # 保留已有有效缓存（含显式空列表），只补本次缺键；最后只写当前待归类键集
-    final: dict[int, list[str]] = {}
-    for kp in plan.unclassified:
-        final[kp.key] = list(classified.get(kp.key, [])) if kp.key in pending_keys \
-            else list(merged.assignments.get(kp.key, []))
-    memory.save_type_map(course.id, plan.classify_fp,
-                         StoredTypeAssignments(assignments=final).model_dump_json(), used)
+    judgement = resolve_judgement(result.output, material, plan.targets, plan.note_map)
+    CourseMemory(ctx.library).save_type_map(course.id, plan.judge_fp, judgement.model_dump_json(), used)
     ctx.library.log_call(None, "review", used, result.usage, course_id=course.id)
-    return ({**plan.note_map, **final}, sum(bool(types) for types in final.values()))
+    return judgement
 
 
 def _first_seq(kp: KnowledgePoint) -> int:
@@ -558,28 +555,37 @@ def _first_seq(kp: KnowledgePoint) -> int:
 
 
 def _type_group_input(material: CourseMaterial, target: TargetType, primary: Sequence[KnowledgePoint],
-                      extra: Sequence[KnowledgePoint] = ()) -> TypeGroupInput:
-    """为一个题型的候选知识点组装模型输入；每个子输入独立编号 K / L / Q / E / M。"""
-    data = TypeGroupInput(target=target, primary=list(primary), extra=list(extra), sections=[])
+                      extra: Sequence[KnowledgePoint] = (),
+                      members: dict[int, tuple[KnowledgePoint, ...]] | None = None) -> TypeGroupInput:
+    """为一个题型的候选知识点组装模型输入；每个子输入独立编号 K / L / Q / E / M。
+
+    members 是合成的大题由哪几个知识点组成：材料取全部组成知识点的，答案写在代表编号这一条里。
+    """
+    data = TypeGroupInput(target=target, primary=list(primary), extra=list(extra), sections=[],
+                          members={kp.key: parts for kp in primary if (parts := (members or {}).get(kp.key))})
     kp_items: list[Item] = []
     lecture_entries: list[Item] = []
     quote_entries: list[Item] = []
     example_entries: list[Item] = []
     material_entries: list[Item] = []
     for kp in primary:
-        priority = kp_priority_of(material, kp)
+        parts = data.members.get(kp.key, (kp,))
+        priority = shown_priority(material, parts)
         line = kp_line(material, kp, priority)
+        if len(parts) > 1:
+            line += (f"｜合成的大题：把 {'、'.join(f'K{part.key} {part.name}' for part in parts)} 的内容"
+                     f"连成一篇，只写 K{kp.key} 这一条")
         kp_items.append(Item(line, line))
-        lecture_entries += lecture_items(material, kp, data, keep=priority)
-        before_quotes = len(data.quotes)
-        quote_entries += quote_items(material, kp, data)
+        before_quotes, before_examples = len(data.quotes), len(data.examples)
+        for part in parts:
+            lecture_entries += lecture_items(material, part, data, keep=priority)
+            quote_entries += quote_items(material, part, data)
+            example_entries += example_items(material, part, data)
+            material_entries += material_items(material, part, data.materials)
         for number in range(before_quotes + 1, len(data.quotes) + 1):
             data.quote_owners.setdefault(number, set()).add(kp.key)
-        before_examples = len(data.examples)
-        example_entries += example_items(material, kp, data)
         for number in range(before_examples + 1, len(data.examples) + 1):
             data.example_owners.setdefault(data.examples[number], set()).add(kp.key)
-        material_entries += material_items(material, kp, data.materials)
     data.sections = [
         Section("本题型知识点", kp_items),
         Section("各讲讲解", lecture_entries, trim_rank=3),
@@ -635,12 +641,44 @@ def _allocation_points(
     return points
 
 
+@dataclass
+class TypePlanning:
+    """一次按题型规划的结果。"""
+
+    planned: list[PlannedTypeGroup]
+    allocation: Allocation | None  # 规则生效时的全课分配
+    selection: TypeSelection | None  # 有综合判断时的取舍；None = 还在用旧版归类结果
+
+
+def _selection(library: Library, course: Course, material: CourseMaterial, targets: Sequence[TargetType],
+               rules: AllocRules) -> TypeSelection | None:
+    """有综合判断时按它取舍；没有时返回 None，照旧按旧版归类结果来。
+
+    材料变了但还没重新判断时，对得上名称的知识点沿用上次的判断，新增的算待归类。
+    """
+    judgement = load_judgement(CourseMemory(library).type_map(course.id))
+    if judgement is None:
+        return None
+    return select_types(material, targets, judgement, rules, course_chapters(library, course))
+
+
 def plan_type_review_with_allocation(
     library: Library, course: Course, regenerate_all: bool = False, *,
     assignments: dict[int, list[str]] | None = None, material: CourseMaterial | None = None,
     include_batches: bool = True,
 ) -> tuple[list[PlannedTypeGroup], Allocation | None]:
-    """按题型规划复习内容，并返回全课分配结果（规则生效时；否则为 None）：
+    """按题型规划复习内容，并返回全课分配结果（规则生效时；否则为 None）。"""
+    planning = _plan_types(library, course, regenerate_all, assignments=assignments, material=material,
+                           include_batches=include_batches)
+    return planning.planned, planning.allocation
+
+
+def _plan_types(
+    library: Library, course: Course, regenerate_all: bool = False, *,
+    assignments: dict[int, list[str]] | None = None, material: CourseMaterial | None = None,
+    include_batches: bool = True,
+) -> TypePlanning:
+    """有综合判断时按名额取舍（type_judgement）；还没有时沿用旧版归类：
 
     - 归并笔记与缓存映射、打分、选重点候选并组装输入（不调模型）；
     - 规则生效时：一次性对全课调用 allocate，各题型的 primary/extra 取自分配结果（不再用旧的 30/10 选取逻辑）；
@@ -655,7 +693,11 @@ def plan_type_review_with_allocation(
     # M12：规则生效时禁用旧兼容指纹匹配，旧记录不能以 upgradable 绕过新规则
     legacy_plan = "" if rules.active else legacy_review_plan_block(active_plan)
     pending_keys: set[int] = set()
-    if assignments is None:
+    targets, _ = resolve_target_types(active_plan)
+    selection = _selection(library, course, material, targets, rules)
+    if selection is not None:
+        assignments = {}
+    elif assignments is None:
         assign_plan = build_assignment_plan(library, course, material)
         if rules.active:
             assignments, pending_keys = strict_assignments(memory, course, assign_plan)
@@ -664,20 +706,18 @@ def plan_type_review_with_allocation(
             cached = cached_assignments(stored_map, assign_plan.classify_fp, assign_plan.targets) \
                 if stored_map is not None else None
             assignments = {**assign_plan.note_map, **(cached or {})}
-        targets = assign_plan.targets
-    else:
-        targets, _ = resolve_target_types(active_plan)
-        if rules.active:
-            assign_plan = build_assignment_plan(library, course, material)
-            _, pending_keys = strict_assignments(memory, course, assign_plan)
+    elif rules.active:
+        assign_plan = build_assignment_plan(library, course, material)
+        _, pending_keys = strict_assignments(memory, course, assign_plan)
 
     priority = {kp.key: kp_priority_of(material, kp) for kp in material.tree}
     scoring = score_course(library, course, ScoringConfig())
     scores = {item.kp.key: item.score for item in scoring.ranked}
     stored = memory.type_reviews(course.id)
-    kp_by_key = {kp.key: kp for kp in material.tree}
-    allocation: Allocation | None = None
-    if rules.active:
+    kp_by_key = {kp.key: kp for kp in material.tree} if selection is None else selection.points
+    members = selection.members if selection is not None else None
+    allocation: Allocation | None = selection.allocation if selection is not None else None
+    if rules.active and selection is None:
         points = _allocation_points(library, course, material, assignments, pending_keys, targets)
         allocation = allocate(points, course_chapters(library, course), [target.name for target in targets], rules,
                               type_cap=MAX_TYPE_PRIMARY)
@@ -699,9 +739,9 @@ def plan_type_review_with_allocation(
             primary_keys = {kp.key for kp in primary}
             extra = [kp for kp in ordered if kp.key not in primary_keys]
 
-        data = _type_group_input(material, target, primary, extra)
+        data = _type_group_input(material, target, primary, extra, members)
         if include_batches and len(primary) > MAX_TYPE_BATCH:
-            data.batches = [_type_group_input(material, target, chunk)
+            data.batches = [_type_group_input(material, target, chunk, members=members)
                             for chunk in balanced_chunks(primary, MAX_TYPE_BATCH)]
         fingerprint = data.material_fingerprint(course, exam_plan)
         legacy_fp = data.material_fingerprint(course, legacy_plan) if legacy_plan else ""
@@ -710,7 +750,7 @@ def plan_type_review_with_allocation(
         state = chapter_state(record, fingerprint, legacy_fp)
         needed = bool(primary) and (regenerate_all or state in ("missing", "stale"))
         planned.append(PlannedTypeGroup(data, fingerprint, needed, legacy_fp, state))
-    return planned, allocation
+    return TypePlanning(planned, allocation if rules.active else None, selection)
 
 
 def plan_type_review(
@@ -740,6 +780,9 @@ def course_allocation(library: Library, course: Course) -> Allocation | None:
         return None
     material = CourseMaterial(library, course)
     targets, _ = resolve_target_types(active_plan)
+    selection = _selection(library, course, material, targets, rules)
+    if selection is not None:
+        return selection.allocation
     assign_plan = build_assignment_plan(library, course, material)
     assignments, pending_keys = strict_assignments(CourseMemory(library), course, assign_plan)
     points = _allocation_points(library, course, material, assignments, pending_keys, targets)
@@ -750,14 +793,13 @@ def course_allocation(library: Library, course: Course) -> Allocation | None:
 def estimate_classify(
     cfg: AppConfig, course: Course, assign_plan: TypeAssignmentPlan, material: CourseMaterial,
 ) -> ReviewEstimate:
-    """估算一次未标注知识点自动归类的开销（复用 ModelProfile.estimate_cost，不调模型）。"""
+    """估算一次全课综合判断的开销（复用 ModelProfile.estimate_cost，不调模型）。"""
     profile = cfg.profile_for_step("review")
-    if not assign_plan.unclassified:
+    if not assign_plan.points:
         raw = profile.estimate_cost(Usage(0, 0))
         return ReviewEstimate(calls=0, input_chars=0, cost_usd=0.0 if raw is not None else None)
-    system = build_classify_system_prompt(course, assign_plan.targets)
-    items = [_classify_item(material, kp) for kp in assign_plan.unclassified]
-    sec_chars = sum(len(item.full) + 1 for item in items) + 16
+    system = judgement_system_prompt(course, assign_plan.targets)
+    sec_chars = sections_char_count(judgement_sections(material)) + len(_JUDGE_ASK)
     per_call_cap = max(input_budget(profile, cfg.memory.review_budget) - len(system), 0)
     chars = len(system) + min(sec_chars, per_call_cap)
     in_tokens = math.ceil(chars * profile.tokens_per_char)
@@ -773,21 +815,14 @@ def estimate_type_review(
 ) -> ReviewEstimate:
     """按已规划的题型分组与归类状态估算调用次数、输入字数与费用（不重读库、不造批）。"""
     profile = cfg.profile_for_step("review")
-    stored_map = CourseMemory(material.library).type_map(course.id)
-    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified, stored_map,
-                               assign_plan.classify_fp, assign_plan.targets)
-    force_all_classify = include_ready and only_type is None
-    need_classify = bool(assign_plan.unclassified) and (force_all_classify or bool(merged.pending))
+    stale = judgement_stale(CourseMemory(material.library).type_map(course.id), assign_plan)
+    need_classify = bool(assign_plan.points) and (stale or (include_ready and only_type is None))
 
     classify_calls = 0
     classify_chars = 0
     classify_in = classify_out = 0
     if need_classify:
-        pending_keys = ({kp.key for kp in assign_plan.unclassified} if force_all_classify else merged.pending)
-        classify_plan = replace(assign_plan, unclassified=[
-            kp for kp in assign_plan.unclassified if kp.key in pending_keys
-        ])
-        cls_est = estimate_classify(cfg, course, classify_plan, material)
+        cls_est = estimate_classify(cfg, course, assign_plan, material)
         classify_calls = cls_est.calls
         classify_chars = cls_est.input_chars
         classify_in = math.ceil(classify_chars * profile.tokens_per_char)
@@ -808,8 +843,8 @@ def estimate_type_review(
         group_calls += batches
         group_chars += batches * len(system) + min(sec_chars, batches * per_call_cap)
 
-    # 尚有缺键/过期归类缓存，且当前按旧归类检不出待重做题时，归类后批次数未定
-    if only_type is None and need_classify and merged.pending and group_calls == 0:
+    # 要重新判断题型，且当前按上次的结果检不出待重做的题型时，判断后批次数未定
+    if only_type is None and need_classify and stale and group_calls == 0:
         cost = round_estimate_cost(profile.estimate_cost(Usage(classify_in, classify_out)), classify_calls)
         return ReviewEstimate(
             calls=classify_calls,
@@ -866,6 +901,12 @@ def _blank_type_entry(key: int, kp_name: str = "") -> StoredTypeEntry:
     return StoredTypeEntry(key=key, kp_name=kp_name, answer_md="", signals=[], examples=[], generated=False)
 
 
+def _judge_note(plan: TypeAssignmentPlan, has_old_result: bool) -> str:
+    """要重新判断时说清楚为什么。"""
+    note = f"正在通读全课 {len(plan.points)} 个知识点，综合判断适合的题型（调用 1 次模型）…"
+    return "这门课的题型还是旧办法分的，先重新判断一次。" + note if has_old_result else note
+
+
 class GeneratedReview(list):
     """generate_type_review 的返回：兼容 list[str]，另带 changed（归类/讲义/分配是否变化）供自动导出判断。"""
 
@@ -895,19 +936,16 @@ def generate_type_review(
     before_allocation = course_allocation(ctx.library, course)
     before_allocation_sig = before_allocation.diagnostics.to_dict() if before_allocation is not None else None
     assign_plan = build_assignment_plan(ctx.library, course, material)
-    merged = merge_assignments(assign_plan.note_map, assign_plan.unclassified,
-                               memory.type_map(course.id), assign_plan.classify_fp, assign_plan.targets)
-    cache_complete = not merged.pending
+    stale = judgement_stale(before_map, assign_plan)
+    has_old_result = load_judgement(before_map) is None and bool(before_reviews or before_map)
     if classify_only:
         if not material.tree:
             ctx.report("没有可以按题型归类的知识点")
             return GeneratedReview()
-        if assign_plan.unclassified and (regenerate_all or not cache_complete):
-            count_to_classify = len(assign_plan.unclassified) if regenerate_all else len(merged.pending)
-            ctx.report(f"本次仅自动归类：正在归类 {count_to_classify} 个未标注知识点的题型…")
+        if assign_plan.points and (regenerate_all or stale):
+            ctx.report("本次仅自动归类：" + _judge_note(assign_plan, has_old_result))
         _, count = ensure_type_assignments(ctx, course, assign_plan, material, regenerate_all=regenerate_all)
-        ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）" if assign_plan.unclassified
-                   else "所有知识点已有题型标注，无需自动归类")
+        ctx.report(f"已完成自动归类（{count} 个知识点分配了题型）")
         after_map = memory.type_map(course.id)
         after_map_sig = (after_map.fingerprint, after_map.result_json) if after_map else None
         after_allocation = course_allocation(ctx.library, course)
@@ -919,11 +957,9 @@ def generate_type_review(
     if target_type and target_type not in {target.name for target in assign_plan.targets}:
         raise LibraryError(f"这门课没有题型「{target_type}」")
 
-    need_classify = bool(assign_plan.unclassified) and ((regenerate_all and not target_type) or not cache_complete)
-    if need_classify:
-        count_to_classify = len(assign_plan.unclassified) if (regenerate_all and not target_type) else len(merged.pending)
-        ctx.report(f"正在归类 {count_to_classify} 个未标注知识点的题型…")
-    # 无未归类知识点时也调用，以便顺带清除已经失效的旧归类缓存（不调用模型）；单题型重写不强制重跑全课归类
+    if assign_plan.points and ((regenerate_all and not target_type) or stale):
+        ctx.report(_judge_note(assign_plan, has_old_result))
+    # 没有知识点时也调用，以便顺带清除已经失效的归类结果（不调用模型）；单题型重写不强制重新判断全课
     assignments, _ = ensure_type_assignments(
         ctx, course, assign_plan, material, regenerate_all=regenerate_all and not target_type,
     )
@@ -989,28 +1025,43 @@ def generate_type_review(
 
 def _type_entry_view(
     material: CourseMaterial, kp: KnowledgePoint, entry: StoredTypeEntry | None, reviewed: set[str],
-    reviewed_times: dict[str, str] | None, fallback: str,
+    reviewed_times: dict[str, str] | None, fallback: str, selection: TypeSelection | None = None,
 ) -> TypeEntryView:
-    """按题型的复习条目：已生成用模型写的答题内容，没生成的复用模式一要点或笔记原文。"""
+    """按题型的复习条目：已生成用模型写的答题内容，没生成的复用模式一要点或笔记原文。
+
+    合成的大题把组成它的知识点的出处、原话、例题和资料题都列上。
+    """
     entry = entry if entry and entry.generated else None
-    signals = material.signals.get(kp.key, [])
-    hits = material.hits.get(kp.key, [])
-    allowed_examples = set(material.examples.get(kp.key, ()))
-    cited_examples = [ex for ex in (entry.examples if entry else ())
-                      if len(ex) >= 2 and (ex[0], ex[1]) in allowed_examples]
-    reviewed_state, days, review_stale = review_state(kp, reviewed, reviewed_times)
+    parts = selection.members.get(kp.key, (kp,)) if selection is not None else (kp,)
+    signals = [s for part in parts for s in material.signals.get(part.key, ())]
+    hits = list({h.item.id: h for part in parts for h in material.hits.get(part.key, ())}.values())
+    cited = [ex for ex in (entry.examples if entry else ()) if len(ex) >= 2]
+    examples = []
+    for part in parts:
+        allowed = set(material.examples.get(part.key, ()))
+        examples += example_views(material, part, [ex for ex in cited if (ex[0], ex[1]) in allowed])
+    states = [review_state(part, reviewed, reviewed_times) for part in parts]
+    reviewed_state = all(state[0] for state in states)
+    days = max((state[1] for state in states if state[1] is not None), default=None) if reviewed_state else None
+    review_stale = reviewed_state and any(state[2] for state in states)
     return TypeEntryView(
         key=kp.key, name=kp.name, aliases=kp.aliases, norm_name=normalize_zh(kp.name),
-        priority=kp_priority_of(material, kp),
+        priority=shown_priority(material, parts) if selection is not None else kp_priority_of(material, kp),
         answer_md=(entry.answer_md if entry else "") or fallback,
         generated=entry is not None, reviewed=reviewed_state,
         sources=[view for source in entry_sources(kp)
                  if (view := source_view(material, kp, *source)) is not None],
         quotes=[quote_view(material, s) for s in ordered_quotes(signals, entry.signals if entry else [])],
-        examples=example_views(material, kp, cited_examples),
+        examples=examples,
         materials=[hit_view(hit, include_answer=True) for hit in hits],
         review_days=days,
         review_stale=review_stale,
+        reason=selection.reasons.get(kp.key, "") if selection is not None else "",
+        flags=selection.flags.get(kp.key, ()) if selection is not None else (),
+        members=tuple(part.name for part in parts) if len(parts) > 1 else (),
+        keys=tuple(part.key for part in parts),
+        moved=selection is not None and any(part.key in selection.moved for part in parts),
+        in_review=any(part.key in material.review_keys for part in parts),
     )
 
 
@@ -1080,7 +1131,11 @@ def type_review_book_with_plan(
     active_plan = ExamPlanStore(library).active(course)
     rules = course_allocation_rules(library, course, active_plan)
     no_suitable = 0
-    if rules.active:
+    assignments: dict[int, list[str]] | None = None
+    judged_pending = judgement_pending(memory.type_map(course.id), assign_plan)
+    if judged_pending is not None:
+        classified = unclassified_pending = 0  # 有综合判断：下面按取舍结果统计
+    elif rules.active:
         # M6：规则生效时页面/估算/导出与分配器共用严格有效的归类输入（过期缓存不进主项或附录）
         assignments, pending_keys = strict_assignments(memory, course, assign_plan)
         classified = sum(bool(assignments.get(kp.key)) for kp in assign_plan.unclassified)
@@ -1092,8 +1147,13 @@ def type_review_book_with_plan(
         assignments, classified, unclassified_pending = shown.assignments, shown.classified, shown.unclassified_pending
         no_suitable = shown.no_suitable
 
-    planned, allocation = plan_type_review_with_allocation(
-        library, course, assignments=assignments, material=material, include_batches=False)
+    planning = _plan_types(library, course, assignments=assignments, material=material, include_batches=False)
+    planned, allocation, selection = planning.planned, planning.allocation, planning.selection
+    if selection is not None:
+        unclassified_pending = len(judged_pending or ())
+        no_suitable = len(selection.allocation.diagnostics.no_suitable)
+        classified = len(assign_plan.points) - no_suitable - len(selection.allocation.diagnostics.pending_classify)
+    slots = type_slots([(t.name, t.key, t.plan_row) for t in assign_plan.targets])
     global_rules = global_answer_rules(active_plan)
     points_by_key = _stored_mode1_summaries(memory, course, material, active_plan)
     stored_reviews = memory.type_reviews(course.id)
@@ -1119,18 +1179,24 @@ def type_review_book_with_plan(
                 return None
             return entry if reuse_all or stored_entry_matches(entry, kp) else None
 
-        def fallback(kp: KnowledgePoint) -> str:
+        def summary(kp: KnowledgePoint) -> str:
             return points_by_key.get(kp.key) or material.fallback_summary(kp) or "待补"
 
-        entries = [_type_entry_view(material, kp, pick(kp), reviewed, reviewed_times, fallback(kp))
+        def fallback(kp: KnowledgePoint) -> str:
+            parts = p.input.members.get(kp.key)
+            if parts:  # 合成的大题还没生成：依次列出组成它的知识点的要点
+                return "\n\n".join(f"**{part.name}**\n\n{summary(part)}" for part in parts)
+            return summary(kp)
+
+        entries = [_type_entry_view(material, kp, pick(kp), reviewed, reviewed_times, fallback(kp), selection)
                    for kp in p.input.primary]
-        extra_entries = [_type_entry_view(material, kp, None, reviewed, reviewed_times, fallback(kp))
+        extra_entries = [_type_entry_view(material, kp, None, reviewed, reviewed_times, fallback(kp), selection)
                          for kp in p.input.extra]
         groups.append(TypeGroupView(
             question_type=target.name, type_key=target.key, plan_row=target.plan_row, rules=target.rules,
             strategy_md=data.strategy_md if data else "", entries=entries, extra_entries=extra_entries,
             state=state, generated_at=record.created_at if record else "", model=record.model if record else "",
-            global_rules=global_rules,
+            global_rules=global_rules, slots=slots.get(target.name),
         ))
     book = TypeReviewBook(
         groups=groups, generic=assign_plan.generic, classified=classified,
@@ -1139,6 +1205,9 @@ def type_review_book_with_plan(
         allocation=allocation.diagnostics if allocation is not None else None,
         no_suitable=no_suitable,
         rule_reasons=tuple(rules.reasons),
+        needs_judgement=judged_pending is None and bool(assign_plan.points),
+        points=len(material.tree),
+        merge_hints=selection.hints if selection is not None else (),
     )
     return book, material, assign_plan, planned
 
@@ -1149,93 +1218,41 @@ def type_review_book(library: Library, course: Course) -> TypeReviewBook:
     return book
 
 
-@dataclass
-class TypeReviewStatus:
-    """课程页与复习页共用的按题型状态汇总（不构造讲义正文，主项题型才计入生成/更新）。"""
-
-    planned: list[PlannedTypeGroup]
-    pending_classify: int
-    no_suitable: int
-    rule_reasons: tuple[str, ...] = ()
-    allocation: Allocation | None = None
-
-
-def type_review_status(library: Library, course: Course) -> TypeReviewStatus:
-    """按当前课程记忆与归类缓存算主项题型的 ready/stale/missing/upgradable 状态。"""
-    memory = CourseMemory(library)
-    material = CourseMaterial(library, course)
-    active_plan = ExamPlanStore(library).active(course)
-    rules = course_allocation_rules(library, course, active_plan)
-    assign_plan = build_assignment_plan(library, course, material)
-    if rules.active:
-        assignments, pending_keys = strict_assignments(memory, course, assign_plan)
-        pending = len(pending_keys)
-        no_suitable = sum(1 for kp in assign_plan.unclassified
-                          if kp.key not in pending_keys and not assignments.get(kp.key))
-    else:
-        shown = display_assignments(memory, course, assign_plan)
-        assignments = shown.assignments
-        pending = shown.unclassified_pending
-        no_suitable = shown.no_suitable
-    planned, allocation = plan_type_review_with_allocation(
-        library, course, assignments=assignments, material=material, include_batches=False)
-    return TypeReviewStatus(planned, pending, no_suitable, tuple(rules.reasons), allocation)
-
-
-def type_review_stale_notice(book: TypeReviewBook, groups: Sequence[TypeGroupView] | None = None) -> str:
-    """总复习（按题型）.md 开头的过期说明：存在 stale 题型组或待归类时写（upgradable / missing 不触发）。
-
-    页面、Markdown、Word、book.json 共用这份状态计算，避免各算一套；单题型下载可传入实际导出的组。
-    """
-    selected = list(groups) if groups is not None else list(book.groups)
-    stale = [group.question_type for group in selected if group.entries and group.state == "stale"]
-    parts = []
-    if stale:
-        parts.append(f"{len(stale)} 种题型待更新")
-    if book.unclassified_pending:
-        parts.append(f"{book.unclassified_pending} 个知识点待归类")
-    if not parts:
+def judgement_notice(book: TypeReviewBook) -> str:
+    """题型还要不要重新判断，网页和导出的文件用同一句话；不用时为空。"""
+    if book.needs_judgement:
+        return "还没有综合判断题型"
+    if not book.unclassified_pending:
         return ""
-    return (f"> 注意：{'、'.join(parts)}，以下部分内容为当前笔记预览，"
-            "请在课程书架里更新按题型总复习后重新导出。")
+    if book.unclassified_pending >= book.points:  # 上次判断以后笔记改过，整门课都要重看一遍
+        return "笔记有变动，题型要重新判断一次"
+    return f"有 {book.unclassified_pending} 个知识点还没分到题型里"
 
 
-def allocation_markdown_lines(diagnostics: Diagnostics) -> list[str]:
-    """分布核对表（按题型总复习导出用；网页用同一份 Diagnostics 字段渲染同一张表）。"""
-    lines = [f"**分布核对表**（{diagnostics.ratio_note}）", ""]
-    if diagnostics.groups:
-        lines += ["| 分组 | 覆盖章节 | 占比 | 目标 | 实际 |", "| --- | --- | --- | --- | --- |"]
-        for group in diagnostics.groups:
-            chapters = "、".join(group.chapters) or "—"
-            lines.append(f"| {group.label} | {chapters} | {group.percent:g}% | {group.target} | {group.actual} |")
-        lines.append("")
-    if diagnostics.chapter_counts:
-        lines.append("各章主项数：" + "、".join(
-            f"{chapter} {count}" for chapter, count in diagnostics.chapter_counts.items()))
-    if diagnostics.uncovered:
-        lines.append("未覆盖章：" + "、".join(
-            f"{item['chapter']}（{item['reason']}）" for item in diagnostics.uncovered))
-    parts: list[str] = []
-    if diagnostics.pending_classify:
-        parts.append(f"待归类 {len(diagnostics.pending_classify)} 个知识点")
-    if diagnostics.no_suitable:
-        parts.append(f"无合适题型 {len(diagnostics.no_suitable)} 个知识点")
-    if parts:
-        lines.append("；".join(parts))
-    if diagnostics.over_quota:
-        lines.append(f"超出题型软配额 {diagnostics.over_quota} 个主项")
-    lines += [f"- {warning}" for warning in diagnostics.warnings]
-    return lines
+def answers_notice(stale: int, missing: int) -> str:
+    """答案旧了、还没写的各有几种题型，网页和导出的文件用同一句话；都写好了时为空。"""
+    parts = [f"{stale} 种题型的答案写好以后笔记又更新过" if stale else "",
+             f"{missing} 种题型的答案还没写，先显示笔记里的要点" if missing else ""]
+    return "；".join(part for part in parts if part)
 
 
-def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
-                                focus_only: bool = False, question_type: str = "") -> str:
+def _export_notice(book: TypeReviewBook, states: Sequence[str]) -> str:
+    """导出文件开头的一句提醒：只说这份文件里真有的题型；题型判断是全课的事，单独下载一种题型也写。"""
+    judge = judgement_notice(book) if book.unclassified_pending else ""
+    answers = answers_notice(states.count("stale"), states.count("missing"))
+    if not judge and not answers:
+        return ""
+    return "。".join(part for part in (judge, answers) if part) + "。在课程书架里更新题型和答案以后，再导出一次就是新的。"
+
+
+def render_type_review_markdown(course: Course, book: TypeReviewBook, *, focus_only: bool = False,
+                                question_type: str = "", title: str = "", said: bool = True) -> str:
     """总复习（按题型）.md：全局答题要求只在开头写一次，各题型下只写专属要求与答题内容。
 
-    导出里不写过程提示（待重新生成、由模型归类）也不贴老师原话：依据只在页面上可选展示。
+    开头最多一句提醒（说法和网页一样）；题型是怎么分的、老师原话都只在网页上看，不写进文件。
     答题要求只来自考试方案；模型自由发挥的 strategy_md 不导出（它写出来全是放之四海皆准的套话）。
     question_type 命中某个题型时只导出这一组（未命中回退全部组，不报错）；focus_only 只留 ★★ 及以上
-    并清空「其余候选知识点」。书库磁盘上的 总复习-按题型.md 始终是全量。
+    并清空「其余候选知识点」。书库磁盘上的 总复习-按题型.md 始终是全量。title、said 见 render_review_markdown。
     """
     wanted = question_type.strip()
     groups = [group for group in book.groups if group.question_type == wanted] if wanted else list(book.groups)
@@ -1244,35 +1261,21 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
     heading = f"总复习（{wanted}）" if wanted else "总复习（按题型）"
     if focus_only:
         heading = heading[:-1] + " · 重点）"
-    lines = [f"# {course.name} · {heading}", ""]
+    lines = [f"# {course.name} · {title or heading}", ""]
     if book.generic:
-        lines += ["> 本课程没有已确认的考试方案题型，按通用 6 种题型整理。", ""]
-    # P4：先做题型与星级筛选，按这份文件实际输出的主项计算提示；待归类是全课信息，单独写
+        lines += ["> 还没填考什么题型，先按常见的选择、填空、名词解释、简答、论述、计算来分。", ""]
+    # P4：先做题型与星级筛选，按这份文件实际输出的主项写提醒
     output: list[tuple[TypeGroupView, list[TypeEntryView], list[TypeEntryView]]] = []
     for group in groups:
-        entries = [entry for entry in group.entries if entry.priority >= 2] if focus_only else group.entries
+        entries = [entry for entry in group.entries if entry.level >= 2] if focus_only else group.entries
         extras = [] if focus_only else group.extra_entries
         if entries or extras:
             output.append((group, entries, extras))
-    stale_types = [group.question_type for group, entries, _extras in output
-                   if group.state == "stale" and entries]
-    missing_types = [group.question_type for group, entries, _extras in output
-                     if group.state == "missing" and entries]
-    has_preview = any(not entry.generated for _group, entries, _extras in output for entry in entries)
-    if stale_types:
-        notice = f"> 注意：{len(stale_types)} 种题型待更新"
-        if has_preview:
-            notice += "，以下部分内容为当前笔记预览"
-        notice += "，请在课程书架里更新按题型总复习后重新导出。"
-        lines += [notice, ""]
-    if missing_types:
-        lines += [f"> 注意：{len(missing_types)} 种题型尚未生成，以下为笔记预览。", ""]
-    if book.unclassified_pending:
-        lines += [f"> 注意：全课还有 {book.unclassified_pending} 个知识点待归类。", ""]
+    notice = _export_notice(book, [group.state for group, entries, _extras in output if entries])
+    if notice:
+        lines += [f"> {notice}", ""]
     if book.rule_reasons:
         lines += ["> 分配规则未生效：" + "；".join(book.rule_reasons), ""]
-    if book.allocation is not None:
-        lines += [*allocation_markdown_lines(book.allocation), ""]
     global_rules = book.groups[0].global_rules if book.groups else ()
     if global_rules:
         lines += ["**通用答题要求**", ""] + [f"- {rule}" for rule in global_rules]
@@ -1283,13 +1286,12 @@ def render_type_review_markdown(course: Course, book: TypeReviewBook, *,
         if rules:
             lines += ["", "**本题答题要求**", ""] + [f"- {rule}" for rule in rules]
         for entry in entries:
-            stars = "（不考）" if entry.priority == 0 else "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
-            lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
+            lines += ["", f"### {entry.name} {entry.tier}", *([f"又称：{'、'.join(shown)}"] if shown else []),
+                      *(told_lines(entry) if said else []), "",
                       demote_headings(entry.answer_md, REVIEW_TITLE_LEVEL),
                       *entry_detail_lines(entry, include_examples=False)]
         if extras:
             lines += ["", "#### 其余候选知识点", ""]
-            lines += [f"- {entry.name} {'（不考）' if entry.priority == 0 else '★' * entry.priority}"
-                      for entry in extras]
+            lines += [f"- {entry.name} {entry.tier}" for entry in extras]
     return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)) + "\n"

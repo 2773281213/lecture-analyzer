@@ -4,7 +4,7 @@
 随应用启动和关闭。
 
 写操作分在几个模块里：actions.py（标签、移动、报告等）、manage_courses.py 和 manage_lectures.py（课程、讲、资料）、
-settings_page.py（设置）、qa_page.py（问答）。
+settings_page.py（设置）、qa_page.py（问答）、handoff_page.py（交给 AI 整理）、ui_page.py（界面记住的事）。
 
 安全边界：
 - 只监听本机，并检查 Host 头（TrustedHostMiddleware，防 DNS rebinding 读取转写内容）；
@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -37,27 +38,45 @@ from ..config import AppConfig, ConfigError, load_config
 from ..docx_render import DOCX_MIME, markdown_to_docx
 from ..job_runner import JobRunner
 from ..jobs import ACTIVE_STATES, Job, JobStore
-from ..jobs import STATE_LABELS as JOB_STATES
+from ..handoff.importer import plain_issue
+from ..job_words import outcome, plain, progress_text, state_label, state_tone, stop_reason
 from ..knowledge import CourseMemory
-from ..library import EXAM_PLAN_LABELS, SLIDES_LABELS, Course, Lecture, Library, LibraryError, safe_name
+from ..library import Course, Lecture, Library, LibraryError, safe_name
+from ..looks import SIZES, WORD_SIZES
 from ..materials import MATERIAL_KINDS, Material, MaterialStore
 from ..pipeline.ingest import page_image
 from ..pipeline.report_render import REPORT_EXPORT_MODES, evidence_text, render_report_markdown, type_brief
 from ..pipeline.review import REVIEW_STALE_DAYS, render_review_markdown, review_book
 from ..pipeline.review_types import render_type_review_markdown, type_review_book
-from ..pipeline.run import STEP_LABELS as RUN_STEP_LABELS
 from ..pipeline.run import STEPS
 from ..llm import reset_clause
-from ..render import KIND_LABELS, SIGNAL_LABELS, quote_html, render_srt, render_vtt, zh_aliases
+from ..render import KIND_LABELS, quote_html, render_srt, render_vtt
+from ..recordings import KEEP_WORDS
 from ..reports import ReportStore, StoredReport
 from ..timecode import format_ms
-from . import actions, exam_plan_page, manage_courses, manage_lectures, qa_page, settings_page
+from ..ui_state import load_ui, open_course, save_lecture, save_place
+from . import (
+    add_page,
+    actions, exam_plan_page, handoff_page, hear, lecture_page, looks_page, manage_courses, manage_lectures, qa_page,
+    review_page, settings_page, shelf_page, ui_page,
+)
+from .ai_page import latest_entry
+from .book_cover import drawing, slip
+from .cards import chapter_parts, make_sheet
+from .covers import COVERS
 from .forms import attachment_headers, inline_headers, take_flash
-from .rendering import cite_links, evidence_url, kp_url, mark_subheads, render_markdown
-from .themes import DARK_THEME, THEMES, spine_var, ui_prefs
+from .course_page import course_view
+from .jobs_page import job_view, jobs_view
+from .looks_page import looks_of, word_style
+from .part_export import is_part, review_part
+from .points import SCOPES, back_link, has_ai, pick_view, view_sizes
+from .rendering import (
+    FILE_GONE, PAGE_GONE, cite_links, cn_date, cn_iso, duration, kp_url, mark_subheads, render_markdown,
+)
+from .spine import SORT_LABELS, now_info, spine
+from .themes import NIGHT, THEMES, ui_prefs
 from .views import (
-    SORTS, course_view, job_view, jobs_view, lecture_manage_state, lecture_state, lecture_view, material_view,
-    report_view, review_view, shelf_books,
+    lecture_manage_state, material_view, report_view,
 )
 
 __all__ = ["create_app", "render_markdown"]
@@ -67,7 +86,7 @@ ALLOWED_HOSTS = ("127.0.0.1", "localhost")
 STATE_LABELS = {"done": "完成", "skipped": "跳过", "failed": "失败", "stale": "待更新"}
 # 只加在 text/html 响应上；PDF 等附件保持无 CSP，避免 WebView 自带 PDF 查看器被 object-src 拦截。
 # 'unsafe-eval'：pywebview 的 webview/js/api.js 第 75 行用 new Function 生成 window.pywebview.api，
-# app.js 和 setup.html 都依赖它；'unsafe-inline'：模板里有内联脚本和事件属性。
+# shell.js 和 setup.html 都依赖它；'unsafe-inline'：模板里有内联脚本和事件属性。
 CONTENT_SECURITY_POLICY = (
     "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; "
     "connect-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'self'; "
@@ -169,7 +188,8 @@ def create_app(cfg: AppConfig, allowed_hosts: Sequence[str] = ALLOWED_HOSTS) -> 
     templates = _templates(app.state.csrf_token, db_path)
     app.state.templates = templates
     app.mount("/static", StaticFiles(directory=WEB_DIR / "static"), name="static")
-    for module in (actions, manage_courses, manage_lectures, settings_page, qa_page, exam_plan_page):
+    for module in (actions, manage_courses, manage_lectures, settings_page, qa_page, exam_plan_page,
+                   handoff_page, lecture_page, looks_page, shelf_page, add_page, ui_page, hear):
         app.include_router(module.router)
     _register_errors(app, templates)
     _register_pages(app, templates, db_path)
@@ -183,22 +203,22 @@ def _templates(csrf_token: str, db_path: Path) -> Jinja2Templates:
     templates.env.filters.update(md=render_markdown, ts=format_ms, evidence=evidence_text, cite=cite_links,
                                  mark_subheads=mark_subheads)
 
-    def active_job_count() -> int:
-        """顶栏显示的、还没结束的后台任务数。"""
+    def spine_data(course: Course | None = None) -> dict[str, Any]:
+        """书脊和抽屉：能换到哪些课、正在做什么、「更多」右边写的字。"""
         with Library(db_path) as library:
-            return len(JobStore(library).active_jobs())
+            return spine(library, db_path.parent, course)
 
     templates.env.globals.update(
-        SIGNAL_LABELS=SIGNAL_LABELS, KIND_LABELS=KIND_LABELS, STATE_LABELS=STATE_LABELS, SORTS=SORTS,
-        SLIDES_LABELS=SLIDES_LABELS, EXAM_PLAN_LABELS=EXAM_PLAN_LABELS, MATERIAL_KINDS=MATERIAL_KINDS,
-        JOB_STATES=JOB_STATES, app_version=__version__,
-        RUN_STEPS=[(step, RUN_STEP_LABELS[step]) for step in STEPS], lecture_state=lecture_state,
-        evidence_url=evidence_url, kp_url=kp_url, type_brief=type_brief, take_flash=take_flash, active_job_count=active_job_count,
+        plain_issue=plain_issue, KEEP_WORDS=KEEP_WORDS, PAGE_GONE=PAGE_GONE, FILE_GONE=FILE_GONE,
+        KIND_LABELS=KIND_LABELS, MATERIAL_KINDS=MATERIAL_KINDS, app_version=__version__, kp_url=kp_url, type_brief=type_brief, take_flash=take_flash, spine=spine_data, slip=slip, drawing=drawing,
+        SORT_LABELS=SORT_LABELS, COVERS=COVERS,
         csrf_token=csrf_token, static_version=_static_version(), REVIEW_STALE_DAYS=REVIEW_STALE_DAYS,
-        THEMES=THEMES, DARK_THEME=DARK_THEME, ui_prefs=ui_prefs, spine_var=spine_var,
-        quote_html=lambda quote, meaning="": Markup(quote_html(quote, meaning)),  # 内容已转义
+        looks_of=looks_of, SIZES=SIZES, WORD_SIZES=WORD_SIZES, THEMES=THEMES, NIGHT_THEMES=NIGHT, ui_prefs=ui_prefs,
+        # 内容已转义；老师原话用它自己的字体（class="said"，见 shell.css）
+        quote_html=lambda quote, meaning="": Markup(f'<span class="said">{quote_html(quote, meaning)}</span>'),
     )
-    templates.env.filters["zh_aliases"] = zh_aliases
+    templates.env.filters.update(cn_date=cn_date, duration=duration, plain=plain, cn_iso=cn_iso, job_label=state_label, job_tone=state_tone,
+                                 job_progress=progress_text, stop_short=lambda error: stop_reason(error).short)
     templates.env.filters["reset_clause"] = reset_clause  # 额度预计恢复时间的中文说法
     return templates
 
@@ -225,21 +245,24 @@ def _register_errors(app: FastAPI, templates: Jinja2Templates) -> None:
             return JSONResponse({"error": str(exc)}, status_code=400)
         return templates.TemplateResponse(request, "error.html", {"message": str(exc)}, status_code=400)
 
+    @app.exception_handler(RequestValidationError)
+    async def bad_request(request: Request, exc: RequestValidationError) -> Response:
+        """地址里的编号不是数字这类：网页显示中文说明，接口照样返回 JSON。"""
+        message = "这个地址不对，可能是复制时少了一段。从书架重新点进来。"
+        if request.url.path.startswith("/api/"):
+            return JSONResponse({"error": message}, status_code=422)
+        return templates.TemplateResponse(request, "error.html", {"message": message}, status_code=404)
+
     @app.exception_handler(StarletteHTTPException)
     async def http_error(request: Request, exc: StarletteHTTPException) -> Response:
         if request.url.path.startswith("/api/"):
             return JSONResponse({"error": exc.detail}, status_code=exc.status_code, headers=exc.headers)
-        return templates.TemplateResponse(request, "error.html", {"message": exc.detail}, status_code=exc.status_code)
+        # 没写中文说明的（地址写错、旧的链接）框架只给一句英文，换成能看懂的
+        message = "这个地址不对，可能是旧的链接。从书架重新点进来。" if exc.detail in ("Not Found", "Method Not Allowed") else exc.detail
+        return templates.TemplateResponse(request, "error.html", {"message": message}, status_code=exc.status_code)
 
 
 def _register_pages(app: FastAPI, templates: Jinja2Templates, db_path: Path) -> None:
-    @app.get("/", response_class=HTMLResponse)
-    def shelves(request: Request, sort: str = "custom") -> HTMLResponse:
-        sort = sort if sort in SORTS else "custom"
-        with Library(db_path) as library:
-            books = shelf_books(library, sort)
-        return templates.TemplateResponse(request, "shelves.html", {"books": books, "sort": sort})
-
     @app.get("/courses/{course_id}", response_class=HTMLResponse)
     def course_page(request: Request, course_id: int, tag: str | None = None, gate: int = 0,
                     lecture: list[int] = Query(default=[]), force: str = "",
@@ -251,20 +274,44 @@ def _register_pages(app: FastAPI, templates: Jinja2Templates, db_path: Path) -> 
         return templates.TemplateResponse(request, "course.html", context)
 
     @app.get("/courses/{course_id}/review", response_class=HTMLResponse)
-    def review_page(request: Request, course_id: int, focus: int = 0, mode: str = "points",
+    def review_html(request: Request, course_id: int, focus: int = 0, mode: str = "", scope: str = "", keep: int = 0,
                     question_type: str = Query(default="", alias="type")) -> HTMLResponse:
+        """看重点。地址里带 keep 的（目录里换排法、首页那本书）才算用户换了排法；别处的链接点进来都是临时看一眼：
+        上次用的排法、范围、看到哪一个都不改。地址里 # 后面带考点的，服务端看不到，由 review.js 认。"""
         with Library(db_path) as library:
-            context = review_view(library, _course_or_404(library, course_id), focus=bool(focus),
-                                  mode=mode, selected_type=question_type, cfg=app.state.cfg)
+            course = _course_or_404(library, course_id)
+            data_dir = app.state.cfg.data_dir
+            scope = scope if scope in SCOPES else "key" if focus else ""  # 地址里临时指定只看哪些，不改上次选的
+            state = load_ui(data_dir).course(course.id)
+            usual = pick_view(library, course, state)
+            wanted = review_page.pick_mode(mode, question_type, bool(focus)) or usual
+            look = not keep and (wanted != usual or bool(scope or question_type))
+            if keep and (wanted != "ai" or has_ai(library, course)):
+                save_place(data_dir, course.id, view=wanted)
+            else:
+                open_course(data_dir, course.id)
+            if wanted == "ai":
+                return handoff_page.render_ai(request, library, course, scope=scope, look=look)
+            context = review_page.review_view(library, course, focus=bool(focus), mode=wanted,
+                                              selected_type=question_type.strip(), cfg=app.state.cfg)
+            ui = load_ui(data_dir)
+            sheet = make_sheet(wanted, chapter_parts(library, course, context), ui.course(course.id), scope)
+            context |= {
+                "sheet": sheet, "sizes": view_sizes(library, course, {wanted: sheet.total}), "doing": review_page.doing(context),
+                "entry": latest_entry(library, app.state.cfg, course),
+                "offer": review_page.review_offer(course, context, ui.dismissed),
+                "look": look, "back_to": back_link(course, state, usual),
+            }
         return templates.TemplateResponse(request, "review.html", context)
 
     @app.get("/lectures/{lecture_id}", response_class=HTMLResponse)
-    def lecture_page(request: Request, lecture_id: int, gate: int = 0, lecture: list[int] = Query(default=[]),
+    def read_lecture(request: Request, lecture_id: int, gate: int = 0, lecture: list[int] = Query(default=[]),
                      force: str = "") -> HTMLResponse:
         with Library(db_path) as library:
             current = _lecture_or_404(library, lecture_id)
-            context = lecture_view(library, current)
+            context = lecture_page.lecture_view(library, current, app.state.cfg)
             context.update(lecture_manage_state(library, app.state.cfg.data_dir, current))
+        save_lecture(app.state.cfg.data_dir, current.course_id, current.id)
         context["gate"] = gate_request(gate, lecture, force)
         return templates.TemplateResponse(request, "lecture.html", context)
 
@@ -305,7 +352,7 @@ def _register_analysis_pages(app: FastAPI, templates: Jinja2Templates, db_path: 
     @app.get("/jobs/{job_id}", response_class=HTMLResponse)
     def job_page(request: Request, job_id: int) -> HTMLResponse:
         with Library(db_path) as library:
-            context = job_view(library, _job_or_404(library, job_id), app.state.cfg.data_dir)
+            context = job_view(library, _job_or_404(library, job_id), app.state.cfg)
         return templates.TemplateResponse(request, "job.html", context)
 
 
@@ -330,23 +377,33 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
                         headers=attachment_headers(f"{stem}.md"))
 
     @app.get("/reports/{report_id}/docx")
-    def report_docx(report_id: int, content: str = "full") -> Response:
+    def report_docx(request: Request, report_id: int, content: str = "full", size: str = "") -> Response:
         """下载 Word：正文与 Markdown 同源（公式转可读文本），文件名随内容版本区分防覆盖。"""
         with Library(db_path) as library:
             markdown, stem = _report_export(library, report_id, content)
-        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+        return Response(markdown_to_docx(markdown, style=word_style(request, size)), media_type=DOCX_MIME,
                         headers=attachment_headers(f"{stem}.docx"))
 
-    @app.get("/lectures/{lecture_id}/markdown")
-    def lecture_markdown(lecture_id: int) -> Response:
+    def lecture_notes(lecture_id: int) -> tuple[str, str]:
+        """一讲笔记导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用。"""
         with Library(db_path) as library:
             lecture = _lecture_or_404(library, lecture_id)
             course = _course_or_404(library, lecture.course_id)
             content = render_lecture_markdown(library, CourseMemory(library), course, lecture)
         if content is None:
             raise HTTPException(404, "这一讲还没有整理笔记")
-        filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-笔记.md"
-        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(filename))
+        return content, f"{safe_name(course.name)}-第{lecture.seq:02d}讲-笔记"
+
+    @app.get("/lectures/{lecture_id}/markdown")
+    def lecture_markdown(lecture_id: int) -> Response:
+        content, stem = lecture_notes(lecture_id)
+        return Response(content, media_type="text/markdown; charset=utf-8", headers=attachment_headers(f"{stem}.md"))
+
+    @app.get("/lectures/{lecture_id}/docx")
+    def lecture_docx(request: Request, lecture_id: int, size: str = "") -> Response:
+        content, stem = lecture_notes(lecture_id)
+        return Response(markdown_to_docx(content, style=word_style(request, size)), media_type=DOCX_MIME,
+                        headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/lectures/{lecture_id}/srt")
     def lecture_srt(lecture_id: int) -> Response:
@@ -355,7 +412,7 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
             course = _course_or_404(library, lecture.course_id)
             segments = library.segments(lecture.id)
         if not segments:
-            raise HTTPException(404, "这一讲还没有转写内容")
+            raise HTTPException(404, "这一讲的录音还没有转成文字")
         filename = f"{safe_name(course.name)}-第{lecture.seq:02d}讲-转写.srt"
         return Response(render_srt(segments), media_type="application/x-subrip; charset=utf-8",
                         headers=attachment_headers(filename))
@@ -381,28 +438,31 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
 
     @app.get("/courses/{course_id}/review/markdown")
     def review_markdown(course_id: int, mode: str = "points", focus: int = 0,
-                        question_type: str = Query(default="", alias="type")) -> Response:
-        """下载 Markdown：按章 / 按题型，focus=1 只导 ★★ 及以上的重点。"""
+                        question_type: str = Query(default="", alias="type"),
+                        which: str = "all", part: str = "", said: int = 1) -> Response:
+        """下载 Markdown：按章 / 按题型，focus=1 只导 ★★ 及以上的重点；which、part、said 见 _review_export。"""
         with Library(db_path) as library:
-            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type, which, part, bool(said))
         return Response(markdown, media_type="text/markdown; charset=utf-8",
                         headers=attachment_headers(f"{stem}.md"))
 
     @app.get("/courses/{course_id}/review/docx")
-    def review_docx(course_id: int, mode: str = "points", focus: int = 0,
-                    question_type: str = Query(default="", alias="type")) -> Response:
+    def review_docx(request: Request, course_id: int, mode: str = "points", focus: int = 0,
+                    question_type: str = Query(default="", alias="type"), size: str = "",
+                    which: str = "all", part: str = "", said: int = 1) -> Response:
         """下载 Word：与 Markdown 同源同筛选（公式转可读文本），文件名按内容区分。"""
         with Library(db_path) as library:
-            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type)
-        return Response(markdown_to_docx(markdown), media_type=DOCX_MIME,
+            markdown, stem = _review_export(library, course_id, mode, bool(focus), question_type, which, part, bool(said))
+        return Response(markdown_to_docx(markdown, style=word_style(request, size)), media_type=DOCX_MIME,
                         headers=attachment_headers(f"{stem}.docx"))
 
     @app.get("/api/jobs")
     def jobs_json() -> dict[str, Any]:
-        """顶栏的任务数和任务页的列表。"""
+        """书脊上写的「正在做什么」和处理记录的列表。"""
         with Library(db_path) as library:
             store = JobStore(library)
-            return {"active": len(store.active_jobs()), "jobs": [_job_dict(job) for job in store.latest(30)]}
+            active = store.active_jobs()
+            return {"active": len(active), **now_info(library), "jobs": [_job_dict(job) for job in store.latest(30)]}
 
     @app.get("/api/jobs/{job_id}")
     def job_json(job_id: int) -> dict[str, Any]:
@@ -440,9 +500,10 @@ def _register_data(app: FastAPI, db_path: Path) -> None:
 
 
 def _job_dict(job: Job) -> dict[str, Any]:
-    return {"id": job.id, "label": job.label, "state": job.state, "state_label": JOB_STATES.get(job.state, job.state),
-            "active": job.state in ACTIVE_STATES, "progress": job.progress, "error": job.error,
-            "url": job.result.get("url", ""), "summary": job.result.get("summary", ""),
+    return {"id": job.id, "label": job.label, "course": job.course_id, "state": job.state, "state_label": state_label(job), "kind": job.kind,
+            "active": job.state in ACTIVE_STATES, "progress": plain(job.progress), "error": plain(job.error),
+            "tone": state_tone(job), "outcome": outcome(job),
+            "url": job.result.get("url", ""), "summary": plain(str(job.result.get("summary") or "")),
             "warnings": job.result.get("warnings", []), "created_at": job.created_at, "updated_at": job.updated_at}
 
 
@@ -471,7 +532,7 @@ def _job_or_404(library: Library, job_id: int) -> Job:
     try:
         return JobStore(library).get(job_id)
     except LibraryError:
-        raise HTTPException(404, "没有这个任务") from None
+        raise HTTPException(404, "没有这件事") from None
 
 
 def _course_or_404(library: Library, course_id: int) -> Course:
@@ -496,23 +557,27 @@ def _report_export(library: Library, report_id: int, content: str) -> tuple[str,
     return render_report_markdown(report.title, report.result, content=mode), stem
 
 
-def _review_export(library: Library, course_id: int, mode: str, focus: bool,
-                   question_type: str) -> tuple[str, str]:
+def _review_export(library: Library, course_id: int, mode: str, focus: bool, question_type: str,
+                   which: str = "all", part: str = "", said: bool = True) -> tuple[str, str]:
     """总复习导出的正文与文件名主干（不含扩展名）：Markdown 与 Word 共用同一套筛选。
 
     mode 为 types 时按题型导出；question_type 命中某个题型时只导这一组（未命中回退全部题型）；
     focus 只导 ★★ 及以上的重点。书库磁盘上的 总复习.md / 总复习-按题型.md 始终是全量（books.export_course）。
+    打印小窗里选了「只印一部分」时，which 是范围、part 是页面上那一节，交给 part_export，文件名写明是哪一部分；
+    said 为假时不写老师的原话。
     """
     course = _course_or_404(library, course_id)
+    if is_part(which, part):
+        return review_part(library, course, "types" if mode == "types" else "points", which, part or question_type.strip(), said)
     stem = f"{safe_name(course.name)}-总复习"
     if mode == "types":
         book = type_review_book(library, course)
         wanted = question_type.strip()
         wanted = wanted if any(group.question_type == wanted for group in book.groups) else ""
-        markdown = render_type_review_markdown(course, book, focus_only=focus, question_type=wanted)
+        markdown = render_type_review_markdown(course, book, focus_only=focus, question_type=wanted, said=said)
         stem += f"-{safe_name(wanted)}" if wanted else "-按题型"
     else:
-        markdown = render_review_markdown(course, review_book(library, course), focus_only=focus)
+        markdown = render_review_markdown(course, review_book(library, course), focus_only=focus, said=said)
     if focus:
         stem += "-重点"
     return markdown, stem

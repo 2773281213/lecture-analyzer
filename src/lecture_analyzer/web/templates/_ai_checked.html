@@ -1,0 +1,23 @@
+{# 是给人看说明的：里面没有实心按钮，打开时焦点停在小窗自己身上（autofocus），免得一按回车就打开别的软件。
+   这份资料怎么来的：第几版、谁写的、接着改；没通过的、没读完的、老师说到考试的每一处写在哪、能查到什么查不到什么。旧记录里没有的字段都当空的 #}
+{% import "_ai_step.html" as steps with context %}
+<dialog class="card wide" id="checked" tabindex="-1" autofocus aria-labelledby="checked-h">
+  <h2 id="checked-h">这份资料怎么来的</h2>
+  <p class="note">{% if shown %}第 {{ shown.version }} 版，{{ label_of(shown.harness) }} 读完录音和课件写的，{{ shown.created_at | replace("T", " ") }} 存进书架。{% else %}{{ step.label }} 刚写好的，还没存进书架。{% endif %}一共 {{ check["items"] or 0 }} 条，{% if bad_n %}有 {{ bad_n }} 条没通过核对{% if shown %}，是按你的要求存的{% endif %}。{% else %}每条都和课上的原话、课件对过。{% endif %}{% if check.judge %}内容对不对得上，另外让 AI 逐条看过一遍。{% endif %}</p>
+  {% if shown and can_continue %}<div class="btns">
+    {% if bad_n %}{{ steps.reopen(owner.id, "回到 %s 改这 %d 条" % (now_with, bad_n), "btn line", {"fix": 1, "result": shown.id}) }}{% else %}{{ steps.reopen(owner.id, "回到 %s 接着改" % now_with, "btn line") }}{% endif %}
+    <button type="button" class="btn line" data-dialog="switch">换一个工具改</button>
+    <form method="post" action="/handoffs/{{ owner.id }}/import">{{ part.csrf() }}<button class="btn line" title="通过以后存成新的一版">重新核对</button></form></div>{% endif %}
+  {% if versions | length > 1 %}<h3>一共 {{ versions | length }} 版</h3>{% for v in versions %}<a class="do" href="/handoffs/results/{{ v.id }}"{% if shown and v.id == shown.id %} aria-current="true"{% endif %}><span>第 {{ v.version }} 版，{{ label_of(v.harness) }}</span><small>{{ v.created_at | replace("T", " ") }}{{ "，有没通过核对的" if v.forced }}</small>{% if shown and v.id == shown.id %}<span class="state">正在看</span>{% endif %}</a>{% endfor %}{% endif %}
+  {% if others %}<h3>还没存进书架的</h3>{% for item in others %}<a class="do" href="/handoffs/{{ item.id }}/check"><span>{{ label_of(item.harness) }} 那一份</span><small>{{ item.created_at | replace("T", " ") }} 开始的</small><span class="state">看进展</span></a>{% endfor %}{% endif %}
+  {% if check.judge_error %}<p class="bad"><b>核对没有做完。</b>{{ check.judge_error }}。没核对到的条目都算没通过。</p>{% endif %}
+  {% if doc.issues %}<h3>没通过核对的</h3>{{ steps.issue_list(doc) }}{% endif %}
+  {% if check.unread %}<h3>没有逐句读完的</h3><ul class="prose">{% for line in check.unread %}<li>{{ line | replace("听写", "老师的话") }}</li>{% endfor %}</ul>{% endif %}
+  {% if doc.unanswered %}<h3>老师没有公布答案，要自己准备</h3><p>{{ doc.unanswered | join("；") }}</p>{% endif %}
+  {% if doc.hints %}<details class="fold"><summary>老师明确说到考试的 {{ doc.hints | length }} 处，写在哪了</summary>
+  <ul class="hintlist">{% for h in doc.hints %}<li><span>{{ {"covered": "写进去了", "partly": "只写了一部分", "far": "要看一眼", "explained": "没有收", "missing": "漏了", "wrong": "写的不是这件事", "unjudged": "没核对"}.get(h.state, "") }}</span><div><p>{{ h.topic or h.words.meaning or h.words.quote }}</p>{% if h.topic or h.words.meaning %}<p class="note" lang="{{ course.settings.html_lang }}">老师原话：「{{ h.words.quote }}」</p>{% endif %}{% if h.spots %}<p class="note">写在：{% for q in h.spots %}<a class="link" href="#{{ q.id }}" data-close>{{ q.name }}</a>{{ "；" if not loop.last }}{% endfor %}</p>{% endif %}{% if h.note %}<p class="note">{{ h.note }}</p>{% endif %}<p class="note">{{ h.when }}</p></div></li>{% endfor %}</ul></details>{% endif %}
+  {% if check.searches %}<details class="fold"{{ " open" if check.searches | selectattr("total") | list }}><summary>写了「课内没有讲清」的 {{ check.searches | length }} 处，搜过什么</summary><ul class="hintlist">{% for s in check.searches %}<li><span>搜到 {{ s.total }} 处</span><div><p>{{ s.text }}</p><p class="note">搜过：{{ s.terms | join("、") }}{% for f in s.found[:5] %}<br>{{ f.cite }}：{{ f.text }}{% endfor %}</p></div></li>{% endfor %}</ul></details>{% endif %}
+  {% if doc.tips %}<details class="fold"><summary>{{ doc.tips | length }} 条提醒，不影响使用</summary><ul class="hintlist">{% for i in doc.tips %}<li><span>{{ {"tokens": "数字或缩写", "hint_partly": "只写了一部分", "stale": "资料变过", "choice": "选题说明"}.get(i.kind, "提醒") }}</span><div><p>{% if i.kind == "tokens" %}课内原文里没有直接出现「{{ i.detail }}」，可能是算出来的或换了写法{% else %}{{ plain_issue(i.text) }}{{ "：" if i.text and i.detail }}{{ i.detail }}{% endif %}</p>{% if i.at %}<p class="note">在<a class="link" href="#{{ i.at.id }}" data-close>{{ i.at.name }}</a>里</p>{% endif %}</div></li>{% endfor %}</ul></details>{% endif %}
+  <details class="fold"><summary>核对能查到什么，查不到什么</summary><p>能查到：每条有没有出处，出处在不在，数字和缩写在不在原文里，内容有没有根据，老师说会考的有没有漏。</p><p>查不到：老师讲错、录音转错的字，还有其他漏写的内容。</p></details>
+  <div class="btns">{% if versions %}<button type="button" class="btn plain" data-dialog="handoff">再整理一份</button>{% endif %}{% if shown %}<button type="button" class="btn plain bad" data-dialog="del">删掉这一版</button>{% endif %}<button type="button" class="btn plain" data-close>关上</button></div>
+</dialog>

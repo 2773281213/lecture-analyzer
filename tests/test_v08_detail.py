@@ -89,7 +89,7 @@ def test_review_prompts_are_detailed_without_hard_limits():
 
 def test_templates_and_styles_have_no_mistake_sections():
     """页面模板与样式表里没有任何单列易错/易混条目的文字、标签或样式。"""
-    files = sorted((WEB / "templates").glob("*.html")) + [WEB / "static" / "style.css"]
+    files = sorted((WEB / "templates").glob("*.html")) + sorted((WEB / "static").glob("*.css"))
     for path in files:
         text = path.read_text(encoding="utf-8")
         hits = [word for word in FORBIDDEN if word in text]
@@ -113,6 +113,7 @@ def _surfaces(env) -> dict[str, str]:
         "报告速记导出": f"/reports/{report_id}/markdown?content=brief",
         "报告合集导出": f"/reports/{report_id}/markdown?content=both",
         "总复习页": f"/courses/{course}/review",
+        "总复习页按题型": f"/courses/{course}/review?mode=types",
         "总复习导出": f"/courses/{course}/review/markdown",
         "问答页": f"/courses/{course}/qa?thread=1",
         "问答导出": f"/courses/{course}/qa/1/export.md",
@@ -123,7 +124,7 @@ def _surfaces(env) -> dict[str, str]:
         assert response.status_code == 200, f"{name}: {response.status_code}"
         surfaces[name] = response.text
     # 页面真的渲染出了正文（不是只有外壳的空白页）
-    assert "考前报告" in surfaces["报告页"] and "总复习" in surfaces["总复习页"]
+    assert "考前报告" in surfaces["报告页"] and "阿司匹林的剂量分段" in surfaces["总复习页"]
     assert "阿司匹林的剂量怎么分" in surfaces["问答页"]
     return surfaces
 

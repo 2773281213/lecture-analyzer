@@ -1,434 +1,170 @@
-{% extends "base.html" %}
+{% extends "layout.html" %}
+{# 一节课：左边标题、「笔记｜老师的话」和小标题，右边是笔记或老师说过的每一句；录音在本机时底下有一条播放条。
+   播放、跟着走、找词在 reader.js；换着看、小标题、锚点、「管理这一讲」在 lecture.js。
+   旧网址里的 #manage #organize #processing 打开「管理这一讲」，#signals #outline #memory 转到现在的位置，都在 lecture.js。 #}
+{% import "_parts.html" as part with context %}
 {% from "_katex.html" import katex_head %}
-{% from "_pages.html" import slide_pages %}
-{% from "_forms.html" import csrf_field, paths_field, force_select, jobs_panel %}
+{% from "_fields.html" import csrf, paths, redo_choices with context %}
+{% from "_print.html" import print_card with context %}
 {% set nav = "lecture" %}
-{# 上一讲 / 下一讲 #}
-{% set pager = namespace(prev=none, next=none) %}
-{% for l in siblings %}{% if l.id == lecture.id %}
-  {% if not loop.first %}{% set pager.prev = siblings[loop.index0 - 1] %}{% endif %}
-  {% if not loop.last %}{% set pager.next = siblings[loop.index0 + 1] %}{% endif %}
-{% endif %}{% endfor %}
-{% set span = total_ms or lecture.duration_ms %}
-{% block title %}{{ course.name }} 第{{ lecture.seq }}讲 · 课程书架{% endblock %}
-{% block app_class %}is-read{% endblock %}
-{% block head %}{{ katex_head(static_version) }}{% endblock %}
+{% set css = "lesson.css" %}
+{% set url = "/lectures/" ~ lecture.id %}
+{% set points = notes.knowledge_points if notes else [] %}
+{% set examples = notes.examples if notes else [] %}
+{% set homework = notes.homework if notes else [] %}
+{% set unwritten = gap and gap.kind == "empty" %}{# 没写出笔记时，标题和大纲也是编的 #}
+{% set title = (not unwritten and (lecture.title or (notes.title if notes else ""))) or "第 %d 讲" % lecture.seq %}
+{% set playable = has_media and total_ms %}
+{% set first = "notes" if points or examples or homework or not segments else "said" %}
+{# 停下了、还没整理：按钮是实心的，正文末尾的「下一讲」就让成描边的 #}
+{% set urgent = notice and not gap and (notice.action or notice.href) %}
+{% block title %}第 {{ lecture.seq }} 讲 · {{ course.name }}{% endblock %}
+{# lecture.js 在前：reader.js 一打开就要跳到 ?t= 的那一句，得先换到老师的话 #}
+{% block head %}<script defer src="/static/lesson.js?v={{ static_version }}"></script><script defer src="/static/lecture.js?v={{ static_version }}"></script>{{ katex_head(static_version) }}{% endblock %}
 
-{% block side %}
-<a class="side-back" href="/courses/{{ course.id }}#chapters"><svg class="i"><use href="#i-left"/></svg>{{ course.name }} · 讲次</a>
-<div class="side-title" style="--c: {{ spine_var(course.id) }}">
-  <a class="icon-button{{ ' is-disabled' if not pager.prev }}" href="{{ ('/lectures/' ~ pager.prev.id) if pager.prev else '#' }}" title="上一讲" aria-label="上一讲"><svg class="i"><use href="#i-left"/></svg></a>
-  <span>第 {{ lecture.seq }} 讲 <small>/ 共 {{ siblings | length }} 讲</small></span>
-  <a class="icon-button{{ ' is-disabled' if not pager.next }}" href="{{ ('/lectures/' ~ pager.next.id) if pager.next else '#' }}" title="下一讲" aria-label="下一讲"><svg class="i"><use href="#i-right"/></svg></a>
-</div>
-{% if notes %}
-<p class="side-group"><span>本讲</span></p>
-<nav class="side-nav" data-spy aria-label="本讲目录">
-  <a class="side-item" href="#signals"><svg class="i"><use href="#i-target"/></svg><span>考点信号</span><em>{{ key_signals | length }}</em></a>
-  <a class="side-item" href="#outline"><svg class="i"><use href="#i-list"/></svg><span>大纲</span></a>
-  {% if references %}<a class="side-item" href="#memory"><svg class="i"><use href="#i-history"/></svg><span>与前几讲的联系</span><em>{{ references | length }}</em></a>{% endif %}
-  <a class="side-item" href="#knowledge"><svg class="i"><use href="#i-layers"/></svg><span>知识点</span><em>{{ notes.knowledge_points | length }}</em></a>
-  {% for kp in notes.knowledge_points %}
-  {% set t = time_of(kp.segment_ids) %}
-  <a class="side-sub" href="#kp-{{ loop.index }}" data-kp="{{ loop.index }}" title="{{ kp.name }}"><span>{{ kp.name }}</span>{% if t is not none %}<time>{{ t | ts }}</time>{% endif %}</a>
-  {% endfor %}
-  {% if notes.examples %}<a class="side-item" href="#examples"><svg class="i"><use href="#i-pen"/></svg><span>例题与推导</span><em>{{ notes.examples | length }}</em></a>{% endif %}
-  <a class="side-item" href="#homework"><svg class="i"><use href="#i-book"/></svg><span>作业</span><em>{{ (notes.homework | length) if notes.homework else "无" }}</em></a>
-</nav>
-{% endif %}
-<span class="grow"></span>
-<div class="side-sep"></div>
-<nav class="side-nav" data-spy aria-label="管理">
-  <a class="side-item" href="#organize"><svg class="i"><use href="#i-tag"/></svg><span>标签与整理</span>{% if tags %}<em>{{ tags | length }}</em>{% endif %}</a>
-  <a class="side-item" href="#manage"><svg class="i"><use href="#i-sliders"/></svg><span>管理这一讲</span></a>
-  <a class="side-item" href="#processing"><svg class="i"><use href="#i-history"/></svg><span>处理记录</span></a>
-</nav>
+{# 小标题旁边、老师的话下面的时间：录音在就是播放，不在就是去看那几句 #}
+{% macro time(t, words="看老师怎么说") %}{% if t is not none %}{% if playable %}<button type="button" class="time" data-t="{{ t }}" title="从这里开始听">{{ t | ts }}</button>{% elif segments %}<button type="button" class="link see" data-t="{{ t }}" data-still data-view-to="said">{{ words }}</button>{% endif %}{% endif %}{% endmacro %}
+
+{# 老师的话：说到考试的涂黄，强调过、容易错的画线；没核对上的写明 #}
+{% macro one_said(q) %}<div class="quote"><p class="said"><span{% if q.said %} class="hl"{% elif q.word in ("强调过", "容易错") %} class="ul"{% endif %}>{{ q.text }}</span></p>
+<div class="under"><span>{{ q.word }}</span>{% if q.original %}<details class="orig"><summary>看原话</summary><p lang="{{ course.settings.html_lang }}">{{ q.original }}</p></details>{% endif %}{{ time(q.t, "看前后几句") }}{% if not q.valid %}<span class="bad unchecked">这句没和录音核对上，听一下再信</span>{% endif %}</div></div>
+{% endmacro %}
+{% macro said(items) %}{% if items %}{% set all = items | sort(attribute="said", reverse=true) %}<div class="quotes">{% for q in all[:3] %}{{ one_said(q) }}{% endfor %}{% if all | length > 3 %}<details class="fold"><summary>还有 {{ all | length - 3 }} 句</summary>{% for q in all[3:] %}{{ one_said(q) }}{% endfor %}</details>{% endif %}</div>{% endif %}{% endmacro %}
+
+{# 与前几讲的联系，和这个考点还在哪几讲讲过 #}
+{% macro relations(index) %}
+{% for r in references.get(index, []) %}<p class="rel">{{ r.relation }}第 {{ r.seq }} 讲「<a href="/lectures/{{ r.lecture_id }}{% if r.t is not none %}?t={{ r.t }}{% endif %}">{{ r.name }}</a>」。{{ r.explanation }}</p>
+{% endfor %}
+{% if elsewhere.get(index) %}<p class="rel">还讲过：{% for o in elsewhere[index] %}<a href="/lectures/{{ o.lecture_id }}{% if o.t is not none %}?t={{ o.t }}{% endif %}">第 {{ o.seq }} 讲（{{ o.role }}）</a>{% if not loop.last %}、{% endif %}{% endfor %}</p>{% endif %}
+{% endmacro %}
+
+{# 课件 3 页：点开在本页看图；没有脚本时打开第一页的图片 #}
+{% macro slides(pages) %}{% set found = [] %}{% set gone = [] %}{% for p in pages if page_links.get(p) %}{% set _ = (found if page_links[p].url else gone).append(page_links[p]) %}{% endfor %}
+{% if found %}<a class="page-link link" href="{{ found[0].url }}" data-pages="{{ found | tojson | forceescape }}">看课件 {{ found | length }} 页</a>{% if gone %}<span>另外 {{ gone | length }} 页的图片已经不在书库里</span>{% endif %}
+{% elif gone %}<span title="{{ gone | map(attribute='label') | join('、') }}">{{ PAGE_GONE }}</span>{% endif %}{% endmacro %}
+
+{% block more_reading %}<h3>这一讲</h3>
+{{ part.row("管理这一讲", "改标题、换课件、接录音、重做、打印、删除", "", "", 'data-dialog="manage"') }}
+{% if notes %}{{ part.row("就这一讲问一个问题", "", "", "/courses/%d/qa?lecture=%d" % (course.id, lecture.id)) }}{% endif %}
 {% endblock %}
 
-{% block body %}
-<main class="page doc" lang="{{ course.settings.html_lang }}" style="--spine: {{ spine_var(course.id) }}">
-  <header class="book-head">
-    <p class="eyebrow"><a href="/courses/{{ course.id }}">{{ course.name }}</a> · 第 {{ lecture.seq }} 讲 · {{ KIND_LABELS.get(lecture.kind, lecture.kind) }}</p>
-    <h1>{{ lecture.title or (notes.title if notes else "（标题待生成）") }}</h1>
-    <p class="meta">
-      {{ course.settings.teaching_description }} · 笔记：{{ course.settings.note_language_name }}
-      {% if lecture.duration_ms %} · 时长 {{ lecture.duration_ms | ts }}{% endif %}
-      {% if parts | length > 1 %} · {{ parts | length }} 节{% endif %}
-      {% if model %} · 整理模型 {{ model[1] }}{% endif %}
-      {% for t in tags %}<span class="tag">{{ t }}</span>{% endfor %}
-    </p>
-    {% if matched_pages %}<p class="meta">本讲对应课件（{{ "手动指定" if matched_manual else "自动匹配" }}）：{{ matched_pages }}</p>{% endif %}
-    {% if notes_stale %}
-    <div class="plan-stale no-print">
-      <span class="muted small">这一讲的笔记按旧版考试方案整理。</span>
-      <form method="post" action="/courses/{{ course.id }}/exam-plan/renotes" class="inline-form">
-        {{ csrf_field() }}
-        <input type="hidden" name="lecture" value="{{ lecture.id }}">
-        <button class="button button-quiet small">按新方案重新整理</button>
-      </form>
+{% block main %}
+<main class="page flow lesson-page" id="main" tabindex="-1">
+<div class="lesson" data-view="{{ first }}" data-first="{{ first }}">
+  <div class="side">
+    <h1 title="{{ title }}"{% if title | length > 45 %} class="long very"{% elif title | length > 16 %} class="long"{% endif %}>{{ title }}</h1>
+    <p class="note">第 {{ lecture.seq }} 讲{% if total_ms %}，{{ total_ms | duration }}{% endif %}{% if parts | length > 1 %}，{{ parts | length }} 段录音{% endif %}{% if lecture.date %}，{{ lecture.date | cn_iso }}{% endif %}{% if lecture.kind != "normal" %}，{{ KIND_LABELS.get(lecture.kind, lecture.kind) }}{% endif %}{% for t in tags %} <span class="tag">{{ t }}</span>{% endfor %}</p>
+    {% if segments %}<div class="two" role="group" aria-label="看什么"><button type="button" class="btn line" data-view-to="notes" aria-pressed="{{ 'true' if first == 'notes' else 'false' }}">笔记</button><button type="button" class="btn line" data-view-to="said" aria-pressed="{{ 'true' if first == 'said' else 'false' }}">老师的话</button></div>{% endif %}
+    {% if points or examples or homework %}<nav class="toc" data-for="notes" aria-label="这一讲的小标题"><details data-toc open><summary>这一讲讲了什么</summary>
+      <ol class="sections" id="toc">
+        {% for kp in points %}{% set link = kp_links.get(loop.index) %}<li><a href="#kp-{{ loop.index }}">{{ kp.name }}{% if link and link.reviewed %}<span class="seen">看过</span>{% endif %}</a></li>
+        {% endfor %}{% if examples %}<li><a href="#examples">例题 {{ examples | length }} 道</a></li>{% endif %}{% if homework %}<li><a href="#homework">作业</a></li>{% endif %}
+      </ol></details></nav>{% endif %}
+    {% if segments %}<div class="finding" data-for="said"><label class="field"><span>在老师的话里找</span><input type="search" id="transcript-filter" autocomplete="off"></label>
+      {% if marked %}<label class="tick" title="只看老师强调过、说到考试的句子"><input type="checkbox" id="marked-only">只看重点句</label>{% endif %}<p class="note" id="transcript-filter-count" aria-live="polite"></p></div>{% endif %}
+    <div class="turn">
+      {% if prev %}<a class="btn plain" href="/lectures/{{ prev.id }}" title="第 {{ prev.seq }} 讲{% if prev.title %}：{{ prev.title }}{% endif %}">{{ part.icon("back") }}上一讲</a>{% endif %}
+      {% if next %}<a class="btn plain" href="/lectures/{{ next.id }}" title="第 {{ next.seq }} 讲{% if next.title %}：{{ next.title }}{% endif %}">下一讲{{ part.icon("next") }}</a>{% endif %}
+      <button type="button" class="btn plain" data-dialog="manage" aria-haspopup="dialog">管理这一讲</button>{% if notes %}<button type="button" class="btn plain" data-dialog="export" aria-haspopup="dialog">{{ part.icon("print") }}打印</button>{% endif %}</div>
+  </div>
+
+  <div class="body">
+    <div class="print-only"><p class="name">{{ title }}</p><p>{{ course.name }}，第 {{ lecture.seq }} 讲{% if lecture.date %}，{{ lecture.date | cn_iso }}{% endif %}</p></div>
+    <div id="notice" data-state="{{ row.state }}">
+    {% if gap %}
+    <div class="strip-note"><div>
+      {% if gap.kind == "tail" %}<b>笔记缺 {{ gap.span }}的一段</b><p>笔记只写到这里，录音共 {{ total_ms | ts }}。后面 {{ gap.length_ms | duration }}可以先看老师的话。</p>
+      {% elif gap.kind == "middle" %}<b>笔记缺中间一段：{{ gap.span }}</b><p>前后都写了，这 {{ gap.length_ms | duration }}没有写进笔记，可以先看老师的话。</p>
+      {% elif gap.kind == "none" %}<b>笔记里没有一句来自录音</b><p>现在的笔记只照课件写成，老师强调过什么都没有。可以先看老师的话。</p>
+      {% else %}<b>还没有写出笔记</b><p>老师的话都在，可以先看。</p>{% endif %}
+      </div>
+      <div class="btns"><form method="post" action="{{ url }}/run"{% if row.confirm %} data-confirm="{{ row.confirm }}"{% endif %}>{{ csrf() }}<input type="hidden" name="force" value="extract"><button class="btn line">{{ row.action or "补上" }}</button></form>
+        {% if gap.span %}<button type="button" class="btn plain" data-t="{{ gap.start_ms }}" data-still data-view-to="said">先看老师的话</button>
+        <button type="button" class="btn plain" data-dialog="not-lesson">这段不是这门课的</button>{% endif %}</div>
+    </div>
+    {% elif notice %}
+    <div class="strip-note{{ ' stop' if notice.tone == 'stop' }}"><div><b>{{ notice.title }}</b>{% if notice.text %}<p>{{ notice.text }}</p>{% endif %}</div>
+      {% if notice.action %}<form class="btns" method="post" action="{{ notice.action }}">{{ csrf() }}{% for name, value in notice.fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}{% if notice.keep %}<button class="btn plain" formaction="{{ url }}/keep">{{ KEEP_WORDS }}</button> {% endif %}<button class="btn go">{{ notice.button }}</button></form>{% elif notice.href %}<a class="btn go" href="{{ notice.href }}">{{ notice.button }}</a>{% endif %}
     </div>
     {% endif %}
-    <div class="head-actions no-print">
-      <form method="post" action="/lectures/{{ lecture.id }}/run" class="inline-form">
-        {{ csrf_field() }}
-        {{ force_select() }}
-        <button class="button">处理</button>
-      </form>
-      {% if notes %}
-      <a class="button button-quiet" href="/courses/{{ course.id }}/qa?lecture={{ lecture.id }}"><svg class="i"><use href="#i-chat"/></svg>就这一讲提问</a>
-      <button type="button" class="button button-quiet" onclick="window.print()">打印 / PDF</button>
-      <a class="button button-quiet" href="/lectures/{{ lecture.id }}/markdown">下载笔记 .md</a>
-      {% endif %}
-      {% if segments %}<a class="button button-quiet" href="/lectures/{{ lecture.id }}/srt">导出转写 .srt</a>{% endif %}
-      <span class="grow"></span>
-      {% if pager.prev %}<a class="button button-quiet" href="/lectures/{{ pager.prev.id }}" title="第 {{ pager.prev.seq }} 讲{% if pager.prev.title %}：{{ pager.prev.title }}{% endif %}"><svg class="i"><use href="#i-left"/></svg>上一讲</a>{% endif %}
-      {% if pager.next %}<a class="button button-quiet" href="/lectures/{{ pager.next.id }}" title="第 {{ pager.next.seq }} 讲{% if pager.next.title %}：{{ pager.next.title }}{% endif %}">下一讲<svg class="i"><use href="#i-right"/></svg></a>{% endif %}
     </div>
-    {% if memory_state == "stale" %}
-    <form method="post" action="/courses/{{ course.id }}/rebuild" class="notice form-actions no-print">
-      {{ csrf_field() }}
-      <span>前面的讲有更新，这一讲的课程记忆待更新。</span>
-      <button class="button button-quiet">重建课程记忆</button>
-    </form>
-    {% endif %}
-  </header>
 
-  {{ jobs_panel(active_jobs) }}
-
-  {% if not notes %}
-  <section class="notice">这一讲还没有笔记：点上面的「处理」开始（转写、匹配课件、整理笔记、整合课程记忆），在后台进行，完成后本页自动刷新。</section>
-  {% else %}
-  <section id="signals" class="block">
-    <h2>考点信号 <span class="count">{{ key_signals | length }} 条</span></h2>
-    <div class="table-wrap">
-      <table class="signals">
-        <thead><tr><th>类型</th><th>知识点</th><th>强度</th><th>时间</th><th>原话</th><th>校验</th></tr></thead>
-        <tbody>
-        {% for entry in key_signals %}
-        {% set item = entry.item %}
-        {% set t = time_of(item.segment_ids) %}
-        {% set kp_n = entry.kp %}
-        <tr class="{{ 'ok' if item.valid else 'bad' }}">
-          <td><span class="sig sig-{{ item.signal.type }}">{{ SIGNAL_LABELS.get(item.signal.type, item.signal.type) }}</span>{% if entry.priority == 3 %}<span class="priority p3" title="绝对重点">★★★</span>{% elif entry.priority == 2 %}<span class="priority p2" title="次重点">★★☆</span>{% endif %}</td>
-          <td>{% if kp_n %}<a class="kp-link" href="#kp-{{ kp_n }}">{{ item.signal.knowledge_point }}</a>{% else %}{{ item.signal.knowledge_point }}{% endif %}</td>
-          <td><span class="strength" aria-label="强度 {{ item.signal.strength }}">{{ "●" * item.signal.strength }}{{ "○" * (3 - item.signal.strength) }}</span></td>
-          <td>{% if t is not none %}<button class="time" data-t="{{ t }}">{{ t | ts }}</button>{% else %}-{% endif %}</td>
-          <td class="quote">{% if item.signal.quote %}{{ quote_html(item.signal.quote, item.signal.meaning) }}{% elif item.signal.slide_pages %}课件 {{ slide_pages(item.signal.slide_pages, page_links) }}{% else %}—{% endif %}</td>
-          <td>{{ "通过" if item.valid else "未找到原话" }}</td>
-        </tr>
-        {% else %}
-        <tr><td colspan="6" class="muted">没有重点考点信号或例题</td></tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-    {% if hidden_signals > 0 %}<p class="muted small">另有 {{ hidden_signals }} 条一般信号（推导、回顾、作业等）没有显示</p>{% endif %}
-  </section>
-  <section id="outline" class="block">
-    <h2>大纲</h2>
-    <div class="outline-box"><ol class="outline">{% for item in notes.outline %}<li>{{ item }}</li>{% endfor %}</ol></div>
-  </section>
-
-  {% if references %}
-  <section id="memory" class="block">
-    <h2>与前几讲的联系</h2>
-    <ul class="references">
-      {% for ref in references %}
-      <li>
-        <span class="relation">{{ ref.relation }}</span>
-        {% if ref.t is not none %}<button class="time" data-t="{{ ref.t }}">{{ ref.t | ts }}</button>{% endif %}
-        <strong>{{ ref.here }}</strong>
-        <span class="muted">←</span>
-        <a href="/lectures/{{ ref.target_lecture_id }}{% if ref.target_t is not none %}?t={{ ref.target_t }}{% endif %}">第 {{ ref.target_seq }} 讲「{{ ref.target_name }}」{% if ref.target_t is not none %} {{ ref.target_t | ts }}{% endif %}</a>
-        <p class="explanation">{{ ref.explanation }}</p>
-      </li>
-      {% endfor %}
-    </ul>
-  </section>
-  {% endif %}
-
-  <section id="knowledge" class="block">
-    <h2>知识点 <span class="count">{{ notes.knowledge_points | length }} 个</span></h2>
-    {% for kp in notes.knowledge_points %}
-    {% set t = time_of(kp.segment_ids) %}
-    {% set link = kp_links.get(loop.index) %}
-    <article id="kp-{{ loop.index }}" class="card kp-card"{% if t is not none %} data-start="{{ t }}" data-end="{{ (t + kp.minutes * 60000) | int }}"{% endif %} data-kp="{{ loop.index }}">
-      <header class="card-head">
-        <h3>{% if link %}<a class="kp-link" href="{{ kp_url(course.id, link.key) }}">{{ kp.name }}</a>{% else %}{{ kp.name }}{% endif %}</h3>
-        <span class="card-meta">
-          <span class="now-tag">▶ 正在播放</span>
-          {% if t is not none %}<button class="time" data-t="{{ t }}">{{ t | ts }}</button>{% endif %}
-          约 {{ '%g' | format(kp.minutes) }} 分钟{% if kp.slide_pages %} · 课件 {{ slide_pages(kp.slide_pages, page_links) }}{% endif %}
-        </span>
-      </header>
-      {% if link %}
-      <p class="kp-memory">
-        <span class="role">{{ link.role }}</span>
-        <a href="{{ kp_url(course.id, link.key) }}">K{{ link.key }} {{ link.name }}</a>{% if link.chapter %}<span class="muted"> · {{ link.chapter }}</span>{% endif %}
-        {% for o in link.others %}<a class="appear" href="/lectures/{{ o.lecture_id }}{% if o.t is not none %}?t={{ o.t }}{% endif %}">第{{ o.seq }}讲·{{ o.role }}</a>{% endfor %}
-      </p>
-      {% endif %}
+    <div class="notes" data-for="notes">
+    {% for kp in points %}{% set t = time_of(kp.segment_ids) %}{% set link = kp_links.get(loop.index) %}
+    <article class="part" id="kp-{{ loop.index }}" data-kp="{{ loop.index }}"{% if t is not none %} data-start="{{ t }}" data-end="{{ (t + kp.minutes * 60000) | int }}"{% endif %}>
+      <header><h2>{{ kp.name }}</h2>{{ time(t) }}<b class="now-tag">正在讲这里</b></header>
+      {{ said(quotes.get(loop.index, [])) }}
       <div class="prose">{{ kp.summary_md | md }}</div>
+      <div class="foot">{{ relations(loop.index) }}<p>{% if kp.minutes %}<span>讲了 {{ "%g" | format(kp.minutes) }} 分钟</span>{% endif %}{{ slides(kp.slide_pages) }}{% if link %}<a class="link" href="{{ kp_url(course.id, link.key) }}">在看重点里看</a>{% endif %}</p></div>
     </article>
     {% endfor %}
-  </section>
-
-  {% if notes.examples %}
-  <section id="examples" class="block">
-    <h2>例题与推导</h2>
-    {% for ex in notes.examples %}
-    {% set t = time_of(ex.segment_ids) %}
-    <article class="card">
-      <header class="card-head">
-        <h3>{{ ex.title }}</h3>
-        <span class="card-meta">{% if t is not none %}<button class="time" data-t="{{ t }}">{{ t | ts }}</button>{% endif %}</span>
-      </header>
-      <div class="prose">{{ ex.problem_md | md }}</div>
-      <details class="solution"><summary>解答</summary><div class="prose">{{ ex.solution_md | md }}</div></details>
-    </article>
-    {% endfor %}
-  </section>
-  {% endif %}
-
-  <section id="homework" class="block">
-    <h2>作业</h2>
-    {% if notes.homework %}<ul>{% for item in notes.homework %}<li>{{ item }}</li>{% endfor %}</ul>{% else %}<p class="muted">没有布置作业</p>{% endif %}
-  </section>
-  {% endif %}
-
-  <section id="organize" class="block no-print">
-    <h2>标签与整理</h2>
-    <div class="organize">
-      <div>
-        <p class="field-label">标签</p>
-        <div class="tag-editor">
-          {% for t in tags %}
-          <form method="post" action="/lectures/{{ lecture.id }}/tags/remove" class="tag-item">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <input type="hidden" name="tag" value="{{ t }}">
-            <span class="tag">{{ t }}<button class="tag-remove" title="删除标签" aria-label="删除标签 {{ t }}">×</button></span>
-          </form>
-          {% endfor %}
-          <form method="post" action="/lectures/{{ lecture.id }}/tags" class="inline-form">
-            <input type="hidden" name="csrf" value="{{ csrf_token }}">
-            <input name="tag" maxlength="20" required placeholder="如：期末重点" aria-label="新标签">
-            <button class="button">添加</button>
-          </form>
-        </div>
-      </div>
-      {% if other_courses %}
-      <div>
-        <p class="field-label">放错了课程？</p>
-        <form method="post" action="/lectures/{{ lecture.id }}/move" class="inline-form">
-          <input type="hidden" name="csrf" value="{{ csrf_token }}">
-          <select name="course_id" aria-label="移到哪门课">
-            {% for c in other_courses %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}
-          </select>
-          <input name="seq" inputmode="numeric" pattern="[0-9]*" placeholder="第几讲（可不填）" aria-label="在新课程里是第几讲">
-          <button class="button"{{ " disabled" if manage_block }}>移过去</button>
-        </form>
-        <p class="muted small">{{ manage_block or "移动后在这一讲的页面点「处理」重新处理；两门课里排在它后面的讲，课程记忆会标记为待更新。" }}</p>
-      </div>
-      {% endif %}
+    {% if quotes.get(0) %}<section class="part" id="other-quotes"><h2>老师还说过</h2>{{ said(quotes[0]) }}</section>{% endif %}
+    {% if references.get(0) %}<section class="part"><h2>与前几讲的联系</h2><div class="foot">{{ relations(0) }}</div></section>{% endif %}
+    {% if examples %}<div id="examples">{% for ex in examples %}{% set t = time_of(ex.segment_ids) %}
+      <article class="part"><header><h2>例题：{{ ex.title }}</h2>{{ time(t) }}</header><div class="prose">{{ ex.problem_md | md }}</div>
+        <details class="fold solution"><summary>看解答</summary><div class="prose">{{ ex.solution_md | md }}</div></details></article>
+    {% endfor %}</div>{% endif %}
+    {% if homework %}<section class="part" id="homework"><h2>作业</h2><div class="prose"><ul>{% for item in homework %}<li>{{ item }}</li>{% endfor %}</ul></div></section>{% endif %}
+    {% if notes and notes.outline and not unwritten %}<details class="fold outline" id="outline"><summary>大纲，{{ notes.outline | length }} 条</summary><ol>{% for item in notes.outline %}<li>{{ item }}</li>{% endfor %}</ol></details>{% endif %}
+    {% if not (points or examples or homework) %}<p class="empty">{{ "这一讲还没有笔记，先看老师的话。" if segments else "整理好以后，笔记和老师的话都在这里。" }}</p>
+    {% else %}<p class="next-lesson"><a class="btn {{ 'line' if urgent else 'go' }}" href="{{ '/lectures/%d' % next.id if next else '/courses/%d/review' % course.id }}">{{ "看完了，下一讲" if next else "都看完了，去看重点" }}</a></p>{% endif %}
     </div>
-  </section>
 
-  <section id="manage" class="block no-print">
-    <h2>管理这一讲</h2>
-    <div class="organize">
-      <form method="post" action="/lectures/{{ lecture.id }}/edit">
-        {{ csrf_field() }}
-        <p class="field-label">讲的信息</p>
-        <label class="field"><span class="field-label">标题</span><input name="title" maxlength="200" value="{{ lecture.title }}"></label>
-        <div class="field-row">
-          <label class="field"><span class="field-label">类型</span>
-            <select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}"{{ " selected" if key == lecture.kind }}>{{ label }}</option>{% endfor %}</select></label>
-          <label class="field"><span class="field-label">上课日期</span><input name="date" type="date" value="{{ lecture.date }}"></label>
-        </div>
-        <p class="form-actions"><button class="button">保存</button></p>
-      </form>
-
-      <form method="post" action="/lectures/{{ lecture.id }}/parts">
-        {{ csrf_field() }}
-        <p class="field-label">现在共 {{ lecture.parts | length }} 节</p>
-        <ol class="part-files">{% for part in lecture.parts %}<li class="small">{{ part.media_path }}</li>{% endfor %}</ol>
-        {{ paths_field("paths", "追加一节（按顺序接在后面）", pick="files", types="media", rows=2, key="part-paths") }}
-        <p class="form-actions"><button class="button"{{ " disabled" if lecture_processing }}>追加</button><span class="muted small">{{ "这一讲正在后台处理，处理完（或暂停）后才能追加节" if lecture_processing else "已转写的节不会重新转写" }}</span></p>
-      </form>
-
-      <div>
-        <p class="field-label">对应的课件页</p>
-        <p class="small">{% if matched_pages %}{{ "手动指定" if matched_manual else "自动匹配" }}：{{ matched_pages }}{% else %}还没有对应的课件页{% endif %}</p>
-        {% if page_materials %}
-        <form method="post" action="/lectures/{{ lecture.id }}/pages" class="inline-form">
-          {{ csrf_field() }}
-          <select name="material" aria-label="资料">{% for m in page_materials %}<option value="{{ m.id }}">{{ m.title }}（{{ m.page_count }} 页）</option>{% endfor %}</select>
-          <input name="pages" placeholder="页码，如 3-30（不填为整份）" aria-label="页码区间">
-          <button class="button">手动指定</button>
-        </form>
-        {% if matched_manual %}
-        <form method="post" action="/lectures/{{ lecture.id }}/pages" class="inline-form">
-          {{ csrf_field() }}<input type="hidden" name="mode" value="auto">
-          <button class="button button-quiet">恢复自动匹配</button>
-        </form>
-        {% endif %}
-        <p class="muted small">改动后点「处理」，按新的课件页重新整理笔记。</p>
-        {% else %}
-        <p class="muted small">课程资料里还没有课件，在<a href="/courses/{{ course.id }}#import-material">课程页</a>导入。</p>
-        {% endif %}
-      </div>
-
-      <form method="post" action="/lectures/{{ lecture.id }}/delete" class="danger-zone" data-confirm="确定删除第 {{ lecture.seq }} 讲吗？">
-        {{ csrf_field() }}
-        <p class="field-label">删除这一讲</p>
-        <p class="small">删除转写、笔记、导出文件和中间文件；原始音视频不会删除。后面整合过的讲会标记为课程记忆待更新。</p>
-        {% if manage_block %}<p class="muted small">{{ manage_block }}；后台任务在处理别的讲时可以删除。</p>{% endif %}
-        <label class="check-label"><input type="checkbox" name="confirm" value="1" required> 确认删除</label>
-        <p class="form-actions"><button class="button button-danger"{{ " disabled" if manage_block }}>删除第 {{ lecture.seq }} 讲</button></p>
-      </form>
-    </div>
-  </section>
-
-  <section id="processing" class="block no-print">
-    <h2>处理记录</h2>
-    <table class="steps">
-      {% for label, info in steps %}
-      {% set state = info.get('state', 'pending') %}
-      <tr><td>{{ label }}</td><td class="state-{{ state }}">{{ STATE_LABELS.get(state, '未开始') }}</td><td class="muted">{{ info.get('detail', '') }}</td></tr>
-      {% endfor %}
-    </table>
-  </section>
-</main>
-{% include "_slides_gate.html" %}
-{% endblock %}
-
-{% block insp %}
-<div class="player-box {{ media_kind }}">
-  {% if parts %}
-  <details class="player-details" id="player-details" open>
-    <summary>播放器 <span class="muted small">点击展开 / 收起</span></summary>
-    <script>
-      // 上次收起了播放器就保持收起；脚本紧挨着播放器，避免页面先绘制再跳一下
-      (function () {
-        try {
-          if (window.localStorage.getItem("lec_player_collapsed") === "1") {
-            document.getElementById("player-details").removeAttribute("open");
-          }
-        } catch (error) {}
-      })();
-    </script>
-    <script id="parts-data" type="application/json">{{ parts | tojson }}</script>
-    <div class="player-frame">
-      {% if media_kind == "video" %}
-      <video id="player" controls preload="metadata" src="{{ parts[0].src }}" data-vtt-base="/lectures/{{ lecture.id }}/vtt">
-        <track kind="subtitles" srclang="zh" label="转写" default id="player-track"
-               src="/lectures/{{ lecture.id }}/vtt?part=1">
-      </video>
-      {% else %}
-      <audio id="player" controls preload="metadata" src="{{ parts[0].src }}"></audio>
-      {% endif %}
-      {% if total_ms %}
-      {# 多节的讲：整讲一条进度条（原生控件只显示当前这一节），脚本启用后替换原生控件 #}
-      <div class="player-controls" id="player-controls" hidden>
-        <button type="button" class="pc-play">播放</button>
-        <span class="pc-time"><span class="pc-now">00:00</span> / {{ total_ms | ts }}</span>
-        <input type="range" class="pc-seek" min="0" max="{{ total_ms }}" step="1000" value="0" aria-label="整讲进度">
-        <select class="pc-rate" aria-label="播放速度">
-          {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}<option value="{{ rate }}"{{ " selected" if rate == "1" }}>{{ rate }}×</option>{% endfor %}
-        </select>
-        <button type="button" class="pc-mute">静音</button>
-        {% if media_kind == "video" %}<button type="button" class="pc-full">全屏</button>{% endif %}
-      </div>
-      {% endif %}
-    </div>
-    <div class="player-speed-bar" id="player-speed-bar">
-      {% if parts | length == 1 %}
-      <span class="speed-group" role="group" aria-label="播放倍速">
-        {% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}
-        <button type="button" class="speed-btn" data-rate="{{ rate }}" aria-pressed="{{ 'true' if rate == '1' else 'false' }}">{{ rate }}×</button>
-        {% endfor %}
-      </span>
-      {% endif %}
-      <span class="player-keys muted small">空格 播放 · ←/→ ±5s · [/] 调速</span>
-    </div>
-    {% if span and notes %}
-    {# 时间轴：上方竖线是考点信号的位置，下方色条是各知识点讲到的时段；点击跳到对应时间 #}
-    <div class="timeline" id="timeline" data-total="{{ span }}" title="点击跳转：上方竖线是考点信号，下方色条是知识点">
-      <i class="tl-track"></i>
-      {% if notes %}{% for kp in notes.knowledge_points %}{% set t = time_of(kp.segment_ids) %}{% if t is not none %}
-      {% set left = 100 * t / span %}{% set width = [[100 * kp.minutes * 60000 / span, 0.6] | max, 100 - left] | min %}
-      <i class="tl-band" data-kp="{{ loop.index }}" style="left: {{ left | round(2) }}%; width: {{ width | round(2) }}%"></i>
-      {% endif %}{% endfor %}{% endif %}
-      {% for entry in key_signals %}{% set item = entry.item %}{% set t = time_of(item.segment_ids) %}{% if t is not none and item.valid %}
-      <i class="tl-mk sig-{{ item.signal.type }}" style="left: {{ (100 * t / span) | round(2) }}%"></i>
-      {% endif %}{% endfor %}
-      <i class="tl-fill"></i><i class="tl-head"></i>
-    </div>
-    <div class="timeline-legend" aria-hidden="true">
-      <span><i style="background: var(--sig-hint)"></i>提示考试 / 范围</span>
-      <span><i style="background: var(--sig-emph)"></i>强调 / 易错</span>
-      <span><i style="background: var(--sig-scope)"></i>其他信号</span>
-    </div>
-    {% endif %}
-  </details>
-  {% else %}
-  <p class="player-empty">这一讲还没有录音录像。</p>
-  {% endif %}
-</div>
-<div class="insp-tabs" role="tablist" aria-label="本讲详情">
-  <button type="button" role="tab" aria-selected="true" data-tab="transcript">转写 <small>{{ segments | length }}</small></button>
-  {% if notes %}<button type="button" role="tab" aria-selected="false" data-tab="signal-list">考点信号 <small>{{ key_signals | length }}</small></button>{% endif %}
-  <button type="button" role="tab" aria-selected="false" data-tab="lecture-info">本讲信息</button>
-  <label class="follow" title="播放时转写自动滚到当前句"><input type="checkbox" class="switch" id="follow-playback" checked>跟随播放</label>
-</div>
-<div class="insp-pane" id="transcript" data-pane="transcript" role="tabpanel">
-  {% if segments %}
-  <div class="transcript-filter">
-    <input type="search" id="transcript-filter" placeholder="在转写中搜索关键词…" aria-label="在转写中搜索">
-    <span id="transcript-filter-count" class="muted small" aria-live="polite"></span>
-    <button type="button" id="transcript-filter-clear" class="link-button" hidden>清空</button>
+    {% if segments %}<div class="said-box" data-for="said">
+      {% if playable and media_kind == "video" %}<div class="screen" id="screen" hidden>
+        <video id="player" preload="metadata" src="{{ parts[0].src }}" data-vtt-base="{{ url }}/vtt"><track kind="subtitles" srclang="zh" label="老师的话" default id="player-track" src="{{ url }}/vtt?part=1"></video>
+        <button type="button" class="btn plain" id="full-screen">全屏</button></div>{% endif %}
+      <ol class="lines{{ ' can-play' if playable }}" id="transcript" lang="{{ course.settings.html_lang }}">
+{% for s in segments %}{% set mark = marked.get(loop.index) %}<li class="ln{{ ' sig' if mark }}" data-t="{{ s.start_ms }}"{% if playable %} tabindex="0"{% endif %}><time>{{ s.start_ms | ts }}</time><span>{% if mark %}<span class="{{ 'hl' if mark == 'exam' else 'ul' }}">{{ s.text }}</span>{% else %}{{ s.text }}{% endif %}</span></li>
+{% endfor %}</ol></div>{% endif %}
   </div>
-  <div class="lines">
-    {% for s in segments %}
-    <p class="line" data-t="{{ s.start_ms }}" tabindex="0"><span class="line-time">{{ s.start_ms | ts }}</span>{% if s.lang %}<span class="lang">{{ s.lang }}</span>{% endif %}<span class="line-text">{{ s.text }}</span></p>
-    {% endfor %}
-  </div>
-  {% else %}
-  <p class="insp-empty">还没有转写：点「处理」开始，转写完成后这里逐句显示，点任意一句跳到对应位置。</p>
-  {% endif %}
 </div>
-{% if notes %}
-<div class="insp-pane insp-pane-scroll" data-pane="signal-list" role="tabpanel" hidden>
-  <ul class="sig-list">
-    {% for entry in key_signals %}
-    {% set item = entry.item %}
-    {% set t = time_of(item.segment_ids) %}
-    {% set kp_n = entry.kp %}
-    <li class="{{ 'ok' if item.valid else 'bad' }}">
-      <span class="sig sig-{{ item.signal.type }}">{{ SIGNAL_LABELS.get(item.signal.type, item.signal.type) }}</span>
-      <span class="sig-kp">{% if kp_n %}<a class="kp-link" href="#kp-{{ kp_n }}">{{ item.signal.knowledge_point }}</a>{% else %}{{ item.signal.knowledge_point }}{% endif %} {% if t is not none %}<button class="time" data-t="{{ t }}">{{ t | ts }}</button>{% endif %}</span>
-      {% if item.signal.quote %}<span class="sig-quote">{{ quote_html(item.signal.quote, item.signal.meaning) }}</span>{% endif %}
-    </li>
-    {% else %}
-    <li class="muted">没有重点考点信号或例题</li>
-    {% endfor %}
-  </ul>
+
+{% if has_media %}
+{# 播放条：录音在本机才有。格子是考点讲到的时段，黄点是说到考试的地方，斜纹是没写进笔记的 #}
+<div class="player" id="player-bar">
+  <script id="parts-data" type="application/json">{{ parts | tojson }}</script>
+  {% if not total_ms %}{% if media_kind == "video" %}<video id="player" class="bare-video" preload="metadata" src="{{ parts[0].src }}" controls></video>{% else %}<audio id="player" preload="metadata" src="{{ parts[0].src }}" controls></audio>{% endif %}
+  {% else %}
+  {% if media_kind != "video" %}<audio id="player" preload="metadata" src="{{ parts[0].src }}"></audio>{% endif %}
+  <button type="button" class="play" id="play" aria-label="播放" title="播放或暂停（空格）"></button>
+  <span class="clock"><span id="clock">00:00</span><span class="all"> / {{ total_ms | ts }}</span></span>
+  <div class="track" id="timeline" data-total="{{ total_ms }}" role="slider" tabindex="0" aria-label="放到哪了" aria-valuemin="0" aria-valuemax="{{ total_ms }}" aria-valuenow="0" aria-valuetext="00:00">
+    <i class="line"></i>{% for kp in points %}{% set t = time_of(kp.segment_ids) %}{% if t is not none %}{% set left = [100 * t / total_ms, 99.5] | min %}<i class="band" data-kp="{{ loop.index }}" title="{{ kp.name }}" style="left: {{ left | round(2) }}%; width: {{ [[100 * kp.minutes * 60000 / total_ms, 0.5] | max, 100 - left] | min | round(2) }}%"></i>{% endif %}{% endfor %}
+    {% for item in lost %}<i class="lost{{ ' off' if item.off }}" style="left: {{ item.left }}%; width: {{ item.width }}%" title="{{ item.title }}"></i>{% endfor %}
+    <i class="done"></i>{% for group in quotes.values() %}{% for q in group if q.t is not none and q.valid and q.said %}<i class="dot" title="{{ q.text }}" style="left: {{ (100 * q.t / total_ms) | round(2) }}%"></i>{% endfor %}{% endfor %}
+    <i class="head"></i>
+  </div>
+  <details class="menu up" data-pop><summary class="btn plain" title="放快、放慢（[ 和 ] 键）"><span data-rate-now>1 倍</span></summary><div class="pop">
+    <div class="rates" role="group" aria-label="放多快">{% for rate in ("0.75", "1", "1.25", "1.5", "1.75", "2") %}<button type="button" class="btn line" data-rate="{{ rate }}" aria-pressed="{{ 'true' if rate == '1' else 'false' }}">{{ rate }}</button>{% endfor %}</div>
+    <button type="button" class="item" id="mute" aria-pressed="false">静音</button>
+    <p class="note">空格：播放、暂停<br>← →：退 5 秒、进 5 秒<br>[ ]：放慢、放快</p></div></details>
+  {% if segments %}<label class="tick follow" title="放到哪句，老师的话就滚到哪句"><input type="checkbox" id="follow-playback" checked>跟着走</label>{% endif %}
+  {% if media_kind == "video" and segments %}<button type="button" class="btn plain" id="show-screen" aria-expanded="false" aria-controls="screen">看画面</button>{% endif %}
+  {% endif %}
 </div>
 {% endif %}
-<div class="insp-pane insp-pane-scroll" data-pane="lecture-info" role="tabpanel" hidden>
-  <dl class="info-list">
-    <dt>课程</dt><dd><a href="/courses/{{ course.id }}">{{ course.name }}</a></dd>
-    <dt>讲次</dt><dd>第 {{ lecture.seq }} 讲 · {{ KIND_LABELS.get(lecture.kind, lecture.kind) }}</dd>
-    {% if lecture.date %}<dt>日期</dt><dd>{{ lecture.date }}</dd>{% endif %}
-    <dt>时长</dt><dd>{{ (lecture.duration_ms | ts) if lecture.duration_ms else "未知" }}{% if parts | length > 1 %}（{{ parts | length }} 节）{% endif %}</dd>
-    <dt>转写</dt><dd>{{ segments | length }} 句</dd>
-    {% if model %}<dt>整理模型</dt><dd>{{ model[1] }}</dd>{% endif %}
-    <dt>课件</dt><dd>{{ matched_pages or "没有对应的课件页" }}</dd>
-    <dt>课程记忆</dt><dd>{{ STATE_LABELS.get(memory_state, "未整合") }}</dd>
-    {% if tags %}<dt>标签</dt><dd>{% for t in tags %}<span class="tag">{{ t }}</span> {% endfor %}</dd>{% endif %}
-    {% for part in lecture.parts %}<dt>{{ "文件" if loop.first else "" }}</dt><dd class="num" style="word-break: break-all">{{ part.media_path }}</dd>{% endfor %}
-  </dl>
-</div>
-{% endblock %}
+</main>
 
-{% block status %}转写 {{ segments | length }} 句{% if notes %} · 知识点 {{ notes.knowledge_points | length }} · 考点信号 {{ key_signals | length }} 条 · 原话校验 {{ signals | selectattr("valid") | list | length }}/{{ signals | length }}{% endif %}{% endblock %}
+{% include "_lecture_manage.html" %}
+{% if notes %}{# 打印小窗和看重点是同一个；哪些印、哪些不印在 lecture.js #}
+{% set told = [] %}{% set parts_ = [] %}
+{% for kp in points %}{% if quotes.get(loop.index, []) | selectattr("said") | list %}{% set _ = told.append(kp) %}{% endif %}{% set _ = parts_.append(("kp-%d" % loop.index, kp.name)) %}{% endfor %}
+{% if examples %}{% set _ = parts_.append(("examples", "例题")) %}{% endif %}{% if homework %}{% set _ = parts_.append(("homework", "作业")) %}{% endif %}
+{% set which = [("all", "全部")] %}{% if 0 < told | length < points | length %}{% set _ = which.append(("exam", "老师说会考的 %d 个" % (told | length))) %}{% endif %}
+{% call print_card(url ~ "/docx", "印的是这一讲的笔记，白底黑字。例题的解答也会印出来。", parts_, which) %}<a class="btn line" href="{{ url }}/markdown">Markdown</a>{% endcall %}
+{% endif %}
+{% if gap and gap.span %}
+<dialog class="card" id="not-lesson" aria-labelledby="not-lesson-title">
+  <h2 id="not-lesson-title" tabindex="-1" autofocus>{{ gap.span }}不是这门课的？</h2>
+  <p class="note">先看一眼这一段在说什么。还在讲课的话，应该去补上笔记。</p>
+  <form method="post" action="{{ url }}/coverage/confirm">{{ csrf() }}
+    <input type="hidden" name="start_ms" value="{{ gap.start_ms }}"><input type="hidden" name="end_ms" value="{{ gap.end_ms if gap.end_ms is not none }}">
+    <ol class="lines excerpt">{% for ms, text in gap.head %}<li><time>{{ ms | ts }}</time><span>{{ text }}</span></li>{% endfor %}{% if gap.tail %}<li class="more"><time>……</time><span>这一段共 {{ gap.length_ms | duration }}，最后说的是</span></li>{% for ms, text in gap.tail %}<li><time>{{ ms | ts }}</time><span>{{ text }}</span></li>{% endfor %}{% endif %}</ol>
+    <fieldset><legend>这一段是什么</legend><label class="tick"><input type="radio" name="reason" value="left_on" required>下课忘了关录音</label><label class="tick"><input type="radio" name="reason" value="other_course" required>录进了别的课</label></fieldset>
+    <div class="btns"><button class="btn go">以后不提醒这一段</button><button type="button" class="btn plain" data-close data-t="{{ gap.start_ms }}" data-still data-view-to="said">先去看老师的话</button></div>
+  </form></dialog>
+{% endif %}
+{% include "_page_viewer.html" %}
+{% if gate or course.slides == "unset" %}{% include "_slides_ask.html" %}{% endif %}
+{% endblock %}

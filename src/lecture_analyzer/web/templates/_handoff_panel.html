@@ -1,0 +1,83 @@
+{# 「让 AI 整理一份」用到的表单和小窗：交给谁、换一个工具、要确认的几件事。targets 来自 handoff_page._targets，panel 是没交成时带回来的内容 #}
+{% import "_parts.html" as part with context %}
+
+{% macro refusal(panel) %}
+{% if panel.command %}<div class="strip-note stop" role="alert"><div><b>{{ panel.error.split("：")[0] }}</b><p>按 Win 键，输入 PowerShell 再回车，会打开一个黑色的窗口。把下面这行粘进去，回车，照提示登录。好了回来点「重新检查」，填好的内容都还在。也可以在下面换一个工具。</p><div class="cmd"><code>{{ panel.command }}</code><button type="button" class="btn line" data-copy="{{ panel.command }}">复制</button></div></div></div>
+{% elif panel.error %}<div class="strip-note stop" role="alert"><div><b>没有打开</b><p>{{ panel.error }}</p></div></div>{% endif %}
+{% endmacro %}
+
+{% macro who(targets, values, need_path=false) %}
+{% set usable = targets.native | selectattr("installed") | list %}
+{% set wanted = "codexhost" if values.runner == "codexhost" or not usable else values.harness or usable[0].id %}
+<input type="hidden" name="runner" value="{{ 'codexhost' if wanted == 'codexhost' else 'native' }}">
+<fieldset class="whos"><legend>让谁来写</legend>
+  {% for item in targets.native %}<label class="who"><input type="radio" name="harness" value="{{ item.id }}" data-label="{{ item.label }}" data-model="{{ item.model }}"{{ " disabled" if not item.installed }}{{ " checked" if item.id == wanted }}><span><b>{{ item.label }}</b><small>{% if not item.installed %}这台电脑上没有装{% elif item.id == "antigravity" %}打开就开始写，写文件、运行命令都不会逐条问你{% else %}第一次打开会问信不信任这个文件夹，选 Yes 再回车；默认选中的是退出{% endif %}</small></span></label>
+  {% endfor %}<label class="who"><input type="radio" name="harness" value="codexhost" data-label="CodexHost"{{ " checked" if wanted == "codexhost" }}><span><b>CodexHost 里的 AI</b><small>用 CodexHost 里已经有的任意一个，要先打开它</small></span></label>
+</fieldset>
+<div data-for="codexhost" hidden>
+  <label class="field" data-codexhost-pick hidden><span>用里面的哪个</span><select name="ch_harness" data-was="{{ values.ch_harness }}"></select></label>
+  <p class="note" data-codexhost-note role="status" hidden></p>
+  <label class="field" data-codexhost-path{{ " hidden" if not need_path }}><span>找不到 CodexHost，填一下 codexhost.exe 的完整路径</span><input name="codexhost_cli" maxlength="1000" value="{{ values.codexhost_cli }}" placeholder="如 D:\CodexHost\codexhost.exe"></label>
+</div>
+{% endmacro %}
+
+{# 平时不用填的：型号和想多久 #}
+{% macro finer(values) %}
+<div class="fields" data-for="native"><label class="field"><span>型号</span><input name="model" maxlength="120" value="{{ values.model }}" placeholder="默认"></label><label class="field"><span>想多久</span><select name="effort"><option value="">默认</option>{% for key, name in effort_labels.items() %}<option value="{{ key }}"{{ " selected" if values.effort == key }}>{{ name }}</option>{% endfor %}</select></label></div>
+<div class="fields" data-for="codexhost" hidden><label class="field"><span>型号</span><select name="ch_model"><option value="">默认</option></select></label><label class="field"><span>想多久</span><select name="ch_effort"><option value="">默认</option></select></label></div>
+{% endmacro %}
+
+{# 让 AI 整理一份的表单。waiting 是上次还没存进书架的那一次：这时再交就是另做一份 #}
+{% macro panel_form(waiting) %}
+{% set values = panel["values"] %}{% set mine = panel.open == "handoff" %}
+<form class="panel" method="post" action="/courses/{{ course.id }}/handoffs" data-who data-verb="{{ '另做一份，打开 {}' if waiting else '打开 {} 开始' }}" data-verb-codexhost="{{ '另做一份，用 CodexHost' if waiting else '用 CodexHost 开始' }}"{% if mine and panel.command %} data-recheck="{{ values.harness }}"{% endif %}>{{ part.csrf() }}
+  {% if waiting %}<input type="hidden" name="new" value="1">{% endif %}
+  {% if mine %}{{ refusal(panel) }}{% endif %}
+  {{ who(handoff.targets, values, mine and panel.need_path) }}
+  <details class="fold"{{ " open" if mine or values.model or values.effort }}><summary>题型、特别要求，不填也行</summary>
+    <label class="field"><span>题型和题数</span><input name="question_types" maxlength="1000" value="{{ values.question_types if mine else handoff.question_types }}" placeholder="如：选择题 20 道，简答题 10 道，论述题 2 道"><small class="note">填了题数，它就按这个数量写</small></label>
+    <label class="field"><span>特别要求</span><textarea name="requirements" rows="2" maxlength="4000" placeholder="如：论述题写成能直接背的段落，人名和病毒名附英文">{{ values.requirements if mine else handoff.requirements }}</textarea></label>
+    {{ finer(values) }}
+  </details>
+  <div class="btns"><button class="btn {{ 'line' if waiting else 'go' }}" data-go-label data-busy="正在准备录音和课件">开始</button>{{ caller() if caller }}</div>
+</form>
+{% endmacro %}
+
+{% macro handoff_dialog(waiting) %}
+<dialog class="card wide" id="handoff"{{ " data-open-now" if panel.open == "handoff" }} aria-labelledby="handoff-h">
+  <h2 id="handoff-h">{{ "再整理一份" if versions or waiting else "让 AI 整理一份" }}</h2>
+  {% if waiting %}<p class="note">上次让 {{ label_of(waiting.harness) }} 写的还没存进书架（{{ waiting.created_at | replace("T", " ") }}）。接着上次的，对话和草稿都在；另做一份会从头开始，上次的也留着。</p>
+  <form method="post" action="/handoffs/{{ waiting.id }}/reopen" class="btns">{{ part.csrf() }}<button class="btn go" data-busy="正在打开窗口">继续上次的</button></form>
+  {% else %}<p class="note">另写一份新的，现在这份留着，随时能换回来看。</p>{% endif %}
+  {% call panel_form(waiting) %}<button type="button" class="btn plain" data-close>先不写</button>{% endcall %}
+</dialog>
+{% endmacro %}
+
+{% macro switch_dialog(item) %}
+{% set mine = panel.open == "switch" %}
+<dialog class="card wide" id="switch"{{ " data-open-now" if mine }} aria-labelledby="switch-h">
+  <h2 id="switch-h">换一个工具接着改</h2><p class="note">用同一个文件夹，新的工具会先看已有的草稿再接着写。换之前先关掉原来的窗口，免得两边同时改。</p>
+  <form class="panel" method="post" action="/handoffs/{{ item.id }}/switch" data-who data-verb="换 {} 接着做" data-verb-codexhost="换 CodexHost 接着做"{% if mine and panel.command %} data-recheck="{{ panel['values'].harness }}"{% endif %}>{{ part.csrf() }}
+    {% set values = panel["values"] if mine else {"harness": handoff.targets.native | rejectattr("id", "equalto", item.harness) | selectattr("installed") | map(attribute="id") | first} %}
+    {% if mine %}{{ refusal(panel) }}{% endif %}
+    {{ who(handoff.targets, values, mine and panel.need_path) }}
+    <details class="fold"{{ " open" if values.model or values.effort }}><summary>型号和想多久，不填也行</summary>{{ finer(values) }}</details>
+    <div class="btns"><button class="btn go" data-go-label data-busy="正在打开新的窗口">换它接着做</button><button type="button" class="btn plain" data-close>不换了</button></div>
+  </form>
+</dialog>
+{% endmacro %}
+
+{% macro confirm(id, title, text, action, label, stay, cls="btn line", fields={}) %}
+<dialog class="card" id="{{ id }}" aria-labelledby="{{ id }}-h"><h2 id="{{ id }}-h">{{ title }}</h2>
+  <form method="post" action="{{ action }}">{{ part.csrf() }}{% for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}<p>{{ text }}</p><div class="btns"><button class="{{ cls }}">{{ label }}</button><button type="button" class="btn plain" data-close autofocus>{{ stay }}</button></div></form></dialog>
+{% endmacro %}
+
+{# 这一页用得上的小窗：再整理一份、换工具、放弃、直接存、删除这一版 #}
+{% macro dialogs() %}
+{% set bad_n = doc.issues | length if doc else 0 %}
+{% if versions or step %}{{ handoff_dialog(handoff.waiting[0]["item"] if handoff.waiting else none) }}{% endif %}
+{% if step and step.kind not in ("checking", "missing") %}{{ switch_dialog(step.item) }}{% elif not step and can_continue %}{{ switch_dialog(owner) }}{% endif %}
+{% if step %}{{ confirm("abandon", "放弃这次的？", (("写好的这份不会存进书架，" ~ ("以后也看不到了。" if step.result else "以后也看不到了，想要只能重新整理，又要十几分钟和一次额度。")) if written else "不再等它的结果。") ~ step.label ~ " 里的对话还在" ~ ("，存过的版本不受影响。" if versions else "。"), "/handoffs/%d/abandon" % step.item.id, "放弃", "接着等", "btn danger") }}
+{% if pending %}{{ confirm("force", "直接存进书架？", "没通过的 %d 条会在正文里标红，下载和打印时也标出来。考前看到标红的，先去听原话再背。" % bad_n, "/handoffs/%d/import" % step.item.id, "直接存进书架", "先不存", "btn line", {"force": 1}) }}{% endif %}{% endif %}
+{% if shown %}{{ confirm("del", "删掉第 %d 版？" % shown.version, "只删这一版，其他版本和那边的对话不受影响。" if versions | length > 1 else "这是唯一的一版，删掉以后找不回来，想要只能重新整理，又要十几分钟和一次额度。", "/handoffs/results/%d/delete" % shown.id, "删掉", "不删", "btn danger") }}{% endif %}
+{% endmacro %}

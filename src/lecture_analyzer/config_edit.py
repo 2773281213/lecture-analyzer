@@ -40,9 +40,9 @@ from .llm import presets as llm_presets
 from .llm.base import STRUCTURED_MODES
 
 STEP_LABELS = {
-    "page_digest": "课件和资料逐页识别（需要能看图）", "match": "课件匹配到各讲", "exam_plan": "分析考试方案",
-    "extract": "整理笔记", "integrate": "整合课程记忆", "review": "总复习讲义", "material": "资料拆题", "report": "考前报告",
-    "qa_retrieve": "问答：查找相关知识点", "qa": "问答：回答",
+    "page_digest": "识别课件和资料（要能看图）", "match": "找每讲对应的课件页", "exam_plan": "找考试说明",
+    "extract": "写笔记", "integrate": "合并考点、分章", "review": "写讲义", "material": "从真题里拆题", "report": "写考前报告",
+    "qa_retrieve": "问问题时先找资料", "qa": "回答问题",
 }
 _DEVICE = re.compile(r"^(auto|cpu|cuda(:\d{1,2})?)$")
 _UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
@@ -217,25 +217,25 @@ def reference_locations(
     locations: list[str] = []
     for step in STEP_LABELS:
         if _refers_to(cfg, cfg.steps.get(step, ""), target_obj):
-            locations.append(f"步骤「{STEP_LABELS[step].split('（')[0]}」")
+            locations.append(STEP_LABELS[step].split("（")[0])
     if _refers_to(cfg, cfg.asr.llm_profile, target_obj):
-        locations.append("全局大模型转写 [asr].llm_profile")
+        locations.append("录音转文字")
     for mname, profile in cfg.models.items():
         if _same_target(profile, target_obj):
             continue
         if _refers_to(cfg, str(profile.options.get("fallback") or ""), target_obj):
-            locations.append(f"档案「{mname}」的 fallback")
+            locations.append(f"「{mname}」的备用")
     for hname, channel in cfg.harnesses.items():
         if _same_target(channel, target_obj):
             continue
         if _refers_to(cfg, channel.fallback or "", target_obj):
-            locations.append(f"渠道「{hname}」的 fallback")
+            locations.append(f"「{hname}」的备用")
     for course in _iter_courses(library, courses):
         spec = (getattr(course, "asr", None) or "").strip()
         if spec.startswith("llm:"):
             arg = spec.split(":", 1)[1]
             if _refers_to(cfg, arg, target_obj):
-                locations.append(f"课程「{course.name}」的转写方案（{spec}）")
+                locations.append(f"《{course.name}》的录音转文字")
     return locations
 
 
@@ -259,7 +259,7 @@ def compatible_replacements(
     courses: Any = (),
 ) -> list[dict[str, Any]]:
     """筛选可替代 target 的目标：排除自己、已配置且不缺地址、可用且满足所有被引用步骤的能力要求，
-    并且当 target 被 [asr].llm_profile 或任意课程转写引用时还必须支持听音频。"""
+    并且当 target 被 [asr].llm_profile 或任意课程转写引用时还必须支持听录音。"""
     target_obj = target if isinstance(target, (ModelProfile, HarnessChannel)) else cfg.resolve_target(target)
     referenced_steps = [
         step for step in STEP_LABELS if _refers_to(cfg, cfg.steps.get(step, ""), target_obj)
@@ -440,13 +440,13 @@ def delete_target(
     locations = reference_locations(cfg, target, courses=courses)
     replacement_value = clean_value(replacement) if replacement else ""
     if locations and not replacement_value:
-        raise ChannelInUseError("该档案/渠道正在被引用：" + "、".join(locations))
+        raise ChannelInUseError("还在用它的地方：" + "、".join(locations))
     replacement_ref = ""
     replacement_target = None
     if replacement_value:
         replacement_target = cfg.resolve_target(replacement_value)
         if _same_target(replacement_target, target):
-            raise ConfigError("替代者不能是被删除的渠道本身")
+            raise ConfigError("接替的不能是要删除的这一个")
         cfg.ensure_target_usable(replacement_target)  # 零预算等不可用目标不得作为替代者
         replacement_ref = cfg.ref_for_target(replacement_target)
         if not replacement_target.is_configured:
@@ -611,7 +611,7 @@ def migrate_legacy_harnesses(cfg: AppConfig) -> tuple[AppConfig, list[str]]:
         if name not in models_table:
             continue
         if harnesses_table is not None and name in harnesses_table:
-            raise ConfigError(f"[harnesses.{name}] 已存在，无法迁移同名的旧档案「{name}」")
+            raise ConfigError(f"[harnesses.{name}] 已存在，不能改同名的旧写法「{name}」")
         table = _toml_subitem(models_table, name)
         options_item = table.get("options")
 
@@ -692,7 +692,7 @@ def normalize_step_selection(steps: list[str] | None) -> list[str]:
 
 
 def _requirement_reason(caps: tuple[str, ...]) -> str:
-    labels = {"vision": "需要看图", "audio": "需要听音频"}
+    labels = {"vision": "需要看图", "audio": "需要听录音"}
     return "、".join(labels.get(cap, f"需要 {cap}") for cap in caps)
 
 
@@ -723,9 +723,9 @@ def apply_single_model(
     target = cfg.resolve_target(name)
     cfg.ensure_target_usable(target)  # 零/负预算等硬性不可用目标不允许一键套用
     if not target.is_configured:
-        raise ConfigError(f"模型档案「{name}」还没有填写型号，无法一键套用")
+        raise ConfigError(f"「{name}」还没有填型号，不能全部交给它")
     if isinstance(target, ModelProfile) and target.missing_base_url:
-        raise ConfigError(f"模型档案「{name}」还没有填写接口地址（/v1），请先填写并保存")
+        raise ConfigError(f"「{name}」还没有填写接口地址（/v1），请先填写并保存")
     ref = cfg.ref_for_target(target)
     changes: dict[tuple[str, ...], Any] = {}
     applied: list[str] = []
@@ -764,7 +764,7 @@ def set_asr(cfg: AppConfig, values: dict[str, str]) -> AppConfig:
             target = cfg.resolve_target(value)
             cfg.ensure_target_usable(target)  # 零/负预算等不可用目标不能设为转写档案
             if not target.can_transcribe_audio:
-                raise ConfigError(f"模型档案「{value}」不支持音频输入，不能用来转写")
+                raise ConfigError(f"「{value}」不支持音频输入，不能用来转写")
             if not target.audio:
                 changes[(_table_for(cfg, target), target.name, "audio")] = True
             value = cfg.ref_for_target(target)
@@ -792,7 +792,7 @@ def harness_preset(kind: str) -> dict[str, Any]:
     try:
         return llm_presets.harness_preset(kind).as_dict()
     except KeyError:
-        raise ConfigError(f"不支持的本机 Harness：{kind or '空'}") from None
+        raise ConfigError(f"不认识这个工具：{kind or '空'}") from None
 
 def _next_profile_name(cfg: AppConfig, base: str) -> str:
     # 被隔离档案仍占用名字，避免新档案合并进坏表或覆盖同名声明
@@ -835,7 +835,7 @@ def add_harness_profile(
     if chosen_fallback:
         target = cfg.resolve_target(chosen_fallback)
         if not target.is_configured:
-            raise ConfigError(f"备用档案「{chosen_fallback}」不存在或还没有填写型号")
+            raise ConfigError(f"备用模型「{chosen_fallback}」不存在或还没有填写型号")
     audio_cap = bool(preset["audio"])
     if kind == "antigravity" and "claude" in chosen_model.lower():
         audio_cap = False
@@ -896,9 +896,9 @@ def add_api_profile(
     """
     name_value = clean_value(name)
     if not _API_NAME.fullmatch(name_value):
-        raise ConfigError("档案名只能用字母、数字、下划线和连字符")
+        raise ConfigError("名称只能用字母、数字、下划线和连字符")
     if name_value in cfg._model_names or name_value in cfg._harness_names:
-        raise ConfigError(f"档案名「{name_value}」已经存在")
+        raise ConfigError(f"名称「{name_value}」已经存在")
     preset_obj = None
     if preset:
         try:
@@ -907,7 +907,8 @@ def add_api_profile(
             raise ConfigError(f"未知的预设：{preset}") from None
     adapter_value = (adapter or "").strip() or (preset_obj.adapter if preset_obj is not None else "")
     if adapter_value not in _API_ADAPTERS:
-        raise ConfigError(f"adapter 只能是 {'、'.join(_API_ADAPTERS)} 之一")
+        raise ConfigError("先选服务商；列表里没有的，要自己选一种接口格式"
+                          if not adapter_value else f"接口格式只能是 {'、'.join(_API_ADAPTERS)} 之一")
     explicit_key_env = clean_value(api_key_env)
 
     if preset_obj is not None:
@@ -940,7 +941,7 @@ def add_api_profile(
         else:
             data["audio"] = bool(data.get("audio", False))
         if data.get("audio") and adapter_value == "anthropic":
-            raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听音频」")
+            raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听录音」")
         model_value = clean_value(model)
         data["model"] = model_value
         if data.get("api_key_env"):
@@ -959,7 +960,7 @@ def add_api_profile(
 
     if adapter_value == "anthropic" and audio:
         # C-4：Anthropic 接口不能发送音频，建档时就拒绝（与 set_profile 的能力判定一致）
-        raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听音频」")
+        raise ConfigError("Anthropic 接口不能发送音频，请取消勾选「支持听录音」")
     structured_value = (structured or "").strip()
     if structured_value and structured_value not in _STRUCTURED_MODES:
         raise ConfigError(f"structured 只能是 {'、'.join(_STRUCTURED_MODES)} 之一")
@@ -1150,7 +1151,7 @@ def set_target_fields(
         elif name in cfg.harnesses:
             target = cfg.harnesses[name]
         else:
-            raise ConfigError(f"config.toml 里没有名为「{name}」的模型档案或 Harness 渠道")
+            raise ConfigError(f"config.toml 里没有名为「{name}」的账号或工具")
     changes = _advanced_changes(cfg, target, values)
     if not changes:
         return cfg
@@ -1160,7 +1161,7 @@ def set_target_fields(
 def check_fallback_value(
     cfg: AppConfig, name: str, value: str, *, owner: ModelProfile | HarnessChannel | None = None,
 ) -> str:
-    """C-5：校验备用档案引用（存在、已填型号、不能指向自己）；返回清理后的引用文本，空串表示清除。
+    """C-5：校验备用模型引用（存在、已填型号、不能指向自己）；返回清理后的引用文本，空串表示清除。
 
     供 set_harness_channel 与之后的 API 档案 fallback 编辑共用；成环由 _save_document 的
     validate_strict 拒绝（写入时拒绝自指和成环）。owner 是正在编辑的目标对象，用于按命名空间
@@ -1176,10 +1177,10 @@ def check_fallback_value(
         except ConfigError:
             owner_obj = None
     if owner_obj is not None and _refers_to(cfg, text, owner_obj):
-        raise ConfigError("备用档案不能指向自己")
+        raise ConfigError("备用模型不能指向自己")
     target = cfg.resolve_target(text)
     if not target.is_configured:
-        raise ConfigError(f"备用档案「{text}」不存在或还没有填写型号")
+        raise ConfigError(f"备用模型「{text}」不存在或还没有填写型号")
     return text
 
 
@@ -1230,7 +1231,7 @@ def set_harness_channel(
             changes[hpath("fallback")] = value or None
     if command is not None or args is not None:
         if channel.harness_kind != "custom-acp":
-            raise ConfigError("只有自定义 ACP 渠道可以修改 command / args")
+            raise ConfigError("只有自定义命令能改 command / args")
     if command is not None:
         command_value = clean_value(command)
         if not command_value:
@@ -1398,7 +1399,7 @@ def set_gemini_access(cfg: AppConfig, name: str, mode: str) -> tuple[AppConfig, 
         raise ConfigError("接入方式只能是 relay（中转站）或 official（Google 官方直连）")
     profile = cfg.profile(name)
     if not is_gemini_profile(profile):
-        raise ConfigError(f"「{name}」不是 Gemini 类档案，不能切换接入方式")
+        raise ConfigError(f"「{name}」不是 Gemini，不能切换接入方式")
     values = GEMINI_ACCESS_MODES[mode]
     has_address = bool((profile.base_url or "").strip() or (profile.base_url_env or "").strip())
     if profile.adapter == values["adapter"] and profile.structured == values["structured"]:
@@ -1558,7 +1559,7 @@ def env_keys(cfg: AppConfig) -> list[str]:
 def save_key(cfg: AppConfig, name: str, value: str) -> None:
     """密钥存进凭据管理器；.env 里同名的旧值清空。"""
     if name not in key_names(cfg):
-        raise ConfigError(f"没有哪个模型档案使用密钥 {name}")
+        raise ConfigError(f"没有哪个账号用到密钥 {name}")
     set_secret(name, value)
     if name in env_keys(cfg):
         set_env(cfg, name, "")

@@ -1,385 +1,87 @@
-{% extends "base.html" %}
-{% from "_forms.html" import csrf_field, paths_field, force_select, jobs_panel, state_chip, models_notice %}
-{% from "_nav.html" import course_side %}
+{# 一门课里的三页在同一个地址里，靠 # 后面的部分分开：每节课、考试（#exam-plan）、课件（#materials） #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% from "_fields.html" import csrf with context %}
 {% set nav = "course" %}
-{% block title %}{{ course.name }} · 课程书架{% endblock %}
-
-{# 右栏默认选中的讲：先找正在处理、失败或待更新的，没有就选第一讲 #}
-{% macro selected_lecture() -%}
-{%- set ns = namespace(sel=none) -%}
-{%- for lecture, state, tags in lectures -%}{%- if ns.sel is none and state[0] in ("running", "failed", "stale") -%}{%- set ns.sel = lecture.id -%}{%- endif -%}{%- endfor -%}
-{%- if ns.sel is none and lectures -%}{%- set ns.sel = lectures[0][0].id -%}{%- endif -%}
-{{ ns.sel }}
-{%- endmacro %}
-
-{% block side %}
-{{ course_side(course, here=true, counts={"lectures": all_lectures | length, "materials": materials | length, "reports": reports | length,
-                                      "kp_total": kp_total, "kp_reviewed": kp_reviewed}) }}
+{% set css = "lesson.css" %}
+{% set url = "/courses/%d" % course.id %}
+{% block title %}每节课 · {{ course.name }}{% endblock %}
+{% block head %}
+<script defer src="/static/lesson.js?v={{ static_version }}"></script>
+<script>
+// 先定好是哪一页再显示，不会闪一下。搬走了的旧位置直接转过去：考点在看重点里，加录音和花了多少有自己的页面
+(function () {
+  var hash = location.hash.slice(1), url = {{ url | tojson }};
+  var moved = { "knowledge": url + "/review", "review-modes": url + "/review", "add-lecture": "/add?course={{ course.id }}", "course-costs": url + "/settings#costs" };
+  if (moved[hash]) location.replace(moved[hash]);
+  if (/^k-\d+$/.test(hash)) location.replace(url + "/review#" + hash);
+  var exam = ["exam-plan", "analysis", "report", "plan-rule-suggestions", "phantom-other", "exam-plan-rules"];
+  var pages = ["materials", "import-material"];
+  window.lecMoved = moved;
+  window.lecPanel = function (name) { return exam.includes(name) ? "exam-plan" : pages.includes(name) ? "materials" : "chapters"; };
+  document.documentElement.dataset.panel = window.lecPanel(hash);
+})();
+</script>
 {% endblock %}
 
-{% block toolbar %}
-<header class="page-toolbar" style="--spine: {{ spine_var(course.id) }}">
-  <div>
-    <span class="crumb"><a href="/">全部课程</a>{% if course.settings.subject %} › {{ course.settings.subject }}{% endif %}</span>
-    <h1>{{ course.name }}</h1>
-  </div>
-  <span class="grow"></span>
-  <a class="button button-quiet" href="/courses/{{ course.id }}/review"><svg class="i"><use href="#i-star"/></svg>总复习{% if review_pending %} <span class="chip state-stale">{{ review_pending }}</span>{% endif %}</a>
-  <a class="button button-quiet" href="/courses/{{ course.id }}/qa"><svg class="i"><use href="#i-chat"/></svg>提问</a>
-  <a class="button" href="#add-lecture" data-open-details="add-lecture"><svg class="i"><use href="#i-plus"/></svg>添加一讲</a>
-</header>
-{% endblock %}
-
-{% block body %}
-{% set sel = selected_lecture() | trim %}
-<main class="course-page" style="--spine: {{ spine_var(course.id) }}">
-  <header class="page-intro">
-    <p class="meta">
-      {{ course.settings.teaching_description }} · 笔记：{{ course.settings.note_language_name }}
-      · {{ lectures | length }} 讲{% if total_ms %} · 共 {{ total_ms | ts }}{% endif %}
-      · 知识点 {{ kp_total }} 个 · <span data-review-full>已复习 {{ kp_reviewed }}/{{ kp_total }}（重点 {{ key_reviewed }}/{{ key_total }}）</span>
-      · <span data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span>
-    </p>
-    {% if all_lectures %}
-    <div class="head-actions">
-      <form method="post" action="/courses/{{ course.id }}/run" class="inline-form" title="接着处理：只处理没完成的讲；从某一步起重做：这门课的全部讲都重做">
-        {{ csrf_field() }}
-        {{ force_select() }}
-        <button class="button button-quiet"><svg class="i"><use href="#i-history"/></svg>处理全部讲</button>
-      </form>
-      <form method="post" action="/courses/{{ course.id }}/rebuild" class="inline-form">
-        {{ csrf_field() }}
-        <button class="button button-quiet" title="前面的讲有更新时，按讲次重新整合后面的讲">重建课程记忆</button>
-      </form>
+{% block main %}
+{# 有停下来等人的，实心按钮让给它；一讲都还不能看时也一样 #}
+{% set todo_first = todo and (todo.waits or not next_lecture) %}
+<main class="page flow" id="main" tabindex="-1" data-watch="{{ watch | join(' ') }}">
+<section class="wrap" data-panel="chapters" id="chapters">
+  <header class="head">
+    <div><h1>每节课</h1>
+      <p data-live="summary">{% if all_lectures %}一共 {{ all_lectures | length }} 讲{% if total_ms %}，{{ total_ms | duration }}{% endif %}。{{ summary }}{% else %}还没有录音。加进来以后，自动写成笔记和考点。{% endif %}</p></div>
+    <div class="btns" data-live="next">
+      <a class="btn {{ 'line' if all_lectures or todo else 'go' }}" href="/add?course={{ course.id }}">{{ part.icon("plus") }}加录音</a>
+      {% if next_lecture %}<a class="btn {{ 'line' if todo_first else 'go' }}" href="/lectures/{{ next_lecture.id }}">{{ "接着看第 %d 讲" % next_lecture.seq if next_seen else "从第 %d 讲看起" % next_lecture.seq }}</a>{% endif %}
     </div>
-    {% endif %}
-    {% if course.instructions %}
-    <details class="instructions"><summary>课程提示词</summary><pre>{{ course.instructions }}</pre></details>
-    {% endif %}
   </header>
 
-  {{ jobs_panel(active_jobs) }}
-  {{ models_notice(unready_models) }}
-
-  {% if course.slides == "unset" %}
-  <div class="notice">
-    <p>开始分析前，请先选择这门课是否提供课件。有课件就导入（在下面的「课程资料」里选类型「课件」，导入后会自动匹配到各讲）；没有课件就声明不提供。</p>
-    <form method="post" action="/courses/{{ course.id }}/slides" class="form-actions">
-      {{ csrf_field() }}
-      <a class="button" href="#import-material">导入课件</a>
-      <button class="button button-quiet">这门课没有课件</button>
-    </form>
+  <div data-live="todo">
+  {% if todo %}
+  <div class="strip-note{{ ' stop' if todo.waits }}">
+    <div><b>{{ todo.title }}</b>{% if todo.text %}<p>{{ todo.text }}</p>{% endif %}
+      {% if todo.why %}<details class="fold why"><summary>看详细原因</summary><p>{{ todo.why }}</p></details>{% endif %}</div>
+    {% if todo.action %}<form class="btns" method="post" action="{{ todo.action }}"{% if todo.confirm %} data-confirm="{{ todo.confirm }}"{% endif %}>{{ csrf() }}{% for name, value in todo.fields %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}
+      {% if todo.keep %}<button class="btn plain" formaction="{{ url }}/keep">{{ KEEP_WORDS }}</button>{% endif %}<button class="btn {{ 'go' if todo_first else 'line' }}">{{ todo.button }}</button></form>
+    {% elif todo.dialog %}<button type="button" class="btn go" data-dialog="{{ todo.dialog }}">{{ todo.button }}</button>
+    {% elif todo.href %}<a class="btn {{ 'go' if todo_first else 'line' }}" href="{{ todo.href }}">{{ todo.button }}</a>{% endif %}
   </div>
   {% endif %}
+  </div>
 
-  <section class="block" id="chapters">
-    <h2>讲次 <span class="count">{{ all_lectures | length }} 讲</span></h2>
-    {% set state_counts = {} %}
-    {% for lecture, state, tags in lectures %}{% set _ = state_counts.update({state[0]: state_counts.get(state[0], 0) + 1}) %}{% endfor %}
-    <div class="filter-bar">
-      {% if lectures %}
-      <div class="seg" role="group" aria-label="按状态筛选" data-state-filter>
-        <button type="button" data-state="" aria-pressed="true">全部 {{ lectures | length }}</button>
-        {% for key, label in [("done", "已上架"), ("running", "处理中"), ("pending", "待处理"), ("stale", "待更新"), ("failed", "失败")] %}
-        {% if state_counts.get(key) %}<button type="button" data-state="{{ key }}" aria-pressed="false">{{ label }} {{ state_counts[key] }}</button>{% endif %}
-        {% endfor %}
-      </div>
-      {% endif %}
-      <span class="grow"></span>
-      {% if all_tags %}
-      <nav class="tag-filter" aria-label="按标签筛选" style="margin: 0">
-        <a class="pill{{ ' is-active' if not active_tag }}" href="/courses/{{ course.id }}">全部标签</a>
-        {% for t in all_tags %}<a class="pill{{ ' is-active' if t == active_tag }}" href="/courses/{{ course.id }}?tag={{ t | urlencode }}">{{ t }}</a>{% endfor %}
-      </nav>
-      {% endif %}
-    </div>
-    <div class="table-frame">
-      <table class="table lecture-table" id="lecture-table">
-        <thead><tr><th>#</th><th>标题</th><th>类型</th><th>日期</th><th>时长</th><th>状态</th>{% if all_tags %}<th>标签</th>{% endif %}</tr></thead>
-        <tbody>
-        {% for lecture, state, tags in lectures %}
-        <tr data-select="lecture-{{ lecture.id }}" data-state="{{ state[0] }}"{{ ' class="is-selected"' | safe if lecture.id | string == sel }}>
-          <td class="num">{{ lecture.seq }}</td>
-          <td><a class="ltitle{{ ' is-pending' if not lecture.title }}" href="/lectures/{{ lecture.id }}">{{ lecture.title or "（标题待生成）" }}</a>{% if lecture.parts | length > 1 %} <small style="display: inline">· {{ lecture.parts | length }} 节</small>{% endif %}</td>
-          <td style="white-space: nowrap">{{ KIND_LABELS.get(lecture.kind, lecture.kind) }}</td>
-          <td class="num{{ ' muted-cell' if not lecture.date }}">{{ lecture.date or "—" }}</td>
-          <td class="num{{ ' muted-cell' if not lecture.duration_ms }}">{{ (lecture.duration_ms | ts) if lecture.duration_ms else "—" }}</td>
-          <td style="white-space: nowrap"><span class="st state-{{ state[0] }}">{{ state[1] }}</span></td>
-          {% if all_tags %}<td><span class="tags">{% for t in tags %}<span class="tag">{{ t }}</span>{% endfor %}</span></td>{% endif %}
-        </tr>
-        {% else %}
-        <tr><td colspan="7" class="muted">{{ "没有带这个标签的讲" if active_tag else "这门课还没有讲：在下面添加第一讲" }}</td></tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
+  {# 「找一讲」和「只看这几讲」讲数多了才有；标签贴过就有，不然贴了没处用 #}
+  {% if many or all_tags %}
+  <div class="finder">{% if many %}<input type="search" class="find" data-find-lecture placeholder="找一讲：第几讲，或者标题里的词" aria-label="找一讲" autocomplete="off">{% endif %}
+    {% if all_tags %}<nav class="tags" aria-label="只看带这个标签的"><a href="{{ url }}"{% if not active_tag %} aria-current="true"{% endif %}>全部</a>{% for t in all_tags %}<a href="{{ url }}?tag={{ t | urlencode }}"{% if t == active_tag %} aria-current="true"{% endif %}>{{ t }}</a>{% endfor %}</nav>{% endif %}
+    {% if many and todo and todo.count %}<button type="button" class="btn plain" data-only="{{ todo.states }}" aria-pressed="false">只看这 {{ todo.count }} 讲</button>{% endif %}</div>
+  {% elif active_tag %}<p class="note">只看带「{{ active_tag }}」标签的。<a class="link" href="{{ url }}">看全部</a></p>{% endif %}
 
-    <details class="form-card" id="add-lecture"{{ " open" if not all_lectures }}>
-      <summary class="form-summary">添加一讲</summary>
-      <form method="post" action="/courses/{{ course.id }}/lectures">
-        {{ csrf_field() }}
-        <div class="field-row">
-          <label class="field"><span class="field-label">第几讲</span>
-            <input name="seq" inputmode="numeric" pattern="[0-9]*" value="{{ next_seq }}" required></label>
-          <label class="field"><span class="field-label">类型</span>
-            <select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
-          <label class="field"><span class="field-label">上课日期（可选）</span><input name="date" type="date"></label>
-        </div>
-        <label class="field"><span class="field-label">标题（可选，不填由笔记生成）</span><input name="title" maxlength="200"></label>
-        {{ paths_field("paths", "录音或录像（一讲分成几个文件时，按顺序每行一个，作为第 1、2… 节）", pick="files", types="media",
-                       key="lecture-paths") }}
-        {{ paths_field("slides", "这一讲固定对应的课件（可选，一个文件）", pick="file", types="documents", required=false, rows=1,
-                       hint="课件导入后，这一讲只用这份课件，不再自动匹配", key="lecture-slides") }}
-        <label class="check-label"><input type="checkbox" name="run" value="1" checked> 添加后立即处理</label>
-        <p class="form-actions"><button class="button">添加</button><span class="muted small">原始音视频不会复制，只记录位置；处理在后台进行</span></p>
-      </form>
-    </details>
-
-    <details class="form-card" id="batch-lectures">
-      <summary class="form-summary">批量添加多讲</summary>
-      <form method="post" action="/courses/{{ course.id }}/lectures/batch/preview">
-        {{ csrf_field() }}
-        <div class="field-row">
-          <label class="field"><span class="field-label">类型</span>
-            <select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
-          <label class="field"><span class="field-label">上课日期（可选）</span><input name="date" type="date"></label>
-        </div>
-        <div class="field">
-          <label class="field-label" for="field-batch-paths">录音或录像（可多选）</label>
-          <textarea id="field-batch-paths" name="paths" rows="4" spellcheck="false" required
-                    placeholder="每行一个完整路径，如 D:\录课\第3讲-1.mp4"></textarea>
-          <span class="field-actions native-only">
-            <button type="button" class="pill" data-pick="files" data-types="media" data-target="field-batch-paths">选择多个文件…</button>
-            <span class="muted small">桌面版会一次打开多选对话框</span>
-          </span>
-          <span class="field-actions browser-only">
-            <input type="file" id="batch-files" multiple accept="video/*,audio/*" aria-label="选择录音或录像文件">
-            <input type="text" id="batch-folder" placeholder="这些文件所在的文件夹，如 D:\录课" aria-label="文件所在文件夹">
-            <span class="muted small">浏览器只能拿到文件名：请把所在文件夹的完整路径填在右边，选择文件后会自动拼成完整路径；也可以直接在上面粘贴完整路径。</span>
-          </span>
-        </div>
-        <p class="muted small">每个文件默认成为一讲；<span class="mono">第3讲-1.mp4</span>、<span class="mono">3-2.mp4</span>、<span class="mono">L03_part2.mp4</span> 这类分节文件会归到同一讲的多节。下一步会显示预览表，可以改讲次、改标题或取消某一行。</p>
-        <label class="check-label"><input type="checkbox" name="run" value="1"> 添加后立即处理（全部讲一起提交）</label>
-        <p class="form-actions"><button class="button">预览并确认</button><span class="muted small">已存在的讲次会提示冲突，不会覆盖</span></p>
-      </form>
-    </details>
-  </section>
-
-  <section class="block" id="materials">
-    <h2>课程资料 <span class="count">课件：{{ SLIDES_LABELS[course.slides] }}</span></h2>
-    {% if materials %}
-    <form method="post" action="/courses/{{ course.id }}/materials/delete" data-need-checked="material" data-empty="请先勾选要删除的资料"
-          data-confirm="删除勾选的 {n} 份资料及其识别结果和题目？原文件不受影响。">
-      {{ csrf_field() }}
-    <div class="table-wrap">
-      <table class="signals">
-        <thead><tr><th><label class="check-label"><input type="checkbox" data-check-all="material" aria-label="全选"></label></th><th>编号</th><th>类型</th><th>标题</th><th>页数</th><th>识别</th><th>题目</th></tr></thead>
-        <tbody>
-        {% for row in materials %}
-        <tr>
-          <td><label class="check-label"><input type="checkbox" name="material" value="{{ row.material.id }}"{{ " data-duplicate" if row.same_as }} aria-label="选择「{{ row.material.title }}」"></label></td>
-          <td>{{ row.material.id }}</td>
-          <td>{{ row.material.kind_label }}</td>
-          <td><a href="/materials/{{ row.material.id }}">{{ row.material.title }}</a>{% if row.same_as %} <span class="chip state-stale" title="同一类型、同一来源的资料导入了不止一份">与 #{{ row.same_as }} 来源相同</span>{% endif %}</td>
-          <td>{{ row.material.page_count }}</td>
-          <td>{% if row.material.step_state("digest") == "done" %}完成{% else %}{{ row.digested }}/{{ row.material.page_count }} 页{% endif %}</td>
-          <td>{% if row.material.step_state("items") == "done" %}{{ row.items }} 条{% if row.stale %}<span class="chip state-stale">对应待更新</span>{% endif %}{% else %}—{% endif %}</td>
-        </tr>
-        {% endfor %}
-        </tbody>
-      </table>
-    </div>
-      {% set duplicates = materials | selectattr("same_as") | list %}
-      <p class="form-actions">
-        {% if duplicates %}<button type="button" class="button button-quiet" data-check-duplicates>勾选来源重复的（{{ duplicates | length }}）</button>{% endif %}
-        <button class="button button-danger">删除勾选的资料</button><span class="muted small">填错类型、导错课程或重复导入的资料，删掉后重新导入即可；后台任务正在处理的那份要等它处理完</span>
-      </p>
-    </form>
-    {% if pending_materials %}
-    <form method="post" action="/courses/{{ course.id }}/materials/process" class="form-actions">
-      {{ csrf_field() }}
-      <button class="button button-quiet">继续处理没处理完的资料</button>
-      <span class="muted small">逐页识别中断后，只识别还没识别的页</span>
-    </form>
-    {% endif %}
-    {% else %}
-    <p class="muted">还没有资料。课件、教材、往年真题、模拟题、复习提纲、考试通知都可以导入。</p>
-    {% endif %}
-
-    <details class="form-card" id="import-material"{{ " open" if course.slides == "unset" and not materials }}>
-      <summary class="form-summary">导入资料</summary>
-      <form method="post" action="/courses/{{ course.id }}/materials">
-        {{ csrf_field() }}
-        <label class="field"><span class="field-label">类型</span>
-          <select name="kind" required>{% for key, label in MATERIAL_KINDS.items() %}<option value="{{ key }}">{{ label }}</option>{% endfor %}</select></label>
-        {{ paths_field("paths", "文件、文件夹或压缩包（zip / rar / 7z），每行一个", pick="any", types="documents",
-                       hint="每个文档成为一份资料，同一文件夹里的图片合成一份", key="material-paths") }}
-        <label class="field"><span class="field-label">标题（可选，只导入一份时有效）</span><input name="title" maxlength="200"></label>
-        <label class="check-label"><input type="checkbox" name="process" value="1" checked> 导入后立即逐页识别（调用模型）</label>
-        <p class="form-actions"><button class="button">导入</button><span class="muted small">原文件不受影响，书库里保存一份副本</span></p>
-      </form>
-    </details>
-  </section>
-
-  {% include "_exam_plan.html" %}
-
-  <section class="block" id="analysis">
-    <h2>考前分析</h2>
-    {% if not chapters %}
-    <p class="muted">课程记忆还没有建立：处理完至少一讲后才能分析。</p>
-    {% if review_chapters_stored or review_types_done or review_has_type_map %}
-    <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课残留的总复习讲义和自动归类缓存？各讲笔记和「已复习」进度不会受影响。">
-      {{ csrf_field() }}<input type="hidden" name="mode" value="both"><input type="hidden" name="back" value="analysis">
-      <button class="button button-quiet small">删除残留总复习</button>
-    </form>
-    {% endif %}
-    {% else %}
-    <form class="analysis" method="post" action="/courses/{{ course.id }}/report">
-      {{ csrf_field() }}
-      <fieldset>
-        <legend>讲（不选表示全部）</legend>
-        {% for lecture in all_lectures %}<label class="check-label"><input type="checkbox" name="lecture" value="{{ lecture.seq }}"> 第 {{ lecture.seq }} 讲</label>{% endfor %}
-        {% if all_tags %}<label class="check-label">按标签 <select name="tag"><option value="">不限</option>{% for t in all_tags %}<option>{{ t }}</option>{% endfor %}</select></label>{% endif %}
-      </fieldset>
-      {% if materials %}
-      <fieldset>
-        <legend>资料（不选表示全部）</legend>
-        {% for row in materials %}<label class="check-label"><input type="checkbox" name="material" value="{{ row.material.id }}"> {{ row.material.title }}<span class="muted">（{{ row.material.kind_label }}）</span></label>{% endfor %}
-      </fieldset>
-      {% endif %}
-      <fieldset>
-        <legend>模型（可多选，各自排名后取共识）</legend>
-        {% for name in models %}<label class="check-label"><input type="checkbox" name="model" value="{{ name }}"{{ " checked" if name == default_model }}> {{ name }}</label>{% else %}<span class="muted">没有填好型号和密钥的模型档案，先到<a href="/settings">设置</a>里填写</span>{% endfor %}
-      </fieldset>
-      <p class="form-actions"><button class="button" type="submit">生成考前报告</button><span class="muted small">每个模型排名一次，再更新相关章节的总复习取知识点要点；在后台运行，可以离开本页</span></p>
-    </form>
-    <div class="review-modes" id="review-modes">
-      <h3 class="chapter-name">总复习</h3>
-      <ul class="plain-list">
-        <li>重点知识点：已生成 {{ review_chapters_done }}/{{ review_chapters_total }} 章
-          <a class="button button-quiet small" href="/courses/{{ course.id }}/review">打开重点知识点</a>
-          {% if review_chapters_stored %}
-          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="删除本课已生成的全部重点知识点总复习讲义？导出的 总复习.md 也会删除，各讲笔记和「已复习」进度不会受影响。">
-            {{ csrf_field() }}<input type="hidden" name="mode" value="points"><input type="hidden" name="back" value="course">
-            <button class="button button-quiet small">删除总复习</button>
-          </form>
-          {% endif %}
-        </li>
-        <li>按题型复习：{% if review_types_done %}已生成 {{ review_types_done }} 种题型{% else %}未生成{% endif %}
-          <a class="button button-quiet small" href="/courses/{{ course.id }}/review?mode=types">打开按题型复习</a>
-          {% if review_types_done or review_has_type_map %}
-          <form method="post" action="/courses/{{ course.id }}/review/delete" class="inline-form no-print" data-confirm="{{ '删除本课已生成的全部按题型总复习讲义和自动归类缓存？导出的 总复习-按题型.md 也会删除，各讲笔记和「已复习」进度不会受影响。' if review_types_done else '清除本课的题型自动归类缓存？各讲笔记和「已复习」进度不会受影响。' }}">
-            {{ csrf_field() }}<input type="hidden" name="mode" value="types"><input type="hidden" name="back" value="course">
-            <button class="button button-quiet small">{{ "删除按题型复习" if review_types_done else "清除自动归类" }}</button>
-          </form>
-          {% endif %}
-        </li>
-      </ul>
-      <p class="muted small">进入总复习页可查看费用预估，并支持单章 / 单题型试看生成。</p>
-    </div>
-    {% endif %}
-
-    {% if reports %}
-    <h3 class="chapter-name">考前报告</h3>
-    <ul class="plain-list">
-      {% for r in reports %}<li><a href="/reports/{{ r.id }}">{{ r.title }}</a> <span class="muted small">{{ r.models | join("、") }}</span></li>{% endfor %}
-    </ul>
-    {% endif %}
-    {% if jobs %}
-    <h3 class="chapter-name">最近的后台任务</h3>
-    <ul class="plain-list">
-      {% for job in jobs %}<li><a href="/jobs/{{ job.id }}">{{ job.label }}</a> {{ state_chip(job.state) }} <span class="muted small">{{ job.created_at | replace("T", " ") }}</span></li>{% endfor %}
-    </ul>
-    {% endif %}
-    {% if costs %}
-    <details class="form-card no-print" id="course-costs">
-      <summary class="form-summary">本课模型费用汇总（{{ cost_calls }} 次调用{% if has_cost_price %} · 合计约 ${{ "%.2f" | format(cost_usd) }}{% endif %}）</summary>
-      <div class="table-wrap">
-        <table class="signals">
-          <thead><tr><th>步骤</th><th>型号</th><th>调用</th><th>输入 token</th><th>输出 token</th><th>费用（美元）</th></tr></thead>
-          <tbody>
-          {% for row in costs %}
-          <tr><td>{{ row.step }}</td><td>{{ row.model }}</td><td>{{ row.calls }}</td><td>{{ row.input_tokens }}</td><td>{{ row.output_tokens }}</td><td>{{ "%.2f" | format(row.cost_usd) if row.cost_usd is not none else "未填单价" }}</td></tr>
-          {% endfor %}
-          </tbody>
-        </table>
-      </div>
-      <p class="meta small">本课合计约 {{ "%.2f" | format(cost_usd) }} 美元（按 config.toml 里各档案填写的单价估算；全部课程账单见<a href="/settings#costs">设置 → 费用</a>）</p>
-    </details>
-    {% endif %}
-  </section>
-
-  <section class="block" id="knowledge">
-    <h2>知识点体系 <span class="count" data-review-heading>{{ kp_total }} 个 · 已复习 {{ kp_reviewed }}</span>
-      <span class="muted small" data-review-stale data-days="{{ REVIEW_STALE_DAYS }}">其中 {{ kp_stale }} 个超过 {{ REVIEW_STALE_DAYS }} 天未回顾</span></h2>
-    {% if not chapters %}
-    <p class="muted">课程记忆还没有建立：处理完至少一讲后会自动整合。</p>
-    {% endif %}
-    {% if chapters %}<p class="muted small">只展开 ★★★ 必考知识点（老师提示考试或明确划重点，或出现在真题、模拟题、复习提纲里），其余折叠在每章末尾。</p>{% endif %}
-    {% for chapter, rows in chapters %}
-    {% set must = rows | selectattr("priority", "equalto", 3) | list %}
-    {% set rest = rows | rejectattr("priority", "equalto", 3) | list %}
-    <h3 class="chapter-name">{{ chapter }}</h3>
-    {% if must %}
-    <ul class="kp-list">
-      {% for row in must %}{% include "_kp_row.html" %}{% endfor %}
-    </ul>
-    {% endif %}
-    {% if rest %}
-    <details class="rest-points">
-      <summary>{% if must %}本章其余 {{ rest | length }} 个知识点（★★ 及以下）{% else %}本章没有必考知识点：{{ rest | length }} 个知识点（★★ 及以下）{% endif %}，点开查看</summary>
-      <ul class="kp-list">
-        {% for row in rest %}{% include "_kp_row.html" %}{% endfor %}
-      </ul>
-    </details>
-    {% endif %}
+  <div data-live="lecs">
+  {% if rows %}
+  <ol class="chapters">
+    {% for r in rows %}{% set l = r.lecture %}{% set quiet = r.state in ("ok", "old") %}
+    <li id="lec-{{ l.id }}" data-state="{{ r.state }}"{% if next_lecture and next_seen and l.id == next_lecture.id %} class="at"{% endif %}>
+      <a href="/lectures/{{ l.id }}"><span class="n">{{ l.seq }}</span>
+        <span class="t">{{ l.title if l.title and not r.untitled else "第 %d 讲" % l.seq }}</span>
+        {% if r.total %}<span class="m">{% if r.seen %}看过 {{ r.seen }} 个，共 {{ r.total }} 个{% else %}{{ r.total }} 个考点{% endif %}</span>{% endif %}
+        <span class="d">{{ [l.date | cn_iso if l.date, l.duration_ms | duration if l.duration_ms, KIND_LABELS.get(l.kind, l.kind) if l.kind != "normal", "%d 段录音" % (l.parts | length) if l.parts | length > 1] | select | join("，") }}{% if next_lecture and next_seen and l.id == next_lecture.id %}<b>上次看到这一讲</b>{% endif %}{% for t in r.tags %}<span class="tag">{{ t }}</span>{% endfor %}</span></a>
+      {% if r.issue and not quiet %}<div class="state {{ r.state }}">
+        <p>{{ r.issue }}{% if r.state != "stopped" and r.issue[-1] != "。" %}。{% endif %}</p>
+        {% if r.action and not (todo_first and rows | length == 1) %}<form method="post" action="{{ url }}/run"{% if r.confirm %} data-confirm="{{ r.confirm }}"{% endif %}>{{ csrf() }}<input type="hidden" name="lecture" value="{{ l.id }}"><input type="hidden" name="force" value="{{ r.force }}"><button class="btn line" aria-label="第 {{ l.seq }} 讲：{{ r.action }}">{{ r.action }}</button></form>{% endif %}
+        {% if r.bars %}<span class="tape{{ ' live' if r.live }}" role="img" aria-label="{{ '做到这里' if r.live else '写进笔记的部分' }}">{% for left, width in r.bars %}<i style="left: {{ left | round(1) }}%; width: {{ width | round(1) }}%"></i>{% endfor %}</span>{% endif %}
+      </div>{% endif %}
+    </li>
     {% endfor %}
-  </section>
+  </ol>
+  <p class="empty" data-none hidden>没找到。换个词，或者只写第几讲的数字。</p>
+  {% elif active_tag %}<p class="empty">没有带「{{ active_tag }}」标签的讲。</p>{% endif %}
+  </div>
+</section>
+
+<section class="wrap" data-panel="exam-plan" id="exam-plan">{% include "_exam_plan.html" %}</section>
+<section class="wrap" data-panel="materials" id="materials">{% include "_materials.html" %}</section>
 </main>
-{% include "_slides_gate.html" %}
+{% if course.slides == "unset" %}{% include "_slides_ask.html" %}{% endif %}
 {% endblock %}
-
-{% block insp %}
-{% set sel = selected_lecture() | trim %}
-<div class="insp-scroll">
-  {% for lecture, state, tags in lectures %}
-  <section class="insp-panel" data-panel="lecture-{{ lecture.id }}" style="--c: {{ spine_var(course.id) }}"{% if lecture.id | string != sel %} hidden{% endif %}>
-    <div class="cover">
-      <small>第 {{ lecture.seq }} 讲 · {{ KIND_LABELS.get(lecture.kind, lecture.kind) }}{% if lecture.duration_ms %} · {{ lecture.duration_ms | ts }}{% endif %}{% if lecture.parts | length > 1 %} · {{ lecture.parts | length }} 节{% endif %}{% if lecture.date %} · {{ lecture.date }}{% endif %}</small>
-      <h3>{{ lecture.title or "（标题待生成）" }}</h3>
-      <div class="row">
-        <a class="button" href="/lectures/{{ lecture.id }}"><svg class="i"><use href="#i-book"/></svg>打开阅读</a>
-        {% if state[0] != "done" %}
-        <form method="post" action="/lectures/{{ lecture.id }}/run" class="inline-form">
-          {{ csrf_field() }}<input type="hidden" name="force" value="">
-          <button class="button button-quiet" title="只处理没完成的步骤">接着处理</button>
-        </form>
-        {% endif %}
-      </div>
-    </div>
-    <div class="isec">
-      <h4>处理流程 <span class="st state-{{ state[0] }}" style="margin-left: auto; font-weight: 400">{{ state[1] }}</span></h4>
-      <ol class="flow">
-        {% for step, label in RUN_STEPS %}
-        {% set info = lecture.status.get(step, {}) %}
-        {% set st = info.get("state") or "pending" %}
-        <li class="{{ st }}"><b>{{ label }}</b><span>{{ STATE_LABELS.get(st) or {"running": "进行中"}.get(st, "未开始") }}{% if info.get("detail") %} · {{ info.get("detail") }}{% endif %}</span></li>
-        {% endfor %}
-      </ol>
-    </div>
-    <div class="isec">
-      <h4>录音录像（{{ lecture.parts | length }} 节）</h4>
-      {% for part in lecture.parts %}<p class="mono">{{ part.media_path }}</p>{% endfor %}
-    </div>
-    {% if tags %}<div class="isec"><h4>标签</h4><p>{% for t in tags %}<span class="tag">{{ t }}</span> {% endfor %}</p></div>{% endif %}
-  </section>
-  {% else %}
-  <section class="insp-panel" style="--c: {{ spine_var(course.id) }}">
-    <div class="cover"><small>{{ course.settings.subject }}</small><h2>{{ course.name }}</h2></div>
-    <p class="insp-empty">{{ "没有带这个标签的讲。" if active_tag else "这门课还没有讲：在左边「添加一讲」里选择录音或录像，处理完成后这里会显示每一讲的处理流程。" }}</p>
-  </section>
-  {% endfor %}
-</div>
-{% endblock %}
-
-{% block status %}{{ all_lectures | length }} 讲{% if total_ms %} · {{ total_ms | ts }}{% endif %} · 知识点 {{ kp_total }} · <span data-review-summary>已复习 {{ kp_reviewed }}/{{ kp_total }}</span>{% endblock %}

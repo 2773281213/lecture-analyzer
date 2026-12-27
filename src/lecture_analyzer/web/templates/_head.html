@@ -1,0 +1,20 @@
+{# <html> 标签上的属性，和样式表之前先跑的一小段：先定好深浅，页面画出来之前就对，不会闪一下。 #}
+{% macro html_attrs(ui, looks) %}lang="zh-CN" data-theme="{{ ui.theme }}" data-tone="{{ ui.tone }}" data-chosen="{{ ui.theme }}" data-night="{{ ui.night }}" data-day="{{ ui.day }}"{% if ui.follow %} data-follow{% endif %}{% if ui.evidence %} data-show-evidence{% endif %} data-font-size="{{ looks.size }}"{% if looks.font %} data-face{% endif %}{% if looks.css %} style="{{ looks.css }}"{% endif %}{% endmacro %}
+{% macro early_script() %}
+<script>
+  // 跟着 Windows 换时，现在是深色就用晚上那套，浅色就用白天那套
+  (function () {
+    var root = document.documentElement;
+    var night = {{ NIGHT_THEMES | tojson }};
+    var dark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+    window.lecApplyTheme = function () {
+      var follow = root.hasAttribute("data-follow") && dark;
+      var theme = follow ? root.getAttribute(dark.matches ? "data-night" : "data-day") : root.getAttribute("data-chosen");
+      root.setAttribute("data-theme", theme);
+      root.setAttribute("data-tone", night.indexOf(theme) >= 0 ? "dark" : "light");
+    };
+    window.lecApplyTheme();
+    if (dark && dark.addEventListener) dark.addEventListener("change", window.lecApplyTheme);
+  })();
+</script>
+{% endmacro %}

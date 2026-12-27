@@ -22,7 +22,7 @@ from typing import Any
 
 from ..asr.base import Segment
 from ..config import AppConfig, ConfigError
-from ..conversations import QATurn
+from ..conversations import QATurn, remembered
 from ..exam_plans import QUESTION_TYPES, ExamPlan, ExamPlanStore, normalize_plan_types, normalize_type, plan_block
 from ..knowledge import CourseMemory, KnowledgePoint, LectureCache
 from ..library import Course, Lecture, Library, LibraryError
@@ -438,7 +438,7 @@ def answer_question(
     多题作业在附件里识别到至少 3 道编号题目时走逐题分支；单题路径仍是一次检索、一次回答。
     reask_indices 是页内重答指定的题目全局序号：有值时按序号确定地取回原题，不再解析追问文字。
     """
-    ctx = QAContext(cfg, library, course, _checked_question(question), lecture, history[-HISTORY_TURNS:],
+    ctx = QAContext(cfg, library, course, _checked_question(question), lecture, remembered(history)[-HISTORY_TURNS:],
                     thread=_QA_THREAD.get())
     ctx.full_history = list(history)
     if lecture is not None and lecture.course_id != course.id:
@@ -446,7 +446,7 @@ def answer_question(
     tree = _scoped_tree(ctx)
     if not tree:
         where = f"第 {lecture.seq} 讲" if lecture else f"「{course.name}」"
-        raise LibraryError(f"{where}还没有整合进课程记忆的内容，先处理这一讲再提问")
+        raise LibraryError(f"{where}还没有整理好的内容，先处理这一讲再提问")
     detected: list[Question] = []
     consumed: list[int] = []
     ocr_used = False
@@ -1376,7 +1376,7 @@ def _missed_turns(
         return None, []
     if last_seen is None:
         return None, []
-    missed = [turn for turn in ctx.full_history if turn.id > last_seen]
+    missed = [turn for turn in remembered(ctx.full_history) if turn.id > last_seen]
     return last_seen, list(missed[-HISTORY_TURNS:])
 
 

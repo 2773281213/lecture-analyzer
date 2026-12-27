@@ -219,7 +219,7 @@ def mark_stale(library: Library, course: Course, lecture: Lecture) -> bool:
     """整合过的讲标记为待更新；还没整合过的不用标记。"""
     if lecture.step_state("integrate") not in ("done", "stale"):
         return False
-    detail = f"前面的讲有更新，课程记忆待更新：在课程页点「重建课程记忆」（命令行：`lec rebuild {course.name}`）"
+    detail = "前面的讲更新过，知识点还没有重新分章"
     library.set_step(lecture.id, "integrate", "stale", detail)
     return True
 

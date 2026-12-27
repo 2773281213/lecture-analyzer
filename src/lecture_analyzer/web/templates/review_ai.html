@@ -1,0 +1,34 @@
+{# 让 AI 整理一份：还没有资料可看时的整页。没交过的是挑工具的面板，交出去以后是进行到哪一步。有资料可看的用 review.html #}
+{% extends "layout.html" %}
+{% import "_parts.html" as part with context %}
+{% import "_review_parts.html" as rv with context %}
+{% import "_handoff_panel.html" as panels with context %}
+{% import "_ai_step.html" as steps with context %}
+{% set nav = "review" %}
+{% set css = "review.css" %}
+{% set url = "/courses/%d" % course.id %}
+{% block title %}{{ course.name }}，让 AI 整理一份 · 课程书架{% endblock %}
+{% block head %}
+<script>
+// 带着考点编号来的旧链接，去按章节里的那一个
+if (/^#(k|ch)-\d+$/.test(location.hash)) location.replace("{{ url }}/review?mode=points" + location.hash);
+</script>
+<script defer src="/static/handoff.js?v={{ static_version }}"></script>{% endblock %}
+{% block main %}
+<main class="page flow" id="main" tabindex="-1" data-ai-page="{{ url }}/review?mode=ai"{% if step %} data-handoff="{{ step.item.id }}" data-step="{{ step.kind }}"{% if step.codexhost %} data-codexhost{% endif %}{% endif %}><div class="wrap solo">
+  <h1 class="sr">让 AI 整理一份</h1>
+  {% if step %}{{ steps.step_box(step, none, step.label) }}
+  {% elif not lecture_count %}
+  <section class="step"><h2 class="t">让 AI 整理一份</h2>
+    <p>先加录音，整理好以后才能让 AI 整理。</p>
+    <div class="btns"><a class="btn go" href="/add?course={{ course.id }}">加录音</a></div></section>
+  {% else %}
+  <section class="step"><h2 class="t">让 AI 整理一份</h2>
+    <p>它读完{{ course.name }} {{ lecture_count }} 讲的录音和全部课件，照考试的题型写一份考前资料。只写课上讲过的，每条都标出处。</p>
+    {% call panels.panel_form(none) %}<a class="btn plain" href="{{ url }}/review?mode=points">先按章节看</a>{% endcall %}
+    <ol class="how"><li>会打开它的窗口，录音和课件都替你准备好了</li><li>边看边改，哪条太长、哪里没看懂，直接跟它说</li><li>满意了，对它说「存进书架」。核对过，就能在这里看，也能存成 Word</li></ol></section>
+  {% endif %}
+  {% if others %}<p class="note">{% for item in others %}{{ item.created_at | replace("T", " ") }} 让 {{ label_of(item.harness) }} 写的{{ "还" if loop.first and not step else "也还" }}没存进书架，<a class="link" href="/handoffs/{{ item.id }}/check">看进展</a>。{% endfor %}</p>{% endif %}
+</div></main>
+{{ panels.dialogs() }}
+{% endblock %}

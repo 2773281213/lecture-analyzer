@@ -101,7 +101,7 @@ def download_models(cfg: AppConfig, spec: str | None, report: Report) -> list[st
         return []
     use_model_dir(cfg)
     for index, repo in enumerate(missing, start=1):
-        label = f"下载本地模型 {index}/{len(missing)}（{repo}）"
+        label = f"下载录音转文字的模型 {index}/{len(missing)}（{repo}）"
         report(f"{label}…")
         _download_with_progress(repo, repo_dir(root, repo), SIZES_MB.get(repo, 0),
                                 lambda text, label=label: report(f"{label}：{text}"))

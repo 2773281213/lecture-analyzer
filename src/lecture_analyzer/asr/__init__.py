@@ -14,8 +14,8 @@ from .base import ASRBackend, ASRError, Segment, load_segments, save_segments, s
 
 # 设置页的默认转写方案（[asr] backend）
 ASR_BACKENDS = {
-    "auto": "自动（按课程的授课语言选本地模型：只有中文用 Paraformer，其他语言用 Qwen3-ASR）",
-    "llm": "大模型转写（推荐，不占显卡）", "funasr": "本地 FunASR", "qwen3": "本地 Qwen3-ASR（多语种）",
+    "auto": "本地模型，按授课语言自动选（只有中文用 Paraformer，其他用 Qwen3-ASR）",
+    "llm": "交给能听录音的模型（推荐，不占显卡）", "funasr": "本地 FunASR", "qwen3": "本地 Qwen3-ASR（多语种）",
 }
 # 只认部分语言的本地方案；Qwen3-ASR（52 种语言）和大模型转写不限语言
 LOCAL_LANGUAGES = {

@@ -440,7 +440,7 @@ def test_relay_refusal_is_reported_as_refusal_with_category():
     with pytest.raises(RefusalError, match="安全原因拒答") as info:
         provider.generate_text([TextPart("问题")])
     assert info.value.category == "bio"
-    assert "options.fallback" in str(info.value)  # 没配备用档案时告诉学生怎么办
+    assert "options.fallback" in str(info.value)  # 没配备用模型时告诉学生怎么办
     assert not isinstance(info.value, ContentBlockedError)
     assert len(completions.calls) == 1  # 拒答原样重发仍会被拒，不重试
 

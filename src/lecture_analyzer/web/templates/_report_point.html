@@ -1,60 +1,65 @@
-{# 考前报告的一个考点（需要 point；调用处可用 with display_no 给出显示编号，group_type 给出所在组名）。
-   正文按顶栏选的视图显示：速记视图用考前速记（brief_md），没写速记的旧报告与提炼失败的考点回退到完整要点；
-   详细视图就是总复习里的完整要点（summary_md）。DOM 里只渲染当前视图的那一个正文块。
-   正文行首的 `**第2讲**：` 讲次前缀属于依据，页面与导出都去掉（strip_lecture_prefix）。
-   依据区（老师原话、资料命中）在页面打开时从书库现查，带 data-evidence：默认不显示、导出与打印里也没有。 #}
+{# 考前报告的一个考点，和看重点一样分两边：左边题目、有多要紧、老师的话，右边是要背的。
+   需要 point；display_no 是显示编号，group_type 是所在题型。正文按选的看法显示：速记用 brief_md（没写速记的退回完整要点），
+   详细就是完整要点（summary_md），页面上只有当前这一种。行首的「第2讲：」属于出处，页面和导出都去掉。
+   老师的话和资料在打开时从书库现查，带 data-evidence：点「看出处」才有，导出与打印里也没有。 #}
 {% set no = display_no if display_no is defined else point.rank %}
 {% set group_name = group_type if group_type is defined else "" %}
-{# 能在当前课程记忆里找到知识点的考点才有「已复习」勾选（views.report_view 的 point_review）：找不到的旧知识没有可勾的对象 #}
+{# 能在现在的考点里找到的才有「看过了」（views.report_view 的 point_review）：找不到的没有可记的对象 #}
 {% set review = point_review.get(point.key) if point_review else none %}
-<article class="card report-point{{ ' is-reviewed' if review and review.reviewed }}" id="p-{{ point.key }}"
+{% set plan_type_names = (display_plan_table | map(attribute="name") | map("string") | map("trim") | list) if display_plan_table is defined else [] %}
+{# 旧方案里空白占位的「其他」没有信息量，不写（和导出 report_render._point_lines 一致） #}
+{% set point_types = (point.types or []) | list %}
+{% set point_types = (point_types | reject("equalto", "其他") | list) if "其他" not in plan_type_names else point_types %}
+{% set other_types = (point_types | reject("equalto", group_name) | list) if group_name else point_types %}
+<article class="report-point{{ ' is-reviewed' if review and review.reviewed }}" id="p-{{ point.key }}"
          {%- if review %} data-kp-key="{{ review.key }}" data-report-point data-stale="{{ '1' if review.stale else '0' }}"{% endif %}>
-  <header class="card-head">
-    <div class="entry-title">
-      {% if review %}{% with back = "report", toggle_report = report.id, toggle_name = review.name,
-              toggle_key = review.key, toggle_reviewed = review.reviewed,
-              toggle_anchor = 'p-' ~ point.key %}{% include "_review_toggle.html" %}{% endwith %}{% endif %}
-      <h3>{{ no }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
-      {% with row = point %}{% include "_priority.html" %}{% endwith %}
+  <header>
+    <h3>{{ no }}. <a class="kp-link" href="{{ kp_url(course.id, point.key) }}">{{ point.name }}</a></h3>
+    {% if point.priority == 3 %}<p class="weight strong">老师提过考试，或划过重点</p>
+    {% elif point.priority == 2 %}<p class="weight">强调过，或讲过好几次</p>
+    {% elif point.priority == 0 %}<p class="weight">老师说不考</p>{% endif %}
+    {% if other_types %}<p class="note">{{ "也可能考" if group_name else "可能考" }}{{ other_types | join("、") }}</p>{% endif %}
+    {% if group_name %}<p class="note" data-evidence>在整份报告里排第 {{ point.rank }}</p>{% endif %}
+    {% if review %}
+    <div class="turn-acts no-print">
+      <form method="post" action="/courses/{{ course.id }}/reviewed" class="review-toggle">
+        <input type="hidden" name="csrf" value="{{ csrf_token }}">
+        <input type="hidden" name="name" value="{{ review.name }}">
+        <input type="hidden" name="key" value="{{ review.key }}">
+        <input type="hidden" name="back" value="report">
+        <input type="hidden" name="report_id" value="{{ report.id }}">
+        <input type="hidden" name="anchor" value="p-{{ point.key }}">
+        <input type="hidden" name="reviewed" value="{{ '0' if review.reviewed else '1' }}">
+        <button class="btn line check" aria-pressed="{{ 'true' if review.reviewed else 'false' }}"><span>看完了</span><span>看过了</span></button>
+      </form>
+      <a class="btn plain" href="/courses/{{ course.id }}/qa?kp={{ review.key }}">问一问</a>
     </div>
-    {# 旧方案里空白占位题型留下的「其他」没有信息量，不分组与分组两种视图都不写（与导出
-       report_render._point_lines 的口径一致：方案表里没有「其他」行时连分组视图也不写它） #}
-    {% set plan_type_names = (display_plan_table | map(attribute="name") | map("string") | map("trim") | list) if display_plan_table is defined else [] %}
-    {% set point_types = (point.types or []) | list %}
-    {% set point_types = (point_types | reject("equalto", "其他") | list) if "其他" not in plan_type_names else point_types %}
-    {% set other_types = (point_types | reject("equalto", group_name) | list) if group_name else point_types %}
-    {# 右侧两项合进同一个 .card-meta：space-between 的卡片头里只留「标题」「元信息」两个直接子元素，
-       中间不会悬着一块空白。分组模式下写「另可能考」，与导出口径一致；无分组报告仍写「可能题型」。
-       能对上知识点的考点同一行给「提问」入口（判断口径与「已复习」勾选一致），带着知识点编号去提问页预填 #}
-    {% if other_types or group_name or review %}
-    <span class="card-meta">
-      {% if other_types %}<span>{{ "另可能考：" if group_name else "可能题型：" }}{{ other_types | join("、") }}</span>{% endif %}
-      {% if group_name %}<span>综合第 {{ point.rank }}</span>{% endif %}
-      {% if review %}<a class="appear no-print" href="/courses/{{ course.id }}/qa?kp={{ review.key }}">提问</a>{% endif %}
-    </span>
     {% endif %}
   </header>
+  <div class="report-body">
   {% set body_md = (point.get("brief_md") or point.summary_md) if report_view == "brief" else point.summary_md %}
+  <div class="veil no-print"><b>先自己想一想</b><button type="button" class="btn line" data-peek aria-label="看「{{ point.name }}」的答案">看答案</button></div>
+  <button type="button" class="btn plain recover no-print" data-peek>再遮住</button>
   <div class="prose" data-recall>{{ demote_headings(strip_lecture_prefix(body_md), 4) | md | mark_subheads }}</div>
   {% set ev = point_evidence.get(point.key) if point_evidence else none %}
   {% if ev %}
   <div class="point-evidence" data-evidence>
-    <p class="field-label">依据：老师原话与资料命中</p>
     {% if ev.quotes %}
-    <ul class="quotes">
+    <ul class="evidence-list">
       {% for q in ev.quotes %}
-      <li><span class="sig sig-{{ q.type }}">{{ q.label }}</span>{{ quote_html(q.quote, q.meaning) }}
-        <a class="appear" href="/lectures/{{ q.lecture_id }}{% if q.t is not none %}?t={{ q.t }}{% endif %}">第{{ q.seq }}讲{% if q.t is not none %} {{ q.t | ts }}{% endif %}</a></li>
+      <li class="evidence"><p class="said">{{ quote_html(q.quote, q.meaning) }}</p>
+        <p class="note">{{ q.label }}，<a href="/lectures/{{ q.lecture_id }}{% if q.t is not none %}?t={{ q.t }}{% endif %}">第 {{ q.seq }} 讲{% if q.t is not none %} {{ q.t | ts }}{% endif %}</a></p></li>
       {% endfor %}
     </ul>
     {% endif %}
     {% if ev.materials %}
     <ul class="evidence-list">
       {% for m in ev.materials %}
-      <li class="evidence"><a href="/materials/{{ m.material_id }}">「{{ m.title }}」{{ m.label }}</a><span class="muted">（{{ m.type }}）</span></li>
+      <li class="evidence"><a href="/materials/{{ m.material_id }}">「{{ m.title }}」{{ m.label }}</a><span class="note">（{{ m.type }}）</span></li>
       {% endfor %}
     </ul>
     {% endif %}
   </div>
   {% endif %}
+  </div>
 </article>

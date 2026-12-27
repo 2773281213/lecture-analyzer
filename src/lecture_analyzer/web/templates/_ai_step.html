@@ -1,0 +1,46 @@
+{# 让 AI 整理一份：现在进行到哪一步，占一整页，一个实心按钮。step 来自 ai_page.step_of，doc 是没通过核对、先拿来看的那一份 #}
+{% import "_parts.html" as part with context %}
+{% macro post(action, label, cls="btn line", busy="", fields={}) %}<form method="post" action="{{ action }}">{{ part.csrf() }}{% for name, value in fields.items() %}<input type="hidden" name="{{ name }}" value="{{ value }}">{% endfor %}<button class="{{ cls }}"{% if busy %} data-busy="{{ busy }}"{% endif %}>{{ label }}</button></form>{% endmacro %}
+{% macro reopen(id, label="重新打开窗口", cls="btn line", fields={}) %}{{ post("/handoffs/%d/reopen" % id, label, cls, "正在打开窗口", fields) }}{% endmacro %}
+
+{% macro issue_list(doc) %}
+<ul class="issues">{% for issue in doc.issues %}<li><div><b>{{ issue.label }}</b>{% if issue.text %}<p class="what">{{ plain_issue(issue.text) }}</p>{% endif %}<p class="note">{{ issue.detail }}</p></div>{% if issue.at %}<a class="btn plain" href="#{{ issue.at.id }}" data-close>看这一条</a>{% endif %}</li>{% endfor %}</ul>
+{% endmacro %}
+
+{# 不急着用、要确认一下的几个，放在最下面一排 #}
+{% macro later(force=0, abandon=true) %}<div class="btns more"><button type="button" class="btn plain" data-dialog="switch">换一个工具接着做</button>{% if force %}<button type="button" class="btn plain" data-dialog="force">{{ "不管这 %d 条，直接存" % force if force > 0 else "不核对了，直接存" }}</button>{% endif %}{% if abandon %}<button type="button" class="btn plain" data-dialog="abandon">放弃这次的</button>{% endif %}</div>{% endmacro %}
+
+{% macro window(step) %}{{ reopen(step.item.id, "打开那边的对话" if step.codexhost else "重新打开窗口") }}<a class="btn line" data-handoff-web href="#" target="_blank" rel="noopener" hidden>在浏览器里打开</a>{% endmacro %}
+
+{% macro step_box(step, doc, label) %}
+{% set id = step.item.id %}{% set base = "/handoffs/%d" % id %}{% set n = doc.issues | length if doc else 0 %}{% set home = "/courses/%d/review" % course.id %}
+{% if step.kind == "checking" %}
+<section class="step" aria-live="polite" data-checking="{{ step.job.id }}"><h2 class="t" data-check-text>正在核对这份资料</h2><i class="bar meter" role="progressbar" aria-label="核对进度"><i></i></i>
+  <p>一共要几分钟，不用等它。全部对得上就直接存进书架；有对不上的先不存，列出是哪几条，由你决定。</p>
+  <div class="btns"><a class="btn go" href="{{ home }}{{ '?mode=ai' if versions else '?mode=points' }}">{{ "先看上一版" if versions else "先按章节看" }}</a>{{ post("/jobs/%d/cancel" % step.job.id, "先不核对了", "btn plain", fields={"back": "handoff"}) }}</div></section>
+{% elif step.kind == "waiting" %}
+<section class="step"><h2 class="t">{{ label }} 正在写</h2><p>满意了，就对它说「存进书架」，写好的会显示在这里。关掉窗口也没关系，对话都留着。</p>
+  {% if step.codexhost %}<p class="note" data-handoff-says role="status">正在看那边做到哪了…</p>{% elif step.item.harness == "claude-code" %}<p class="strip-note">第一次打开会先问信不信任这个文件夹：用方向键选 Yes 再回车，默认选中的是退出。之后会自动开始。</p>{% endif %}
+  <div class="btns"><a class="btn go" href="{{ home }}{{ '?mode=ai' if versions else '?mode=points' }}">{{ "先看现在这份" if versions else "先按章节看" }}</a>{{ window(step) }}</div>
+  {{ facts(step) }}{{ later() }}</section>
+{% elif step.kind in ("ready", "changed") %}
+<section class="step"><h2 class="t">{{ "存过以后，它又改过了" if step.kind == "changed" else "写好了，核对一下就能看" }}</h2>
+  {% if step.error %}<p class="bad">上次核对没有做成：{{ step.error }}</p>{% endif %}
+  <p>核对是把每一条和课上的原话、课件对一遍，要几分钟。对得上就存进书架。</p><p class="note">还想改，就在 {{ label }} 里接着说。关掉窗口也没关系，对话都留着。</p>
+  {% if step.codexhost %}<p class="note" data-handoff-says role="status">正在看那边做到哪了…</p>{% endif %}
+  <div class="btns">{{ post(base ~ "/import", "核对，存进书架", "btn go", "正在提交") }}{{ window(step) }}</div>
+  {{ facts(step) }}{{ later(abandon=step.kind == "ready") }}</section>
+{% elif step.kind == "unfinished" %}
+<section class="step"><h2 class="t">核对没有做完</h2><p>{{ step.check.judge_error }}</p><p>没核对到的先都算没通过，所以还没存进书架。接着核对时，做过的不会重来。</p>
+  <div class="btns">{{ post(base ~ "/import", "接着核对", "btn go", "正在提交") }}<button type="button" class="btn line" data-step-close>先看看这份</button>{{ reopen(id, cls="btn plain") }}</div>{{ later(-1) }}</section>
+{% elif step.kind == "failed" %}
+<section class="step"><h2 class="t">有 {{ n }} 条没通过核对</h2><p>还没存进书架。下面是哪几条、为什么。</p>
+  <div class="btns">{{ reopen(id, "回到 %s 改这 %d 条" % (label, n), "btn go", {"fix": 1}) }}<button type="button" class="btn line" data-step-close>先看看这份</button></div>
+  {{ issue_list(doc) }}{{ later(n) }}</section>
+{% elif step.kind == "missing" %}
+<section class="step"><h2 class="t">整理用的文件夹不见了</h2><p>可能是挪走或者删掉了。可以放弃这次的，再让 AI 整理一份。</p><p class="note">原来在 {{ step.item.package_dir }}</p><div class="btns"><a class="btn go" href="{{ home }}{{ '?mode=ai' if versions else '?mode=points' }}">{{ "看现在这份" if versions else "先按章节看" }}</a><button type="button" class="btn line" data-dialog="abandon">放弃这次的</button></div></section>
+{% endif %}
+{% endmacro %}
+
+{# 交出去时填的 #}
+{% macro facts(step) %}<details class="fold"><summary>交给它的时候填了什么</summary><dl class="tiers"><div><dt>什么时候</dt><dd>{{ step.item.created_at | replace("T", " ") }}，{{ step.via }}</dd></div><div><dt>题型和题数</dt><dd>{{ step.item.params.question_types or "没有填" }}</dd></div><div><dt>特别要求</dt><dd>{{ step.item.params.requirements or "没有填" }}</dd></div></dl></details>{% endmacro %}

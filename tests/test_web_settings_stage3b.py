@@ -67,10 +67,10 @@ def test_add_api_form_has_preset_select_and_preset_placeholders(example_config: 
     html = _client_for(example_config).get("/settings").text
     start = html.index('id="add-api-form"')
     form = html[start:html.index("</details>", start)]
-    assert '<details class="form-card" id="add-api-form">' in html and "<dialog" not in form
-    assert 'name="preset"' in form and 'value="deepseek"' in form and "自定义" in form
-    assert 'name="adapter"' in form and 'value=""' in form and "（按预设）" in form
-    assert 'name="structured"' in form and form.count("（按预设）") >= 2
+    assert '<details class="fold" id="add-api-form">' in html and "<dialog" not in form
+    assert 'name="preset"' in form and 'value="deepseek"' in form and "别的（自己填）" in form
+    assert 'name="adapter"' in form and 'value=""' in form and "按服务商默认" in form
+    assert 'name="structured"' in form and form.count("按服务商默认") >= 2
     assert 'name="key"' in form and 'name="model"' in form
     # model 可以留空：不带 required
     model_input = form[form.index('name="model"'):]
@@ -156,49 +156,49 @@ vision = true
     monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.2s，输入 1 / 输出 1 token", None))
     resp = _post_json(client, "/settings/models/status_test/test")
     body = resp.json()
-    assert body["ok"] is True and body["status"]["label"] == "连接通过"
+    assert body["ok"] is True and body["status"]["label"] == "能连上"
     page = client.get("/settings").text
     card = _card(page, "model-status_test")
     chip = card[card.index("data-status-chip"):]
     chip_text = chip[:chip.index(">")]
     chip = chip[chip.index(">") + 1:chip.index("</span>")]
-    assert "连接通过" in chip and "0.2s" not in chip  # 耗时在 title，不塞进 chip 文案
+    assert "能连上" in chip and "0.2s" not in chip  # 耗时在 title，不塞进 chip 文案
     assert "0.2s" in chip_text and "指纹：" in chip_text
     rec, stale = probe_cache.read(load_config(example_config), "status_test")
     assert rec is not None and stale is False
 
-    # 能力全部 skipped：不算能力已验证，原连接状态不变
+    # 能力全部 skipped：不算能用，原连接状态不变
     monkeypatch.setattr(
         settings_page, "check_capabilities",
         lambda target: [
             CapabilityResult("vision", "看图", "skipped", "未声明"),
-            CapabilityResult("audio", "听音频", "skipped", "未声明"),
+            CapabilityResult("audio", "听录音", "skipped", "未声明"),
             CapabilityResult("structured", "结构化输出", "skipped", "未声明"),
         ],
     )
     caps = _post_json(client, "/settings/models/status_test/capabilities").json()
-    assert caps["status"]["label"] == "连接通过"
+    assert caps["status"]["label"] == "能连上"
     page = _card(client.get("/settings").text, "model-status_test")
-    assert "能力已验证" not in page and "连接通过" in page
+    assert ">能用<" not in page and "能连上" in page
 
     # 部分失败 → 能力异常
     monkeypatch.setattr(
         settings_page, "check_capabilities",
         lambda target: [
             CapabilityResult("vision", "看图", "failed", "颜色不对"),
-            CapabilityResult("audio", "听音频", "skipped", "未声明"),
+            CapabilityResult("audio", "听录音", "skipped", "未声明"),
             CapabilityResult("structured", "结构化输出", "skipped", "未声明"),
         ],
     )
     caps = _post_json(client, "/settings/models/status_test/capabilities").json()
-    assert caps["status"]["label"].startswith("能力异常：") and "看图" in caps["status"]["label"]
-    assert "能力异常：看图" in client.get("/settings").text
+    assert caps["status"]["label"].startswith("测了不行：") and "看图" in caps["status"]["label"]
+    assert "测了不行：看图" in client.get("/settings").text
 
     # 改型号后记录仍在但显示已过期
     saved = _post(client, "/settings/models/status_test", model="m2", base_url="https://relay.example/v1")
     assert saved.status_code == 303
     page = _card(client.get("/settings").text, "model-status_test")
-    assert "已过期：配置已改，请重新测试" in page
+    assert "设置改过，要重新测" in page
 
 
 def test_status_capabilities_verified_and_probe_detail_redacted(example_config: Path, monkeypatch):
@@ -217,7 +217,7 @@ vision = true
         lambda target: (False, "401 密钥 very-secret-redact-value 被拒绝", None),
     )
     resp = _post_json(client, "/settings/models/redact_test/test")
-    assert resp.json()["status"]["label"] == "连接失败"
+    assert resp.json()["status"]["label"] == "连不上"
     text = probe_cache.cache_path(load_config(example_config).data_dir).read_text(encoding="utf-8")
     assert "very-secret-redact-value" not in text
 
@@ -225,13 +225,13 @@ vision = true
         settings_page, "check_capabilities",
         lambda target: [
             CapabilityResult("vision", "看图", "ok", "支持"),
-            CapabilityResult("audio", "听音频", "skipped", "未声明"),
+            CapabilityResult("audio", "听录音", "skipped", "未声明"),
             CapabilityResult("structured", "结构化输出", "ok", "支持"),
         ],
     )
     caps = _post_json(client, "/settings/models/redact_test/capabilities").json()
-    assert caps["status"]["label"] == "能力已验证"
-    assert "能力已验证" in client.get("/settings").text
+    assert caps["status"]["label"] == "能用"
+    assert "能用" in client.get("/settings").text
 
 
 def test_harness_status_prerequisite_and_connection_does_not_imply_login(example_config: Path, monkeypatch):
@@ -249,13 +249,13 @@ model = "gemini-4-neon"
 """)
     client = _client_for(example_config)
     card = _card(client.get("/settings").text, "harness-agy_status")
-    assert "已找到 CLI·登录状态未知" in card
+    assert "装了，没测过" in card
 
     monkeypatch.setattr(settings_page, "ping_detailed", lambda target: (True, "0.1s，输入 1 / 输出 1 token", None))
     resp = _post_json(client, "/settings/harnesses/agy_status/test").json()
-    assert resp["status"]["label"] == "连接通过"
+    assert resp["status"]["label"] == "能连上"
     card = _card(client.get("/settings").text, "harness-agy_status")
-    assert "连接通过" in card and "已登录" not in card
+    assert "能连上" in card and "已登录" not in card
 
 
 # ---------- U-5 高级字段、来源与表驱动写入 ----------
@@ -283,7 +283,7 @@ harness = "codex"
 """)
     html = _client_for(example_config).get("/settings").text
     ok_card = _card(html, "model-claude")
-    assert 'class="card-advanced" id="model-claude-adv"' in ok_card
+    assert 'class="fold card-advanced" id="model-claude-adv"' in ok_card
     assert 'name="advanced_present" value="1"' in ok_card
     for field in ("structured", "vision", "supports_effort", "max_output", "max_context",
                   "timeout_s", "fallback", "api_key_env"):
@@ -398,7 +398,7 @@ model = "deepseek-flash"
     assert 'name="structured"' in _card(page, "harness-cc_edit")
     assert 'name="structured"' in _card(page, "harness-codex_edit")
     acp_card = _card(page, "harness-acp_edit")
-    assert 'name="structured"' not in acp_card and "只读" in acp_card
+    assert 'name="structured"' not in acp_card and "不能改" in acp_card
 
     res = _post(client, "/settings/harnesses/cc_edit", model="opus", fallback="", session_mode="persistent",
                 advanced_present="1", structured="prompt", vision="1", supports_effort="1",
@@ -457,7 +457,7 @@ def test_add_api_preset_uses_presence_fields_so_canceled_capabilities_override(
     # presence 隐藏域默认 disabled，由 JS 在预设联动或用户勾选框后启用
     assert 'name="vision_present" value="1" disabled' in page
     assert 'name="audio_present" value="1" disabled' in page
-    app_js = Path(settings_page.__file__).parent / "static" / "app.js"
+    app_js = Path(settings_page.__file__).parent / "static" / "settings.js"
     js = app_js.read_text(encoding="utf-8")
     assert "enablePresetPresence" in js and "data-preset-presence" in js
 
@@ -593,11 +593,11 @@ api_key_env = "ROTATE_PROBE_KEY"
 
     monkeypatch.setattr(settings_page, "ping_detailed", rotating_ping)
     resp = _post_json(client, "/settings/models/rotate_key/test").json()
-    # 本次结果被丢弃：没有新记录，状态也不会按旧请求写成连接失败
+    # 本次结果被丢弃：没有新记录，状态也不会按旧请求写成连不上
     cfg = load_config(example_config)
     record, stale = probe_cache.read(cfg, "rotate_key")
     assert record is None and stale is False
-    assert resp["status"]["label"] != "连接失败"
+    assert resp["status"]["label"] != "连不上"
     cache = probe_cache.cache_path(cfg.data_dir)
     assert not cache.exists() or "old-secret-key" not in cache.read_text(encoding="utf-8")
 
@@ -632,7 +632,7 @@ structured = "json_schema"
 
     monkeypatch.setattr(settings_page, "ping_detailed", fake_ping)
     ping_resp = _post_json(client, "/settings/models/sec_probe/test").json()
-    assert ping_resp["discarded"] is False and ping_resp["status"]["label"] == "连接失败"
+    assert ping_resp["discarded"] is False and ping_resp["status"]["label"] == "连不上"
     assert "secret-A" not in json.dumps(ping_resp, ensure_ascii=False)
     cfg = load_config(example_config)
     cache = probe_cache.cache_path(cfg.data_dir)
@@ -684,7 +684,7 @@ structured = "json_schema"
 
     monkeypatch.setattr(probe_cache, "write_ping", rotating_write_ping)
     ping_resp = _post_json(client, "/settings/models/prewrite/test").json()
-    assert ping_resp["discarded"] is True and "配置已改变" in ping_resp["message"]
+    assert ping_resp["discarded"] is True and "设置改过了" in ping_resp["message"]
     assert "pre-A" not in str(ping_resp)
     cfg = load_config(example_config)
     assert probe_cache.read(cfg, "prewrite") == (None, False)
@@ -703,7 +703,7 @@ structured = "json_schema"
 
     monkeypatch.setattr(probe_cache, "write_capabilities", rotating_write_caps)
     caps_resp = _post_json(client, "/settings/models/prewrite/capabilities").json()
-    assert caps_resp["discarded"] is True and "配置已改变" in caps_resp["message"]
+    assert caps_resp["discarded"] is True and "设置改过了" in caps_resp["message"]
     assert caps_resp["results"] == []
     assert "pre-A" not in str(caps_resp)
 
@@ -736,9 +736,9 @@ api_key_env = "RACE_CFG_KEY"
     monkeypatch.setattr(settings_page, "ping_detailed", ping_then_replace)
     resp = _post_json(client, "/settings/models/race_cfg/test").json()
     assert resp["discarded"] is True
-    assert "配置已改变" in resp["message"]
+    assert "设置改过了" in resp["message"]
     assert "race-secret" not in str(resp)
-    assert resp["status"]["label"] == "连接通过"  # 当前 m2 记录状态
+    assert resp["status"]["label"] == "能连上"  # 当前 m2 记录状态
     cfg2 = load_config(example_config)
     record, stale = probe_cache.read(cfg2, cfg2.profile("race_cfg"))
     assert record is not None and stale is False
@@ -770,9 +770,9 @@ api_key_env = "DEL_PROBE_KEY"
 
     monkeypatch.setattr(settings_page, "ping_detailed", ping_then_delete)
     resp = _post_json(client, "/settings/models/deleted_probe/test").json()
-    assert resp["discarded"] is True and "配置已改变" in resp["message"]
+    assert resp["discarded"] is True and "设置改过了" in resp["message"]
     assert "del-secret" not in str(resp)
-    assert resp["status"]["label"] == "已过期：配置已改，请重新测试"
+    assert resp["status"]["label"] == "设置改过，要重新测"
 
 
 def _run_snapshot_hot_reload_case(
@@ -1273,7 +1273,7 @@ structured = "prompt"
 
 
 def test_capability_js_discarded_applies_status_clears_results(tmp_path: Path):
-    """U-4：能力检测 JS 对 discarded=true 应用当前状态、清空旧结果并显示配置已改变。"""
+    """U-4：能力检测 JS 对 discarded=true 应用当前状态、清空旧结果并显示设置改过了。"""
     import json
     import shutil
     import subprocess
@@ -1281,7 +1281,7 @@ def test_capability_js_discarded_applies_status_clears_results(tmp_path: Path):
 
     if not shutil.which("node"):
         pytest.skip("node 不在 PATH")
-    source = (Path(settings_page.__file__).parent / "static" / "app.js").read_text(encoding="utf-8")
+    source = (Path(settings_page.__file__).parent / "static" / "settings.js").read_text(encoding="utf-8")
     read_start = source.index("  async function readJsonResponse(")
     read_end = source.index("  // U-4：测试连接", read_start)
     read_fn = source[read_start:read_end]
@@ -1294,7 +1294,7 @@ def test_capability_js_discarded_applies_status_clears_results(tmp_path: Path):
     script = f"""
 const state = {{
   statusText: "旧状态", statusClasses: [],
-  chipText: "能力已验证", chipClass: "chip state-ok", chipTitle: "old",
+  chipText: "能用", chipClass: "chip state-ok", chipTitle: "old",
   boxHidden: false, boxChildren: ["old-row"],
   buttonDisabled: false, buttonText: "检测能力",
 }};
@@ -1350,8 +1350,8 @@ const fetch = async function () {{
     ok: true, status: 200,
     headers: {{ get: () => "application/json" }},
     json: async () => ({{
-      ok: false, discarded: true, message: "「x」配置已改变，本次结果未保存", results: [],
-      status: {{ label: "连接通过", cls: "state-ok", title: "已按当前记录计算" }},
+      ok: false, discarded: true, message: "「x」设置改过了，这次测的没有记下", results: [],
+      status: {{ label: "能连上", cls: "state-ok", title: "已按当前记录计算" }},
     }}),
   }};
 }};
@@ -1376,8 +1376,8 @@ const fetch = async function () {{
     )
     assert proc.returncode == 0, proc.stderr
     result = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert result["chipText"] == "连接通过" and "state-ok" in result["chipClass"]
-    assert "配置已改变" in result["statusText"]
+    assert result["chipText"] == "能连上" and "state-ok" in result["chipClass"]
+    assert "设置改过了" in result["statusText"]
     assert result["boxHidden"] is True and result["boxChildren"] == []
     assert result["buttonDisabled"] is False and result["buttonText"] == "检测能力"
 
@@ -1416,8 +1416,8 @@ api_key_env = "SWITCH_LIB_KEY"
 
     monkeypatch.setattr(settings_page, "ping_detailed", ping_then_switch)
     resp = _post_json(client, "/settings/models/switch_lib_ping/test").json()
-    assert resp["discarded"] is True and "配置已改变" in resp["message"]
-    assert resp["status"]["label"] == "连接通过"  # 当前书库 B 的记录
+    assert resp["discarded"] is True and "设置改过了" in resp["message"]
+    assert resp["status"]["label"] == "能连上"  # 当前书库 B 的记录
     assert probe_cache.read(cfg_a, cfg_a.profile("switch_lib_ping")) == (None, False)
     cfg_b = load_config(example_config)
     record_b, stale_b = probe_cache.read(cfg_b, cfg_b.profile("switch_lib_ping"))
@@ -1453,9 +1453,9 @@ api_key_env = "SWITCH_LIB_KEY"
 
     monkeypatch.setattr(settings_page, "check_capabilities", caps_then_switch)
     resp = _post_json(client, "/settings/models/switch_lib_caps/capabilities").json()
-    assert resp["discarded"] is True and "配置已改变" in resp["message"]
+    assert resp["discarded"] is True and "设置改过了" in resp["message"]
     assert resp["results"] == []
-    assert resp["status"]["label"] == "能力已验证"  # 当前书库 B 的记录
+    assert resp["status"]["label"] == "能用"  # 当前书库 B 的记录
     assert probe_cache.read(cfg_a, cfg_a.profile("switch_lib_caps")) == (None, False)
     cfg_b = load_config(example_config)
     record_b, stale_b = probe_cache.read(cfg_b, cfg_b.profile("switch_lib_caps"))
@@ -1486,20 +1486,20 @@ api_key_env = "SKIP_STALE_KEY"
     cfg_before = load_config(example_config)
     cache = probe_cache.cache_path(cfg_before.data_dir)
     before = cache.read_text(encoding="utf-8")
-    assert "已过期" in _card(client.get("/settings").text, "model-skip_stale")
+    assert "要重新测" in _card(client.get("/settings").text, "model-skip_stale")
 
     monkeypatch.setattr(
         settings_page, "check_capabilities",
         lambda target: [
             CapabilityResult("vision", "看图", "skipped", "未声明"),
-            CapabilityResult("audio", "听音频", "skipped", "未声明"),
+            CapabilityResult("audio", "听录音", "skipped", "未声明"),
             CapabilityResult("structured", "结构化输出", "skipped", "未声明"),
         ],
     )
     result = _post_json(client, "/settings/models/skip_stale/capabilities").json()
     assert cache.read_text(encoding="utf-8") == before
-    assert result["status"]["label"] == "已过期：配置已改，请重新测试"
-    assert "已过期：配置已改，请重新测试" in _card(
+    assert result["status"]["label"] == "设置改过，要重新测"
+    assert "设置改过，要重新测" in _card(
         client.get("/settings").text, "model-skip_stale"
     )
 

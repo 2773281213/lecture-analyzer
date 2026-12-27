@@ -7,13 +7,18 @@ v3（M3）：授课语言通用化（现场翻译单独一列）、课件选择�
 v4（M4）：问答（按课程的连续对话，可以限定某一讲）；考点信号的原话附笔记语言的意思（外语授课的课程）。
 v5：考试方案（考核方式、题型分值、答题要求、考试范围），课程上记录方案状态（未设置 / 待确认 / 已确认 / 已跳过）。
 v6：总复习「按题型」模式（按题型复习讲义 review_by_type、轻量题型归类缓存 review_type_map）。
+v7：交给本机 AI 整理（交接记录 handoff、入库的成品 handoff_result，每次入库是一个新版本）。
+v8：总复习「按题型」里用户改放的题型 review_type_override（按归一化的知识点名称记，重新判断、重建课程记忆都不受影响）。
+    只新增一张表，原有数据不动；原来的归类结果 review_type_map 照常能读，升级前同样自动备份成 lecture.db.bak-v7。
+v9：用户自己标的三样东西（读写见 user_marks.py）：录音里不是本课内容的一段 lecture_off_topic、考试日期 course_exam_date、
+    AI 整理的成品里「看过了」的考点 handoff_seen。只新增三张表，原有数据不动，升级前备份成 lecture.db.bak-v8（或更早的版本号）。
 """
 
 from __future__ import annotations
 
 import sqlite3
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 9
 
 _V1 = """
 BEGIN;
@@ -306,28 +311,132 @@ PRAGMA user_version = 6;
 COMMIT;
 """
 
-MIGRATIONS = {1: _V1, 2: _V2, 3: _V3, 4: _V4, 5: _V5, 6: _V6}
+_V7 = """
+BEGIN;
+CREATE TABLE handoff (
+    id INTEGER PRIMARY KEY,
+    course_id INTEGER NOT NULL REFERENCES course(id) ON DELETE CASCADE,
+    runner TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    params TEXT NOT NULL DEFAULT '{}',
+    state TEXT NOT NULL DEFAULT 'waiting',
+    package_dir TEXT NOT NULL DEFAULT '',
+    session TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX handoff_course ON handoff (course_id);
+CREATE TABLE handoff_result (
+    id INTEGER PRIMARY KEY,
+    handoff_id INTEGER NOT NULL REFERENCES handoff(id) ON DELETE CASCADE,
+    course_id INTEGER NOT NULL REFERENCES course(id) ON DELETE CASCADE,
+    version INTEGER NOT NULL,
+    title TEXT NOT NULL,
+    content_md TEXT NOT NULL,
+    check_json TEXT NOT NULL DEFAULT '{}',
+    forced INTEGER NOT NULL DEFAULT 0,
+    runner TEXT NOT NULL,
+    harness TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    UNIQUE (handoff_id, version)
+);
+CREATE INDEX handoff_result_course ON handoff_result (course_id);
+PRAGMA user_version = 7;
+COMMIT;
+"""
+
+_V8 = """
+BEGIN;
+CREATE TABLE review_type_override (
+    course_id INTEGER NOT NULL REFERENCES course(id) ON DELETE CASCADE,
+    name_norm TEXT NOT NULL,
+    question_type TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (course_id, name_norm)
+);
+PRAGMA user_version = 8;
+COMMIT;
+"""
+
+# end_ms 为空表示一直到录音结尾；transcript 是确认时那份听写的指纹，听写换了就对不上，这条确认自动失效
+_V9 = """
+BEGIN;
+CREATE TABLE lecture_off_topic (
+    id INTEGER PRIMARY KEY,
+    lecture_id INTEGER NOT NULL REFERENCES lecture(id) ON DELETE CASCADE,
+    start_ms INTEGER NOT NULL,
+    end_ms INTEGER,
+    reason TEXT NOT NULL,
+    transcript TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL
+);
+CREATE INDEX lecture_off_topic_lecture ON lecture_off_topic (lecture_id);
+CREATE TABLE course_exam_date (
+    course_id INTEGER PRIMARY KEY REFERENCES course(id) ON DELETE CASCADE,
+    exam_date TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE handoff_seen (
+    course_id INTEGER NOT NULL REFERENCES course(id) ON DELETE CASCADE,
+    name_norm TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (course_id, name_norm)
+);
+PRAGMA user_version = 9;
+COMMIT;
+"""
+
+MIGRATIONS = {1: _V1, 2: _V2, 3: _V3, 4: _V4, 5: _V5, 6: _V6, 7: _V7, 8: _V8, 9: _V9}
 
 
 def migrate(conn: sqlite3.Connection, backup_path_for: dict[int, str] | None = None) -> int:
     """把数据库升级到最新版本，返回升级前的版本号。
 
     backup_path_for：{旧版本: 备份文件路径}，从这些版本升级前先做一致性备份。
-    每个版本的 SQL 自带 BEGIN/COMMIT；出错时回滚并抛出，数据库停在上一个完整版本。
+    每个版本一个事务；出错时回滚并抛出，数据库停在上一个完整版本。
+    几个进程同时打开旧书库时，先拿到写锁再读一次版本号：后到的会看到已经升级完，不再重复建表。
     """
-    start = conn.execute("PRAGMA user_version").fetchone()[0]
+    start = version = _version(conn)
     backups = backup_path_for or {}
-    if start in backups and start < SCHEMA_VERSION:
-        target = sqlite3.connect(backups[start])
+    while version < SCHEMA_VERSION:
+        conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.backup(target)
-        finally:
-            target.close()  # sqlite3 的 with 只提交不关闭，需显式关闭
-    for version in range(start + 1, SCHEMA_VERSION + 1):
-        try:
-            conn.executescript(MIGRATIONS[version])
-        except sqlite3.Error:
-            if conn.in_transaction:
-                conn.rollback()
+            version = _version(conn)
+            if version == start and start in backups and start < SCHEMA_VERSION:
+                _back_up(conn, backups[start])
+            if version < SCHEMA_VERSION:
+                for statement in _statements(MIGRATIONS[version + 1]):
+                    conn.execute(statement)
+        except BaseException:
+            conn.rollback()
             raise
+        conn.commit()
+        version = _version(conn)
     return start
+
+
+def _version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def _back_up(conn: sqlite3.Connection, target_path: str) -> None:
+    """拿着写锁时做备份。SQLite 不让正在写的连接当备份来源，所以另开一个只读的连接。"""
+    path = next(row[2] for row in conn.execute("PRAGMA database_list") if row[1] == "main")
+    source, target = sqlite3.connect(path), sqlite3.connect(target_path)
+    try:
+        source.backup(target)
+    finally:
+        source.close()  # sqlite3 的 with 只提交不关闭，需显式关闭
+        target.close()
+
+
+def _statements(script: str) -> list[str]:
+    """把一个版本的 SQL 拆成单句，去掉自带的 BEGIN/COMMIT：executescript 会先提交，写锁就丢了。"""
+    found, current = [], ""
+    for line in script.splitlines(keepends=True):
+        current += line
+        if sqlite3.complete_statement(current):
+            found.append(current.strip())
+            current = ""
+    return [statement for statement in found if statement.upper() not in ("BEGIN;", "COMMIT;")]

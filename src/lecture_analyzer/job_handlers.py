@@ -13,7 +13,7 @@ from typing import Any
 
 from .config import AppConfig
 from .jobs import Job, JobStore
-from .library import Course, Lecture, Library, LibraryError
+from .library import Course, Lecture, Library, LibraryError, error_text
 from .llm.harness import HarnessCancelled
 
 Report = Callable[[str], None]
@@ -34,7 +34,7 @@ def run_job(cfg: AppConfig, db_path: Path, job_id: int) -> None:
             raise  # 被取消/重置：不得标成 failed；任务状态已由 JobRunner 置为 cancelled，这里直接退出
         except Exception as exc:  # 任务边界：记录失败原因，网页上显示；完整的出错位置写进任务日志
             traceback.print_exc()
-            store.fail(job_id, f"{type(exc).__name__}: {exc}")
+            store.fail(job_id, f"{type(exc).__name__}: {error_text(exc)}")
             return
         store.finish(job_id, result)
 
@@ -81,11 +81,13 @@ class _LectureReport:
 
 
 def _run(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
-    """处理讲：lectures 为讲的编号（空表示这门课所有没完成的讲）；force 为要重跑的步骤（all 表示全部）。
+    """处理讲：lectures 为讲的编号（空表示这门课所有没完成的讲）；force 为要重跑的步骤（all 表示全部）；
+    since 表示这是接着做停下来的重做（见 jobs.py）：只做剩下的讲，做到一半的那一讲从没做完的步骤做起。
 
     考试方案还没确认时停在整理笔记之前：任务照常结束（不算失败），结果转到课程页的考试方案。"""
+    from .job_words import forced_steps, job_lectures, remaining
     from .pipeline.exam_plan import AwaitingExamPlan
-    from .pipeline.run import STEPS, RunOptions, existing_lectures, process_lectures
+    from .pipeline.run import RunOptions, existing_lectures, process_lectures
 
     course = _course(library, job)
     params = job.params
@@ -93,19 +95,37 @@ def _run(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str
     lectures = existing_lectures(library, ids)  # 排队期间可能已被删除
     if ids and not lectures:
         return {"url": _course_url(course), "summary": "要处理的讲已被删除"}
-    force = set(params.get("force") or [])
-    options = RunOptions(force=frozenset(STEPS if "all" in force else force & set(STEPS)),
+    since, kept = str(params.get("since") or ""), 0
+    if since:
+        lectures = remaining(library, job, again=True)
+        kept = len(job_lectures(library, job)) - len(lectures)
+        if not lectures:
+            return {"url": _course_url(course), "summary": "要重做的讲都已经重做好了，没有改动", "unchanged": True}
+    options = RunOptions(force=frozenset(forced_steps(job)), since=since,
                          model=params.get("model") or None, asr=params.get("asr") or None,
                          stop=_stopped(library, job.id))
     progress = _LectureReport(report)
     try:
         processed = process_lectures(cfg, library, course, lectures or None, options, progress, progress.announce)
     except AwaitingExamPlan as exc:
-        return {"url": _course_url(course, "#exam-plan"), "summary": str(exc), "awaiting_exam_plan": True}
+        return {"url": _course_url(course, "#exam-plan"), "summary": error_text(exc), "awaiting_exam_plan": True}
     if not processed and ids and not existing_lectures(library, ids):  # 等这些讲的锁期间被删除了
         return {"url": _course_url(course), "summary": "要处理的讲已被删除"}
     url = f"/lectures/{ids[0]}" if len(ids) == 1 else _course_url(course)
-    return {"url": url, "summary": f"处理了 {processed} 讲" if processed else "所有讲都已处理完成"}
+    if not processed and ids:
+        subject = "这一讲" if len(ids) == 1 else "这些讲"
+        return {
+            "url": url,
+            "summary": (
+                f"{subject}都已经做好，没有改动；要重写笔记，请用「重做」"
+            ),
+            "unchanged": True,
+        }
+    if not processed:
+        return {"url": url, "summary": "每一讲都已经做好，没有改动", "unchanged": True}
+    if since:
+        return {"url": url, "summary": f"接着做完了 {processed} 讲" + (f"，之前做好的 {kept} 讲没有重来" if kept else "")}
+    return {"url": url, "summary": f"处理了 {processed} 讲"}
 
 
 def _rebuild(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
@@ -116,9 +136,9 @@ def _rebuild(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict
     outcome = rebuild_course(cfg, library, course, int(from_seq) if from_seq else None,
                              job.params.get("model") or None, report)
     if outcome is None:
-        return {"url": _course_url(course), "summary": "课程记忆已是最新，不需要重建"}
+        return {"url": _course_url(course), "summary": "考点分章已经是最新的，没有改动", "unchanged": True}
     return {"url": _course_url(course),
-            "summary": f"重放 {outcome.replayed} 讲、重新整合 {len(outcome.integrated)} 讲，已重新导出"}
+            "summary": f"{len(outcome.integrated)} 讲的考点重新分好了章"}
 
 
 def _exam_plan(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
@@ -128,7 +148,7 @@ def _exam_plan(cfg: AppConfig, library: Library, job: Job, report: Report) -> di
     course = _course(library, job)
     lecture_id = job.params.get("lecture")
     analysis = analyze_exam_plan(cfg, library, course, int(lecture_id) if lecture_id else None, report=report)
-    return {"url": _course_url(course, "#exam-plan"), "summary": f"考试方案待确认：{analysis.summary}"}
+    return {"url": _course_url(course, "#exam-plan"), "summary": f"找到了考试说明，等你确认：{analysis.summary}"}
 
 
 # ---------- 课程资料 ----------
@@ -213,7 +233,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
 
         remapped = ensure_mapped(cfg, library, course, report)
         if not CourseMemory(library).tree(course):
-            raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
+            raise LibraryError("这门课还没有整理好的内容，先处理至少一讲")
         classify_only = bool(job.params.get("classify_only"))
         only_type = (job.params.get("question_type") or "").strip() or None
         notes = generate_type_review(
@@ -239,7 +259,7 @@ def _review(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[
     only_chapter = (job.params.get("chapter") or "").strip() or None
     planned = plan_review(library, course, regenerate_all=force_all and not only_chapter)
     if not planned:
-        raise LibraryError("这门课还没有课程记忆：先处理至少一讲")
+        raise LibraryError("这门课还没有整理好的内容，先处理至少一讲")
     url = f"/courses/{course.id}/review"
     if only_chapter:
         index = next((idx for idx, p in enumerate(planned, start=1) if p.input.chapter == only_chapter), None)
@@ -320,6 +340,22 @@ def _qa(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str,
     return {"url": f"/courses/{course.id}/qa?thread={thread}#qa-{turn_id}", "turn_id": turn_id}
 
 
+# ---------- 交给 AI 整理 ----------
+
+
+def _handoff_import(cfg: AppConfig, library: Library, job: Job, report: Report) -> dict[str, Any]:
+    """手动导入交接包里的成品：核对没通过就不入库，转到清单页（用户可以在那里选择仍然入库）。"""
+    from .handoff.importer import run_import
+    from .handoff.store import HandoffStore
+
+    handoff = HandoffStore(library).get(int(job.params["handoff"]))
+    outcome = run_import(cfg, Path(handoff.package_dir), force=bool(job.params.get("force")), progress=report)
+    if outcome.result is None:
+        return {"url": f"/handoffs/{handoff.id}/check",
+                "summary": f"核对有 {len(outcome.report.blocking)} 处没有通过，没有入库"}
+    return {"url": f"/handoffs/results/{outcome.result.id}", "summary": f"已入库第 {outcome.result.version} 版"}
+
+
 HANDLERS: dict[str, Handler] = {
     "run": _run,
     "rebuild": _rebuild,
@@ -330,4 +366,5 @@ HANDLERS: dict[str, Handler] = {
     "report": _report,
     "review": _review,
     "qa": _qa,
+    "handoff_import": _handoff_import,
 }

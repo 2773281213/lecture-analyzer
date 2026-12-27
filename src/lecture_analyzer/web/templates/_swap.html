@@ -1,0 +1,6 @@
+{# 换一本：点书脊上的课名翻出来 #}
+<dialog class="flap" tabindex="-1" id="flap-swap" aria-labelledby="flap-swap-title">
+  {{ ui_part.flap_head("flap-swap", "换一本") }}
+  {% for item in bar.courses %}<a class="do with-mini" href="/courses/{{ item.id }}/review"{% if item.id == course.id %} aria-current="true"{% endif %}>{{ ui_part.mini(item.name, item.cover) }}<span>{{ item.name }}</span><span class="state">{{ item.note }}</span></a>
+  {% endfor %}
+</dialog>

@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import math
 import re
@@ -55,7 +56,7 @@ REVIEW_STALE_DAYS = 7  # 超过这么多天没复习就温和提醒「该回顾�
 
 MAX_CHAPTER_KPS = 15  # 一章一次最多发给模型的知识点数；超过就按批次均分拆分
 REVIEW_OUTPUT_RATIO = 0.45  # 结合 Claude Opus 真实样本校准（模式一 4 次加权 0.460、模式二 0.438，合并 0.448）
-CLASSIFY_OUTPUT_RATIO = 0.18  # 归类只输出 1–3 个题型名短 JSON（实测 0.157，理论 0.14–0.20，留余量）
+CLASSIFY_OUTPUT_RATIO = 0.45  # 全课综合判断：每个知识点的题型和理由，加大题清单（三门课实测 0.33–0.42，留余量）
 
 CURRENT_REVIEW_FORMAT_VERSION = 3  # 3：按星级安排详略（不压条数、不列易错点）的骨架 + strategy_md 置空；2：材料指纹 + 正文不用 #/##/### 标题
 REVIEW_TITLE_LEVEL = 4  # 复习正文里的 Markdown 标题最高到 ####：页面卡片标题是 ###，导出的大纲也靠它分级
@@ -102,15 +103,6 @@ def balanced_chunks(values: Sequence[_T], max_size: int) -> list[list[_T]]:
     return chunks
 
 
-def _format_chars(chars: int) -> str:
-    """面向学生的字数展示：满万用「X.X 万字」，满千用「X.X 千字」，其余用「N 字」。"""
-    if chars >= 10_000:
-        return f"{chars / 10_000:.1f} 万字"
-    if chars >= 1_000:
-        return f"{chars / 1_000:.1f}".removesuffix(".0") + " 千字"
-    return f"{chars} 字"
-
-
 def round_estimate_cost(cost: float | None, calls: int) -> float | None:
     """与 renotes.py 一致保留两位小数；没填单价时为 None，有调用且大于 0 时至少显示 $0.01。"""
     if cost is None:
@@ -131,6 +123,9 @@ def sections_char_count(sections: Sequence[Section]) -> int:
     return total + max(len(sections) - 1, 0) * 2
 
 
+QUICK_CALLS = 8  # 不超过这么多步时说「几分钟」
+
+
 @dataclass(frozen=True)
 class ReviewEstimate:
     calls: int
@@ -140,34 +135,20 @@ class ReviewEstimate:
     uncertain_after_classify: bool = False  # 尚无归类结果时，归类后批次数未知
 
     def describe(self) -> str:
-        """顶部全量生成横幅的一句话预估说明；没填单价时只显示调用次数和字数。"""
-        size = f"输入约 {_format_chars(self.input_chars)}"
+        """要多久、要花多少，用一句大白话说；没填单价时不提钱。"""
+        cost = f"，大约花 ${self.cost_usd:.2f}" if self.cost_usd is not None else ""
         if self.uncertain_after_classify:
-            calls = self.classify_calls or max(self.calls, 1)
-            detail = f"{size}，约 ${self.cost_usd:.2f}" if self.cost_usd is not None else size
-            return f"预计先调用 {calls} 次自动归类（{detail}），归类后再按题型分批生成（仅供参考）"
-        head = f"预计调用 {self.calls} 次"
-        if self.classify_calls:
-            head += f"（含 {self.classify_calls} 次自动归类）"
-        if self.cost_usd is not None:
-            return f"{head}、{size}（约 ${self.cost_usd:.2f}，仅供参考）"
-        return f"{head}、{size}（仅供参考）"
+            return f"先通读全课判断题型，再分几步写答案，要等一阵{f'。只判断题型{cost[1:]}' if cost else ''}"
+        if self.calls <= 1:
+            return f"大约要几分钟{cost}"
+        wait = "要几分钟" if self.calls <= QUICK_CALLS else "要等一阵，可以先去做别的"
+        return f"大约分 {self.calls} 步，{wait}{cost}"
 
     def brief(self) -> str:
-        """单章 / 单题型按钮旁的简短预估文字。"""
+        """讲义窗口里每一章、每一种题型后面的几个字。"""
         if self.calls <= 0:
             return ""
-        text = f"约 {self.calls} 次调用"
-        if self.cost_usd is not None:
-            text += f" · 约 ${self.cost_usd:.2f}"
-        return text
-
-    def classify_brief(self) -> str:
-        """「仅自动归类」次按钮括号里的简短文字。"""
-        calls = self.classify_calls or max(self.calls, 1)
-        if self.cost_usd is not None:
-            return f"{calls} 次调用，约 ${self.cost_usd:.2f}"
-        return f"{calls} 次调用"
+        return f"大约 {self.calls} 步" + (f"，${self.cost_usd:.2f}" if self.cost_usd is not None else "")
 
 
 class RefContainer(Protocol):
@@ -233,6 +214,57 @@ def signal_priority(signal_type: str, strength: int) -> int:
     return 1
 
 
+# 讲考试安排本身的知识点（「课程考核与整体框架」）：老师在这里说的「考」不是在划考点
+_EXAM_ADMIN = re.compile(r"考核|评分|成绩|考试(?:安排|说明|方式|形式|范围|时间|题型)|课程(?:介绍|安排|说明)")
+
+
+def will_be_tested(signal_type: str, strength: int, kp_name: str) -> bool:
+    """老师直接说这里会考：提示考试、强度最高，而且不是在讲考试安排本身。"""
+    return signal_type == "exam_hint" and strength == 3 and not _EXAM_ADMIN.search(kp_name)
+
+
+def study_level(priority: int, said: bool, in_review: bool) -> int:
+    """复习时分的档：4 老师说会考，3 划重点，2 强调过，1 讲过，0 老师说不考。
+
+    「说会考」单独作为最高一档，不和普通强调混在一起；复习课上又讲到的至少算强调过。
+    """
+    if priority == 0:
+        return 0
+    return 4 if said else max(priority, 2 if in_review else 0)
+
+
+def review_lecture_keys(library: Library, course: Course) -> frozenset[int]:
+    """老师在复习课上讲到的知识点。讲次类型常常没改过，所以标题里有「复习」的也算复习课。"""
+    memory = CourseMemory(library)
+    return frozenset(key for lecture in library.lectures(course)
+                     if lecture.kind == "review" or "复习" in (lecture.title or "")
+                     for key in memory.kp_keys(lecture.id).values())
+
+
+class Leveled:
+    """复习条目共用：按原话算出的档次。"""
+
+    name: str
+    priority: int
+    quotes: list[dict[str, Any]]
+    in_review: bool
+
+    @property
+    def told(self) -> list[dict[str, Any]]:
+        """老师直接说会考的那几句原话。"""
+        return [quote for quote in self.quotes
+                if not quote.get("unchecked") and will_be_tested(quote["type"], quote.get("strength", 0), self.name)]
+
+    @property
+    def level(self) -> int:
+        return study_level(self.priority, bool(self.told), self.in_review)
+
+    @property
+    def tier(self) -> str:
+        """导出的标题里写的档次。"""
+        return "（不考）" if self.level == 0 else "【老师说会考】" if self.level == 4 else "★" * self.level
+
+
 def kp_priority(signals: Sequence[HistorySignal], lecture_count: int, hits: Sequence[MaterialHit] = ()) -> int:
     """重要程度：3 提示考试/考试范围、强度 3 的强调，或出现在往年真题、模拟题、复习提纲里；
     2 强调、易错或在 2 讲以上出现；1 其他；0 老师明确说不考或考试通知说不考（且没有说要考）。"""
@@ -291,6 +323,7 @@ class CourseMaterial(LectureCache):
             self.signals.setdefault(signal.key, []).append(signal)
         self.examples = self._assign_examples(memory)
         self.hits = material_hits(library, course)
+        self.review_keys = review_lecture_keys(library, course)
 
     def example(self, lecture_id: int, index: int) -> WorkedExample | None:
         notes = self.notes(lecture_id)
@@ -649,7 +682,7 @@ def update_review_for(cfg: AppConfig, library: Library, course: Course, keys: Se
     planned = [replace(p, needed=generate and p.needed and p.input.chapter in related) for p in planned]
     needed = sum(p.needed for p in planned)
     if needed:
-        report(f"正在更新总复习里相关的 {needed} 章…")
+        report(f"正在更新讲义里相关的 {needed} 章…")
         generate_review(review_context(cfg, library, report, stop=stop), course, planned)
     return {entry.key: entry for chapter in review_book(library, course, only_current=not generate)
             for entry in chapter.entries if entry.key in wanted}
@@ -880,7 +913,7 @@ def extract_numbers(values: Sequence[str]) -> list[int]:
 
 
 @dataclass
-class EntryView:
+class EntryView(Leveled):
     key: int
     name: str
     aliases: tuple[str, ...]
@@ -896,6 +929,7 @@ class EntryView:
     review_days: int | None = None  # 距上次复习几天；没有记录或时间无法解析时为空
     review_stale: bool = False  # 超过 REVIEW_STALE_DAYS 天没回顾
     question_types: list[str] = field(default_factory=list)  # 适合题型（按考试方案归并后）
+    in_review: bool = False  # 复习课上又讲到
 
 
 @dataclass
@@ -1029,6 +1063,7 @@ def _entry_view(
         question_types=types,
         review_days=days,
         review_stale=review_stale,
+        in_review=kp.key in material.review_keys,
     )
 
 
@@ -1115,20 +1150,27 @@ def review_stale_notice(chapters: Sequence[ChapterView]) -> str:
     if not stale:
         return ""
     return (f"> 注意：{len(stale)} 章待更新，以下部分内容为当前笔记预览，"
-            "请在课程书架里更新总复习后重新导出。")
+            "请在课程书架里更新讲义后重新导出。")
+
+
+LEVEL_LEGEND = ("重要程度：【老师说会考】老师明确说这里会考，附原话 · ★★★ 划重点 · ★★ 强调过 · ★ 讲过 ·"
+                "（不考）老师或考试通知明确说不考。")
+LEVEL_LEGEND_FOCUS = "重要程度：【老师说会考】老师明确说这里会考，附原话 · ★★★ 划重点 · ★★ 强调过（已过滤 ★ 与不考）。"
 
 
 def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
-                           focus_only: bool = False) -> str:
+                           focus_only: bool = False, title: str = "", said: bool = True) -> str:
     """总复习.md：按章节列出知识点、重要程度、复习要点、例题与相关练习（不含老师原话与出处标签）。
 
     老师或考试通知明确说不考的知识点不展开，统一在文末「不考的知识点」里只列名称，与页面一致。
     focus_only 为真时只导出 ★★ 及以上的重点（页面「只看重点」口径），文末也不再列不考的知识点；
     书库磁盘上的 总复习.md 始终是全量（books.export_course 不传这个参数）。
+    title、said 给「只印一部分」用（web/part_export.py）：标题写明是哪一部分，said 为假时不写老师的原话。
     """
-    title = "总复习（重点）" if focus_only else "总复习"
-    legend = ("重要程度：★★★ 必考重点 · ★★ 次重点（已过滤 ★ 与不考）。" if focus_only
-              else "重要程度：★★★ 必考重点 · ★★ 次重点 · ★ 一般 ·（不考）老师或考试通知明确说不考。")
+    title = title or ("总复习（重点）" if focus_only else "总复习")
+    legend = LEVEL_LEGEND_FOCUS if focus_only else LEVEL_LEGEND
+    if not said:
+        legend = legend.replace("，附原话", "")
     lines = [f"# {course.name} · {title}", "", legend]
     notice = review_stale_notice(chapters)
     if notice:
@@ -1136,7 +1178,7 @@ def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
     excluded: list[str] = []
     for chapter in chapters:
         entries = [entry for entry in chapter.entries
-                   if entry.priority > 0 and (entry.priority >= 2 or not focus_only)]
+                   if entry.level > 0 and (entry.level >= 2 or not focus_only)]
         if not focus_only:
             excluded += [entry.name for entry in chapter.entries if entry.priority == 0]
         if not entries and (focus_only or not chapter.overview_md):
@@ -1146,13 +1188,24 @@ def render_review_markdown(course: Course, chapters: Sequence[ChapterView], *,
         if chapter.overview_md:
             lines += ["", demote_headings(chapter.overview_md, REVIEW_TITLE_LEVEL)]
         for entry in entries:
-            stars = "★" * entry.priority
             shown = display_aliases(entry.aliases, entry.name)
-            lines += ["", f"### {entry.name} {stars}", *([f"又称：{'、'.join(shown)}"] if shown else []), "",
+            lines += ["", f"### {entry.name} {entry.tier}", *([f"又称：{'、'.join(shown)}"] if shown else []),
+                      *(told_lines(entry) if said else []), "",
                       demote_headings(entry.summary_md, REVIEW_TITLE_LEVEL), *entry_detail_lines(entry)]
     if excluded:
         lines += ["", "## 不考的知识点", ""] + [f"- {name}" for name in excluded]
     return "\n".join(lines) + "\n"
+
+
+def told_lines(entry: Leveled) -> list[str]:
+    """导出里只有「老师说会考」的条目带原话，别的不带。"""
+    lines: list[str] = []
+    for quote in entry.told if entry.level == 4 else ():
+        text, meaning = (html.escape(" ".join(str(quote.get(key) or "").split()), quote=False)
+                         for key in ("quote", "meaning"))
+        when = f" {format_ms(quote['t'])}" if quote["t"] is not None else ""
+        lines += ["", f"课内原文：「{text}」" + (f"意思是：{meaning}" if meaning else "") + f"（第{quote['seq']}讲{when}）"]
+    return lines
 
 
 def entry_detail_lines(entry: Any, *, include_quotes: bool = False, include_examples: bool = True) -> list[str]:

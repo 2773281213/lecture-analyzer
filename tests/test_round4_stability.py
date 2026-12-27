@@ -255,7 +255,7 @@ class _CapabilityProvider(LLMProvider):
 
 
 def test_check_capabilities_uses_probe_profile_and_declared_paths(monkeypatch):
-    """S-4：vision/audio/structured 各走现有适配器请求路径，使用短超时、不重试、不用备用档案。"""
+    """S-4：vision/audio/structured 各走现有适配器请求路径，使用短超时、不重试、不用备用模型。"""
     profile = make_profile(vision=True, audio=True, structured="json_schema", timeout_s=600,
                            options={"max_retries": 3, "stream": True},
                            fallback_profile=make_profile(name="backup", model="backup-model"))
@@ -310,7 +310,7 @@ def test_settings_capability_check_endpoint_json_and_nojs(m1_env, monkeypatch):
     _post(client, "/settings/models/gemini", model="fake-model", base_url="https://relay.example")
     results = [
         CapabilityResult("vision", "看图", "ok", "支持"),
-        CapabilityResult("audio", "听音频", "failed", "HTTP 400: unsupported"),
+        CapabilityResult("audio", "听录音", "failed", "HTTP 400: unsupported"),
         CapabilityResult("structured", "结构化输出", "skipped", "未声明"),
     ]
     monkeypatch.setattr(settings_page, "check_capabilities", lambda profile: results)
@@ -320,13 +320,13 @@ def test_settings_capability_check_endpoint_json_and_nojs(m1_env, monkeypatch):
     payload = response.json()
     assert response.status_code == 200 and payload["ok"] is True
     assert [item["status"] for item in payload["results"]] == ["ok", "failed", "skipped"]
-    assert payload["message"] == "「gemini」能力检测：看图：支持；听音频：不支持；结构化输出：未声明"
+    assert payload["message"] == "「gemini」测下来：看图：支持；听录音：不支持；结构化输出：没勾选，没测"
     assert payload["results"][1]["detail"] == "HTTP 400: unsupported"
     assert "HTTP 400: unsupported" not in payload["message"]
 
     page = _post(client, "/settings/models/gemini/capabilities").text
-    assert "能力检测" in page and "看图：支持" in page and "未声明" in page
-    assert "检测能力" in page
+    assert "测下来" in page and "看图：支持" in page and "没勾选，没测" in page
+    assert "测看图和听录音" in page
 
 
 def test_qa_catalog_over_budget_does_not_fail(m1_env, monkeypatch):

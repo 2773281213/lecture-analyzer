@@ -1,7 +1,9 @@
-"""工作台界面和主题：Cookie 里的界面偏好、外壳（导航栏 / 侧栏 / 内容 / 详情栏 / 状态栏）、六种主题。"""
+"""界面外壳和主题：Cookie 里的界面偏好、每一页同一条顶栏、六种主题。"""
 
+import re
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from lecture_analyzer.library import Library
@@ -9,7 +11,7 @@ from lecture_analyzer.pipeline.integrate import match_signal_note
 from lecture_analyzer.pipeline.run import LectureRunner
 from lecture_analyzer.schemas import LectureNotes, Signal
 from lecture_analyzer.web import create_app
-from lecture_analyzer.web.themes import THEMES, spine_var, ui_prefs
+from lecture_analyzer.web.themes import THEMES, ui_prefs
 
 BASE = "http://127.0.0.1"
 
@@ -37,82 +39,75 @@ def _html_tag(page: str) -> str:
     return page[start:page.index(">", start) + 1]
 
 
-def _app_tag(page: str) -> str:
-    """外壳「<div class="app ...">」的开始标签：has-side / side-off 这些状态在它上面。"""
-    start = page.index('<div class="app')
-    return page[start:page.index(">", start) + 1]
-
-
 def test_ui_prefs_defaults_when_no_cookie():
-    """没有任何 Cookie 时：纸墨主题、跟随系统深色、毛玻璃、侧栏都开着，书架用列表。"""
+    """没有任何 Cookie 时：跟着 Windows 换，晚上用夜读，白天用素白。"""
     prefs = ui_prefs(_request())
-    assert prefs["theme"] == "paper"
-    assert prefs["autodark"] is True and prefs["glass"] is True and prefs["side"] is True
-    assert prefs["shelf_view"] == "table"
+    assert prefs["follow"] is True and (prefs["night"], prefs["day"]) == ("night", "mono")
+    assert (prefs["theme"], prefs["tone"]) == ("night", "dark")
 
 
-def test_ui_prefs_unknown_theme_falls_back_to_paper():
-    """不认识的 lec_theme 当作纸墨，认识的原样用。"""
-    assert ui_prefs(_request(lec_theme="neon"))["theme"] == "paper"
-    assert ui_prefs(_request(lec_theme="night"))["theme"] == "night"
+@pytest.mark.parametrize(("old", "night", "day"), [
+    ("paper", "night", "paper"), ("fluent", "night", "fluent"), ("mono", "night", "mono"),
+    ("night", "night", "mono"), ("academy", "academy", "mono"), ("aurora", "aurora", "mono"), ("neon", "night", "mono")])
+def test_old_choice_is_carried_over(old, night, day):
+    """以前只记一套（lec_theme）：是晚上用的就接到晚上，是白天用的就接到白天，另一边用默认；不认识的当没选过。"""
+    prefs = ui_prefs(_request(lec_theme=old))
+    assert (prefs["night"], prefs["day"]) == (night, day)
+    # 以前关掉了跟随的，照旧停在选的那一套
+    fixed = ui_prefs(_request(lec_theme=old, lec_autodark="0"))
+    assert fixed["theme"] == (old if old != "neon" else "night") and fixed["follow"] is (old == "neon")
+    assert fixed["tone"] == ("dark" if fixed["theme"] in ("night", "academy", "aurora") else "light")
+
+
+def test_night_and_day_are_remembered_separately():
+    prefs = ui_prefs(_request(lec_theme="paper", lec_night="aurora", lec_day="fluent"))
+    assert (prefs["night"], prefs["day"]) == ("aurora", "fluent")
+    crossed = ui_prefs(_request(lec_night="paper", lec_day="night"))  # 放错了边的不认
+    assert (crossed["night"], crossed["day"]) == ("night", "mono")
 
 
 def test_ui_prefs_zero_cookies_turn_switches_off():
-    """各个 Cookie 写 "0" 就是把对应的开关关掉。"""
-    prefs = ui_prefs(_request(lec_autodark="0", lec_glass="0", lec_side="0"))
-    assert prefs["autodark"] is False
-    assert prefs["glass"] is False
-    assert prefs["side"] is False
-    assert prefs["shelf_view"] == "table"  # 和这三个开关无关
-
-
-def test_ui_prefs_shelf_view_books():
-    """lec_shelf_view 只有 "books" 是书脊视图，其他值都是列表。"""
-    assert ui_prefs(_request(lec_shelf_view="books"))["shelf_view"] == "books"
-    assert ui_prefs(_request(lec_shelf_view="列表"))["shelf_view"] == "table"
-
-
-def test_spine_var_cycles_every_six_courses():
-    """书脊颜色按课程编号轮换六种：第 1 门和第 7 门同色。"""
-    assert spine_var(1) == spine_var(7) == "var(--sp1)"
-    assert spine_var(2) == "var(--sp2)"
+    """lec_autodark 写 "0" 就是不跟着 Windows 换。"""
+    assert ui_prefs(_request(lec_theme="paper", lec_autodark="0"))["follow"] is False
 
 
 def test_shell_renders_theme_from_cookie(m1_env):
-    """主题在服务端就渲染在 <html> 上（打开页面不会先闪一下默认配色），不认识的值回落到纸墨。"""
+    """配色在服务端就渲染在 <html> 上（打开页面不会先闪一下默认配色），不认识的值回落到默认。"""
     client = _processed_client(m1_env)
-    client.cookies.set("lec_theme", "night")
-    assert 'data-theme="night"' in _html_tag(client.get("/").text)
-    client.cookies.set("lec_theme", "neon")  # 不认识的主题
-    assert 'data-theme="paper"' in _html_tag(client.get("/").text)
-
-
-def test_shell_has_autodark_by_default_and_can_turn_it_off(m1_env):
-    """默认跟随系统深色（有 data-autodark），lec_autodark=0 时没有。"""
-    client = _processed_client(m1_env)
-    assert "data-autodark" in _html_tag(client.get("/").text)
     client.cookies.set("lec_autodark", "0")
-    assert "data-autodark" not in _html_tag(client.get("/").text)
+    client.cookies.set("lec_theme", "paper")
+    assert 'data-theme="paper" data-tone="light"' in _html_tag(client.get("/").text)
+    client.cookies.set("lec_theme", "neon")  # 不认识的主题
+    assert 'data-theme="night" data-tone="dark"' in _html_tag(client.get("/").text)
 
 
-def test_shell_turns_glass_off_from_cookie(m1_env):
-    """lec_glass=0 时 <html> 带 data-glass="off"。"""
+def test_shell_follows_windows_by_default_and_can_turn_it_off(m1_env):
+    """默认跟着 Windows 换（有 data-follow，两套都写在标签上，页面开头的脚本当场挑），lec_autodark=0 时没有。"""
     client = _processed_client(m1_env)
-    assert "data-glass" not in _html_tag(client.get("/").text)
-    client.cookies.set("lec_glass", "0")
-    assert 'data-glass="off"' in _html_tag(client.get("/").text)
+    client.cookies.set("lec_theme", "paper")
+    page = client.get("/").text
+    assert " data-follow" in _html_tag(page) and 'data-night="night" data-day="paper"' in _html_tag(page)
+    assert page.index("lecApplyTheme") < page.index("<link rel=\"stylesheet\"")  # 样式表之前就定好，不会闪
+    client.cookies.set("lec_autodark", "0")
+    assert " data-follow" not in _html_tag(client.get("/").text)
 
 
-def test_theme_menu_lists_every_theme(m1_env):
-    """主题菜单里每种主题都有一个按钮，挨个数在 THEMES 里。"""
+
+
+
+def test_looks_lists_every_theme_and_marks_one_for_night_and_one_for_day(m1_env):
+    """外观里晚上三种、白天三种，各亮着一种；换字体、字号也在这里。"""
     page = _processed_client(m1_env).get("/").text
-    assert 'id="theme-menu"' in page
+    looks = page.split('id="flap-looks"', 1)[1].split("</dialog>", 1)[0]
     for theme in THEMES:
-        assert f'data-set-theme="{theme["id"]}"' in page
+        kind = "night" if theme["dark"] else "day"
+        assert f'data-set-theme="{theme["id"]}" data-kind="{kind}"' in looks
+    assert re.findall(r'data-set-theme="(\w+)" data-kind="\w+" aria-pressed="true"', looks) == ["night", "mono"]
+    assert looks.count("data-set-size=") == 6 and looks.count("data-font-target=") == 2 and 'data-pref="follow" checked' in looks
 
 
 def test_main_pages_all_render_inside_the_shell(m1_env):
-    """主要页面都用外壳渲染；没有侧栏或详情栏内容的页面（出错页）也不能报 500。"""
+    """课内每一页左边是书脊，课外每一页上面有「书架」，都能打开外观；以前的顶栏、侧栏不在了；出错页也不能报 500。"""
     client = _processed_client(m1_env)
     course_id, lecture_id = m1_env.course_id, m1_env.lecture_id
     urls = [
@@ -129,75 +124,59 @@ def test_main_pages_all_render_inside_the_shell(m1_env):
     for url in urls:
         page = client.get(url)
         assert page.status_code == 200, url
-        assert 'class="app' in page.text, url
+        inside = f"/{course_id}" in url or "/lectures/" in url
+        assert page.text.count('<nav class="spine"') == inside and page.text.count('id="flap-more"') == inside, url
+        assert page.text.count('class="bare-top"') == (not inside and url != "/"), url
+        assert page.text.count('id="flap-looks"') == 1 and page.text.count('id="main"') == 1, url
+        assert '<header class="bar">' not in page.text and 'class="rail' not in page.text, url
     missing = client.get("/courses/999")
-    assert missing.status_code == 404 and 'class="app' in missing.text  # 出错页也走外壳
+    assert missing.status_code == 404 and 'class="bare-top"' in missing.text
 
 
-def test_shelf_has_table_rows_and_detail_panels(m1_env):
-    """书架首页：课程表每门课一行、右栏每门课一块详情。"""
-    page = _processed_client(m1_env).get("/").text
-    assert 'class="table" id="shelf-table"' in page
-    assert f'data-select="course-{m1_env.course_id}"' in page
-    assert f'data-panel="course-{m1_env.course_id}"' in page
-
-
-def test_course_page_has_lecture_table_and_flow(m1_env):
-    """课程页：讲次表每讲一行，右栏是选中那一讲的详情，里面有处理流程。"""
+def test_course_page_lists_one_row_per_lecture(m1_env):
+    """课程页：每讲一行，点标题进那一讲；都好的不出声，没有提示条也没有「正在做第几步」。"""
     page = _processed_client(m1_env).get(f"/courses/{m1_env.course_id}").text
-    assert 'id="lecture-table"' in page
-    assert f'data-select="lecture-{m1_env.lecture_id}"' in page
-    start = page.index(f'data-panel="lecture-{m1_env.lecture_id}"')
-    panel_tag = page[page.rindex("<section", 0, start):page.index(">", start) + 1]
-    assert "hidden" not in panel_tag  # 唯一的这一讲就是选中的
-    assert 'class="flow"' in page
+    assert page.count('<li id="lec-') == 1
+    row = page[page.index(f'id="lec-{m1_env.lecture_id}"'):page.index("</li>", page.index(f'id="lec-{m1_env.lecture_id}"'))]
+    assert 'data-state="ok"' in row and f'<a href="/lectures/{m1_env.lecture_id}">' in row
+    assert 'class="state' not in row and "strip-note" not in page[page.index('data-live="todo"'):page.index('data-live="lecs"')]
 
 
 def test_lecture_page_has_timeline_transcript_and_toc(m1_env):
-    """讲的阅读页：右栏时间轴、知识点色条、转写和跟随播放；侧栏是本讲目录和讲次翻页。"""
+    """一节课：底下播放条、一格一格的考点，老师的话和「跟着走」；左边是小标题和上一讲、下一讲。"""
     page = _processed_client(m1_env).get(f"/lectures/{m1_env.lecture_id}").text
     assert 'id="timeline"' in page and "data-total=" in page
-    assert 'class="tl-band"' in page
+    assert 'class="band" data-kp="1"' in page
     assert 'id="transcript"' in page and 'id="follow-playback"' in page
     assert 'href="#kp-1"' in page
-    assert "第 3 讲" in page and "/ 共 1 讲" in page
-    assert "is-disabled" in page  # 只有一讲：上一讲、下一讲都没有
+    assert '<p class="note">第 3 讲' in page
+    turn = page.split('<div class="turn">', 1)[1].split("</div>", 1)[0]
+    assert "上一讲" not in turn and "下一讲" not in turn and "管理这一讲" in turn  # 只有一讲：前后都没有
 
 
 def test_settings_page_previews_every_theme(m1_env):
-    """设置页的外观部分：六种主题各一张卡片。"""
+    """外观只在抽屉里改，六种主题都在；设置页的「外观」一类打开那个抽屉。"""
     page = _processed_client(m1_env).get("/settings").text
     assert 'id="appearance"' in page
-    assert page.count('class="theme-card"') == len(THEMES)
+    assert page.count('data-set-theme="') == len(THEMES) and 'data-dialog="flap-looks"' in page.split('id="appearance"', 1)[1]
 
 
-def test_shelf_view_cookie_switches_to_books(m1_env):
-    """lec_shelf_view=books 时首页内容区换成书脊视图。"""
+def test_pages_have_no_side_column_whatever_the_old_cookie_says(m1_env):
+    """新底座没有侧栏：旧版记下的 lec_side 不再有作用，也不会留下空出来的一栏。"""
     client = _processed_client(m1_env)
-    assert "shelf-view-table" in client.get("/").text
-    client.cookies.set("lec_shelf_view", "books")
-    assert "shelf-view-books" in client.get("/").text
-
-
-def test_side_cookie_collapses_the_side_column(m1_env):
-    """lec_side=0 时外壳带上 side-off（侧栏收起来，内容区变宽）。"""
-    client = _processed_client(m1_env)
-    assert "side-off" not in _app_tag(client.get(f"/courses/{m1_env.course_id}").text)
+    page = f"/courses/{m1_env.course_id}/qa"
+    before = client.get(page).text
     client.cookies.set("lec_side", "0")
-    assert "side-off" in _app_tag(client.get(f"/courses/{m1_env.course_id}").text)
+    assert client.get(page).text == before
+    assert "side-toggle" not in before
 
 
-def test_lecture_page_signals_before_outline_and_knowledge(m1_env):
-    """讲的阅读页先看到考点信号，再是大纲和知识点；侧栏目录里考点信号也排在最前。"""
+def test_quotes_come_before_the_notes_text(m1_env):
+    """最上面是收着的大纲；每个知识点先是老师原话，再是笔记正文（夹具的整合结果把所有信号都归到第 1 个知识点）。"""
     page = _processed_client(m1_env).get(f"/lectures/{m1_env.lecture_id}").text
-    assert page.index('id="signals"') < page.index('id="outline"') < page.index('id="knowledge"')
-    assert page.index('href="#signals"') < page.index('href="#outline"')
-
-
-def test_signal_table_links_to_the_lecture_knowledge_point(m1_env):
-    """信号表格里的知识点名称链到本讲对应的知识点卡片（夹具的整合结果把所有信号都归到第 1 个知识点）。"""
-    page = _processed_client(m1_env).get(f"/lectures/{m1_env.lecture_id}").text
-    assert '<a class="kp-link" href="#kp-1">阿司匹林的剂量分段</a>' in page
+    note = page.split('id="kp-1"', 1)[1].split("</article>", 1)[0]
+    assert page.index('id="outline"') > page.index('id="kp-1"')
+    assert note.count('<div class="quote">') == 2 and note.rindex('<div class="quote">') < note.index('<div class="prose">')
 
 
 def test_match_signal_note_by_name():
@@ -238,14 +217,13 @@ def test_signal_priority_levels():
 
 
 def test_lecture_page_shows_only_key_signals_and_examples(m1_env, monkeypatch):
-    """讲的阅读页只显示绝对重点、次重点和例题：一般信号不显示，只在表格下面提一句还有几条。"""
+    """一讲页只列老师强调过、说到考试的话和例题：一般的不列，只在处理记录里提一句还有几条。"""
     from dataclasses import replace
 
     client = _processed_client(m1_env)
     page = client.get(f"/lectures/{m1_env.lecture_id}").text
-    # 夹具的两条信号（提示考试强度 3、强调强度 1）都是重点：星级标签都在，没有隐藏的条数
-    assert 'title="绝对重点"' in page and 'title="次重点"' in page
-    assert "另有" not in page
+    # 夹具的两条信号（提示考试强度 3、强调强度 1）都是重点：都列出来，没有隐藏的条数
+    assert page.count('<div class="quote">') == 2 and "没有列在笔记里" not in page
 
     # 再补一条回顾信号和一条例题信号：回顾的不显示，例题的照常显示
     with Library(m1_env.cfg.data_dir / "lecture.db") as library:
@@ -263,9 +241,6 @@ def test_lecture_page_shows_only_key_signals_and_examples(m1_env, monkeypatch):
 
     monkeypatch.setattr(Library, "signals", with_extra)
     page = client.get(f"/lectures/{m1_env.lecture_id}").text
-    assert "另有 1 条一般信号" in page  # 只看回顾这一条没显示
-    assert "考点信号 3 条" in page  # 状态栏：两条重点 + 一条例题
-    assert 'title="绝对重点"' in page and 'title="次重点"' in page
-    table = page[page.index('id="signals"'):page.index('id="outline"')]
-    assert example_quote in table and recap_quote not in table
+    assert "这类一般的话有 1 条，没有列在笔记里" in page  # 只有回顾这一条没显示
+    assert example_quote in page and page.count('<div class="quote">') == 3  # 两条重点 + 一条例题
     assert recap_quote not in page  # 回顾那条哪儿都不显示

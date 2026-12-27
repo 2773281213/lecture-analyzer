@@ -534,7 +534,7 @@ def test_r9_6_failed_reask_retry_preserves_indices_and_old_homework_hides_reask(
 
     # ② 只有当前作业（第 2 轮）渲染重答，且 reask_index 优先于 label 精确定位
     html = client.get(f"/courses/{cid}/qa?thread=2").text
-    assert html.count('class="qa-reask no-print"') == 4
+    assert html.count('class="fold qa-reask no-print"') == 4
     assert html.count("data-qa-hint-tpl") == 1
     r = client.post(f"/courses/{cid}/qa/reask", data={
         "csrf": token, "thread": "2", "reask_index": "4", "reask_label": "1", "note": "",
@@ -668,7 +668,7 @@ def test_r9_8_web_stem_snippet_copy_key_and_turn_clean_docx(m1_env):
 
     client = TestClient(create_app(m1_env.cfg), base_url="http://127.0.0.1")
     html = client.get(f"/courses/{cid}/qa?thread=1").text
-    assert "qa-q-snippet" in html and "单选题第1题" in html
+    assert '<p class="qa-q">' in html and "单选题第1题" in html  # 短的题直接写出来，不用点开
     assert "data-qa-copy-key" in html and "复制全部答案" in html
     assert 'data-qa-key-item="1.A"' in html and 'data-qa-key-item="100.A"' in html
     # 页面上的导出入口只剩顶栏纯净版：不出现带 clean 参数的链接（默认就是干净的）；

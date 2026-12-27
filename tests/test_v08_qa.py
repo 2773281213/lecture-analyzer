@@ -6,7 +6,7 @@
 - 连排引用一组最多保留 2 个编号；
 - 多题 Markdown 导出不再写「时间：…」；
 - 全员有课程依据时不渲染筛选条；技术提示与时间戳行归依据；多题卡片带 qa-turn-multi；
-- 单轮对话不再重复「仅导出本轮」，两轮对话保留；
+- 单轮对话不再重复「只导出这一问」，两轮对话保留；
 - 提问框的主机名归依据，通用隐私提醒保留；
 - 问答提示词收敛引用密度、去课堂元话语与复读节。
 """
@@ -103,7 +103,8 @@ def test_page_wraps_dangling_lead_into_evidence_group():
     evidence = {"N7": _note_view("N7", "重组")}
     html = str(cite_links(render_markdown("重组与重排的区别见 [N7]。"), evidence))
     assert 'data-evidence>见 <a class="cite" href="/lectures/3"' in html
-    assert "区别见" not in html and "N7</a></span>。" in html
+    assert "区别见" not in html and "N7" not in html  # 编号换成第几讲
+    assert re.search(r">第 \d+ 讲[^<]*</a></span>。", html)
 
 
 def test_ou_jian_and_bu_jian_keep_their_jian_character():
@@ -265,12 +266,12 @@ def test_all_grounded_multi_has_no_filter_bar_but_mixed_does(m1_env):
     client = _client(m1_env)
 
     grounded = client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert "data-qa-filters" not in grounded and "有依据 (" not in grounded
-    assert "共 4 题" in grounded
-    assert 'class="card qa-turn qa-turn-multi"' in grounded
+    assert "data-qa-filters" not in grounded and "课里有 " not in grounded
+    assert "一共 4 题" in grounded
+    assert 'class="qa-turn qa-turn-multi"' in grounded
 
     mixed = client.get(f"/courses/{m1_env.course_id}/qa?thread=2").text
-    assert "data-qa-filters" in mixed and "未找到 (4)" in mixed
+    assert "data-qa-filters" in mixed and "没找到 4</button>" in mixed
 
 
 def test_qa_technical_notes_and_timestamp_row_are_evidence(m1_env):
@@ -281,24 +282,24 @@ def test_qa_technical_notes_and_timestamp_row_are_evidence(m1_env):
                              note="输入超出预算，已精简：转写片段 4 条", retrieval_fallback=True))
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa?thread=1").text
 
-    assert 'class="muted small no-print" data-evidence>检索模型不可用' in page
-    assert 'class="muted small qa-note no-print" data-evidence>输入超出预算' in page
-    assert '<p class="muted small no-print" data-evidence>' in page  # 轮次底部的时间 / 模型 / 知识点行
+    assert 'class="note no-print" data-evidence>找内容的 AI 用不了' in page
+    assert 'class="note qa-note no-print" data-evidence>内容太多，这些只看了一部分或没有看：老师的话 4 条' in page
+    assert '<p class="note no-print" data-evidence>答这一问的是 fake-answer</p>' in page  # 最底下那一行：哪个 AI 答的
     assert '<span class="cite-group" data-evidence>见 <a class="cite"' in page
 
 
 def test_single_turn_hides_per_turn_export_but_two_turns_keep_it(m1_env):
-    """单轮对话的顶栏导出就是这一轮，卡片里不再重复「仅导出本轮」；两轮对话才按轮给入口。"""
+    """单轮对话的顶栏导出就是这一轮，卡片里不再重复「只导出这一问」；两轮对话才按轮给入口。"""
     _run(m1_env)
     _add_turn(m1_env, 1, "重组与重排的区别？", _single_result("重组与重排的区别？", "重组与重排不同。"))
     client = _client(m1_env)
     single = client.get(f"/courses/{m1_env.course_id}/qa?thread=1").text
-    assert "仅导出本轮" not in single and "/export.md?turn=" not in single
+    assert "只存这一问" not in single and 'name="turn"' not in single
 
     _add_turn(m1_env, 2, "第一个问题？", _single_result("第一个问题？", "答案一。"))
     _add_turn(m1_env, 2, "接着问？", _single_result("接着问？", "答案二。"))
     two = client.get(f"/courses/{m1_env.course_id}/qa?thread=2").text
-    assert "仅导出本轮" in two and "/export.md?turn=" in two
+    assert "只印或只存这一问" in two and '<select name="turn"' in two and '<option value="0">全部</option>' in two
 
 
 def test_ask_form_keeps_host_name_as_evidence(m1_env, monkeypatch):
@@ -306,15 +307,15 @@ def test_ask_form_keeps_host_name_as_evidence(m1_env, monkeypatch):
     _run(m1_env)
     monkeypatch.setattr(dataflow, "qa_hosts", lambda cfg: ["gemini.googleapis.com"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa").text
-    assert "截图前请遮挡" in page
-    assert '<p class="muted small" data-evidence>检索模型和回答模型都由 gemini.googleapis.com 处理。</p>' in page
+    assert "截图前先遮住姓名和学号" in page
+    assert '<p class="note" data-evidence>找内容和回答都由 gemini.googleapis.com 处理。</p>' in page
 
     # 两个主机时也写成完整短句；本机 Harness 的主机名本身带括号，不能出现「（…（…））」这种嵌套
     monkeypatch.setattr(dataflow, "qa_hosts",
                         lambda cfg: ["relay.example.com", "googleapis.com（本机 Antigravity 直连）"])
     page = _client(m1_env).get(f"/courses/{m1_env.course_id}/qa").text
-    assert "检索模型由 relay.example.com 处理" in page
-    assert "回答模型由 googleapis.com（本机 Antigravity 直连）" in page
+    assert "找内容由 relay.example.com 处理" in page
+    assert "回答由 googleapis.com（本机 Antigravity 直连）" in page
     assert "（googleapis.com（" not in page
 
 

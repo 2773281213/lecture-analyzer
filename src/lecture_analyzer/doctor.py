@@ -314,6 +314,59 @@ def _database_check(cfg: AppConfig | None, now: datetime | None) -> Check:
     return Check("database", "数据库与备份", status, "；".join(parts))
 
 
+def _notes_completeness_check(cfg: AppConfig | None) -> Check:
+    """只读检查已有笔记是否完整，列出不完整的讲。"""
+    if cfg is None:
+        return Check("notes", "笔记完整性", STATUS_NOTE, "配置文件读不到，跳过笔记完整性检查")
+    db_path = cfg.data_dir / "lecture.db"
+    if not db_path.is_file():
+        return Check("notes", "笔记完整性", STATUS_OK, "还没有书库数据库")
+
+    from .library import Library
+    from .pipeline.coverage import library_coverage
+
+    class _ReadOnlyLibrary:
+        """借书库的读取方法用：Library 自己打开时会建表、升级，检查不能动书库。"""
+        notes, segments = Library.notes, Library.segments
+
+        def __init__(self, conn: sqlite3.Connection) -> None:
+            self.conn = conn
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA query_only = ON")
+        rows = conn.execute(
+            "SELECT l.id, l.seq, c.name AS course_name"
+            " FROM lecture l JOIN course c ON c.id = l.course_id"
+            " ORDER BY c.position, c.id, l.seq"
+        ).fetchall()
+        view = _ReadOnlyLibrary(conn)
+        incomplete, unreadable = [], []
+        for row in rows:
+            label = f"{row['course_name']} 第 {row['seq']} 讲"
+            try:
+                coverage = library_coverage(view, int(row["id"]))  # type: ignore[arg-type]
+            except ValueError:  # 单条笔记损坏：记下来，继续检查后面的讲
+                unreadable.append(label)
+                continue
+            if coverage is not None and coverage.incomplete:
+                incomplete.append(label)
+    except sqlite3.Error as exc:
+        return Check("notes", "笔记完整性", STATUS_NOTE, f"数据库读取失败：{exc}")
+    finally:
+        if conn is not None:
+            conn.close()
+    problems = [
+        f"{title}：" + "、".join(labels)
+        for title, labels in (("不完整的讲", incomplete), ("笔记读取失败的讲", unreadable)) if labels
+    ]
+    if problems:
+        return Check("notes", "笔记完整性", STATUS_NOTE, "；".join(problems))
+    return Check("notes", "笔记完整性", STATUS_OK, "没有不完整的笔记")
+
+
 def _harness_check(cfg: AppConfig | None) -> Check:
     """只读检查本机 Harness 缓存目录可写性、broker.json 存活状态与持久会话数量（绝不输出令牌）。"""
     if cfg is None:
@@ -404,6 +457,7 @@ def run_doctor(config_path: Path | None = None, *, online: bool = False, now: da
         _sync_check(cfg),
         _local_asr_check(cfg),
         _database_check(cfg, now),
+        _notes_completeness_check(cfg),
     )
     return DoctorReport(checks, cfg, resolved, error, extra_secrets=pre_secrets)
 

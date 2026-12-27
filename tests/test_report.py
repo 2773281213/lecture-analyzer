@@ -230,7 +230,7 @@ def test_report_gives_points_themselves(m1_env, monkeypatch):
                                  "types": ["简答题"], "summary_md": "小于 75 mg 抗血凝；大剂量解热镇痛", "lectures": [3],
                                  "brief_md": "- **小剂量**：抗血凝\n- **大剂量**：解热镇痛"}]
     assert any("gemini 没有给出排名" in w for w in result["warnings"])
-    assert any("正在更新总复习里相关的 1 章" in m for m in messages)
+    assert any("正在更新讲义里相关的 1 章" in m for m in messages)
     assert stored.models == ["claude", "gemini"] and path.name.startswith("考前报告-")
     markdown = path.read_text(encoding="utf-8")
     assert "## 1. 阿司匹林的剂量分段 ★★★" in markdown and "可能题型：简答题" in markdown
@@ -240,7 +240,7 @@ def test_report_gives_points_themselves(m1_env, monkeypatch):
     assert "这个期末一定会考" not in markdown and "理由" not in markdown
     # 导出不带依据与过程信息：没有模型档案名、warnings、星级图例
     assert "fake-model" not in markdown and "模型：" not in markdown and "注意：" not in markdown
-    assert "星级与课程页、总复习相同" not in markdown
+    assert "星级和复习页的分档一致" not in markdown
     book = json.loads((path.parent / "book.json").read_text(encoding="utf-8"))
     assert [r["file"] for r in book["reports"]] == [path.name]
 

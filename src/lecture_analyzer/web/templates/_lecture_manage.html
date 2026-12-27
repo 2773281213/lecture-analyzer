@@ -1,0 +1,61 @@
+{# 管理这一讲：一件事一行，点开才是表单。旧网址 #manage #organize #processing 等会打开它（lecture.js） #}
+{% macro act(id, label, small="", state="") %}<details class="act" id="{{ id }}" name="manage-act"><summary class="do"><span>{{ label }}</span>{% if small %}<small>{{ small }}</small>{% endif %}{% if state %}<span class="state">{{ state }}</span>{% endif %}</summary><div class="inside">{{ caller() }}</div></details>{% endmacro %}
+<dialog class="flap" tabindex="-1" id="manage" aria-labelledby="manage-title">
+  {{ part.flap_head("manage", "第 %d 讲" % lecture.seq) }}
+  <h3>改一改</h3>
+  {% call act("rename", "改标题和日期", "", lecture.date | cn_iso if lecture.date else "") %}
+    <form method="post" action="{{ url }}/edit">{{ csrf() }}
+      <label class="field"><span>标题</span><input name="title" maxlength="200" value="{{ lecture.title }}"></label>
+      <div class="fields"><label class="field"><span>哪天上的课</span><input name="date" type="date" value="{{ lecture.date }}"></label>
+        <label class="field"><span>是什么课</span><select name="kind">{% for key, label in KIND_LABELS.items() %}<option value="{{ key }}"{{ " selected" if key == lecture.kind }}>{{ label }}</option>{% endfor %}</select></label></div>
+      <div class="btns"><button class="btn line">存好</button></div></form>
+  {% endcall %}
+  {% call act("match", "换课件", matched_short[:2] | join("；") ~ (" 等 %d 份" % (matched_short | length) if matched_short | length > 2 else "") if matched_short else "还没有对应的课件", "你指定的" if matched_manual else "") %}
+    {% if matched_manual %}<form method="post" action="{{ url }}/pages">{{ csrf() }}<input type="hidden" name="mode" value="auto"><p class="note">这是你指定的，重做时也不会变。</p><button class="btn line">改回自动找</button></form>
+    {% elif matched_pages %}<p class="note">{% if matched_short | length > 2 %}{{ matched_pages }}。{% endif %}这是自动找到的。</p>{% endif %}
+    {% if page_materials %}<form method="post" action="{{ url }}/pages">{{ csrf() }}
+      <div class="fields"><label class="field"><span>改成哪份</span><select name="material">{% for m in page_materials %}<option value="{{ m.id }}">{{ m.title }}（{{ m.page_count }} 页）</option>{% endfor %}</select></label>
+        <label class="field"><span>哪几页，不填是整份</span><input name="pages" placeholder="3-30"></label></div>
+      <p class="note">改了以后，要重写这一讲的笔记才会用上。</p>
+      <div class="btns"><button class="btn line"{{ " disabled" if lecture_processing }}>改用这些页</button></div></form>
+    {% else %}<p class="note">这门课还没有课件，先去<a class="link" href="/courses/{{ course.id }}#import-material">加课件</a>。</p>{% endif %}
+  {% endcall %}
+  {% call act("files", "接一段录音", "" if has_media else "录音不在这台电脑上，放回原来的文件夹就能听", "%d 段" % (lecture.parts | length) if lecture.parts | length > 1 else "") %}
+    <p class="note">{{ "现在的录音在：" if has_media else "录音原来在这里，放回去就能听：" }}</p>
+    <ol class="note where">{% for part_ in lecture.parts %}<li>{{ part_.media_path }}</li>{% endfor %}</ol>
+    <form method="post" action="{{ url }}/parts">{{ csrf() }}{{ paths("paths", "接在后面的录音", "part-paths", types="media") }}
+      <p class="note">{{ "正在整理这一讲，做完或者停下了才能接。" if lecture_processing else "转过文字的那几段不会重来。" }}</p>
+      <div class="btns"><button class="btn line"{{ " disabled" if lecture_processing }}>接上</button></div></form>
+  {% endcall %}
+  {% call act("organize", "贴标签", "", tags | join("、")) %}
+    {% if tags %}<ul class="taglist">{% for t in tags %}<li><form method="post" action="{{ url }}/tags/remove" class="tag">{{ csrf() }}<input type="hidden" name="tag" value="{{ t }}">{{ t }}<button class="x" title="去掉" aria-label="去掉标签「{{ t }}」">{{ part.icon("close") }}</button></form></li>{% endfor %}</ul>{% endif %}
+    <form class="one-line" method="post" action="{{ url }}/tags">{{ csrf() }}<label class="field"><span>新标签</span><input name="tag" maxlength="20" required placeholder="比如：期末重点"></label><button class="btn line">贴上</button></form>
+  {% endcall %}
+  {% if other_courses %}{% call act("move", "移到别的课") %}
+    <form method="post" action="{{ url }}/move">{{ csrf() }}
+      <div class="fields"><label class="field"><span>移到哪门课</span><select name="course_id">{% for c in other_courses %}<option value="{{ c.id }}">{{ c.name }}</option>{% endfor %}</select></label>
+        <label class="field"><span>在那门课里是第几讲，可不填</span><input name="seq" inputmode="numeric" pattern="[0-9]*"></label></div>
+      <p class="note">{{ manage_block or "移过去以后要重新整理这一讲。两门课里排在它后面的，考点要重新分章。" }}</p>
+      <div class="btns"><button class="btn line"{{ " disabled" if manage_block }}>移过去</button></div></form>
+  {% endcall %}{% endif %}
+  {% call act("redo", "重做这一讲", "笔记写得不好、课件对错了、听错得多时用") %}
+    <form class="redo" method="post" action="{{ url }}/run" data-ask="重做会换掉现在的笔记，有时会变少。确定吗？">{{ csrf() }}{{ redo_choices() }}<p class="note">在后台做，写好以前旧的照常能看。</p><div class="btns"><button class="btn line">开始重做</button></div></form>
+  {% endcall %}
+  {% if notes or segments %}<h3>带走</h3>
+  {% if notes %}{{ part.row("打印，或存成 Word", "", "", "", 'data-dialog="export"') }}{% endif %}
+  {% if segments %}{{ part.row("下载老师的话", "带时间，能当字幕用", "", url ~ "/srt") }}{% endif %}{% endif %}
+  <h3>其他</h3>
+  {% call act("processing", "看整理经过") %}
+    {% for item in off_topics %}<div class="record"><p>{{ item.span }}不是这门课的（{{ item.reason }}），是你确认过的，不再提醒。重新转文字以后会再检查一遍。</p>
+      <form method="post" action="{{ url }}/coverage/undo">{{ csrf() }}<input type="hidden" name="record" value="{{ item.id }}"><button class="btn line">撤销</button></form></div>{% endfor %}
+    <dl class="steps">{% for label, info in steps %}{% set state = info.get("state", "") %}<div><dt>{{ label }}</dt><dd>{{ STATE_WORDS.get(state, "还没做") }}{% if info.get("detail") %}<span>{{ info.get("detail", "") | plain }}</span>{% endif %}</dd></div>{% endfor %}</dl>
+    {% if model %}<p class="note">笔记是 {{ model[1] }} 写的。{% if segments %}老师的话共 {{ segments | length }} 句。{% endif %}{% if hidden_quotes %}推导、回顾、作业这类一般的话有 {{ hidden_quotes }} 条，没有列在笔记里。{% endif %}</p>{% endif %}
+  {% endcall %}
+  {% call act("delete", "删掉这一讲") %}
+    <form method="post" action="{{ url }}/delete">{{ csrf() }}
+      <p class="note">笔记和老师的话删掉以后找不回来。原来的录音不动。排在后面的，考点要重新分章。</p>
+      {% if manage_block %}<p class="note">{{ manage_block }}</p>{% endif %}
+      <label class="tick"><input type="checkbox" name="confirm" value="1" required>我想好了，要删</label>
+      <div class="btns"><button class="btn danger"{{ " disabled" if manage_block }}>删掉第 {{ lecture.seq }} 讲</button></div></form>
+  {% endcall %}
+</dialog>

@@ -331,7 +331,7 @@ def test_b1_6_cascade_reset_keeps_pages_readable_and_process_all_reruns(m1_env):
         lec_resp = client.get(f"/lectures/{m1_env.lecture_id}")
         assert lec_resp.status_code == 200 and "量效关系" in lec_resp.text
         course_resp = client.get(f"/courses/{m1_env.course_id}")
-        assert course_resp.status_code == 200 and "待处理" in course_resp.text
+        assert course_resp.status_code == 200 and 'data-state="todo"' in course_resp.text and "旧笔记照常能看" in course_resp.text
         assert client.get(f"/courses/{m1_env.course_id}/review").status_code == 200
         assert client.get(f"/courses/{m1_env.course_id}/qa").status_code == 200
 

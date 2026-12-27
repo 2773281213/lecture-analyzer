@@ -10,7 +10,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Sequence
+from typing import Iterable, Sequence
 
 from pydantic import BaseModel
 
@@ -439,6 +439,23 @@ class CourseMemory:
     def clear_type_map(self, course_id: int) -> None:
         """清掉题型归类缓存（知识点有变动、需要重新归类时）。"""
         self.conn.execute("DELETE FROM review_type_map WHERE course_id = ?", (course_id,))
+        self.conn.commit()
+
+    def type_overrides(self, course_id: int) -> dict[str, str]:
+        """用户改放的题型：{归一化的知识点名称: 题型名}。"""
+        rows = self.conn.execute(
+            "SELECT name_norm, question_type FROM review_type_override WHERE course_id = ?", (course_id,))
+        return {row["name_norm"]: row["question_type"] for row in rows}
+
+    def set_type_overrides(self, course_id: int, names_norm: Iterable[str], question_type: str) -> None:
+        """记下用户改放的题型；question_type 为空字符串时恢复自动判断。"""
+        names = [name for name in dict.fromkeys(names_norm) if name]
+        self.conn.executemany("DELETE FROM review_type_override WHERE course_id = ? AND name_norm = ?",
+                              [(course_id, name) for name in names])
+        if question_type:
+            self.conn.executemany(
+                "INSERT INTO review_type_override (course_id, name_norm, question_type, created_at) VALUES (?, ?, ?, ?)",
+                [(course_id, name, question_type, _now()) for name in names])
         self.conn.commit()
 
     def delete_type_review(

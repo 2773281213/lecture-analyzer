@@ -54,16 +54,16 @@ def test_job_states_only_move_forward(tmp_path):
         job = store.get(heavy.id)
         assert (job.state, job.progress, job.result) == ("cancelled", "开始…", {})  # 保留取消前的进度
         assert [j.id for j in store.active_jobs(course)] == [light.id]
-        with pytest.raises(LibraryError, match="还有没结束的后台任务"):
+        with pytest.raises(LibraryError, match="还有事没做完"):
             ensure_idle(library, course, "删除课程")
-        with pytest.raises(LibraryError, match="还有没结束的后台任务"):
+        with pytest.raises(LibraryError, match="还有事没做完"):
             delete_course(library, tmp_path, course)
         with pytest.raises(LibraryError, match="未知的任务类型"):
             store.add(course, "everything", {})
         assert store.pause_interrupted() == 2 and store.active_jobs() == []  # 书架关闭时没做完的：已暂停
         job = store.get(light.id)
-        assert job.state == "paused" and "关闭" in job.progress and job.error == ""
-        with pytest.raises(LibraryError, match="还有没结束的后台任务"):
+        assert job.state == "paused" and "软件关掉时还没做完" in job.progress and job.error == ""
+        with pytest.raises(LibraryError, match="还有事没做完"):
             ensure_idle(library, course, "删除课程")  # 暂停的任务仍算没结束
         for job in store.paused_jobs():
             store.cancel(job.id)
@@ -86,7 +86,7 @@ def test_pause_resume_and_retry_candidates(tmp_path):
         assert store.get(running.id).progress == "识别第 3 页"
         assert store.next_queued("heavy") is None and store.active_jobs() == []
         assert [j.id for j in store.paused_jobs()] == [queued.id, running.id]
-        with pytest.raises(LibraryError, match="还有没结束的后台任务"):
+        with pytest.raises(LibraryError, match="还有事没做完"):
             ensure_idle(library, course, "删除课程")
         assert store.pause_interrupted() == 0 and store.get(queued.id).state == "paused"  # 重启后保持暂停
         assert store.resume(running.id) and not store.resume(running.id)
@@ -227,7 +227,7 @@ def test_shutdown_pauses_unfinished_jobs(runner_env):
     runner_env.runner.shutdown()
     assert process.poll() is not None
     for job in (_job(runner_env, job_id), _job(runner_env, queued)):
-        assert job.state == "paused" and "关闭" in job.progress and job.error == ""
+        assert job.state == "paused" and "软件关掉时还没做完" in job.progress and job.error == ""
 
 
 def test_real_worker_process(example_config: Path):
@@ -248,7 +248,7 @@ def test_real_worker_process(example_config: Path):
         done, failed = (wait_for(lambda job=job: _finished(env, job.id), timeout=90) for job in jobs)
     finally:
         runner.shutdown()
-    assert done.state == "done" and done.result["summary"] == "所有讲都已处理完成"
+    assert done.state == "done" and done.result["summary"] == "每一讲都已经做好，没有改动" and done.result["unchanged"]
     assert failed.state == "failed" and "是否提供课件" in failed.error
 
 
@@ -274,12 +274,12 @@ def test_run_and_rebuild_jobs(m1_env, monkeypatch):
     assert job.state == "done", job.error
     assert job.result == {"url": f"/lectures/{m1_env.lecture_id}", "summary": "处理了 1 讲"}
     assert "第 3 讲 · 开始「转写」…" in seen and "第 3 讲 · 整合课程记忆：第 3 讲…" in seen
-    assert _run_inline(m1_env, "run", {}).result["summary"] == "所有讲都已处理完成"
+    assert _run_inline(m1_env, "run", {}).result["summary"] == "每一讲都已经做好，没有改动"
 
-    assert _run_inline(m1_env, "rebuild", {}).result["summary"] == "课程记忆已是最新，不需要重建"
+    assert _run_inline(m1_env, "rebuild", {}).result["summary"] == "考点分章已经是最新的，没有改动"
     m1_env.routes["IntegrationResult"] = [integration_json(LECTURE_NOTES, chapter="药理学总论")]
     rebuilt = _run_inline(m1_env, "rebuild", {"from_seq": 3})
-    assert rebuilt.result["summary"] == "重放 0 讲、重新整合 1 讲，已重新导出"
+    assert rebuilt.result["summary"] == "1 讲的考点重新分好了章"
     forced = _run_inline(m1_env, "run", {"lectures": [m1_env.lecture_id], "force": ["validate"]})
     assert forced.state == "done" and m1_env.asr.calls == 1  # 只重跑校验及其后的步骤，不重新转写
 

@@ -43,11 +43,16 @@ def material_dir(data_dir: Path, material_id: int) -> Path:
     return data_dir / "materials" / str(material_id)
 
 
+def page_file(data_dir: Path, material_id: int, page_no: int) -> Path:
+    """页面图片应该在的位置；文件不一定还在。"""
+    return material_dir(data_dir, material_id) / "pages" / f"{page_no}.png"
+
+
 def page_image(data_dir: Path, material: Material, page_no: int) -> Path | None:
     """页面图片的位置；纯文本资料或页码不存在时返回 None。"""
     if not 1 <= page_no <= material.page_count:
         return None
-    path = material_dir(data_dir, material.id) / "pages" / f"{page_no}.png"
+    path = page_file(data_dir, material.id, page_no)
     return path if path.is_file() else None
 
 

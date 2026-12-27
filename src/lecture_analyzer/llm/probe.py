@@ -35,7 +35,7 @@ from .base import (
     TruncatedOutputError,
     effective_structured,
 )
-from .error_hints import Issue, diagnose, structured_fallback
+from .error_hints import NOT_TESTED_CODES, Issue, diagnose, structured_fallback
 from .registry import create_provider
 
 PROBE_TIMEOUT_SECONDS = 60.0  # 探活与拉取远端型号列表的短超时（部分中转站或推理型号首包较慢，取 60 秒避免误报）
@@ -434,8 +434,8 @@ def check_capabilities(
         fix = diagnose(exc, direct)
         return [
             result if result.status == "skipped"
-            else CapabilityResult(
-                result.key, result.label, "failed",
+            else CapabilityResult(  # 连工具或 SDK 都没起来，等于没测
+                result.key, result.label, "inconclusive",
                 short_error_for_target(exc, direct, secrets=secrets),
                 effective_mode=effective_mode, fix=fix,
             )
@@ -541,8 +541,9 @@ def check_capabilities(
             detail = short_error_for_target(exc, direct, secrets=secrets)
             if fix is not None and key == "structured" and fix.code == "cap.structured_failure":
                 detail += f"；{fix.message}"
+            missed = isinstance(exc, (ConnectionError, TimeoutError)) or (fix is not None and fix.code in NOT_TESTED_CODES)
             results[index] = CapabilityResult(
-                key, label, "failed", _redact_known(detail, secrets),
+                key, label, "inconclusive" if missed else "failed", _redact_known(detail, secrets),
                 effective_mode=effective_mode, fix=fix,
             )
     return results

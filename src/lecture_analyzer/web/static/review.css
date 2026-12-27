@@ -1,0 +1,324 @@
+/* 看重点：一次一个的两页、顶上一条、目录、打印，和让 AI 整理一份的几步。公用的零件在 shell.css。
+   .paged 是有脚本的时候加在 <html> 上的：这时才一次只露一个；没有脚本就从上往下全部排开。 */
+
+/* ================= 一次一个：左页是题目和老师的话，右页是要背的 ================= */
+.review { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr) auto; height: 100%; }
+.review > .strip { grid-area: 1 / 1; } .review > .lines-top { grid-area: 2 / 1; } .review > .spread { grid-area: 3 / 1; } .review > .foot { grid-area: 4 / 1; }
+.print-only, html:not(.long-page) .only-long { display: none; }
+html:not(.paged) .review { display: block; height: 100vh; overflow-y: auto; }
+html:not(.paged) :is(.strip, .foot, .veil, .finish, .mark, .unsee, .rest, .toc-tools, .toc-none, [data-from]) { display: none; }
+html:not(.paged) .toc { position: static; }
+
+.spread { position: relative; z-index: 1; overflow-y: auto; scrollbar-gutter: stable; }
+.seeking .spread { visibility: hidden; }
+.paged .spread:not(.long) :is(.part-head, .leaves:not(.open), .part[data-only-text]) { display: none; }
+.leaves { display: grid; grid-template-columns: minmax(0, 41fr) minmax(0, 59fr); position: relative; outline: none; }
+.spread:not(.long) .leaves, .spread:not(.long) .part:has(> .open) { min-height: 100%; }
+/* 订口的一道阴影，压在两页中间 */
+.paged .review:not(:has(.long, .finish:not([hidden])))::after { content: ""; z-index: 2; grid-area: 3 / 1 / 5 / 2; width: 4rem; margin-left: 41%; translate: -50% 0; pointer-events: none; background: linear-gradient(90deg, transparent, rgb(var(--shade) / calc(var(--shade-a) * .4)) 49.5%, rgb(var(--shade) / calc(var(--shade-a) * .16)) 50.5%, transparent); }
+.review:not(:has(#spread)):after, .review:has(.empty)::after { display: none !important; }
+.leaf { padding: 2.25rem 2.75rem 2.5rem; min-width: 0; }
+.leaf.l > div { position: sticky; top: 2.25rem; }
+.t { font: 900 2.75rem/1.32 var(--font-book); text-wrap: balance; }
+.t.mid { font-size: 2.375rem; } .t.small { font-size: 2rem; }
+.weight { margin-top: 1rem; color: var(--text-2); font-size: var(--t-ui); }
+.weight.strong { color: var(--text); font-weight: 700; }
+.leaf .note { margin-top: .5rem; }
+.move { display: block; margin-top: .25rem; }
+.move > summary { display: inline-flex; align-items: center; min-height: var(--tap); font-size: var(--t-note); color: var(--text-2); }
+.move .pop { right: auto; left: 0; }
+/* 没有老师原话的，左页底下印淡淡的封面图案 */
+.endpaper { display: none; grid-area: 3 / 1; align-self: end; position: relative; z-index: 0; width: 41%; height: min(19rem, 52%); overflow: hidden; pointer-events: none; opacity: .2; mask-image: linear-gradient(transparent, #000 50% 86%, transparent); }
+.paged .review.quiet:not(:has(.long)) .endpaper { display: block; }
+[data-tone="light"] .endpaper { opacity: .26; }
+
+/* 老师的话 */
+.quotes { margin-top: 1.25rem; display: grid; gap: .25rem; justify-items: start; }
+.quote { width: 100%; padding: .5rem 0; }
+.quote .q { display: block; width: 100%; border-radius: var(--round); }
+.quote .said { display: block; }
+.quote.soft .said { font-size: 1.125rem; font-weight: 500; line-height: 1.75; }
+.quote .ask { display: block; margin-top: .2rem; font-size: var(--t-note); line-height: 1.5; color: var(--text-3); }
+.quote .ask u { margin-left: .6em; color: var(--text-2); text-decoration-color: var(--edge); text-underline-offset: .3em; }
+/* 录音在本机时，这一行是两个按钮。字矮，点得到的地方往上下各放出去一截，凑够 44px */
+.quote .ask button { padding: .7rem 0; margin: -.7rem 1.1em -.7rem 0; }
+.quote .ask .link { color: var(--text-2); } .quote .ask :is(button:hover u, .link:hover) { color: var(--text); text-decoration-color: currentColor; }
+.quote .q:hover u { color: var(--text); text-decoration-color: currentColor; }
+.quote .orig { margin-top: .3rem; color: var(--text-2); }
+.quote .orig > p[lang] { font: 400 1rem/1.7 "Malgun Gothic", var(--font-ui); }
+.paged .quote:not(.open) .orig, .quote.open .ask u { display: none; }
+.from { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; font-size: var(--t-note); }
+.from .link { display: inline-flex; align-items: center; min-height: var(--tap); }
+.unchecked { font-size: var(--t-note); line-height: 1.5; color: var(--bad); }
+.paged .quotes:not(.all) .quote:nth-child(n+4) { display: none; }
+.rest { min-height: var(--tap); font-size: var(--t-ui); font-weight: 500; }
+.rest .slim, .quotes.all .rest, .rest:not(:has(.wide)) { display: none; }
+
+/* 出处：平时藏着 */
+:is(.cite, .searched, .src) { display: none; }
+.show-src :is(.cite, .searched) { display: inline; }
+.show-src .src { display: block; margin-top: 1.25rem; }
+.src p + p { margin-top: .35rem; }
+.cite { margin-left: .45em; font-size: var(--t-note); font-weight: 400; color: var(--text-2); white-space: nowrap; text-decoration: underline dotted var(--edge); text-underline-offset: .3em; }
+.cite:hover, .cite[aria-expanded="true"] { color: var(--text); text-decoration-style: solid; }
+.searched { margin-left: .45em; font-size: var(--t-note); color: var(--text-3); }
+.spread:not(.show-src) .proof { display: none; }
+.proof { margin: .5rem 0 .8rem; padding: .5rem 1rem .8rem; background: var(--hover); border-radius: var(--round); font: 400 1.0625rem/1.75 var(--font-said); }
+.proof header { display: flex; flex-wrap: wrap; align-items: center; gap: 0 1rem; font: 500 var(--t-note)/1.5 var(--font-ui); color: var(--text-2); }
+.proof header .link { display: inline-flex; align-items: center; min-height: var(--tap); }
+.proof .ln { display: grid; grid-template-columns: 4rem minmax(0, 1fr); gap: .5rem; color: var(--text-2); }
+.proof .ln.on { color: var(--text); font-weight: 700; }
+.proof .ln .n { font: 400 var(--t-note)/1.98 var(--font-ui); color: var(--text-3); font-variant-numeric: tabular-nums; }
+.proof .place + .place { margin-top: .5rem; border-top: 1px solid var(--line); }
+
+/* 右页：正文、没通过核对的、老师没公布答案的横格 */
+.body .fold { margin-top: .75rem; }
+.body .fold > .prose { margin: .25rem 0 1rem; padding-left: 1rem; box-shadow: inset 2px 0 0 var(--line); }
+.prose + .fold { margin-top: 1.5rem; }
+.prose .bad:not(tr) { padding: .5rem .9rem .6rem; border-radius: var(--round); color: inherit; background: color-mix(in srgb, var(--bad) 13%, var(--page)); }
+.prose tr.bad { color: inherit; background: color-mix(in srgb, var(--bad) 13%, var(--page)); }
+.why-bad { display: block; margin-top: .3rem; font-size: var(--t-note); line-height: 1.6; color: var(--bad); }
+.no-answer { margin-top: 1.25rem; padding: 1rem 1.25rem; border: 1px solid var(--edge); border-radius: var(--round); }
+.no-answer b { display: block; font-size: 1.1875rem; }
+.no-answer p { margin: 0; color: var(--text-2); font-size: var(--t-note); }
+.no-answer i { display: block; height: 7.5rem; background: repeating-linear-gradient(transparent 0 calc(2.5rem - 1px), var(--line) 0 2.5rem); }
+.no-answer .link { display: inline-flex; align-items: center; min-height: var(--tap); margin-top: .5rem; font-size: var(--t-ui); font-weight: 500; }
+/* 遮住答案 */
+.veil { display: none; gap: .5rem; align-content: center; justify-items: start; min-height: 16rem; }
+.veil b { font: 900 1.75rem/1.4 var(--font-book); }
+.veil p { color: var(--text-2); }
+.veil .btn { display: none; margin-top: .75rem; }
+.paged .recall .leaves:not(.peek) .veil { display: grid; }
+.paged .recall .leaves:not(.peek) .body { display: none; }
+/* 看过了 */
+.unsee { display: none; }
+.leaves.seen .unsee { display: block; margin-top: 1rem; }
+.unsee .link { min-height: 2rem; }
+.mark { display: none; margin-top: 1.25rem; }
+.mark[aria-pressed="true"]::before { content: ""; width: .8rem; height: .42rem; margin-top: -.25rem; border: solid currentColor; border-width: 0 0 2px 2px; rotate: -45deg; }
+
+/* ================= 顶上一条和最下面一排 ================= */
+.strip { position: relative; z-index: 6; display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; align-items: center; gap: 0 .25rem; padding: .5rem 1.25rem .9rem; background: var(--page); }
+.strip-main { display: flex; align-items: center; gap: 1.1rem; min-width: 0; min-height: var(--tap); padding: 0 1rem; border-radius: var(--round); font-size: 1rem; line-height: 1.4; color: var(--text-2); }
+.strip-main:hover, .strip-main[aria-expanded="true"] { background: var(--hover); }
+.strip .name { display: flex; align-items: center; gap: .5rem; flex: none; color: var(--text); font-weight: 700; font-size: var(--t-ui); }
+.strip :is(.where, .nth, .tally) { white-space: nowrap; }
+.strip :is(.where, .nth) { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.strip .nth { flex-shrink: .01; color: var(--text); } .strip .tally { flex: none; margin-left: auto; }
+.nth .slim { display: none; }
+.strip .btn { font-size: 1rem; padding-inline: .8rem; }
+.strip .track { grid-column: 1 / -1; width: auto; margin: .55rem 1rem 0; height: .625rem; }
+.track i { position: relative; }
+.track i.exam::before { content: ""; position: absolute; inset: -.375rem 0 auto; height: .1875rem; background: var(--mark-line); border-radius: 1px; }
+.track i.here { outline: 2px solid var(--text); outline-offset: 1px; }
+/* 正在改这份资料、讲义正在写、有没通过核对的：最多一行 */
+.top-line { position: relative; z-index: 3; display: flex; align-items: center; gap: .25rem 1.25rem; margin: 0 2.25rem .25rem; padding: .35rem .5rem .35rem 1.1rem; background: var(--hover); border-radius: var(--round); }
+.top-line p { flex: 1; min-width: 0; font-size: 1rem; line-height: 1.5; color: var(--text-2); }
+.top-line b { color: var(--text); font-weight: 500; }
+.top-line.stop { box-shadow: inset .3rem 0 0 var(--bad); }
+.top-line .btn { font-size: 1rem; }
+
+.foot { z-index: 3; position: relative; display: grid; grid-template-columns: minmax(0, 41fr) minmax(0, 59fr); padding: .85rem 0 1.1rem; }
+.foot::before { content: ""; position: absolute; inset: -1.5rem .75rem auto 0; height: 1.5rem; background: linear-gradient(transparent, var(--page)); pointer-events: none; opacity: 0; }
+.foot.more-below::before { opacity: 1; }
+.foot > div { display: flex; align-items: center; gap: .75rem; padding-inline: 2.75rem; }
+.foot .btn.plain { padding-inline: .9rem; }
+.foot .first .btn { margin-left: -.9rem; }
+.foot .end { margin-left: auto; margin-right: -.9rem; }
+.foot .btn[aria-pressed="true"] { background: none; box-shadow: inset 0 0 0 2px var(--go); }
+
+/* 翻到底了、还没有考点 */
+.finish { display: grid; align-content: center; justify-items: start; gap: 1rem; min-height: 100%; padding: 3rem 4rem; }
+.finish .btns, .empty .btns { margin-top: 1rem; }
+.empty { display: grid; gap: 1rem; }
+
+/* ================= 一长页 ================= */
+.long .part-head { max-width: 72rem; padding: 2.5rem 2.75rem 1rem; }
+.part-head h2 { font: 900 1.75rem/1.4 var(--font-book); }
+.part-head h2 small, .toc-part h3 small { margin-left: .75rem; font: 400 var(--t-note)/1 var(--font-ui); color: var(--text-2); }
+.part-head h3 { margin: 1.25rem 0 .5rem; font-size: var(--t-ui); }
+.long .leaves { min-height: 0; border-bottom: 1px solid var(--line); content-visibility: auto; contain-intrinsic-size: auto 34rem; }
+.long :is(.t, .t.mid, .t.small) { font-size: 1.75rem; }
+.long .mark { display: inline-flex; } .long .leaves .unsee { display: none; }
+.long .veil .btn { display: inline-flex; } .long .veil { min-height: 0; align-content: start; }
+.long + .foot { display: none; }
+.long .finish { min-height: 0; padding-block: 3rem 5rem; }
+
+/* ================= 目录：盖在书页上的一层 ================= */
+/* 三种排法和「找词加范围」吸在上面，翻到一半打开目录也看得见；窗口窄或矮时只吸「找词加范围」那一行 */
+.toc { --views: 6rem; grid-area: 2 / 1 / 5 / 2; z-index: 5; min-height: 0; overflow-y: auto; padding: 0 2.25rem 3rem; scroll-padding-top: calc(var(--views) + 4.25rem); background: var(--page); border-top: 1px solid var(--line); outline: none; }
+.toc > .views, .toc-tools { position: sticky; z-index: 1; background: var(--page); }
+.toc > .views { top: 0; height: var(--views); margin: 0; padding: 1.25rem 0 .35rem; }
+.toc-open::after { display: none !important; }
+.views { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: .75rem; margin-bottom: 1rem; }
+.view { padding: .7rem 1rem; min-height: 4.25rem; border-radius: var(--round); box-shadow: inset 0 0 0 1px var(--edge); font-size: var(--t-ui); font-weight: 700; line-height: 1.45; }
+.view small { display: block; font-size: var(--t-note); font-weight: 400; color: var(--text-2); }
+.view:hover { background: var(--hover); }
+.view[aria-current] { box-shadow: inset 0 0 0 2px var(--go); background: var(--hover); }
+.toc-tools { top: var(--views); display: flex; flex-wrap: wrap; gap: .6rem .75rem; align-items: center; margin: .15rem -.25rem 0; padding: .5rem .25rem; }
+.toc-tools .find { flex: 0 1 17rem; }
+.toc-tools .btn { font-size: 1rem; }
+.toc .key { margin-top: .75rem; } .toc .key .hl { margin-right: .35em; }
+.toc-none { margin-top: 1.5rem; } .toc-none .link { min-height: var(--tap); }
+.toc-part h3 { margin: 1.75rem 0 .35rem; font: 700 1.25rem/1.5 var(--font-book); }
+.toc-part h3 .link { margin-left: 1rem; font: 400 var(--t-note)/1 var(--font-ui); color: var(--text-2); }
+.toc-folds { display: flex; flex-wrap: wrap; gap: 0 1.5rem; }
+.toc-folds .fold[open] { flex: 1 0 100%; }
+.toc-folds .fold > summary, .skipped > summary { font-size: var(--t-note); color: var(--text-2); }
+.toc-folds .fold > :not(summary) { max-width: 52rem; margin-bottom: 1rem; padding: .75rem 1.25rem 1rem; background: var(--hover); border-radius: var(--round); }
+.toc-folds .fold h3 { margin: .5rem 0; font: 700 var(--t-ui)/1.5 var(--font-ui); }
+.extra a { display: inline-block; margin-right: 1.25rem; line-height: 2.1; font-size: 1rem; }
+.toc ol { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(min(20rem, 100%), 1fr)); gap: 0 1.5rem; }
+.toc li a { display: flex; align-items: baseline; gap: .75rem; min-height: var(--tap); padding: .5rem .6rem; border-radius: var(--round); font-size: var(--t-ui); line-height: 1.6; }
+.toc li a:hover { background: var(--hover); }
+.toc li a[aria-current] { background: var(--hover); box-shadow: inset .25rem 0 0 var(--go); font-weight: 700; }
+.toc .num { flex: 0 0 1.5rem; text-align: right; color: var(--text-3); font-size: 1rem; font-variant-numeric: tabular-nums; }
+.toc .hit { display: block; font-size: var(--t-note); font-weight: 400; color: var(--text-2); overflow-wrap: anywhere; }
+.toc .done { display: none; margin-left: auto; flex: none; color: var(--text-2); font-size: var(--t-note); font-weight: 400; }
+.toc li.seen .done { display: block; } .toc li.seen .done::before { content: "✓ "; }
+.toc li.seen .txt { color: var(--text-2); } .toc li.seen .hl { color: var(--mark-on); }
+.skipped { margin-top: 2rem; }
+
+/* ================= 让 AI 整理一份：每一步占一整页 ================= */
+.step-page { grid-area: 1 / 1 / 5 / 2; z-index: 7; overflow-y: auto; background: var(--page); }
+.step > * + * { margin-top: 1rem; }
+.step > .btns { margin-top: 1.75rem; }
+.step .more { margin-left: -1.1rem; margin-top: 1rem; }
+.meter { max-width: 34rem; }
+.how { margin-top: 2.5rem !important; padding: 0; list-style: none; counter-reset: how; display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 1rem 2rem; font-size: 1rem; line-height: 1.7; color: var(--text-2); }
+.how li { counter-increment: how; } .how li::before { content: counter(how); display: block; font: 900 1.75rem/1.4 var(--font-book); color: var(--text); }
+.panel { display: grid; gap: 1rem; } .step .panel { margin-top: 1.75rem; }
+.panel .fold > :is(.field, .fields) { margin-bottom: 1rem; }
+.whos { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: .75rem; }
+.whos legend, fieldset > legend { padding: 0; margin-bottom: .4rem; font-size: 1rem; color: var(--text-2); }
+.who { position: relative; padding: .9rem 1rem 1rem; border-radius: var(--round); box-shadow: inset 0 0 0 1px var(--edge); cursor: pointer; }
+.who input { position: absolute; opacity: 0; }
+.who b { display: block; font-size: 1.1875rem; line-height: 1.5; } .who small { display: block; font-size: var(--t-note); line-height: 1.55; color: var(--text-2); }
+.who:hover:not(:has(:disabled)) { background: var(--hover); }
+.who:has(:checked) { background: var(--hover); box-shadow: inset 0 0 0 3px var(--go); }
+.who:has(:focus-visible) { outline: 3px solid var(--text); outline-offset: 3px; }
+.who:has(:disabled) { cursor: default; box-shadow: inset 0 0 0 1px var(--line); } .who:has(:disabled) b { color: var(--text-2); }
+.cmd { display: flex; align-items: center; gap: .75rem; margin-top: .6rem; } .cmd code { flex: 1; min-width: 0; padding: .6rem .9rem; border-radius: var(--round); background: var(--page); font-size: 1rem; overflow-wrap: anywhere; user-select: all; }
+.issues, .hintlist { list-style: none; padding: 0; }
+:is(.issues, .hintlist) > li { display: flex; gap: .5rem 1.25rem; padding: .7rem 0; border-top: 1px solid var(--line); }
+:is(.issues, .hintlist) > li > div { flex: 1; min-width: 0; } .issues .what { margin: .2rem 0; }
+.issues b { color: var(--bad); }
+.hintlist > li > span { flex: 0 0 7.5rem; font-size: var(--t-note); line-height: 1.9; color: var(--text-2); }
+.files { width: 100%; border-collapse: collapse; } .files td { padding: .35rem 1rem .35rem 0; border-top: 1px solid var(--line); font-size: var(--t-ui); line-height: 1.5; } .files td:nth-child(2) { font-size: var(--t-note); color: var(--text-2); }
+.files .acts { display: flex; justify-content: flex-end; gap: 1rem; padding-right: 0; }
+.files small { display: block; font-size: var(--t-note); color: var(--text-2); } .btns .btns { margin-top: 0; }
+.files .link { min-height: var(--tap); font-size: 1rem; white-space: nowrap; }
+.tiers > div { display: flex; gap: .25rem 1.25rem; padding: .6rem 0; border-top: 1px solid var(--line); font-size: 1rem; line-height: 1.6; }
+.tiers dt { flex: 0 0 6.5rem; font-weight: 700; } .tiers dd { flex: 1; color: var(--text-2); } .tiers .n { flex: none; }
+.card h3 { margin: 1.5rem 0 .35rem; font-size: var(--t-ui); }
+.card > .files { margin-top: 1rem; }
+.card > .btns + .panel { margin-top: 1.75rem; }
+/* 打印的小窗：两个大选择 */
+
+
+/* ================= 窄一点、矮一点，或者字调大以后 ================= */
+@container page (max-width: 62rem) { .strip .where { display: none; } }
+@container page (max-width: 54rem) {
+  .leaves, .foot { grid-template-columns: minmax(0, 1fr); }
+  .paged .review::after, .paged .review.quiet .endpaper { display: none !important; }
+  .leaves { max-width: 46rem; margin-inline: auto; align-content: start; }
+  /* 上下排：左页的几样直接排进来，出处和「改成没看过」挪到正文后面，正文开头才能留在第一屏 */
+  .leaves { padding: 1.5rem 2.25rem 2.5rem; } .leaf.l, .leaf.l > div { display: contents; } .leaf.r { order: 1; padding: 1.25rem 0 0; }
+  .leaves { grid-template-columns: auto minmax(0, 1fr); grid-auto-flow: dense; } .leaf.l > div > *, .leaf.r { grid-column: 1 / -1; }
+  .leaf.l > div > .weight { grid-column: 1; align-self: center; margin-top: 0; } .leaf.l > div > .move { grid-column: 2; margin: 0 0 0 1.25rem; }  /* 两句排在一行，省一行给正文 */
+  .leaf.l > div > .quotes { margin-top: .25rem; }
+  .leaves :is(.src, .unsee, .mark) { order: 2; } .leaves .mark { justify-self: start; } .leaves > .leaf.l > div > .cite { justify-self: start; }
+  .t { font-size: 2.25rem; } .t.mid { font-size: 2rem; } .t.small { font-size: 1.75rem; }
+  .weight { margin-top: .6rem; } .quotes { margin-top: .6rem; }
+  /* 老师的话先只露最要紧的一句 */
+  .paged .quotes:not(.all) .quote:nth-child(n+2) { display: none; }
+  .rest .wide { display: none; } .rest .slim { display: inline; } .quotes:not(.all) .rest { display: inline-flex; align-items: center; }
+  .foot { display: flex; justify-content: space-between; gap: .5rem; padding-inline: 1.35rem; }
+  .foot > div { padding-inline: 0; } .foot .second { flex: 1; } .foot .first .btn { margin-left: 0; } .foot .end { margin-right: 0; }
+  .veil { min-height: 9rem; align-content: start; }
+}
+@container page (max-width: 42rem) {
+  .strip { padding-inline: .5rem; } .top-line { margin-inline: 1.5rem; flex-wrap: wrap; }
+  .leaves { padding-inline: 1.5rem; }
+  .strip .tally, .strip:has(#back-to:not([hidden])) #widen { display: none; }
+  /* 临时看一眼时多一个「回到刚才看的」：打印让出地方，只留图标；再窄就自己占一行，不能压住「第几个」 */
+  .strip:has(#back-to:not([hidden])) [data-dialog="export"] span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .foot { padding-inline: .6rem; } .foot .btn.plain { padding-inline: .7rem; } .foot .btn.go { padding-inline: 1.1rem; }
+  .toc { padding-inline: 1.25rem; } .finish { padding-inline: 1.5rem; }
+  .views { grid-template-columns: minmax(0, 1fr); gap: .5rem; } .view { min-height: var(--tap); padding-block: .5rem; }
+  .toc { --views: 0rem; } .toc > .views { position: static; height: auto; padding-top: 1rem; }
+  .view small { display: inline; margin-left: .75rem; }
+}
+/* 顶上一条：先省掉个数和「打印」两个字，几个按钮和「第几个」不能挤到一起 */
+@container page (max-width: 38rem) {
+  .strip-main { gap: .6rem; padding-inline: .6rem; } .strip .btn { padding-inline: .6rem; }
+  .nth .wide, #widen span { display: none; } .nth .slim { display: inline; }
+}
+@container page (max-width: 34rem) {
+  .strip [data-dialog="export"] span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .foot, .foot > div { gap: .15rem; }
+  .foot .first .btn span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .foot .btn.go { font-size: 1.0625rem; } .foot .btn.plain { padding-inline: .5rem; }
+  .strip #back-to { grid-area: 3 / 1 / auto / -1; justify-self: start; margin: .35rem 0 0 .6rem; }
+  .hintlist > li, .tiers > div { flex-wrap: wrap; } .hintlist > li > span, .tiers dd { flex-basis: 100%; }
+}
+/* 窗口矮：收紧上下，第一屏要看得到标题和正文开头 */
+@container app (max-height: 36rem) {
+  .strip { padding-block: .15rem .5rem; } .strip .track { margin-top: .35rem; height: .4rem; }
+  .foot { padding-block: .35rem .5rem; } .foot .btn.go { min-height: var(--tap); }
+  .leaves { padding-top: 0; } .leaf.l { padding-top: .75rem; } .leaf.r { padding-top: .75rem; }
+  :is(.t, .t.mid, .t.small) { font-size: 1.5rem; } .weight { margin-top: .3rem; }
+  .quote .said { font-size: 1.125rem; line-height: 1.6; } .move > summary { min-height: 2rem; }
+  .top-line { margin-bottom: 0; padding-block: 0; } .top-line span { display: none; }
+  .toc { --views: 0rem; scroll-padding-top: 4rem; } .toc > .views { position: static; height: auto; padding-top: .75rem; }
+  /* 只剩一行：放不下的往右滑 */
+  .toc-tools { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; } .toc-tools .find { flex: 1 0 8rem; max-width: 17rem; } .toc-tools .btn { flex: none; padding-inline: .8rem; }
+}
+@container app (max-height: 26rem) {
+  :is(.t, .t.mid, .t.small) { font-size: 1.3125rem; } .weight { margin-top: .1rem; font-size: 1rem; line-height: 1.5; }
+  .strip .track { margin-top: .1rem; } .leaf.r { padding-top: .1rem; }
+  .quotes { position: relative; } .quote { padding: .15rem 0; } .quote :is(.said, .ask) { display: inline; } .quote span.ask { margin-left: .5rem; }
+  .leaf.l > div > .move { order: 2; grid-column: 1 / -1; margin-left: 0; } .leaf.l > div > .weight { grid-column: 1 / -1; }
+  .quotes:not(.all):not(:has(.quote.open)) .rest { position: absolute; right: 0; bottom: 0; min-height: 2rem; font-size: var(--t-note); }
+}
+
+/* ================= 窗口最大化以后：两页合起来到 92rem 为止，居中；再宽一行就超过四十来个字，读着累 ================= */
+/* 顶上一条、底下的按钮、目录、订口的阴影都跟着这个宽度走，按钮不会甩到离正文很远的地方。--gap 是两边各空多少 */
+@container page (min-width: 92rem) {
+  .review > * { --gap: calc(50% - 46rem); }
+  .leaves, .long .part-head { width: 92rem; max-width: none; margin-inline: auto; }
+  .review > .strip { padding-inline: calc(var(--gap) + 1.25rem); }
+  .top-line { margin-inline: calc(50% - 46rem + 2.25rem); }
+  .review > .foot { padding-inline: var(--gap); }
+  .review > .toc { padding-inline: calc(var(--gap) + 2.25rem); }
+  .finish { padding-inline: calc(50% - 46rem + 2.75rem); }
+  .paged .review::after { margin-left: calc(50% - 46rem + 92rem * .41); }
+  .review > .endpaper { width: calc(92rem * .41); margin-left: var(--gap); }
+  .quote .said { text-wrap: balance; }  /* 老师的话折成两行时差不多长，最后一行不只剩一两个字 */
+}
+
+/* ================= 打印：一条不少，白纸黑字 ================= */
+@media print {
+  html.paged .spread, html .spread { display: block !important; visibility: visible; overflow: visible; font-size: var(--print-size, 1rem); }
+  .review, html:not(.paged) .review { display: block; height: auto; overflow: visible; }
+  .review::after, .strip, .foot, .toc, .endpaper, .lines-top, .step-page, .finish, .veil, .mark, .unsee, .rest, .move, .quote .ask, .from .link, .cite, .searched, .src, .proof, .not-printed, .empty { display: none !important; }
+  .print-only { display: block; }
+  .print-head { margin-bottom: 1rem; } .print-head .name { font: 900 1.75em/1.4 var(--font-book); } .lost { border: 1px solid var(--bad); padding: .5rem 1rem; }
+  .part[hidden]:not(.not-printed), .leaves[hidden]:not(.not-printed) { display: block !important; }
+  html.paged .spread:not(.long) :is(.part-head, .leaves, .part[data-only-text]):not(.not-printed) { display: block; }
+  .leaves, .long .leaves { display: block; max-width: none; min-height: 0 !important; content-visibility: visible; border: 0; margin-bottom: 1.1em; }
+  .part-head, .long .part-head { padding: .75em 0 .25em; max-width: none; } .part-head h2, .part-head h3 { break-after: avoid; } .part-head:not(:has(.prose)) { break-after: avoid; } .part-head h2 { font-size: 1.4em; border-bottom: 1.5px solid #000; }
+  .leaves { padding: 0; } .leaf, .leaf.l, .leaf.r { display: block; padding: 0; } .leaf.l > div { display: block; position: static; }
+  .leaves :is(.t, .t.mid, .t.small) { font-size: 1.2em; break-after: avoid; } .leaves[data-level="4"] .t::before { content: "★ "; }
+  .leaf.l { break-inside: avoid; break-after: avoid; }
+  .weight { margin-top: .1em; font-size: .9em; } .leaf .note { margin-top: .1em; font-size: .85em; }
+  .quotes { margin: .3em 0; display: block; padding-left: .8em; border-left: 2px solid #999; }
+  .paged .quotes:not(.all) .quote:nth-child(n), .quote { display: block; padding: .1em 0; }
+  .quote .said, .quote.soft .said { font-size: 1em; line-height: 1.6; } .quote .hl { padding: 0 .2em; }
+  .paged .quote:not(.open) .orig, .quote .orig { display: flex; flex-wrap: wrap; gap: 0 .8em; margin: 0; } .quote .orig > p { font-size: .85em; }
+  .no-said .quotes, .leaves[data-level="0"] :is(.quotes, .leaf.r) { display: none !important; }
+  .paged .recall .leaves:not(.peek) .body, .body { display: block; margin-top: .3em; }
+  .prose { font-size: 1em; line-height: 1.6; } .prose > * + * { margin-top: .35em; } .prose li { margin-top: .2em; } .prose table { font-size: .92em; } .prose li, .prose tr { break-inside: avoid; }
+  .prose .bad:not(tr) { border: 1px solid var(--bad); }
+  .no-answer { break-inside: avoid; } .no-answer i { height: 6em; background: none; border-bottom: 1px solid #888; position: relative; } .no-answer i::before, .no-answer i::after { content: ""; position: absolute; inset: auto 0 2em; border-bottom: 1px solid #888; } .no-answer i::after { bottom: 4em; }
+}

@@ -1,57 +1,36 @@
-{% extends "base.html" %}
-{% from "_forms.html" import csrf_field, state_chip %}
-{% from "_nav.html" import course_side %}
+{% extends "layout.html" %}
+{# 处理记录里单独一条：做到哪了、结果、出错原因和详细记录。跟着页面右上角的轮询更新，做完跳到结果（jobs.js）。 #}
+{% import "_parts.html" as part with context %}
+{% from "_job.html" import job_buttons, job_warnings with context %}
 {% set nav = "jobs" %}
-{% block title %}{{ job.label }} · 课程书架{% endblock %}
-{% block side %}{% if course %}{{ course_side(course) }}{% endif %}{% endblock %}
-{% block body %}
-<main class="course-page"{% if course %} style="--spine: {{ spine_var(course.id) }}"{% endif %}>
-  <header class="book-head">
-    <p class="eyebrow">{% if course %}{{ course.name }} · {% endif %}任务 #{{ job.id }}</p>
-    <h1>{{ job.label }}</h1>
-    <p class="meta">提交于 {{ job.created_at | replace("T", " ") }}{% if elapsed %} · 已耗时 <span id="job-elapsed" data-started="{{ job.created_at }}"{% if job.finished or job.paused %} data-finished="{{ job.updated_at }}"{% endif %}>{{ elapsed }}</span>{% endif %}</p>
-  </header>
-  <section class="card job" id="job" data-job="{{ job.id }}" data-state="{{ job.state }}">
-    <p class="job-status">
-      <span id="job-state">{{ state_chip(job.state) }}</span>
-      <span id="job-progress">{{ job.result.summary if job.state == "done" and job.result.summary else job.progress }}</span>
-    </p>
-    <p class="job-error" id="job-error"{% if not job.error %} hidden{% endif %}>{{ job.error }}</p>
-    {% if log_tail %}
-    <details class="job-log">
-      <summary>查看失败日志{% if log_truncated %}（仅显示末尾 64 KB）{% endif %}</summary>
-      <pre>{{ log_tail }}</pre>
-    </details>
-    {% endif %}
-    <ul class="job-warnings" id="job-warnings"{% if not job.result.warnings %} hidden{% endif %}>
-      {% for warning in job.result.warnings or [] %}<li>{{ warning }}</li>{% endfor %}
-    </ul>
-    <p id="job-result"{% if not (job.state == "done" and job.result.url) %} hidden{% endif %}>
-      <a class="button" id="job-link" href="{{ job.result.url or '#' }}">查看结果</a>
-    </p>
-    <div class="form-actions" id="job-actions">
-      {% if job.state in ("queued", "running") %}
-      <form method="post" action="/jobs/{{ job.id }}/pause">
-        {{ csrf_field() }}<button class="button button-quiet">暂停</button>
-      </form>
-      {% elif job.paused %}
-      <form method="post" action="/jobs/{{ job.id }}/resume">
-        {{ csrf_field() }}<button class="button">继续</button>
-      </form>
-      {% elif job.retryable %}
-      <form method="post" action="/jobs/{{ job.id }}/retry">
-        {{ csrf_field() }}<button class="button">重试</button>
-      </form>
-      {% endif %}
-      {% if not job.finished %}
-      <form method="post" action="/jobs/{{ job.id }}/cancel" id="job-cancel" data-confirm="取消这个任务？已完成的步骤会保留，下次接着做。">
-        {{ csrf_field() }}<button class="button button-quiet">取消任务</button>
-      </form>
-      {% endif %}
+{% set css = "pages.css" %}
+{% block title %}{{ row.title }} · 课程书架{% endblock %}
+{% block head %}<script defer src="/static/jobs.js?v={{ static_version }}"></script>{% endblock %}
+{% block main %}
+<main class="page flow" id="main" tabindex="-1"><div class="wrap solo logs">
+  <a class="back" href="/jobs#job-{{ job.id }}">{{ part.icon("back") }}处理记录</a>
+  <h1>{{ row.title }}</h1>
+  <p class="lead">{% if course %}{{ course.name }}，{% endif %}{{ started }} 开始{% if elapsed %}，{{ "用了" if job.finished else "停下前用了" if job.paused else "已经用了" }} <span id="job-elapsed" data-started="{{ job.created_at }}"{% if job.finished or job.paused %} data-finished="{{ job.updated_at }}"{% endif %}>{{ elapsed }}</span>{% endif %}</p>
+  <section class="strip-note{{ ' stop' if row.group in ('stop', 'paused') }}" id="job" data-job-page="{{ job.id }}" data-state="{{ job.state }}">
+    <div>
+      <b id="job-state">{{ row.state or "做完了" }}</b>
+      <p id="job-progress" role="status">{{ row.text }}</p>
     </div>
-    {% if job.paused %}<p class="muted small">任务已暂停：点「继续」接着做，已完成的步骤、已识别的页不会重做。</p>{% endif %}
-    <p class="muted small">任务在后台运行，可以离开本页，在顶栏的「后台任务」里查看；关闭书架程序会暂停任务，下次打开后点「继续」接着做，已完成的步骤不会重做。</p>
+    <div class="btns" id="job-actions">
+      {% if job.state == "done" and job.result.url %}<a class="btn go" href="{{ job.result.url }}">看结果</a>{% endif %}
+      {{ job_buttons(job, main=true) }}
+    </div>
   </section>
-  <p>{% if course %}<a class="pill" href="/courses/{{ course.id }}">返回课程</a> {% endif %}<a class="pill" href="/jobs">全部任务</a></p>
-</main>
+  {{ job_warnings(job) }}
+  {% if job.paused %}<p class="note">{{ row.note or "做好的讲、认好的页都留着，不会再做一遍。" }}</p>
+  {% elif row.note %}<p class="note">{{ row.note }}</p>{% endif %}
+  {% if not job.finished and not job.paused %}<p class="note">可以去做别的，做完会告诉你。关掉软件会停下，下次打开点「接着做」就行。</p>{% endif %}
+  {% if job.error %}<details class="fold"><summary>看出错的原话</summary><p class="raw">{{ job.error | plain }}</p></details>{% endif %}
+  {% if log_tail %}
+  <details class="fold">
+    <summary>看详细记录{% if log_truncated %}，只有最后一段{% endif %}</summary>
+    <pre class="raw" tabindex="0">{{ log_tail }}</pre>
+  </details>
+  {% endif %}
+</div></main>
 {% endblock %}

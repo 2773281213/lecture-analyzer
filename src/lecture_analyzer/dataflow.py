@@ -16,15 +16,15 @@ from .llm.base import LOCAL_HOSTS
 # 各步骤会发送的内容（简短中文，供设置页直接展示）
 STEP_CONTENT = {
     "page_digest": "课件和资料的整页图片，以及识别出的文字",
-    "match": "课件页文字和相关讲的转写片段",
-    "exam_plan": "来源讲开头一段及提到考试的转写、你填写的考试说明、考试通知或提纲条目",
-    "extract": "这一讲的转写全文、课件页文字和老师原话的上下文",
-    "integrate": "本讲笔记、课程知识点、相关老师原话和本讲转写中的回顾句",
-    "review": "课程笔记、知识点、老师原话、例题和考试方案",
+    "match": "课件页文字和那一讲老师的几段话",
+    "exam_plan": "来源讲开头一段及提到考试的话、你填写的考试说明、考试通知或提纲条目",
+    "extract": "这一讲老师说的全部、课件页文字",
+    "integrate": "这一讲的笔记、全课的考点和有关的老师的话",
+    "review": "课程笔记、考点、老师的话、例题和考试说明",
     "material": "资料页面的文字，必要时含页面图片",
-    "report": "知识点、老师原话、资料题目、课件页和课堂例题",
-    "qa_retrieve": "问题、最近几轮对话、提问附件和课程知识点目录",
-    "qa": "问题、最近几轮对话、相关笔记与转写片段、老师原话、课件页和提问附件",
+    "report": "考点、老师的话、资料题目、课件页和课堂例题",
+    "qa_retrieve": "问题、最近几轮对话、你带的文件和课程考点目录",
+    "qa": "问题、最近几轮对话、有关的笔记、老师的话、课件页和你带的文件",
 }
 # 设置页按 config.STEP_ORDER 列步骤（与 config_edit.STEP_LABELS 的步骤键一致）
 # （步骤键的单一来源在 config.py；这里保留同名引用供既有调用方使用）
@@ -81,7 +81,7 @@ def endpoint_host(profile: ModelProfile | HarnessChannel) -> str:
         from .llm.harness.discovery import get_harness_spec
 
         spec = get_harness_spec(profile.harness_kind)
-        return spec.official_host if spec else f"本机 Harness（{profile.harness_kind or '未配置'}）"
+        return spec.official_host if spec else f"电脑上的工具（{profile.harness_kind or '还没设置'}）"
     url = request_url(profile)
     if url:
         try:
@@ -117,16 +117,16 @@ def relay_host(profile: ModelProfile | HarnessChannel) -> str:
 
 
 def profile_fallbacks(profile: ModelProfile | HarnessChannel) -> tuple[DataFlowFallback, ...]:
-    """拒答时依次改用的备用档案（options.fallback 链）；防止档案互相指向时死循环。"""
+    """拒答时依次改用的备用模型（options.fallback 链）；防止档案互相指向时死循环。"""
     result: list[DataFlowFallback] = []
     seen = {profile.name}
     current = profile.fallback_profile
     while current is not None and current.name not in seen:
         seen.add(current.name)
         if not current.is_configured:
-            endpoint, relay, local = "未配置（没填型号）", False, False
+            endpoint, relay, local = "还没填型号", False, False
         elif current.missing_base_url:
-            endpoint, relay, local = "未填写接口地址", False, False
+            endpoint, relay, local = "还没填地址", False, False
         else:
             endpoint, relay, local = endpoint_host(current), is_relay(current), is_local(current)
         result.append(DataFlowFallback(current.name, endpoint, relay, local))
@@ -154,7 +154,7 @@ def _resolve_profile(cfg: AppConfig, ref: str) -> ModelProfile | HarnessChannel 
 def _profile_label(ref: str, profile: ModelProfile | HarnessChannel) -> str:
     """「模型档案」列的友好展示：Harness 渠道显示 agy_gemini（本机 Harness），API 档案保持原引用串。"""
     if isinstance(profile, HarnessChannel):
-        return f"{profile.name}（本机 Harness）"
+        return f"{profile.name}（本机）"
     return ref
 
 
@@ -170,9 +170,9 @@ def data_flow_rows(cfg: AppConfig) -> list[DataFlowRow]:
                                     name or "未配置", "未配置", False))
             continue
         if not profile.is_configured:
-            endpoint, relay = "未配置（没填型号）", False
+            endpoint, relay = "还没填型号", False
         elif profile.missing_base_url:
-            endpoint, relay = "未填写接口地址", False
+            endpoint, relay = "还没填地址", False
         else:
             endpoint, relay = endpoint_host(profile), is_relay(profile)
         rows.append(DataFlowRow(step, labels[step], STEP_CONTENT[step], _profile_label(name, profile),
@@ -191,17 +191,17 @@ def _asr_row_for(cfg: AppConfig, spec: str, label: str) -> DataFlowRow | None:
         return DataFlowRow("asr", label, "录音切片（MP3）", name or "未配置", "未配置", False)
     if not profile.is_configured:
         return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile),
-                           "未配置（没填型号）", False, False, profile_fallbacks(profile))
+                           "还没填型号", False, False, profile_fallbacks(profile))
     if profile.missing_base_url:
         return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile),
-                           "未填写接口地址", False, False, profile_fallbacks(profile))
+                           "还没填地址", False, False, profile_fallbacks(profile))
     return DataFlowRow("asr", label, "录音切片（MP3）", _profile_label(name, profile), endpoint_host(profile),
                        is_relay(profile), is_local(profile), profile_fallbacks(profile))
 
 
 def asr_row(cfg: AppConfig) -> DataFlowRow | None:
     """全局转写方案：大模型转写会把录音切片发出去；本地转写返回 None。"""
-    return _asr_row_for(cfg, (cfg.asr.backend or "auto").strip(), "录音转写")
+    return _asr_row_for(cfg, (cfg.asr.backend or "auto").strip(), "录音转文字")
 
 
 def course_asr_rows(cfg: AppConfig, courses) -> list[DataFlowRow]:
@@ -209,7 +209,7 @@ def course_asr_rows(cfg: AppConfig, courses) -> list[DataFlowRow]:
     rows: list[DataFlowRow] = []
     for course in courses:
         spec = (getattr(course, "asr", None) or "").strip()
-        row = _asr_row_for(cfg, spec, f"录音转写（课程：{course.name}）")
+        row = _asr_row_for(cfg, spec, f"录音转文字（课程：{course.name}）")
         if row is not None:
             rows.append(row)
     return rows
@@ -221,7 +221,7 @@ def local_asr_row(cfg: AppConfig, courses=()) -> DataFlowRow | None:
         return None
     if any((getattr(course, "asr", None) or "").strip().startswith("llm") for course in courses):
         return None
-    return DataFlowRow("asr", "录音转写", "在本机处理，不外发", "本地语音识别", "", False)
+    return DataFlowRow("asr", "录音转文字", "在本机处理，不外发", "本地语音识别", "", False)
 
 
 def qa_hosts(cfg: AppConfig) -> list[str]:

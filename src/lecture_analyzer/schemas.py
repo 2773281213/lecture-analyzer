@@ -260,12 +260,50 @@ class ReviewChapter(BaseModel):
 class KPTypeAssign(BaseModel):
     kp: str = Field(description="课程知识点编号，如 K3")
     question_types: list[str] = Field(
-        description="最适合出成的 1–3 种题型，只能从输入给定的题型列表里选；都不适合时为空列表"
+        description="首选题型和备选题型（首选在前，最多 2 种），只能从给定的题型里选；不是考点时为空列表"
     )
+    named_type: str = Field(description="老师在原话里点名的题型；没有点名为空字符串")
+    reason: str = Field(description="一句理由，不超过 20 字")
+    not_point: bool = Field(description="只是考务说明或复习汇总、不是独立考点时为 true")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing(cls, data: object) -> object:
+        """模型漏写后三项时按「没点名、是考点」处理，不必整份重来；给模型的输出结构里它们仍是必填项。"""
+        return {"named_type": "", "reason": "", "not_point": False, **data} if isinstance(data, dict) else data
+
+
+class KPEssayTopic(BaseModel):
+    title: str = Field(description="这道大题的题目，用名词短语")
+    kps: list[str] = Field(description="由哪几个知识点组成，如 [\"K3\", \"K4\"]；一个知识点就够时只写一个")
+    kind: str = Field(description="属于哪一类：过程或机制 / 分类体系 / 实验推理 / 多方面比较 / 其他")
+    aspects: list[str] = Field(description="答题时能分别展开写的方面，每个用几个字，如「附着」「侵入」")
+    fit: int = Field(description="适合程度：3 能写满一道大题，2 勉强能写成大题")
+    named: bool = Field(description="老师在原话里点名这部分出论述题或主观大题时为 true")
+    reason: str = Field(description="为什么能写成大题，一句话，不超过 30 字")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing(cls, data: object) -> object:
+        """模型漏写后几项时不必整份重来；给模型的输出结构里它们仍是必填项。"""
+        return {"kind": "", "aspects": [], "named": False, "reason": "", **data} if isinstance(data, dict) else data
+
+
+class KPRecap(BaseModel):
+    kp: str = Field(description="复习汇总条的编号，如 K90")
+    covers: list[str] = Field(description="这条汇总复习到了前面哪些知识点，如 [\"K3\", \"K7\"]")
 
 
 class KPTypeClassification(BaseModel):
+    recaps: list[KPRecap] = Field(description="每条复习汇总讲到了哪些知识点；没有复习汇总时为空列表")
     assignments: list[KPTypeAssign]
+    essays: list[KPEssayTopic] = Field(description="能出成一道大题的内容；没有则为空列表")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fill_missing(cls, data: object) -> object:
+        """模型没写大题清单或复习汇总时当作没有；给模型的输出结构里它们仍是必填项。"""
+        return {"recaps": [], "essays": [], **data} if isinstance(data, dict) else data
 
 
 class TypeReviewEntry(BaseModel):

@@ -133,6 +133,11 @@ class _TargetBase(BaseModel):
     # 由 load_config 解析成档案对象，可以是多级链条，见 llm/fallback.py；跨体系可回落到本机 Harness 渠道
     fallback_profile: "ModelProfile | HarnessChannel | None" = None
 
+    @property
+    def prompt_byte_limit(self) -> int:
+        """单条请求可用的文本字节上限；0 表示未知或没有这个限制。"""
+        return 0
+
 
 class ApiOptions(BaseModel):
     """C-2/D8：API 档案 options 的白名单，只约束 ModelProfile.options（不约束 Harness 顶层字段）。
@@ -479,6 +484,14 @@ class HarnessChannel(_TargetBase):
 
         return self.harness_kind == "claude-code" or get_acp_spec(self.harness_kind) is not None
 
+    @property
+    def prompt_byte_limit(self) -> int:
+        """ACP 渠道的单条消息上限；API 与其他 Harness 没有登记限制时返回 0。"""
+        from .harness.acp import get_acp_spec
+
+        spec = get_acp_spec(self.harness_kind)
+        return spec.max_prompt_bytes if spec is not None else 0
+
     def mounts_workspace(self, purpose: str) -> bool:
         """该渠道在这个用途下是否真的会挂载课程工作区（与 Broker.workspace_for 同一口径）。
 
@@ -626,14 +639,14 @@ class HarnessChannel(_TargetBase):
 
         spec = get_harness_spec(self.harness_kind)
         if spec is None:
-            return f"本机 Harness（未配置：{self.harness_kind or '空'}）"
+            return f"电脑上的工具（不认识：{self.harness_kind or '空'}）"
         resolved = self.harness_resolved()
         if resolved is None:
-            return f"本机 Harness：{spec.display_name}（未找到 CLI）"
-        return f"本机 Harness：{spec.display_name}（{resolved.filename}）"
+            return f"电脑上的 {spec.display_name}（没找到）"
+        return f"电脑上的 {spec.display_name}（{resolved.filename}）"
 
     def base_url_hint(self) -> str:
-        return "本机 Harness 复用本地登录，不需要接口地址"
+        return "用已经登录的账号，不用填地址"
 
     @property
     def supports_audio_transport(self) -> bool:
@@ -785,6 +798,14 @@ class TruncatedOutputError(LLMError):
 
     错误翻译和探针按这个类型判断，不再用正则匹配文案；usage 记录截断前已消耗的用量。
     """
+
+
+class InputTooLargeError(LLMError):
+    """单条请求的文本超过 ACP 服务端能完整接收的字节上限。"""
+
+
+class ModelUnavailableError(LLMError):
+    """所选型号已下线或 ACP 服务端不再接受它。"""
 
 
 class EmptyResponseError(LLMError):

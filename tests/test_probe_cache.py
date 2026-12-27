@@ -20,10 +20,6 @@ def _write_config(tmp_path: Path, text: str) -> Path:
     return path
 
 
-def _record(png_seq: str = "RGB") -> dict:
-    return {"key": "vision", "label": "看图", "status": "ok", "detail": "支持"}
-
-
 def test_probe_cache_key_uses_ref_for_target_and_roundtrips(tmp_path: Path):
     path = _write_config(tmp_path, """
 [models.p]

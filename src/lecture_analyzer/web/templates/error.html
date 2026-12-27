@@ -1,11 +1,12 @@
-{% extends "base.html" %}
-{% block title %}出错了 · 课程书架{% endblock %}
-{% block body %}
-<main class="library">
-  <section class="empty">
-    <h1>出错了</h1>
-    <p>{{ message }}</p>
-    <p><a class="button" href="javascript:history.back()">返回上一页</a> <a class="pill" href="/">回到书架</a></p>
-  </section>
-</main>
+{% extends "layout.html" %}
+{# 打不开、交不上去的时候：说清楚怎么了，能回到刚才那一页 #}
+{% set nav = "error" %}
+{% set css = "pages.css" %}
+{% block title %}出了点问题 · 课程书架{% endblock %}
+{% block main %}
+<main class="page flow" id="main" tabindex="-1"><div class="wrap solo error-page">
+  <h1>这一步没做成</h1>
+  <p>{{ message }}</p>
+  <div class="btns"><button type="button" class="btn go" onclick="history.back()">回到刚才那一页</button><a class="btn plain" href="/">回到书架</a></div>
+</div></main>
 {% endblock %}

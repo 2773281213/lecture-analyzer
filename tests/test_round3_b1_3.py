@@ -65,8 +65,8 @@ def test_d6_2_cite_links_skips_code_elements():
     assert "<pre><code>[N1]\n</code></pre>" in linked
 
 
-def test_c6_empty_failed_qa_thread_appears_in_sidebar_and_can_be_deleted(m1_env, monkeypatch):
-    """C-6 回归：新对话首问失败且无成功轮次时，侧栏和页面均可见且可彻底删除。"""
+def test_c6_empty_failed_qa_thread_is_listed_and_can_be_deleted(m1_env, monkeypatch):
+    """C-6 回归：新对话首问失败且无成功轮次时，「之前问过的」和页面均可见且可彻底删除。"""
     _run(m1_env)
     routes = {"QARetrieval": [LLMError("上游限流")]}
     monkeypatch.setattr(
@@ -81,8 +81,10 @@ def test_c6_empty_failed_qa_thread_appears_in_sidebar_and_can_be_deleted(m1_env,
     page = client.get(asked.headers["location"]).text
     assert "没有答成" in page
     assert f'/courses/{m1_env.course_id}/qa/1/delete' in page
-    assert "删除这段对话" in page
-    assert "首问失败测试问题" in page and "未答成" in page
+    assert "首问失败测试问题" in page and "删掉这段问答？" in page
+    listed = client.get(course_qa).text  # 「问过的」里也有，点进去能删
+    assert "首问失败测试问题" in listed and "没有答成" in listed
+    assert f'href="{course_qa}?thread=1"' in listed
     assert "Ctrl+Enter" in page
 
     # 删除后，空失败对话与失败任务均不再残留
@@ -90,16 +92,16 @@ def test_c6_empty_failed_qa_thread_appears_in_sidebar_and_can_be_deleted(m1_env,
     assert deleted.status_code == 303
     after = client.get(f"{course_qa}?thread=1").text
     assert "首问失败测试问题" not in after
-    assert "还没有对话" in client.get(course_qa).text
+    assert "这门课还没问过" in client.get(course_qa).text
 
 
 def test_c4_b2_lecture_page_renders_transcript_filter_and_single_part_speed_bar(m1_env):
-    """A-1(页内) / B-2 / C-4：讲阅读页渲染转写实时过滤框、单节倍速切换栏与快捷键提示。"""
+    """A-1(页内) / B-2 / C-4：一节课有「在老师的话里找」、「只看重点句」、倍速选择和快捷键提示。"""
     _run(m1_env)
     client = _client(m1_env)
     html = client.get(f"/lectures/{m1_env.lecture_id}").text
     assert 'id="transcript-filter"' in html
-    assert 'id="transcript-filter-clear"' in html
-    assert 'id="player-speed-bar"' in html
-    assert 'data-rate="1.5"' in html
-    assert "空格 播放" in html
+    assert 'type="search" id="transcript-filter"' in html  # 清空用搜索框自带的叉
+    assert 'id="marked-only"' in html
+    assert '<button type="button" class="btn line" data-rate="1.5" aria-pressed="false">1.5</button>' in html
+    assert "空格：播放、暂停" in html

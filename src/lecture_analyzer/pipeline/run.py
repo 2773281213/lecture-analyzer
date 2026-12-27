@@ -28,13 +28,24 @@ from ..knowledge import CourseMemory
 from ..library import (
     LECTURE_STEPS as STEPS, STEP_DEPS, Course, Lecture, LecturePart, Library, LibraryError, PageRef, downstream_steps,
 )
-from ..llm import LLMError, ModelProfile, Usage, billed_profile, create_provider, fallback_metadata, reset_clause
+from ..llm import (
+    HarnessChannel,
+    LLMError,
+    ModelProfile,
+    Usage,
+    billed_profile,
+    create_provider,
+    fallback_metadata,
+    reset_clause,
+)
 from ..locks import hold, lecture_lock, memory_lock
 from ..materials import PAGE_KINDS, MaterialStore
 from ..media import extract_audio, wav_duration_ms
 from ..parallel import ParallelStopped
-from ..schemas import PageDigest
+from ..recordings import RecordingMissing, can_keep, keep_old, missing_recordings, missing_text, part_wav
+from ..schemas import LectureNotes, PageDigest
 from ..timecode import format_ms
+from .coverage import NotesCoverage, gap_text, notes_coverage
 from .exam_plan import ensure_exam_plan
 from .extract import extract_lecture, part_starts
 from .ingest import digest_materials, digest_pending
@@ -59,11 +70,20 @@ GAP_WARNING_MS = 120_000  # 转写中超过 2 分钟没有内容时提醒（可�
 @dataclass(frozen=True)
 class RunOptions:
     force: frozenset[str] = field(default_factory=frozenset)  # 强制重跑的步骤
+    since: str = ""  # 接着做上次没做完的重做：force 里的步骤，每一讲只重跑这个时间以后还没重做好的
     model: str | None = None  # 临时指定"整理笔记"和"整合课程记忆"使用的模型档案
     asr: str | None = None  # 临时指定转写方案，如 llm:gemini、qwen3:1.7b
     # 任务被暂停或取消时返回真：并发转写不再提交新的切片（任务系统平时直接结束子进程，这里是另一种书架程序
     # 先改了任务状态、进程还没被结束时的兜底）
     stop: Callable[[], bool] | None = field(default=None, compare=False)
+
+
+class NotesRejected(RuntimeError):
+    """新笔记没有依据，或比旧笔记漏得更多：丢弃新的，旧笔记原样保留。"""
+
+
+class LecturesNotUpdated(LibraryError):
+    """处理完了，但有几讲的新笔记被拒、仍是旧笔记（命令行直接显示说明，后台任务记为失败）。"""
 
 
 class LectureRunner:
@@ -90,8 +110,15 @@ class LectureRunner:
     def lecture(self) -> Lecture:
         return self.library.lecture_by_id(self.lecture_id)
 
+    @property
+    def executed(self) -> bool:
+        """本次运行是否真的执行过至少一个步骤（结果不变但确实做过的也算）。"""
+        return bool(self._executed or self._unchanged)
+
     def run(self) -> Lecture:
         check_slides_choice(self.course)
+        if missing := missing_recordings(self.cfg.data_dir, self.lecture, self.options.force):
+            raise RecordingMissing(missing_text(missing))  # 还没开始，各步的状态都不动
         self._executed.clear()
         self._unchanged.clear()
         for step in STEPS:
@@ -226,12 +253,24 @@ class LectureRunner:
         profile = self.cfg.profile_for_step("extract", self.options.model)
         refs, digests, sources = self._lecture_slides()
         plan = ExamPlanStore(self.library).active(self.course)
-        from ..llm.harness.broker import harness_scope
+        previous, previous_time = self._previous_notes()  # 调用模型之前读：旧笔记有问题时不会白花一次用量
+        from ..llm.harness.broker import harness_scope, reset_scope_harness
 
         # 持久会话作用域：默认按讲（同一讲多窗口共享会话）；配置 extract_session="course" 时整门课共享
         purpose = f"extract:{self.lecture_id}"
-        if str(profile.options.get("extract_session", "lecture")) == "course":
+        course_shared = str(profile.options.get("extract_session", "lecture")) == "course"
+        if course_shared:
             purpose = f"extract-course:{self.course.id}"
+        if (
+            isinstance(profile, HarnessChannel)
+            and profile.uses_persistent_session
+            and (not course_shared or "extract" in self.options.force)
+        ):
+            reset = reset_scope_harness(self.cfg.data_dir, self.course.id, purpose)
+            if reset.unconfirmed or reset.busy:
+                raise RuntimeError(
+                    "整理笔记的旧会话可能仍在，未能确认会话已重置，请稍后重试"
+                )
         with harness_scope(self.course.id, purpose):
             result = extract_lecture(
                 create_provider(profile), segments, digests, self.course.settings,
@@ -245,7 +284,7 @@ class LectureRunner:
         self._notes_plan_fp = plan.fingerprint() if plan is not None else ""
         notes = result.output
         used = billed_profile(result, profile)  # 主模型拒答时由备用档案接手，记账和记录都按实际作答的档案
-        previous = self.library.notes(self.lecture_id)
+        coverage = self._checked_coverage(notes, segments, previous, previous_time)
         self.library.save_notes(self.lecture_id, notes, used.name, used.model, refs)
         title = self.lecture.title
         # 标题是空的，或者就是上次笔记生成的（没手动改过）：跟着新笔记更新，例如改了笔记语言之后
@@ -255,11 +294,42 @@ class LectureRunner:
         fallback = fallback_metadata(result, profile)
         fallback_note = ""
         if fallback is not None:
-            fallback_note = f"，备用档案 {fallback['to']} 接手"
+            fallback_note = f"，备用模型 {fallback['to']} 接手"
             if fallback.get("reset_at"):
-                fallback_note += f"，原档案额度{reset_clause(fallback['reset_at'])}"
-        return "done", (f"{len(notes.knowledge_points)} 个知识点、{len(notes.signals)} 个考点信号"
-                        f"（{used.model}{windows}{fallback_note}）")
+                fallback_note += f"，原来的模型额度{reset_clause(fallback['reset_at'])}"
+        detail = (f"{len(notes.knowledge_points)} 个知识点、{len(notes.signals)} 个考点信号"
+                  f"（{used.model}{windows}{fallback_note}）")
+        if coverage.incomplete:
+            detail += f"；注意：{gap_text(coverage)}没有整理进笔记"
+        return "done", detail
+
+    def _previous_notes(self) -> tuple[LectureNotes | None, str]:
+        """旧笔记和它的生成时间；读不出来（JSON 损坏）就当作没有，重新整理才能把它换掉。"""
+        try:
+            return self.library.notes(self.lecture_id), self.library.notes_time(self.lecture_id)
+        except ValueError:
+            return None, ""
+
+    def _checked_coverage(
+        self, notes: LectureNotes, segments: Sequence[Segment], previous: LectureNotes | None, previous_time: str
+    ) -> NotesCoverage:
+        """检查新笔记是否完整；没有依据，或比旧笔记漏得更多时抛错，不覆盖旧笔记（旧笔记还在时为 NotesRejected）。"""
+        coverage = notes_coverage(notes, segments)
+        if coverage.no_evidence:
+            reason = "笔记没有知识点和例题，或没有引用课堂转写，可能是输入没有完整送达模型"
+            if previous is None:
+                raise RuntimeError(f"{reason}，请重试或换用其他模型")
+            raise NotesRejected(f"{reason}；已保留原来的笔记，请重试或换用其他模型")
+        # 重新转写后句子编号全变了，更早的旧笔记不能再拿来比较；两个时间格式相同，可以直接比先后
+        transcribed = self.lecture.status.get("transcribe", {}).get("at", "")
+        if coverage.incomplete and previous is not None and previous_time >= transcribed:
+            old = notes_coverage(previous, segments)
+            if not old.no_evidence and coverage.gap_chars > old.gap_chars:  # 旧笔记本身没有依据时不值得保留
+                raise NotesRejected(
+                    f"这次整理漏掉了 {gap_text(coverage)}，比原来的笔记漏得更多；"
+                    "已保留原来的笔记，请重试或换用其他模型"
+                )
+        return coverage
 
     def _step_validate(self) -> tuple[str, str]:
         notes = self.library.notes(self.lecture_id)
@@ -267,14 +337,15 @@ class LectureRunner:
             raise RuntimeError("还没有笔记，无法校验原话")
         checked = validate_signals(notes.signals, self.library.segments(self.lecture_id))
         self.library.replace_signals(self.lecture_id, checked)
+        if not checked:
+            return "done", "没有考点信号，无需校验"
         passed = sum(c.valid for c in checked)
         return "done", f"原话校验通过 {passed}/{len(checked)}（{pass_rate(checked):.0%}）"
 
     def _step_integrate(self) -> tuple[str, str]:
         context = integrate_context(self.cfg, self.library, self.options.model, self.report)
         outcome = integrate_through(context, self.course, self.lecture)
-        return "done", outcome.details.get(self.lecture_id, "") + _outcome_note(outcome, self.lecture_id,
-                                                                                   self.course.name)
+        return "done", outcome.details.get(self.lecture_id, "") + _outcome_note(outcome, self.lecture_id)
 
     def _step_book(self) -> tuple[str, str]:
         folders = export_course(self.library, self.cfg.data_dir, self.course)
@@ -292,14 +363,14 @@ class LectureRunner:
         return refs, digests, store.page_labels(refs)
 
     def _part_wav(self, part: LecturePart) -> Path:
-        return self.work_dir / "parts" / f"part-{part.part}.wav"
+        return part_wav(self.cfg.data_dir, self.lecture_id, part.part)
 
     def _extract_part(self, part: LecturePart, only_if_changed: bool) -> None:
-        """抽出这一节的音频；源文件没变且已有音频时跳过。"""
+        """抽出这一节的音频；源文件没变（或已经不在了）且已有音频时跳过。"""
         wav = self._part_wav(part)
         stamp = wav.with_suffix(".source.json")
         source = _fingerprint(Path(part.media_path))
-        if only_if_changed and wav.is_file() and source is not None and _read_json(stamp) == source:
+        if only_if_changed and wav.is_file() and (source is None or _read_json(stamp) == source):
             return
         extract_audio(Path(part.media_path), wav)
         stamp.write_text(json.dumps(source), encoding="utf-8")
@@ -356,9 +427,13 @@ def process_lectures(
     lectures 为 None 时处理这门课所有没完成的讲；强制重跑某一步时为全部讲。announce 在开始处理每一讲前调用。
     考试方案还没确认时，处理到整理笔记前停下并抛出 AwaitingExamPlan（调用方当作"等待确认"而不是失败）。
     处理每一讲时拿着它的讲锁（见 locks.py）：这一讲不会在处理中途被删除或移走，其他讲照常可以。
+    某一讲的新笔记被拒、旧笔记还有效时，接着处理后面的讲，全部处理完再抛出 LecturesNotUpdated；其他错误立即停下。
+    要重做的讲录音不在原处、但原来的内容还在时也一样：保留原来的，接着处理后面的讲。
     """
     check_slides_choice(course)  # 课件关卡：先选择是否提供课件
     processed = 0
+    rejected: list[tuple[Lecture, str]] = []  # 保留了旧笔记的讲和原因
+    absent: list[str] = []  # 录音不在、没有重做的讲
     for lecture in lectures if lectures is not None else library.lectures(course):
         with hold(lecture_lock(cfg.data_dir, lecture.id),
                   on_wait=lambda: report(f"等第 {lecture.seq} 讲的其他操作（删除、追加节等）结束…")):
@@ -370,9 +445,68 @@ def process_lectures(
             if lectures is None and not options.force and all(current.step_state(step) in FINISHED for step in STEPS):
                 continue
             announce(current)
-            LectureRunner(cfg, library, current, options, report=report).run()
-            processed += 1
+            force = frozenset(current.steps_to_redo(options.force, options.since)) if options.since else options.force
+            missing = missing_recordings(cfg.data_dir, current, force)
+            if missing and can_keep(current):
+                absent.append(f"第 {current.seq} 讲没有重做，仍是原来的内容：{missing_text(missing)}。")
+                report(absent[-1])
+                keep_old(library, [current], absent=True)
+                continue
+            runner = LectureRunner(cfg, library, current, replace(options, force=force), report=report)
+            try:
+                runner.run()
+            except Exception as exc:
+                # 校验仍是完成状态：旧笔记和它的整合结果都有效，后面的讲整合时会照常带上它。
+                # 课件换过或重新转写过时，下游步骤已清空，接着做会让课程记忆丢掉这一讲，只能停下
+                if isinstance(exc, NotesRejected) and runner.lecture.step_state("validate") == "done":
+                    report(f"没有更新：{exc}")
+                    rejected.append((current, str(exc)))
+                    continue
+                if rejected:  # 用附注补充：异常的类型、原文、额度恢复时间都不变，显示时由 error_text 带上
+                    exc.add_note(f"另外，{_kept_text([lecture for lecture, _ in rejected])}（原因见这几讲的处理记录）。")
+                if absent:
+                    exc.add_note("另外，" + "".join(absent))
+                raise
+            if runner.executed:
+                processed += 1
+    if rejected or absent:
+        done = f"其余 {processed} 讲已处理完成。" if processed and not rejected else ""
+        raise LecturesNotUpdated("".join(absent) + done + _rejected_text(
+            library, rejected, processed, options))
     return processed
+
+
+def _rejected_text(
+    library: Library, rejected: Sequence[tuple[Lecture, str]], processed: int, options: RunOptions
+) -> str:
+    if not rejected:
+        return ""
+    hint = "想再重做这几讲，点「再试一次」就行，已经重做好的讲不会重来。" if processed and options.force else ""
+    return _not_updated_text(library, rejected, processed, hint)
+
+
+def _seqs(lectures: Sequence[Lecture]) -> str:
+    return "、".join(str(lecture.seq) for lecture in lectures)
+
+
+def _kept_text(lectures: Sequence[Lecture]) -> str:
+    return f"第 {_seqs(lectures)} 讲没有更新，仍是原来的笔记"
+
+
+def _not_updated_text(
+    library: Library, rejected: Sequence[tuple[Lecture, str]], processed: int, hint: str
+) -> str:
+    """说明哪几讲没有更新、其余几讲已完成、接下来怎么做（hint）、各是什么原因；任务列表只显示开头一段，结论写在最前。"""
+    lectures = [lecture for lecture, _ in rejected]
+    text = _kept_text(lectures)
+    text += (f"；其余 {processed} 讲已处理完成。" if processed else "。") + hint
+    text += "".join(f"第 {lecture.seq} 讲：{reason}。" for lecture, reason in rejected)
+    # 后面没有别的讲带它重新整合（例如最后一讲），或上次整合就没成功：课程记忆里暂时缺这一讲
+    missing = [lecture for lecture in existing_lectures(library, [lecture.id for lecture in lectures])
+               if lecture.step_state("integrate") != "done"]
+    if missing:
+        text += f"第 {_seqs(missing)} 讲的知识点还没有重新分章：在课程页点「重新分章」。"
+    return text
 
 
 def existing_lectures(library: Library, lecture_ids: Sequence[int]) -> list[Lecture]:
@@ -456,14 +590,12 @@ def _read_json(path: Path) -> Any:
         return None
 
 
-def _outcome_note(outcome: IntegrateOutcome, lecture_id: int, course_name: str) -> str:
+def _outcome_note(outcome: IntegrateOutcome, lecture_id: int) -> str:
+    """后面的讲要不要重新分章会变，页面按各讲当前的状态现算，不写进这一讲的记录里。"""
     notes = []
     others = [lecture.seq for lecture in outcome.integrated if lecture.id != lecture_id]
     if others:
         notes.append("同时补做了第 " + "、".join(map(str, others)) + " 讲的整合")
-    if outcome.stale:
-        seqs = "、".join(str(lecture.seq) for lecture in outcome.stale)
-        notes.append(f"第 {seqs} 讲的课程记忆待更新：在课程页点「重建课程记忆」（命令行：`lec rebuild {course_name}`）")
     return "".join(f"；{note}" for note in notes)
 
 

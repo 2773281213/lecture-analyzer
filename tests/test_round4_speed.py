@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import sqlite3
 import threading
 import time
@@ -122,15 +123,21 @@ def test_run_ordered_keeps_submission_order_and_stops_submitting():
     def stopping() -> bool:
         return reached_first.is_set()
 
-    def slow(index: int) -> int:
+    both_started = threading.Barrier(2)
+
+    def held(index: int) -> int:
+        """两项都开始以后第一项才做完，第二项等到「停下」之后才做完：先后由事件定，不受电脑忙不忙影响。"""
         calls.append(index)
-        time.sleep(0.05)
+        if index < 2:
+            both_started.wait(30)
+        if index == 1:
+            reached_first.wait(30)
         return index
 
     with pytest.raises(ParallelStopped):
-        run_ordered(list(range(6)), slow, workers=2, stop=stopping,
+        run_ordered(list(range(6)), held, workers=2, stop=stopping,
                     on_done=lambda index, value: reached_first.set() if index == 0 else None)
-    assert len(calls) == 2  # 第一项完成前只提交了两个（并发度 2），之后不再提交
+    assert sorted(calls) == [0, 1]  # 第一项完成前只提交了两个（并发度 2），之后不再提交
 
 
 # ---------- 大模型转写切片 ----------
@@ -417,7 +424,7 @@ def test_confirm_keeps_notes_by_default_and_offers_rewrite(m1_env):
     _seed_notes_then_draft(m1_env)
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "只更新打分与总复习" in page and "按新方案重新整理全部讲的笔记" in page
+    assert "讲笔记不会变，照样能看。" in page and "写好的笔记也重写一遍" in page
     assert "费用约 $" in page and "耗时约" in page and "仅供参考" in page
 
     before = _note_row(m1_env)
@@ -433,9 +440,9 @@ def test_confirm_keeps_notes_by_default_and_offers_rewrite(m1_env):
         assert JobStore(library).latest(5) == []  # 没有提交重新整理任务
     assert _note_row(m1_env) == before  # 笔记逐字未变
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "的笔记按旧版考试方案整理" in page and "按新方案重新整理" in page
+    assert "第 3 讲可以重写笔记" in page and "考试分值改过，这一讲还是按旧分值写的" in page and "重写这一讲" in page
     lecture_page = client.get(f"/lectures/{m1_env.lecture_id}").text
-    assert "这一讲的笔记按旧版考试方案整理" in lecture_page
+    assert "考试分值改过，这一讲还是按旧分值写的" in lecture_page and "重写这一讲" in lecture_page
 
 
 def test_modifying_an_existing_plan_keeps_notes_until_user_rewrites(m1_env):
@@ -469,7 +476,7 @@ def test_confirm_renotes_reextracts_all_notes(m1_env):
                       **_plan_form())
     with Library(_db(m1_env)) as library:
         job = JobStore(library).latest(1)[0]
-    assert confirmed.headers["location"] == f"/jobs/{job.id}"
+    assert confirmed.headers["location"] == f"/courses/{m1_env.course_id}#chapters"
     assert job.kind == "run" and job.params == {"lectures": [], "force": ["extract"]}
 
     run_job(m1_env.cfg, _db(m1_env), job.id)
@@ -720,9 +727,10 @@ def test_g4_choice_is_shown_for_confirmed_unchanged_plan(m1_env):
     client = _client(m1_env)
     _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", **_plan_form())
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert 'name="renotes" value="keep" checked' in page
-    assert 'name="renotes" value="all"' in page
-    assert "按新方案重新整理全部讲的笔记" in page and "费用约 $" in page
+    # 默认不重写：要重写得自己去勾，勾了存的时候再问一句
+    tick = re.search(r'<input type="checkbox" name="renotes" value="all"[^>]*>', page).group(0)
+    assert "checked" not in tick and "重写会换掉现在的笔记" in tick
+    assert "照样能看" in page and "写好的笔记也重写一遍" in page and "费用约 $" in page
 
 
 def test_g5_cli_renotes_runs_when_plan_unchanged(m1_env):
@@ -755,11 +763,11 @@ def test_g6_renotes_all_runs_even_when_fingerprint_is_unchanged(m1_env):
     client = _client(m1_env)
     _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", **_plan_form())
     _post(client, f"/courses/{m1_env.course_id}/exam-plan/skip")
-    assert "按新方案重新整理全部讲的笔记" in client.get(f"/courses/{m1_env.course_id}").text
+    assert "写好的笔记也重写一遍" in client.get(f"/courses/{m1_env.course_id}").text
 
     confirmed = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", renotes="all",
                       **_plan_form())
-    assert "/jobs/" in confirmed.headers["location"]
+    assert confirmed.headers["location"] == f"/courses/{m1_env.course_id}#chapters"
     with Library(_db(m1_env)) as library:
         job = JobStore(library).latest(1)[0]
     assert job.kind == "run" and job.params["force"] == ["extract"]
@@ -778,7 +786,7 @@ def test_g6_web_renotes_all_without_slides_explains(m1_env):
                      **_plan_form())
     assert response.headers["location"] == f"/courses/{m1_env.course_id}#exam-plan"
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "还没有选择是否提供课件，所以没有重新整理笔记" in page
+    assert "这门课还没有选有没有课件，所以没有重写笔记" in page
     with Library(_db(m1_env)) as library:
         assert len(JobStore(library).latest(5)) == before
 
@@ -798,14 +806,14 @@ def test_g7_unconfirmed_edit_does_not_mark_notes_stale_and_entry_refuses(m1_env)
         assert not lecture_notes_stale(library, course, lecture)
         assert stale_note_lectures(library, course) == []
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "的笔记按旧版考试方案整理" not in page
+    assert "还是按旧的" not in page
 
     token = client.app.state.csrf_token
     response = client.post(f"/courses/{m1_env.course_id}/exam-plan/renotes",
                            data={"csrf": token, "lecture": str(m1_env.lecture_id)})
     assert response.status_code == 303 and "/jobs/" not in response.headers["location"]
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "先保存并确认" in page and "未保存并确认" in page
+    assert "题型和分值改过，还没存好。先在「考试」里点「存好」" in page
 
 
 def test_g8_failed_reextract_keeps_note_plan_fingerprint(m1_env):
@@ -826,7 +834,7 @@ def test_g8_failed_reextract_keeps_note_plan_fingerprint(m1_env):
         assert lecture.step_state("extract") == "failed"
         assert (lecture.status.get("extract") or {}).get("plan_fp") == ""  # 原来的标记没丢
         assert lecture_notes_stale(library, course, lecture)
-    assert "的笔记按旧版考试方案整理" in client.get(f"/courses/{m1_env.course_id}").text
+    assert "停在第 3 讲" in client.get(f"/courses/{m1_env.course_id}").text  # 重写没做成：说停在哪，不当成写好了
 
 
 

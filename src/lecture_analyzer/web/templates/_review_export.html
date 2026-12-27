@@ -1,0 +1,13 @@
+{# 看重点的打印小窗：「只印一部分」选了哪一节、哪些，直接打印和存成 Word 都只有那一部分（review.js、part_export.py） #}
+{% from "_print.html" import print_card with context %}
+{% set files = "/handoffs/results/%d" % shown.id if ai and shown else "" if ai else url ~ "/review" %}
+{# 只有几句话的一节：AI 整理好的能单独印；按题型的「答题要求」每种题型都会带上，不单列 #}
+{% set parts = [] %}{% for p in sheet.parts if p.cards or ai %}{% set _ = parts.append((p.anchor, p.title)) %}{% endfor %}
+{% set which = [("all", "全部 %d 个" % sheet.total)] %}
+{% if 0 < sheet.count(2) < sheet.total %}{% set _ = which.append(("key", "重点和强调过的 %d 个" % sheet.count(2))) %}{% endif %}
+{% if 0 < sheet.count(4) < sheet.total %}{% set _ = which.append(("exam", "老师说会考的 %d 个" % sheet.count(4))) %}{% endif %}
+{% set _ = which.append(("unseen", "还没看过的")) %}
+{% call print_card(files ~ "/docx" if files else "", "印出来是白底黑字，★ 是老师说会考的。遮住的答案也会印出来。", parts, which, fields={} if ai else {"mode": mode}) %}
+{% if ai %}<button class="btn line" name="checked" value="1">每条都带出处的 Word</button><a class="btn line" data-file href="{{ files }}/markdown">Markdown</a><a class="btn line" data-file href="{{ files }}/markdown?checked=1">带出处的 Markdown</a>
+{% else %}<a class="btn line" data-file href="{{ files }}/markdown?mode={{ mode }}">Markdown</a>{% endif %}
+{% endcall %}

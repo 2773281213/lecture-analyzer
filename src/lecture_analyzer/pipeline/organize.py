@@ -12,19 +12,22 @@ import logging
 import shutil
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..books import course_dir, export_course, lecture_dir, work_dir
 from ..exam_plans import ExamPlanStore, plan_block
+from ..handoff.package import remove_packages
+from ..handoff.store import HandoffStore
 from ..jobs import (
-    Job, cancel_orphans, ensure_idle, ensure_unblocked, lecture_blockers, material_blockers, reading_jobs,
+    Job, cancel_orphans, ensure_idle, ensure_unblocked, lecture_blockers, material_blockers, organizing, reading_jobs,
 )
 from ..knowledge import CourseMemory
 from ..library import Course, Lecture, Library, LibraryError, downstream_steps
 from ..locks import UI_WAIT, discard, hold, lecture_lock, material_lock, materials_lock, memory_lock
 from ..materials import Material, MaterialStore
 from ..qa_attachments import root_of as qa_attachments_root
+from ..recordings import RecordingMissing, missing_recordings, missing_text
 from .ingest import material_dir, remove_material
 from .integrate import restore_prefix
 
@@ -47,7 +50,7 @@ class DeleteResult:
 @contextmanager
 def lecture_free(library: Library, data_dir: Path, lecture: Lecture, action: str) -> Iterator[None]:
     """拿着这一讲的讲锁执行：此刻没有任务在处理这一讲，也没有别的任务点名用到它；否则说明原因。"""
-    busy = f"第 {lecture.seq} 讲正在后台处理，请等这一讲处理完，或在「后台任务」里暂停或取消后再{action}"
+    busy = f"第 {lecture.seq} 讲正在整理，等它做完，或者在「处理记录」里点「停一下」，再{action}"
     with hold(lecture_lock(data_dir, lecture.id), wait=0, busy=busy):
         ensure_unblocked(lecture_blockers(library, lecture), f"第 {lecture.seq} 讲", action)
         yield
@@ -56,7 +59,32 @@ def lecture_free(library: Library, data_dir: Path, lecture: Lecture, action: str
 def memory_free(data_dir: Path, course: Course, action: str) -> AbstractContextManager[None]:
     """拿着这门课的课程记忆锁执行：后台任务正在整合课程记忆或导出整门课时，等几秒还不行就说明原因。"""
     return hold(memory_lock(data_dir, course.id), wait=UI_WAIT,
-                busy=f"「{course.name}」正在后台整合课程记忆或导出，请过一会儿再{action}")
+                busy=f"「{course.name}」正在后台给知识点分章或导出，请过一会儿再{action}")
+
+
+def rename_course(library: Library, data_dir: Path, course: Course, name: str) -> Course:
+    """改课名，连导出的文件夹一起改；任何一步做不成就都不改。
+
+    正在整理录音时不改：每做完一讲就要导出一次，文件夹不能在它手里换名字。
+    """
+    if organizing(library, course):
+        raise LibraryError("课名没有改：正在整理录音，做完就能改")
+    with memory_free(data_dir, course, "改名"):
+        old, new = course_dir(data_dir, course), course_dir(data_dir, replace(course, name=name))
+        moving = old.is_dir() and old != new
+        if moving and new.exists() and not new.samefile(old):  # 只改大小写时，新旧是同一个文件夹
+            raise LibraryError(f"书库里已经有一个叫「{new.name}」的文件夹，换一个名字")
+        if moving:
+            try:
+                old.rename(new)
+            except OSError:
+                raise LibraryError("没有改名：导出的文件夹正被别的软件打开，关掉再试一次") from None
+        try:
+            return library.rename_course(course.id, name)
+        except LibraryError:
+            if moving:
+                new.rename(old)
+            raise
 
 
 def rerun_step_for_move(source: Course, target: Course) -> str:
@@ -102,6 +130,10 @@ def move_lecture(
     with (lecture_free(library, data_dir, lecture, "移动"), memory_free(data_dir, first, "移动讲"),
           memory_free(data_dir, second, "移动讲")):
         ensure_unblocked(reading_jobs(library, target), f"「{target.name}」", "把讲移进来")
+        if rerun_step_for_move(source, target) == "transcribe" and (
+                missing := missing_recordings(data_dir, lecture, ["transcribe"])):
+            raise RecordingMissing(f"没有移动：「{target.name}」的授课语言不一样，移过去要重新听写，但{missing_text(missing)}。"
+                                   "把录音放回原处再移")
         return _move(library, data_dir, lecture, source, target, seq)
 
 
@@ -168,12 +200,12 @@ def delete_materials(library: Library, data_dir: Path, course: Course, materials
     ordered = sorted({material.id: material for material in materials}.values(), key=lambda item: item.id)
     with ExitStack() as stack:
         for material in ordered:
-            busy = (f"「{material.title}」正在后台处理（识别、拆题或对应知识点），请等它处理完，"
-                    "或在「后台任务」里暂停或取消后再删除")
+            busy = (f"「{material.title}」正在识别，等它做完，"
+                    "或者在「处理记录」里点「停一下」，再删除")
             stack.enter_context(hold(material_lock(data_dir, material.id), wait=0, busy=busy))
             ensure_unblocked(material_blockers(library, course, material.id), f"「{material.title}」", "删除")
         stack.enter_context(hold(materials_lock(data_dir, course.id), wait=UI_WAIT,
-                                 busy=f"「{course.name}」正在后台导入资料，请等导入完再删除资料"))
+                                 busy=f"「{course.name}」正在加课件，等它加完再删"))
         store = MaterialStore(library)
         result = MaterialsDeleted(set(), [])
         for material in ordered:
@@ -207,7 +239,9 @@ def delete_course(library: Library, data_dir: Path, course: Course) -> None:
                 != {material.id for material in MaterialStore(library).list(course)}):
             raise LibraryError("课程内容刚有变动（例如刚导入了资料），请再删除一次")
         ensure_idle(library, course, "删除课程")  # 等锁期间可能有任务排队进来
+        handoff_ids = [handoff.id for handoff in HandoffStore(library).list(course)]
         library.delete_course(course.id)
+        remove_packages(data_dir, course, handoff_ids)
         for lecture in lectures:
             shutil.rmtree(work_dir(data_dir, lecture.id), ignore_errors=True)
         for material in materials:

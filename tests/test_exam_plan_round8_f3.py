@@ -10,6 +10,7 @@ from lecture_analyzer.config import AppConfig, PathsConfig
 from lecture_analyzer.exam_plans import ExamPlan, PlanChapterWeight
 from lecture_analyzer.web import create_app
 
+from .conftest import REPO_ROOT
 from .test_review_types import _chapter_course, _confirm
 from .test_web import BASE
 
@@ -37,6 +38,7 @@ def test_f3_deleting_all_groups_re_enables_save_buttons(tmp_path):
     assert re.search(r'name="action" value="confirm"[^>]*disabled', page)
     assert re.search(r'name="action" value="save"[^>]*disabled', page)
     # 前端脚本：删光非空分组名后恢复按钮；重新有非空组名时再次禁用
-    assert "refreshSaveButtons" in page
-    assert 'querySelectorAll(\'input[name="cw_name"]\')' in page
+    script = (REPO_ROOT / "src/lecture_analyzer/web/static/lesson.js").read_text(encoding="utf-8")
+    assert "refreshSaveButtons" in script
+    assert 'querySelectorAll(\'input[name="cw_name"]\')' in script
     library.close()

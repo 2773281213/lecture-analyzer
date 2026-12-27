@@ -37,7 +37,9 @@ from ..base import (
     AudioPart,
     EmptyResponseError,
     ImagePart,
+    InputTooLargeError,
     LLMError,
+    ModelUnavailableError,
     RefusalError,
     TextPart,
     Usage,
@@ -214,6 +216,7 @@ class AcpSpec:
     # cancel 路径保留；只有在 A-9 / A-12 / A-13 实测确认 tool_call 通知可靠且误触发可接受后，
     # 才可把对应渠道（如 agy）从 observe 切换为 cancel。实测前默认 observe，只记录并计数。
     tool_call_policy: Literal["cancel", "observe"] = "observe"
+    max_prompt_bytes: int = 0  # 0 = 未知，不限制
 
 
 # agy 的规格：⚠ 告警过滤、设模型方式（set_model 优先，set_config_option 回退）、恢复/清理方式都写在这里
@@ -234,6 +237,9 @@ AGY_SPEC = AcpSpec(
     models_command=("models",),
     logger_name="antigravity",
     login_hint="agy",
+    # agy acp 对一条 session/prompt 只保留前约 191.5 KB（所有文本块合计，UTF-8 字节），
+    # 其余静默丢弃且 stopReason 仍是 end_turn；这里留出余量。
+    max_prompt_bytes=180_000,
     # 待实测 A-9 / A-12 / A-13：确认 tool_call 通知时机与频率、增量字段和权限拦截行为前，
     # agy 先 observe 止损（只记录并计数）；满足方案前置条件后再评估是否改回 cancel。
     tool_call_policy="observe",
@@ -531,6 +537,24 @@ def _plan_model_switch(
     return target, group, effort, needs_switch
 
 
+def _unknown_model_message(
+    exc: LLMError,
+    requested_model: str,
+    config_options: list[dict[str, Any]] | None,
+    spec: AcpSpec,
+) -> ModelUnavailableError:
+    """把 ACP 的 Unknown model ID 转成用户可处理的型号不可用错误。"""
+    _, available = _option_values(config_options or [], spec.model_config_id)
+    choices = f"当前可选型号：{'、'.join(available)}。" if available else ""
+    return ModelUnavailableError(
+        f"请求的型号「{requested_model}」已不可用（{exc}）。{choices}请到设置页换一个型号"
+    )
+
+
+def _is_unknown_model(exc: BaseException) -> bool:
+    return "unknown model id" in str(exc).lower()
+
+
 def _set_session_model(
     client: _AcpClient,
     profile: Any,
@@ -542,22 +566,33 @@ def _set_session_model(
     config_options: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """按规格设置会话模型；返回服务端回传的最新 configOptions（没有则返回空列表）。"""
+    requested_model = str(getattr(profile, "model", "") or target_model)
     if spec.model_setter == "config_option_group":
         prefix = list(model_group or spec.model_group)
         value: Any = _group_option_value(config_options or [], spec.model_config_id, [*prefix, target_model])
-        resp, _ = client.call(
-            "session/set_config_option",
-            {"sessionId": session_id, "configId": spec.model_config_id, "value": value},
-        )
-        _check_rpc_error(resp, profile, client.stderr_text)
+        try:
+            resp, _ = client.call(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": spec.model_config_id, "value": value},
+            )
+            _check_rpc_error(resp, profile, client.stderr_text)
+        except LLMError as exc:
+            if _is_unknown_model(exc):
+                raise _unknown_model_message(exc, requested_model, config_options, spec) from exc
+            raise
         updated = (resp.get("result") or {}).get("configOptions")
         return updated if isinstance(updated, list) else []
     if spec.model_setter == "config_option":
-        resp, _ = client.call(
-            "session/set_config_option",
-            {"sessionId": session_id, "configId": spec.model_config_id, "value": target_model},
-        )
-        _check_rpc_error(resp, profile, client.stderr_text)
+        try:
+            resp, _ = client.call(
+                "session/set_config_option",
+                {"sessionId": session_id, "configId": spec.model_config_id, "value": target_model},
+            )
+            _check_rpc_error(resp, profile, client.stderr_text)
+        except LLMError as exc:
+            if _is_unknown_model(exc):
+                raise _unknown_model_message(exc, requested_model, config_options, spec) from exc
+            raise
         updated = (resp.get("result") or {}).get("configOptions")
         return updated if isinstance(updated, list) else []
     # set_model_with_fallback：session/set_model 优先，旧版不支持时回退 set_config_option
@@ -568,14 +603,39 @@ def _set_session_model(
         if isinstance(updated, list):
             return updated
         return []
-    except LLMError:
+    except LLMError as exc:
+        set_model_error = exc
+    try:
         resp, _ = client.call(
             "session/set_config_option",
             {"sessionId": session_id, "configId": spec.model_config_id, "value": target_model},
         )
         _check_rpc_error(resp, profile, client.stderr_text)
-        updated = (resp.get("result") or {}).get("configOptions")
-        return updated if isinstance(updated, list) else []
+    except LLMError as exc:
+        # 两次都失败：只要有一次明确说型号不存在，就按型号不可用报，不让另一次的笼统报错盖住原因
+        for error in (set_model_error, exc):
+            if _is_unknown_model(error):
+                raise _unknown_model_message(error, requested_model, config_options, spec) from exc
+        raise
+    updated = (resp.get("result") or {}).get("configOptions")
+    return updated if isinstance(updated, list) else []
+
+
+def _check_prompt_size(spec: AcpSpec, blocks: Any) -> None:
+    """在写管道前拦住超过 ACP 单条消息上限的文本（只统计 text 块，按 UTF-8 字节）。"""
+    limit = spec.max_prompt_bytes
+    if not limit:
+        return
+    actual = sum(
+        len(str(block.get("text") or "").encode("utf-8"))
+        for block in (blocks or ())
+        if isinstance(block, Mapping) and block.get("type") == "text"
+    )
+    if actual > limit:
+        raise InputTooLargeError(
+            f"单条消息过大：实际约 {actual / 1024:.1f} KB，上限 {limit / 1024:.1f} KB；"
+            "请减少资料或换用没有这个限制的模型"
+        )
 
 
 def _audio_ext(mime_type: str) -> str:
@@ -1203,6 +1263,7 @@ def _run_acp_turn(
         with _prepare_prompt_blocks(
             request, parent_dir=cwd, has_workspace=False, guard_ref=guard_ref, cwd=Path(cwd),
         ) as prompt_blocks:
+            _check_prompt_size(spec, prompt_blocks)
             prompt_resp, raw_chunks = client.call(
                 "session/prompt",
                 {"sessionId": session_id, "prompt": prompt_blocks},

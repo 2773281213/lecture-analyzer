@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from urllib.parse import quote
 
 from lecture_analyzer.asr.base import Segment
@@ -21,7 +22,7 @@ from lecture_analyzer.pipeline.review import (
 from lecture_analyzer.pipeline.validate import validate_signals
 from lecture_analyzer.schemas import LectureNotes, ReviewChapter
 
-from .conftest import RoutingProvider, make_profile
+from .conftest import REPO_ROOT, RoutingProvider, dialog, make_profile
 from .test_pipeline_run import _run
 from .test_web_analysis import _client
 
@@ -168,12 +169,27 @@ def test_b1_4_non_blocking_fonts_katex_macro_and_print_purification(m1_env):
     # 下载、打印按钮与打印净化类
     assert f'/lectures/{m1_env.lecture_id}/markdown' in lec_html
     assert f'/lectures/{m1_env.lecture_id}/srt' in lec_html
-    assert 'id="organize" class="block no-print"' in lec_html
-    assert 'id="manage" class="block no-print"' in lec_html
-    assert 'id="processing" class="block no-print"' in lec_html
+    manage = dialog(lec_html, "manage")  # 管理的几块都收进弹框，打印时整个不印
+    # 打印和看重点是同一个小窗，「管理这一讲」里只有打开它的那一行
+    card = dialog(lec_html, "export")
+    assert 'data-dialog="export"' in manage and "data-print>直接打印</button>" in card and "data-print>" not in manage
+    assert f'action="/lectures/{m1_env.lecture_id}/docx"' in card and "存成 Word</button>" in card
+    word = client.get(f"/lectures/{m1_env.lecture_id}/docx?size=12")
+    assert word.status_code == 200 and word.content[:2] == b"PK" and ".docx" in word.headers["content-disposition"]
+    assert 'id="organize"' in manage and 'id="processing"' in manage
 
     rev_html = client.get(f"/courses/{m1_env.course_id}/review").text
     assert f'/courses/{m1_env.course_id}/review/markdown' in rev_html
-    assert "window.print()" in rev_html
-    assert 'class="review-toggle no-print"' in rev_html
+    # 看重点：打印在顶上那个按钮的小窗里，脚本在 review.js；「标成看过」不进打印
+    assert "data-print>直接打印</button>" in dialog(rev_html, "export")
+    static = REPO_ROOT / "src" / "lecture_analyzer" / "web" / "static"
+    assert "window.print()" in (static / "ui.js").read_text(encoding="utf-8")
+    assert all("lec.printing(" in (static / name).read_text(encoding="utf-8") for name in ("review.js", "lecture.js"))
+    review = (static / "review.css").read_text(encoding="utf-8").split("@media print")[-1]
+    assert ".mark," in review[:review.index("display: none !important")]
+    # 公用的：书脊、抽屉、小窗、提示条、听原话的小窗不印；一节课的：左边那条、播放条、时间按钮、标题旁边的按钮不印
+    shell, lesson = ((static / name).read_text(encoding="utf-8").split("@media print") for name in ("shell.css", "lesson.css"))
+    hidden = shell[1][:shell[1].index("display: none !important")]
+    assert all(name in hidden for name in (".spine", ".flap", ".card", ".toast", ".dock", ".no-print"))
+    assert re.search(r"\.side, \.player, #notice,[^{}]*\.time,[^{}]*\{ display: none !important; \}", lesson[-1])
     assert "/static/vendor/katex/katex.min.css?v=" in rev_html

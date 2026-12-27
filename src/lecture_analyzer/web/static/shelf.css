@@ -1,0 +1,181 @@
+/* 首页：一层一层的书架。最大那本是现在最该看的，其他课站在旁边。零件和变量在 shell.css */
+
+.shelf { container: shelf / inline-size; overflow-x: clip; min-height: 100vh; display: flex; flex-direction: column; }
+.shelf main { flex: 1; display: flex; flex-direction: column; padding-bottom: 1.75rem; }
+.shelf main > div { flex: 1; display: flex; flex-direction: column; }
+.top { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: .25rem; padding: 1.25rem 3rem .25rem; }
+.brand { display: flex; align-items: center; gap: .6rem; font: 900 1.25rem/1 var(--font-slip); margin-right: auto; white-space: nowrap; }
+.brand svg { width: 1.625rem; height: 1.625rem; fill: currentColor; }
+.top .find { flex: 0 1 14rem; margin-inline: .75rem .5rem; }
+.top .now { min-height: var(--tap); padding: 0 .75rem; color: var(--text-2); }
+.top .now:hover { background: var(--hover); }
+
+/* ---------- 第一层 ---------- */
+/* --bh 是大书多高：再怎么小，也不能高过窗口剩下的地方，最底下的实心按钮要整个在第一屏里 */
+.stage { --fit: calc(100vh - 5.5rem); --bh: min(44rem, max(100vh - 11.25rem, min(32rem, var(--fit)))); position: relative; flex: 1; display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-rows: 1fr auto; column-gap: 3rem; padding: .75rem 3rem 0; }
+/* 搁板 */
+.stage::before, .tier::before { content: ""; position: absolute; inset: auto 0 0; height: 3.5rem; background: linear-gradient(var(--plank-top) 0 2px, var(--plank) 2px); box-shadow: 0 1rem 1.5rem -.5rem rgb(var(--shade) / var(--shade-a)); }
+.stand { --slip-top: .7; position: relative; display: flex; flex-direction: column; justify-content: flex-end; min-width: 0; }
+.label { position: relative; min-height: 3.5rem; display: flex; flex-wrap: wrap; align-content: center; align-items: center; gap: 0 .75rem; font-size: var(--t-note); line-height: 1.35; color: var(--text-2); }
+.label .btn { font-size: var(--t-note); padding-inline: .75rem; margin-left: -.25rem; }
+
+/* 最大那本 */
+.first { --obi: 18rem; grid-column: 1; grid-row: 1 / 3; }
+.first.waits { --obi: 20.5rem; }
+.first .book { height: var(--bh); aspect-ratio: .73; }
+.first .art { height: 70%; }
+.first .whole { position: absolute; inset: 0; z-index: 1; }
+.first .slip { --slip-max: 5.25rem; --slip-room: calc(var(--bh) - var(--obi)); position: absolute; left: 2.5rem; top: 0; }
+.first .slip.two { --slip-max: 3.25rem; }
+[data-cover="virus"] > .book > .art { left: 15%; width: 95%; top: -1%; }
+/* 腰带 */
+.obi { position: absolute; z-index: 2; inset: auto 0 0; background: var(--deep); padding: 1.4rem 1.75rem 1.75rem 2.5rem; box-shadow: 0 -.25rem .75rem rgb(0 0 0 / .28); pointer-events: none; }
+.obi :is(.btn, form) { pointer-events: auto; }
+.obi .where { font-size: var(--t-note); line-height: 1.5; color: rgb(255 255 255 / .84); }
+.obi .where.one { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.obi h2 { font: 700 1.5rem/1.42 var(--font-book); margin: .15rem 0 .9rem; text-wrap: pretty; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.obi .why { font-size: var(--t-note); line-height: 1.55; color: rgb(255 255 255 / .84); margin-top: -.5rem; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; }
+.obi .btn { width: 100%; }
+.obi .btn.go { margin-top: 1.1rem; min-height: 3.75rem; font-size: 1.3125rem; white-space: normal; background: #f7f7f5; color: #17181a; }
+.obi .btn.go:hover:not(:disabled) { background: #ffffff; box-shadow: 0 0 0 3px rgb(255 255 255 / .35); }
+.obi .btn.plain { color: #fff; margin-top: .35rem; }
+.obi .btn.plain:hover { background: rgb(255 255 255 / .12); }
+.obi .or { display: flex; gap: .5rem; }
+.obi .or > * { flex: 1; }
+.obi :focus-visible { outline-color: #fff; }
+.obi :is(.cells, .bar), .band .cells { --cell: rgb(255 255 255 / .28); --cell-on: #ffffff; }
+/* 夹在书里的纸条 */
+.tab-note { position: absolute; right: 2rem; top: 0; z-index: 1; background: var(--slip); color: var(--slip-on); font-weight: 700; font-size: 1.125rem; line-height: 1.3; padding: .9rem .9rem .8rem; border-radius: 0 0 .25rem .25rem; box-shadow: 0 .2rem .5rem rgb(0 0 0 / .35); }
+/* 一门课都没有：一本虚线的空书 */
+.book.blank { background: none; box-shadow: none; border: 2px dashed var(--edge); }
+.blank::after { display: none; }
+.blank .obi { background: none; box-shadow: none; inset: 0; display: flex; flex-direction: column; justify-content: center; padding-inline: 2.5rem; }
+.blank .obi .why { color: var(--text-2); font-size: 1rem; }
+.blank .obi .btn.go { background: var(--go); color: var(--go-on); }
+.blank .obi h2 { font-size: 1.875rem; font-weight: 900; }
+
+/* 右上：老师自己说的，为什么现在该看它 */
+.say { grid-column: 2; grid-row: 1; align-self: center; padding: .5rem 0 1.75rem; max-width: 36rem; }
+.say blockquote { font: 600 1.375rem/1.75 var(--font-said); text-wrap: pretty; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+.say p { margin-top: .6rem; color: var(--text-2); font-size: var(--t-note); }
+.say.left p { margin: 0; color: var(--text); font-size: 1.1875rem; line-height: 1.6; }
+.say.left ul { list-style: none; margin-top: .6rem; padding: 0; }
+.say.left li { font-size: 1.0625rem; line-height: 1.9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.say.left:hover li { text-decoration: underline; text-decoration-color: var(--edge); text-underline-offset: .3em; }
+
+/* ---------- 小书 ---------- */
+.rest { grid-column: 2; grid-row: 2; display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0 2.5rem; align-items: end; justify-items: start; }
+/* 小书不高过大书的六成，字调大以后也留得出右上那句话的地方 */
+.rest .stand, .tier .stand { width: 100%; max-width: min(19rem, calc(var(--bh, 44rem) * .44)); }
+.rest .book, .tier .book { container-type: size; aspect-ratio: .74; width: 100%; transition: translate .16s ease-out; }
+:is(.rest, .tier) .book:hover { translate: 0 -.375rem; }
+:is(.rest, .tier) .slip { --slip-max: 2.375rem; --slip-room: calc(100cqh - 6.25rem); position: absolute; z-index: 1; left: 1.6rem; top: 0; }
+:is(.rest, .tier) .slip.two { --slip-max: 1.75rem; }
+.band { position: absolute; inset: auto 0 0; background: var(--deep); padding: .7rem 1rem .85rem 1.6rem; font-size: var(--t-note); line-height: 1.45; }
+.band b { display: block; font-size: 1.0625rem; font-weight: 700; }
+.band .cells { margin-top: .5rem; height: .375rem; }
+/* 往下的每一层，一层四本 */
+.tier { position: relative; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0 2.5rem; align-items: end; padding: 2.5rem 3rem 0; }
+.tier .stand { max-width: 17rem; }
+.found { flex: none; row-gap: 2rem; }
+.found::before { display: none; }
+.found .none { grid-column: 1 / -1; padding: 3rem 0; color: var(--text-2); }
+
+/* ---------- 窄一点，或者字调大以后 ---------- */
+@container shelf (max-width: 63rem) {
+  .top { padding-inline: 2rem; }
+  .stage { column-gap: 2.25rem; padding-inline: 2rem; }
+  .rest { column-gap: 1.75rem; }
+  .tier { column-gap: 1.75rem; padding-inline: 2rem; }
+}
+/* 放不下三样并排：小书躺成一条一条的，下面每层两本 */
+@container shelf (max-width: 55rem) {
+  /* 顶上不许折成两行，折了就把大书的按钮挤出第一屏：字放不下时省略 */
+  .top { flex-wrap: nowrap; } .top .btn { flex: none; } .top .find { min-width: 4rem; }
+  .top .now { min-width: 0; } .top .now span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .stage { --bh: min(36rem, max(100vh - 25rem, min(29rem, var(--fit)))); flex: none; grid-template-rows: auto auto; column-gap: 2rem; row-gap: 1.75rem; }
+  .stage:not(:has(.rest)) { row-gap: 0; }
+  .first { grid-row: 1; }
+  .first::after { content: ""; position: absolute; z-index: -1; inset: auto -60rem 0; height: 3.5rem; background: linear-gradient(var(--plank-top) 0 2px, var(--plank) 2px); }
+  .say { padding: 0 0 4rem; }
+  .say blockquote { -webkit-line-clamp: 5; }
+  .rest { grid-column: 1 / -1; }
+  .rest, .tier { grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); gap: 1rem 2rem; }
+  :is(.rest, .tier) .stand { max-width: none; }
+  .rest.n1 .stand { max-width: 26rem; }
+  :is(.rest, .tier) .book { aspect-ratio: auto; height: 12.5rem; }
+  :is(.rest, .tier) .slip { --slip-max: 2.125rem; --slip-room: calc(100cqh - .75rem); }
+  :is(.rest, .tier) .slip.two { --slip-max: 1.5rem; }
+  .band { padding-left: 5.75rem; }
+  .stand:has(.slip.two) .band { padding-left: 7.25rem; }  /* 课名分成两列时书名签更宽 */
+}
+@container shelf (max-width: 42rem) {
+  .top { padding-inline: 1.5rem; } .top .btn { padding-inline: .6rem; gap: .35rem; }
+  .top:has(.find, .now:not([hidden])) .btn:not([href="/add"]) { font-size: 0; gap: 0; }  /* 又多出一样时，「外观」「设置」只留图标，名字读屏还念得出 */
+  .stage { grid-template-columns: minmax(0, 1fr); padding-inline: 1.5rem; }
+  .stage { --bh: min(34rem, var(--fit)); }
+  .first .book { width: 100%; aspect-ratio: auto; }
+  .say { grid-row: 2; grid-column: 1; padding: 0; }
+  .rest { grid-row: 3; }
+}
+/* 窗口矮、字又大：腰带收紧，标题最多两行，把高度留给书名和按钮。高矮只能按像素问，和上面的宽窄合着用 */
+@media (max-height: 720px) {
+  @container shelf (max-width: 55rem) {
+    .top { padding-top: .75rem; }
+    .stage { --fit: calc(100vh - 5rem); }
+    .first { --obi: 14rem; } .first.waits { --obi: 16.5rem; }
+    .obi { padding-block: .9rem 1.1rem; }
+    .obi h2 { margin-bottom: .6rem; font-size: 1.375rem; line-height: 1.35; -webkit-line-clamp: 2; }
+    .obi .why { -webkit-line-clamp: 2; }
+    .obi .btn.go { margin-top: .75rem; min-height: 3.25rem; }
+  }
+  /* 只剩一列：大书躺下来，书名在左，腰带占右边 */
+  @container shelf (max-width: 42rem) {
+    .stage { --bh: min(20rem, var(--fit)); }
+    .first .slip { left: 1.6rem; --slip-max: 3.25rem; --slip-room: calc(var(--bh) - 1rem); } .first .slip.two { --slip-max: 2rem; }
+    .first .art { width: 12rem; height: 100%; }
+    .first .obi { inset: 0 0 0 7.5rem; display: flex; flex-direction: column; justify-content: center; padding: .75rem 1.5rem; }
+    .first .blank .obi { inset: 0; padding-inline: 2.5rem; }  /* 空书架没有书名，占满整本 */
+    .first .tab-note { display: none; }  /* 考试日期书底下那一行也写着 */
+  }
+}
+
+/* ---------- 窗口最大化以后（宽 1400 以上） ---------- */
+/* 书挨着摆：空隙固定，整组书在窗口里居中，搁板照样通到两边。
+   --bh 大书多高，跟着窗口的高走；--sw 小书多宽；--g 书和书的空隙；--n 旁边站几本，书太多摆不下时小书先让 */
+@media (min-width: 1400px) {
+  @container shelf (min-width: 55rem) {
+    .stage, .tier {
+      --n: 2; --g: 3rem; --air: 12rem; --fit: calc(100vh - 5.5rem);
+      --bh: min(66rem, max(100vh - var(--air), min(32rem, var(--fit))));
+      --sw: min(var(--bh) * .48, (var(--bh) - 12.5rem) * .74, (100cqi - 6rem - var(--bh) * .73) / var(--n) - var(--g));
+    }
+    .stage:has(.rest.n3) { --n: 3; }
+    .shelf main:has(#shelves .tier) :is(.stage, .tier) { --air: 17.5rem; }  /* 下面还有一层时，让它露出一截来 */
+    /* 中间那一行正好是小书顶上到大书顶上那一截，老师的话在里面上下居中 */
+    .stage { grid-template: 1fr minmax(calc(var(--bh) - var(--sw) / .74), auto) auto / auto auto; justify-content: center; column-gap: var(--g); }
+    .first { grid-row: 1 / 4; } .say { grid-row: 2; } .rest { grid-row: 3; }
+    .stage:not(:has(.rest)) { --sw: 0rem; } .stage:not(:has(.rest, .say)) { grid-template-columns: auto; }
+    .rest { display: flex; gap: var(--g); }
+    .rest .stand { flex: none; width: var(--sw); max-width: none; }
+    /* 下面每一层四本，两头和第一层对齐 */
+    .tier { grid-template-columns: repeat(4, calc((var(--bh) * .73 + var(--sw) * 2 - var(--g)) / 4)); justify-content: center; column-gap: var(--g); }
+    .tier .stand { max-width: none; }
+
+    /* 书上的字跟着书变大 */
+    .first { --obi: max(18rem, var(--bh) * .38); } .first.waits { --obi: max(20.5rem, var(--bh) * .42); }
+    .first .slip { --slip-max: max(5.25rem, var(--bh) * .12); } .first .slip.two { --slip-max: max(3.25rem, var(--bh) * .075); }
+    .first .art { height: 74%; }
+    .obi .where { font-size: 1.0625rem; } .obi h2 { font-size: max(1.5rem, var(--bh) * .034); }
+    .obi .btn.go { min-height: max(3.75rem, var(--bh) * .084); font-size: max(1.3125rem, var(--bh) * .029); }
+    :is(.rest, .tier) .slip { --slip-max: max(2.375rem, 12.5cqw); --slip-room: calc(100cqh - 6.75rem); }
+    :is(.rest, .tier) .slip.two { --slip-max: max(1.75rem, 9cqw); }
+    .band b { font-size: 1.1875rem; }
+
+    /* 老师说会考的：压在小书上面，和小书一样宽；旁边没有书时自己站在大书右边 */
+    .say { align-self: center; padding: 0 0 1rem; max-width: 40rem; }
+    .stage:has(.rest) .say { contain: inline-size; min-width: 26rem; } .stage:not(:has(.rest)) .say { padding-bottom: 4.5rem; }
+    .say blockquote { font-size: 1.5rem; }
+    .say.left p { font-size: 1.375rem; } .say.left li { font-size: 1.1875rem; }
+  }
+}

@@ -215,7 +215,11 @@ def build_course_book(
 
 
 def export_course(library: Library, data_dir: Path, course: Course) -> dict[int, Path]:
-    """导出整门课，返回 {讲的编号: 文件夹}。"""
+    """导出整门课，返回 {讲的编号: 文件夹}。
+
+    课名重新读一遍：任务开始以后可能改过名，按旧名字导出会多出一个文件夹，以后也改不回去。
+    """
+    course = library.course_by_id(course.id)
     memory = CourseMemory(library)
     folder = course_dir(data_dir, course)
     folder.mkdir(parents=True, exist_ok=True)
@@ -322,11 +326,11 @@ def remove_review(
         raise LibraryError("按章节删除只适用于重点知识点模式")
     if question_type is not None and mode != "types":
         raise LibraryError("按题型删除只适用于按题型模式")
-    ensure_unblocked(review_blockers(library, course), f"「{course.name}」的总复习", "删除总复习")
+    ensure_unblocked(review_blockers(library, course), f"「{course.name}」的讲义", "删除")
     memory = CourseMemory(library)
     with hold(memory_lock(data_dir, course.id), wait=UI_WAIT,
-              busy=f"「{course.name}」正在后台整合课程记忆或导出，请过一会儿再删除总复习"):
-        ensure_unblocked(review_blockers(library, course), f"「{course.name}」的总复习", "删除总复习")
+              busy=f"「{course.name}」正在给知识点分章或导出，请过一会儿再删除讲义"):
+        ensure_unblocked(review_blockers(library, course), f"「{course.name}」的讲义", "删除")
         chapters_deleted = 0
         types_deleted = 0
         cleared_map = False
@@ -354,7 +358,7 @@ def remove_review(
 def remove_report(library: Library, data_dir: Path, course: Course, report: StoredReport) -> None:
     """删除一份考前报告：书库里的记录、导出的 Markdown，并更新 book.json 里的报告列表。"""
     with hold(memory_lock(data_dir, course.id), wait=UI_WAIT,
-              busy=f"「{course.name}」正在后台整合课程记忆或导出，请过一会儿再删除报告"):
+              busy=f"「{course.name}」正在后台给知识点分章或导出，请过一会儿再删除报告"):
         ReportStore(library).remove(report.id)
         (course_dir(data_dir, course) / report_filename(report)).unlink(missing_ok=True)
         export_course(library, data_dir, course)

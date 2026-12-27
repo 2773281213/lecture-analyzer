@@ -208,7 +208,7 @@ def test_set_pages_web_and_cli_respect_lecture_lock(m1_env):
     config = ["--config", str(m1_env.cfg.source)]
     with held_elsewhere(lecture_lock(m1_env.cfg.data_dir, m1_env.lecture_id)):
         refused = _post(client, f"/lectures/{m1_env.lecture_id}/pages", material=str(material.id), pages="1-2")
-        assert refused.status_code == 400 and "正在后台处理" in refused.text
+        assert refused.status_code == 400 and "正在整理，等它做完" in refused.text
         cli = CliRunner().invoke(cli_app, ["lecture", "pages", "药理学", "3", "--auto", *config])
         assert cli.exit_code == 1 and "正在后台处理" in cli.output
         with Library(_db(m1_env)) as library:

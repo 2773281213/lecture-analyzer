@@ -164,13 +164,13 @@ def test_audio_sample_and_chinese_number_parsing():
     ("8 2 4", ["824"], False),
 ])
 def test_spoken_numbers_and_audio_reply_matches_separated_digits(reply, expected_numbers, matched):
-    """听音频探针按完整序列拼接单个阿拉伯数字，小数与含多位数分组的序列整段不拼。"""
+    """听录音探针按完整序列拼接单个阿拉伯数字，小数与含多位数分组的序列整段不拼。"""
     assert _spoken_numbers(reply) == expected_numbers
     assert _audio_reply_matches(reply) is matched
 
 
 def test_ping_success_is_connectivity_and_ok_only_adds_hint(monkeypatch):
-    """D5 调整：请求成功且回复非空即连接通过；独立 OK 只用于附加提示，不用子串误判。"""
+    """D5 调整：请求成功且回复非空即能连上；独立 OK 只用于附加提示，不用子串误判。"""
     profile = make_profile(supports_effort=True)
 
     # 回复“好的。”也是有效连通结果，不再判失败，但提示未按要求回复 OK

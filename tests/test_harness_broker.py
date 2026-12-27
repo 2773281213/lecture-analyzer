@@ -1695,7 +1695,7 @@ def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
 
         thread = threading.Thread(target=slow_call)
         thread.start()
-        deadline = time.time() + 10
+        deadline = time.time() + 30
         while time.time() < deadline:
             with server._pool._inflight_lock:
                 inflight = bool(server._pool._scope_requests.get((7, "qa:1")))
@@ -1705,7 +1705,9 @@ def test_agy_cancel_grace_kills_proc(tmp_path: Path, monkeypatch):
             time.sleep(0.05)
         assert pid_file.is_file()
         assert server.cancel_scope(7, "qa:1") >= 1
-        thread.join(timeout=15)
+        # 正常约 10 秒：等回应 5 秒，关掉输入后再等 5 秒，然后强杀。上限只防卡死，留足余量，
+        # 但连同下面的 10 秒要短于假程序自己睡醒的 60 秒，这样进程没了只能是被强杀的。
+        thread.join(timeout=45)
         assert not thread.is_alive()
         assert isinstance(holder.get("exc"), HarnessCancelled) and "取消" in str(holder["exc"])
         assert pid_file.is_file()
@@ -3170,7 +3172,7 @@ def test_persistent_extract_without_ack_keeps_courseware_every_window(tmp_path: 
 
 
 def test_persistent_fallback_ack_does_not_mark_primary_courseware(tmp_path: Path, monkeypatch):
-    """主档案拒答、持久备用档案的 ack 带另一份身份：不得把课件标记写到主档案的会话上。"""
+    """主档案拒答、持久备用模型的 ack 带另一份身份：不得把课件标记写到主档案的会话上。"""
     from lecture_analyzer.course import CourseSettings
     from lecture_analyzer.llm.harness import broker as broker_mod
     from lecture_analyzer.llm.harness.guards import session_prefix_hash

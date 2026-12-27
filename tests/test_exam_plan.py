@@ -1,5 +1,6 @@
 """考试方案：先弄清这门课怎么考（题型分值、答题要求、考试范围），再按它分析知识点。"""
 
+import re
 import json
 import sqlite3
 
@@ -33,7 +34,7 @@ from lecture_analyzer.pipeline.scoring import score_course, type_fit_parts
 from lecture_analyzer.schemas import ExamPlanOutput, LectureNotes
 from lecture_analyzer.web import create_app
 
-from .conftest import LECTURE_NOTES, make_wav
+from .conftest import LECTURE_NOTES, REPO_ROOT, make_wav
 from .test_report import REVIEW, _fake_models
 from .test_web import BASE, _post
 
@@ -305,7 +306,7 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     review_calls = [c for p in created for c in p.calls if c["schema"].__name__ == "ReviewChapter"]
     assert "重点知识点讲义" in review_calls[0]["system"] and "适合题型：" in review_calls[0]["parts"][0].text
     markdown = path.read_text(encoding="utf-8")
-    assert "## 题型与分值（考试方案）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
+    assert "## 题型与分值（考试说明）：闭卷笔试" in markdown and "## 简答题（4 题 × 10 分 = 40 分，占 40%）" in markdown
     assert "### 1. 阿司匹林的剂量分段 ★★★" in markdown
     # 空题型组只在网页上说明（见下面的页面断言）：导出不写空 `## 名词解释` 标题和空组提示句
     assert "## 名词解释" not in markdown and "已经按其他题型排进本次报告" not in markdown
@@ -316,10 +317,10 @@ def test_report_is_grouped_by_question_type(m1_env, monkeypatch):
     assert "考前速记" not in markdown and "考前速记没能生成" not in "；".join(result["warnings"])
     assert "fake-model" not in markdown and "模型：" not in markdown
     page = TestClient(create_app(m1_env.cfg), base_url=BASE).get(f"/reports/{report_id}").text
-    assert "题型与分值（考试方案）" in page and "简答题要写出作用机制和临床应用" in page
+    assert ">怎么考" in page and "简答题要写出作用机制和临床应用" in page
     assert page.index('id="g-2"') < page.index('id="p-1"')
-    assert "已经按其他题型排进本次报告" in page and "没有标注适合它的知识点" in page
-    assert "所选范围内没有符合条件的候选" not in page
+    assert "已经放在别的题型里了" in page and "没有适合出这种题的考点，可以把范围选大一点" in page
+    assert "没有适合出这种题的考点。" not in page
     assert (path.parent / "考试方案.md").read_text(encoding="utf-8").startswith("# 药理学 · 考试方案（已确认）")
 
 
@@ -357,23 +358,29 @@ def test_course_page_card_save_confirm_and_skip(m1_env):
     _set(m1_env, exam_plan="unset")
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert 'id="exam-plan"' in page and "分析考试方案" in page and "不分析，直接填写" in page
+    assert 'id="exam-plan"' in page and "从录音里找" in page and '>自己填</button>' in page and "这门课不设" in page
 
     analyzed = _post(client, f"/courses/{m1_env.course_id}/exam-plan/analyze", lecture=str(m1_env.lecture_id),
                      user_text="闭卷，名词解释 5 题")
     with Library(_db(m1_env)) as library:
         job = JobStore(library).latest(1)[0]
         stored = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id))
-    assert analyzed.headers["location"] == f"/jobs/{job.id}" and job.kind == "exam_plan"
+    assert analyzed.headers["location"] == f"/courses/{m1_env.course_id}#exam-plan" and job.kind == "exam_plan"
     assert job.params == {"lecture": m1_env.lecture_id} and stored.user_text == "闭卷，名词解释 5 题"
 
+    assert "正在从录音里找老师说的考试安排" in client.get(f"/courses/{m1_env.course_id}").text
+
     with Library(_db(m1_env)) as library:  # 模拟分析结果
+        JobStore(library).cancel(job.id)
         course = library.course_by_id(m1_env.course_id)
         ExamPlanStore(library).save_draft(course, to_plan(ExamPlanOutput.model_validate(PLAN_OUTPUT),
                                                           library.lecture_by_id(m1_env.lecture_id),
                                                           library.segments(m1_env.lecture_id)).computed(), "m")
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "考试方案已分析好" in page and "原话未核对上" in page and "保存并确认" in page
+    assert "老师是这样说的，对吗？" in page and "录音里没找到这句原话，你看看对不对" in page
+    assert '<button class="btn go" form="plan-form" name="action" value="confirm">就是这样</button>' in page
+    edit = page.split('id="plan-edit"', 1)[1]
+    assert edit.startswith(" hidden") and '<button class="btn line" name="action" value="confirm">存好</button>' in edit  # 有不对的才展开表格
 
     saved = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="save", **_plan_form())
     assert saved.headers["location"] == f"/courses/{m1_env.course_id}#exam-plan"
@@ -392,7 +399,7 @@ def test_course_page_card_save_confirm_and_skip(m1_env):
                       **_plan_form())
     with Library(_db(m1_env)) as library:
         job = JobStore(library).latest(1)[0]
-    assert confirmed.headers["location"] == f"/jobs/{job.id}"
+    assert confirmed.headers["location"] == f"/courses/{m1_env.course_id}#chapters"
     assert job.kind == "run" and job.params == {"force": ["extract"], "lectures": []}  # 已整理过的讲按方案重新整理
     assert _course(m1_env).exam_plan == "confirmed"
 
@@ -552,8 +559,8 @@ def test_phantom_other_cleanup_rebase_exception_only_for_verified_blank_rows(m1_
     token = client.app.state.csrf_token
     before = client.get(f"/courses/{m1_env.course_id}").text
     assert 'id="phantom-other"' in before
-    assert "一键清理这 2 条空白「其他」行" in before
-    assert "不会重新整理已有笔记、无模型费用" in before
+    assert "清掉这 2 行" in before
+    assert "不用重写笔记" in before
     assert f'<form id="clean-other-form" method="post" action="/courses/{m1_env.course_id}/exam-plan/clean-other"' in before
     clean_form_html = before.split('id="clean-other-form"', 1)[1].split("</form>", 1)[0]
     assert f'name="csrf" value="{token}"' in clean_form_html
@@ -578,14 +585,14 @@ def test_phantom_other_cleanup_rebase_exception_only_for_verified_blank_rows(m1_
         assert stale_note_lectures(library, course) == []
 
     after = client.get(f"/courses/{m1_env.course_id}").text
-    assert "已清理 2 条旧版空白「其他」题型；已有笔记无需重新整理（按题型复习会自动归类），不产生额外费用" in after
+    assert "清掉了 2 行空白的「其他」，笔记不用重写" in after
     assert 'id="phantom-other"' not in after and 'id="clean-other-form"' not in after
-    assert "的笔记按旧版考试方案整理" not in after
+    assert "还是按旧的" not in after
 
     # 再次提交：提示无需清理
     again = _post(client, url)
     assert again.status_code == 303
-    assert "没有需要清理的空白「其他」题型行" in client.get(f"/courses/{m1_env.course_id}").text
+    assert "没有空白的「其他」，没有改动" in client.get(f"/courses/{m1_env.course_id}").text
 
 
 def test_clean_phantom_other_preserves_unconfirmed_edits_and_genuinely_stale_notes(m1_env):
@@ -604,7 +611,7 @@ def test_clean_phantom_other_preserves_unconfirmed_edits_and_genuinely_stale_not
         ExamPlanStore(library).save_draft(course, draft_plan, "m")
     assert _post(client, url).status_code == 303
     draft_page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "方案尚未确认，请点「保存并确认」使清理生效" in draft_page
+    assert "清掉了 1 行空白的「其他」，点「存好」才算数" in draft_page
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         stored = ExamPlanStore(library).get(course)
@@ -758,7 +765,7 @@ def test_rest_group_and_effective_conditions():
     gone = _rules_plan(chapter_weights=[PlanChapterWeight(label="前六章", chapter_range="1-6", chapters=["总论", "已删章"],
                                                           percent=100)])
     rules = allocation_rules(gone, chapters)
-    assert not rules.active and any("已不存在" in w and "复核" in w for w in rules.warnings)
+    assert not rules.active and any("「前六章」有的章已经不在现在的分章里" in w and "复核" in w for w in rules.warnings)
     assert any("已删章" in reason and "核对章节归组" in reason for reason in rules.reasons)
     # 组里唯一绑定的章名也消失了：仍要列出缺失名，而不是笼统说未选择
     gone_only = _rules_plan(chapter_weights=[PlanChapterWeight(label="前六章", chapter_range="1-6",
@@ -806,7 +813,7 @@ def test_exclusive_and_min_per_chapter_and_unconfirmed_rules_suspend():
     # M3：方案有未确认修改时三项规则都不生效
     both = _rules_plan(single_type_per_kp=True, chapter_weights=only.chapter_weights)
     rules = allocation_rules(both, chapters, has_unconfirmed_edits=True)
-    assert not rules.active and rules.reasons == ("方案有未确认的修改，规则暂停生效，请点保存并确认",)
+    assert not rules.active and rules.reasons == ("改过以后还没点「存好」",)
 
 
 def test_rule_only_change_does_not_stale_notes_but_is_unconfirmed_until_confirm(m1_env):
@@ -909,14 +916,14 @@ def test_rules_form_save_validation_and_rest_computed(m1_env):
         store.save_edit(course, bound)
     form2 = _plan_form(cw_ref=["0", ""], cw_name=["前几章", ""], cw_range=["1-1", ""], cw_percent=["100", ""])
     rejected = _post(client, url, action="save", **form2)
-    assert rejected.status_code == 400 and "课程章节已更新，请刷新页面后重新核对分组" in rejected.text
+    assert rejected.status_code == 400 and "考点重新分过章了，刷新以后再选一遍" in rejected.text
     with Library(_db(m1_env)) as library:
         plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
     assert plan.chapter_weights[0].chapters == ["药理学总论"]
     form3 = _plan_form(cw_ref=["0", ""], cw_name=["前几章", ""], cw_range=["1-1", ""], cw_percent=["100", ""],
                        ch_name=["药理学总论"], ch_group=[""])
     unassigned = _post(client, url, action="save", **form3)
-    assert unassigned.status_code == 400 and "还没有选择所属分组" in unassigned.text
+    assert unassigned.status_code == 400 and "还没有算进哪一行" in unassigned.text
     with Library(_db(m1_env)) as library:
         plan = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan
     assert plan.chapter_weights[0].chapters == ["药理学总论"]
@@ -934,14 +941,14 @@ def test_plan_page_fill_rules_prefills_without_saving_and_shows_binding_table(m1
         ExamPlanStore(library).save_draft(course, plan, "m")
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "发现 2 条可以转成程序规则的重点" in page
-    assert f'href="/courses/{m1_env.course_id}?fill_rules=1#exam-plan">填入规则</a>' in page
-    assert "章节归组" in page and "药理学总论" in page
-    assert 'name="cw_name" maxlength="40" value="前6章"' not in page  # 未点填入规则：表单里没有建议
+    assert "老师的话里有 2 条能直接用来分配题目" in page
+    assert f'href="/courses/{m1_env.course_id}?fill_rules=1#exam-plan">填进表格</a>' in page
+    assert "各章占多少分？" in page and "药理学总论" in page
+    assert 'name="cw_name" value="前6章"' not in page  # 未点填入规则：表单里没有建议
     filled = client.get(f"/courses/{m1_env.course_id}?fill_rules=1").text
-    assert 'name="cw_name" maxlength="40" value="前6章"' in filled
-    assert 'value="1-6"' in filled and 'value="50"' in filled and 'name="cw_percent" inputmode="decimal" value="50"' in filled
-    assert "已选" in filled and "可考" in filled
+    assert 'name="cw_name" value="前6章"' in filled
+    assert 'value="1-6"' in filled and 'value="50"' in filled and 'name="cw_percent" value="50"' in filled
+    assert 'data-points="' in filled and "其余各章" in filled  # 每一段有几个考点由脚本写出来
     assert 'name="single_type_per_kp" value="1" checked' in filled
     # GET 只预填表单，不写库，原 focus 文本保留
     with Library(_db(m1_env)) as library:
@@ -962,15 +969,15 @@ def test_plan_page_shows_unconfirmed_line_and_readonly_rules_and_binding_alert(m
         course, _ = store.confirm(library.course_by_id(course.id))
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "章节分值分布" in page and "生效" in page and "同一知识点只出一种题型" in page
-    assert "当前有未确认的修改" not in page
+    assert "各章占多少分（在用）" in page and "<dt>出题规则（在用）</dt><dd>同一个考点只出一种题</dd>" in page
+    assert "改过以后还没存好" not in page
     # 只保存一个规则修改：未确认 → 规则暂停生效并提示
     with Library(_db(m1_env)) as library:
         course = library.course_by_id(m1_env.course_id)
         stored = ExamPlanStore(library).get(course)
         ExamPlanStore(library).save_edit(course, stored.plan.model_copy(update={"min_per_chapter": 1}))
     page = client.get(f"/courses/{m1_env.course_id}").text
-    assert "当前有未确认的修改" in page and "规则暂停生效，请点保存并确认" in page
+    assert "改过以后还没存好" in page and "还没用上：改过以后还没点「存好」" in page
 
 
 def test_reanalyze_preserves_bound_chapters(m1_env):
@@ -1153,7 +1160,7 @@ def test_web_plan_prefill_roundtrip_rebases_with_zero_share_plan(m1_env):
         assert context["exam_plan_form"].single_type_per_kp
     client = _client(m1_env)
     page = client.get(f"/courses/{m1_env.course_id}?fill_rules=1").text
-    assert 'name="cw_name" maxlength="40" value="前6章"' in page
+    assert 'name="cw_name" value="前6章"' in page
     fields = _PlanFormParser().parse(page)
     assert fields.get("cw_name") and fields.get("single_type_per_kp") == ["1"]
     response = _post(client, f"/courses/{m1_env.course_id}/exam-plan/save", action="confirm", **fields)
@@ -1434,15 +1441,15 @@ def test_renamed_chapter_is_not_preselected_into_rest_and_requires_explicit_choi
     context = plan_context(library, course)
     rows = {row["name"]: row["group"] for row in context["exam_plan_chapters"]}
     assert rows["第二章（新版）"] == "" and rows["第一章"] == "前两章"
-    assert "第二章" in context["exam_plan_chapter_warning"] and "已不存在" in context["exam_plan_chapter_warning"]
+    assert "第二章" in context["exam_plan_chapter_warning"] and "已经不在" in context["exam_plan_chapter_warning"]
     cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     page = client.get(f"/courses/{course.id}").text
-    assert "请选择" in page and "绑定的章节在课程记忆中已不存在" in page and "第二章" in page
+    assert "<option value=\"\">选一章</option>" in page and "这几章已经不在考点的分章里" in page and "第二章" in page
     fields = _fields_from_context(context)
     bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fields)
     assert bad.status_code == 400
-    assert "还没有选择所属分组" in bad.text and "第二章（新版）" in bad.text
+    assert "还没有算进哪一行" in bad.text and "第二章（新版）" in bad.text
     assert "r0" not in bad.text and "n0" not in bad.text
     # 用户显式把未归组的章选进其余章节后才能保存，绑定和规则生效
     fixed = {key: list(value) for key, value in fields.items()}
@@ -1472,8 +1479,10 @@ def test_removed_group_or_unfilled_new_row_returns_readable_error_without_intern
     cfg = m1_env.cfg.model_copy(update={"root": tmp_path, "paths": PathsConfig(data_dir=tmp_path)})
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     page = client.get(f"/courses/{course.id}").text
-    assert "button.cw-remove" in page and "option.remove()" in page and 'select.value = ""' in page
-    assert "nextElementSibling" in page  # H1：删分组行时同时清掉后面的汇总行与出处行
+    assert client.get(f"/courses/{course.id}").status_code == 200
+    script = (REPO_ROOT / "src/lecture_analyzer/web/static/lesson.js").read_text(encoding="utf-8")
+    # 删掉一段、改了一段以后，每一章算在哪一段由脚本按现在选的重算，不会留着指向删掉的那一段
+    assert 'if (li.matches("[data-span]")) weights.change();' in script and 'owner.value = row ? get(row, "id").value : wanted ?' in script
     fields = _fields_from_context(context)
     # 删除 r0 整行字段，但章节下拉仍指向 r0
     deleted = {key: list(value) for key, value in fields.items()}
@@ -1481,14 +1490,14 @@ def test_removed_group_or_unfilled_new_row_returns_readable_error_without_intern
         deleted[key] = deleted[key][1:]
     bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **deleted)
     assert bad.status_code == 400
-    assert "第1章《第一章》选择的分组已删除或未填写名称" in bad.text
+    assert "第1章《第一章》原来在的那一行删掉了" in bad.text
     assert "r0" not in bad.text and "n0" not in bad.text
     # 选了未填写的空白新行 n0
     blank = {key: list(value) for key, value in fields.items()}
     blank["ch_group"] = ["r0", "n0"]
     bad = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **blank)
     assert bad.status_code == 400
-    assert "第2章《第二章》选择的分组已删除或未填写名称" in bad.text
+    assert "第2章《第二章》原来在的那一行删掉了" in bad.text
     assert "n0" not in bad.text
 
 
@@ -1533,7 +1542,7 @@ def test_renamed_chapter_requires_explicit_group_even_when_group_name_or_percent
     def rejected(changed):
         response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **changed)
         assert response.status_code == 400, response.text
-        assert "第二章（新版）" in response.text and "还没有选择所属分组" in response.text
+        assert "第二章（新版）" in response.text and "还没有算进哪一行" in response.text
         assert store.get(course).plan.model_dump_json() == before
 
     renamed = {key: list(value) for key, value in fields.items()}
@@ -1655,7 +1664,7 @@ def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_dele
     text = exported()
     assert "考试方案（已确认）" in text.splitlines()[0] and "尚未确认，暂停执行" not in text
     page = client.get(f"/courses/{course.id}").text
-    assert "章节分布：生效" in page
+    assert "各章的分数在用" in page
 
     # 只保存 60/40：文件标题不再写已确认，规则处标暂停执行；页面不宣称生效
     edited = plan.model_copy(update={"chapter_weights": [
@@ -1667,17 +1676,17 @@ def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_dele
     first_line = text.splitlines()[0]
     assert "已确认" not in first_line and "尚未确认，暂停执行" in text
     assert "章节分值分布：第一章组（第一章） 60%；第二章组（第二章） 40%（尚未确认，暂停执行）" in text
-    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+    assert "各章的分数在用" not in client.get(f"/courses/{course.id}").text
 
     # 再确认：恢复已确认、无暂停说明
     course, _ = store.confirm(course)
     text = exported()
     assert "考试方案（已确认）" in text.splitlines()[0] and "尚未确认，暂停执行" not in text
-    assert "章节分布：生效" in client.get(f"/courses/{course.id}").text
+    assert "各章的分数在用" in client.get(f"/courses/{course.id}").text
 
     # 待确认草稿状态不显示生效
     library.update_course(course.id, exam_plan="draft")
-    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+    assert "各章的分数在用" not in client.get(f"/courses/{course.id}").text
     library.update_course(course.id, exam_plan="confirmed")
 
     # 跳过：编辑区也不显示生效
@@ -1685,7 +1694,7 @@ def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_dele
     assert response.status_code == 303
     course = library.course_by_id(course.id)
     page = client.get(f"/courses/{course.id}").text
-    assert "章节分布：生效" not in page
+    assert "各章的分数在用" not in page
     assert "已确认" not in exported().splitlines()[0]
 
     # 删除全部分组并取消勾选：无规则状态，导出无规则行，JSON 不新增诊断键
@@ -1695,7 +1704,7 @@ def test_exam_plan_markdown_and_page_state_follow_confirm_save_confirm_skip_dele
     export_course(library, out, course)
     text = md_path.read_text(encoding="utf-8")
     assert "章节分值分布" not in text and "出题约束" not in text
-    assert "章节分布：生效" not in client.get(f"/courses/{course.id}").text
+    assert "各章的分数在用" not in client.get(f"/courses/{course.id}").text
     book = json.loads((out / "books" / "药理学" / "book.json").read_text(encoding="utf-8"))
     assert "review_allocation" not in book and "review_rule_reasons" not in book
 
@@ -1767,7 +1776,7 @@ def test_stale_no_chapter_form_rejected_after_chapters_recover_and_empty_course_
         before = snapshot()
         response = _post(client, f"/courses/{course.id}/exam-plan/save", action="save", **fields)
         assert response.status_code == 400, response.text
-        assert "课程章节已更新，请刷新页面后重新核对分组" in response.text
+        assert "考点重新分过章了，刷新以后再选一遍" in response.text
         assert snapshot() == before
 
     # 整套删除分布可保存
@@ -1927,7 +1936,7 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
         fields["exam_form"] = ["开卷"]
         response = _post(client, f"/courses/{course_id}/exam-plan/save", action="confirm", **fields)
         assert response.status_code == 400
-        assert "课程记忆正在重建或尚未整合完，完成后再核对章节分组" in response.text
+        assert "考点正在重新分章，或者还没有分好，等分好了再选各章占多少" in response.text
         return fields
 
     # 记忆暂空的过渡期：拒绝确认，原五章绑定保持不变
@@ -1941,7 +1950,7 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
     fields["exam_form"] = ["开卷"]
     response = _post(client, f"/courses/{course.id}/exam-plan/save", action="confirm", **fields)
     assert response.status_code == 303, response.text
-    assert exam_plan_context_state(library, course) == "生效"
+    assert exam_plan_context_state(library, course) == "在用"
     saved = ExamPlanStore(library).get(course).plan
     assert saved.exam_form == "开卷" and saved.chapter_weights[0].chapters == chapters
 
@@ -1955,7 +1964,7 @@ def test_empty_chapter_memory_keeps_bindings_on_confirm_then_restores_or_require
     fields2 = _fields_from_context(plan_context(library2, course2))
     response = _post(client2, f"/courses/{course2.id}/exam-plan/save", action="confirm", **fields2)
     assert response.status_code == 400
-    assert "第5章（新版）" in response.text and "还没有选择所属分组" in response.text
+    assert "第5章（新版）" in response.text and "还没有算进哪一行" in response.text
     assert ExamPlanStore(library2).get(course2).plan.chapter_weights[0].chapters == chapters
     library.close()
     library2.close()
@@ -1998,7 +2007,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
     cfg = AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))
     client = TestClient(create_app(cfg), base_url=BASE, follow_redirects=False)
     url = f"/courses/{course.id}/exam-plan/save"
-    memory_msg = "课程记忆正在重建或尚未整合完，完成后再核对章节分组"
+    memory_msg = "考点正在重新分章，或者还没有分好，等分好了再选各章占多少"
 
     def snapshot():
         return (dict(library.conn.execute("SELECT * FROM exam_plan WHERE course_id=?",
@@ -2030,7 +2039,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
         before = snapshot()
         response = _post(client, url, action=action, **stale_page)
         assert response.status_code == 400
-        assert "课程章节已更新，请刷新页面后重新核对分组" in response.text
+        assert "考点重新分过章了，刷新以后再选一遍" in response.text
         assert snapshot() == before
 
     # 记忆不完整且没有活跃任务（重建被取消/失败，记忆尚未恢复）
@@ -2070,7 +2079,7 @@ def test_n1_memory_incomplete_stale_page_and_rebuild_reject_keep_plan(tmp_path):
     assert response.status_code == 303, response.text
     saved = ExamPlanStore(library).get(library.course_by_id(course.id)).plan
     assert saved.exam_form == "开卷" and saved.chapter_weights[0].chapters == chapters
-    assert exam_plan_context_state(library, library.course_by_id(course.id)) == "生效"
+    assert exam_plan_context_state(library, library.course_by_id(course.id)) == "在用"
     library.close()
 
 
@@ -2240,7 +2249,7 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
 
     chapters = [f"第{i}章" for i in range(1, 7)]
     names = [f"知识点{i}" for i in range(1, 7)]
-    memory_msg = "课程记忆正在重建或尚未整合完，完成后再核对章节分组"
+    memory_msg = "考点正在重新分章，或者还没有分好，等分好了再选各章占多少"
 
     def build(directory, with_groups):
         directory.mkdir()
@@ -2297,7 +2306,7 @@ def test_first_chapter_binding_requires_complete_memory_and_unbound_saves_allowe
     assert response.status_code == 303, response.text
     saved = ExamPlanStore(library).get(library.course_by_id(course.id)).plan
     assert saved.exam_form == "开卷" and saved.chapter_weights[0].chapters == chapters
-    assert plan_context(library, library.course_by_id(course.id))["exam_plan_distribution_state"] == "生效"
+    assert plan_context(library, library.course_by_id(course.id))["exam_plan_distribution_state"] == "在用"
 
     # ② 无旧绑定 + 记忆不完整 + 没有分组，只改考核方式：按钮可用且保存成功
     library2, course2, memory2, lecture2, client2 = build(tmp_path / "no_groups", False)
@@ -2395,11 +2404,12 @@ def test_plan_form_dynamic_row_controls_and_extra_rows_roundtrip(m1_env):
     assert f'data-plan-max="{MAX_ITEMS}"' in page
     # <template> 放在 </form> 外，不污染表单字段数量
     initial = _PlanFormParser().parse(page)
-    assert len(initial["qt_name"]) == 3
-    assert len(initial["rule_text"]) == 2
-    assert len(initial["scope_text"]) == 2
-    assert len(initial["cw_name"]) == 2
-    assert len(initial["comp_name"]) == 2
+    # 题型还空着时只摆一行；归类、说明折在「其余的」里，和上面一行对一行
+    assert [len(initial[name]) for name in ("qt_ref", "qt_name", "qt_count", "qt_points", "qt_total", "qt_key", "qt_note")] == [1] * 7
+    assert len(initial["rule_text"]) == 1
+    assert len(initial["scope_text"]) == 1
+    assert len(initial["cw_name"]) == 1
+    assert len(initial["comp_name"]) == 1
 
     url = f"/courses/{m1_env.course_id}/exam-plan/save"
     # 动态追加超出初始空行数的表单（5 种题型、3 条答题要求、3 条考试范围、3 个章节分组含 n2 绑定、3 条成绩构成）
@@ -2464,3 +2474,66 @@ def test_plan_form_dynamic_row_controls_and_extra_rows_roundtrip(m1_env):
     assert updated.question_types[0].evidence.source == "lecture"
     assert updated.question_types[0].evidence.quote == "多选五道"
     assert updated.question_types[1].evidence.source == "user"
+
+
+def test_edit_form_shows_known_scores_and_folds_the_rest(m1_env):
+    """「改一改」一种题型一行：只知道多少分、不知道几题的，看得到、改得了，存一遍也不丢；其余的都折着。"""
+    _run(m1_env)
+    names = [("选择题", "choice", 20), ("填空题", "fill", 20), ("简答题", "short", 20), ("论述题", "essay", 40)]
+    with Library(_db(m1_env)) as library:
+        course = library.course_by_id(m1_env.course_id)
+        plan = ExamPlan(question_types=[PlanQuestionType(name=n, key=k, total_points=p) for n, k, p in names]
+                        + [PlanQuestionType(name="名词解释", key="term", count=5, points_each=4)])
+        ExamPlanStore(library).save_draft(course, plan, "m")
+        ExamPlanStore(library).confirm(course)
+    client = _client(m1_env)
+    url = f"/courses/{m1_env.course_id}"
+    page = client.get(url).text
+    form = _PlanFormParser().parse(page)
+    assert form["qt_total"] == ["20", "20", "20", "40", "20"]
+    assert form["qt_count"] == ["", "", "", "", "5"] and form["qt_key"] == ["choice", "fill", "short", "essay", "term"]
+    edit = page[page.index('id="plan-form"'):page.index('data-plan-tpl="qt"')]
+    shown, rest = edit.split("其余的，不填也行</summary>")
+    totals = re.findall(r'<input name="qt_total"[^>]*>', shown)
+    assert ["readonly" in one for one in totals] == [False] * 4 + [True]  # 有几题、每题几分的才由代码算
+    assert re.sub(r"<[^>]+>", "", shown).split("加一种题型")[1].split() == ["一共", "120", "分", "最多", "12", "种", "不知道有几题，就只在右边写这一种多少分。"]
+    for name in ("qt_key", "qt_note", "total_points", "duration_minutes", "exam_form", "rule_text", "scope_text", "cw_name", "comp_name"):
+        assert f'name="{name}"' in rest and f'name="{name}"' not in shown, name
+    # 原样存一遍，分数还在；直接改一个分数，也存得下
+    saved = _post(client, f"{url}/exam-plan/save", action="confirm", **{k: v for k, v in form.items() if k not in ("csrf", "action", "renotes")})
+    assert saved.status_code == 303
+    form["qt_total"][0] = "35"
+    _post(client, f"{url}/exam-plan/save", action="confirm", **{k: v for k, v in form.items() if k not in ("csrf", "action", "renotes")})
+    with Library(_db(m1_env)) as library:
+        types = ExamPlanStore(library).get(library.course_by_id(m1_env.course_id)).plan.question_types
+    assert [t.total_points for t in types] == [35, 20, 20, 40, 20] and types[0].count == 0
+
+
+def test_old_ways_of_writing_chapter_shares_survive_a_save(tmp_path, m1_env):
+    """「各章占多少分」：不连着的几章、「前两章」这样的名字、排在中间的「其余章节」，打开什么都不动就存，一个字不变。
+    连着的几章显示成「从第几章到第几章」，不连着的先写成字，其余各章占的由剩下的算。"""
+    from lecture_analyzer.config import AppConfig, PathsConfig
+    from .test_review_types import _chapter_course, _confirm
+
+    names = ["绪论", "细胞", "遗传", "代谢", "生态", "进化"]
+    library, course, _memory, _ = _chapter_course(tmp_path, [
+        (key, f"考点{key}", name, ["简答题"]) for key, name in enumerate(names, 1)])
+    said = PlanEvidence(source="user", quote="前两章占一半")
+    plan = ExamPlan(total_points=80, chapter_weights=[
+        PlanChapterWeight(label="前两章", chapter_range="1-2", chapters=names[:2], percent=50, evidence=said),
+        PlanChapterWeight(label="其余章节", chapter_range="rest", percent=12.5),
+        PlanChapterWeight(label="老师点名的", chapters=["代谢", "进化"], percent=37.5),
+    ])
+    course = _confirm(library, course, plan)
+    store = ExamPlanStore(library)
+    before = store.get(course).plan
+    client = TestClient(create_app(AppConfig(root=tmp_path, paths=PathsConfig(data_dir=tmp_path))), base_url=BASE, follow_redirects=False)
+    page = client.get(f"/courses/{course.id}").text
+    rows = re.findall(r'<li class="share" data-span data-chapters="([\d ]+)">.*?</li>', page, re.S)
+    assert rows == ["1 2", "4 6"] and '<option value="2" selected>第 2 章 细胞</option>' in page
+    assert "<span>第 4、6 章</span>" in page and "data-repick>重新选</button>" in page and "<b>其余各章</b>" in page
+    assert not re.search(r"rest</|1-6|所属组|范围提示", page.split('id="plan-form"', 1)[1].split("</form>", 1)[0])  # 看得见的字里没有这些写法
+    fields = _PlanFormParser().parse(page)
+    assert _post(client, f"/courses/{course.id}/exam-plan/save", **{**fields, "action": "confirm"}).status_code == 303
+    assert store.get(library.course_by_id(course.id)).plan == before
+    library.close()
